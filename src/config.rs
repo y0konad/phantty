@@ -1,4 +1,4 @@
-//! Ghostty-inspired configuration (`key = value`) and built-in color themes.
+//! Configuration (`key = value`) and built-in color themes.
 //! Default path: `~/.config/phantty/config` (or `$XDG_CONFIG_HOME/phantty/config`).
 
 use std::path::{Path, PathBuf};
@@ -18,9 +18,9 @@ pub struct Theme {
 }
 
 pub const BUILTIN_THEMES: &[Theme] = &[
-    // Ghostty default dark aesthetic
+    // Phantty default dark aesthetic
     Theme {
-        name: "ghostty-default",
+        name: "phantty-default",
         background: Rgb::from_u32(0x282C34),
         foreground: Rgb::from_u32(0xFFFFFF),
         cursor: Rgb::from_u32(0xFFFFFF),
@@ -315,7 +315,7 @@ impl Config {
                     }
                 }
                 "palette" => {
-                    // Ghostty format: palette = 0=#1d1f21
+                    // Palette format: palette = 0=#1d1f21
                     if let Some((idx_str, hex_str)) = val.split_once('=') {
                         if let (Ok(idx), Some(rgb)) =
                             (idx_str.trim().parse::<usize>(), parse_hex_color(hex_str))
@@ -375,7 +375,7 @@ impl Config {
             CursorStyle::Underline => "underline",
         };
         format!(
-            "# Phantty configuration (Ghostty-compatible syntax)\n\
+            "# Phantty configuration (key = value syntax)\n\
              font-family = \"{}\"\n\
              font-size = {}\n\
              theme = {}\n\

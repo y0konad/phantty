@@ -2,7 +2,7 @@
 name = "phantty"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-lightweight, zero-idle-CPU terminal emulator in Rust inspired by Ghostty"
+description = "Ultra-lightweight, zero-idle-CPU terminal emulator in Rust"
 license = "MIT"
 
 [dependencies]

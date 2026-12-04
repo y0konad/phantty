@@ -1,4 +1,4 @@
-//! Phantty — Ultra-lightweight, zero-idle-CPU terminal emulator in Rust inspired by Ghostty.
+//! Phantty — Ultra-lightweight, zero-idle-CPU terminal emulator in Rust.
 
 mod config;
 mod font;
@@ -19,6 +19,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use config::{Config, BUILTIN_THEMES};
@@ -62,7 +63,7 @@ fn parse_cli() -> Option<CliArgs> {
             }
             "--help" | "-h" => {
                 println!(
-                    "phantty {} — Ultra-lightweight Rust terminal inspired by Ghostty\n\n\
+                    "phantty {} — Ultra-lightweight, zero-idle-CPU terminal emulator in Rust\n\n\
                      USAGE:\n  phantty [OPTIONS] [-e COMMAND [ARGS...]]\n\n\
                      OPTIONS:\n  \
                      +list-themes          List built-in color themes\n  \
@@ -441,6 +442,9 @@ impl ApplicationHandler<UserEvent> for App {
 
         let attrs = WindowAttributes::default()
             .with_title("Phantty")
+            // winit publishes the Wayland "general" name as the window app_id, so the
+            // compositor and phantty.desktop (StartupWMClass=phantty) can match it.
+            .with_name("phantty", "phantty")
             .with_inner_size(LogicalSize::new(
                 self.config.window_width,
                 self.config.window_height,
@@ -546,7 +550,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let ctrl = self.modifiers.control_key();
                 let shift = self.modifiers.shift_key();
 
-                // Built-in Ghostty-style shortcuts
+                // Built-in copy/paste/reload shortcuts
                 if ctrl && shift {
                     match &event.logical_key {
                         Key::Character(s) if s.eq_ignore_ascii_case("c") => {
@@ -837,7 +841,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::config::{parse_hex_color, Config};
+    use super::config::{parse_hex_color, Config, BUILTIN_THEMES};
     use super::term::cell::{CellFlags, Color, Rgb};
     use super::term::{CursorStyle, Terminal};
 
@@ -930,12 +934,12 @@ mod tests {
     }
 
     #[test]
-    fn test_ghostty_config_parsing() {
+    fn test_config_parsing() {
         let mut cfg = Config::default();
         cfg.apply_str(
             r#"
             # Comment
-            theme = tokyo-night
+            theme = phantty-default
             font-size = 16
             cursor-style = bar
             window-padding-x = 12
@@ -943,12 +947,23 @@ mod tests {
             palette = 1=#ff0000
             "#,
         );
-        assert_eq!(cfg.theme_name, "tokyo-night");
+        assert_eq!(cfg.theme_name, "phantty-default");
         assert_eq!(cfg.font_size, 16.0);
         assert_eq!(cfg.cursor_style, CursorStyle::Bar);
         assert_eq!(cfg.window_padding_x, 12);
         assert_eq!(cfg.background, parse_hex_color("#112233").unwrap());
         assert_eq!(cfg.palette[1], Rgb::new(255, 0, 0));
+    }
+
+    #[test]
+    fn test_builtin_themes_list_phantty_default() {
+        assert!(
+            BUILTIN_THEMES.iter().any(|t| t.name == "phantty-default"),
+            "built-in themes must include phantty-default, got: {:?}",
+            BUILTIN_THEMES.iter().map(|t| t.name).collect::<Vec<_>>()
+        );
+        // The default theme is the first entry, so +show-config reports it.
+        assert_eq!(Config::default().theme_name, "phantty-default");
     }
 
     #[test]
@@ -1006,5 +1021,26 @@ mod tests {
         // Query unknown mode -> not recognized (0)
         t.process_bytes(b"\x1b[?9999$p");
         assert_eq!(t.take_pty_responses(), b"\x1b[?9999;0$y");
+    }
+
+    // Regression guard for the Wayland app_id (spec S2): winit publishes
+    // `with_name(general, _)` as the window app_id, so phantty.desktop's
+    // StartupWMClass=phantty only keeps matching Niri if this call stays.
+    #[test]
+    fn test_window_publishes_wayland_app_id() {
+        // Only the non-test part of the file: these assertion strings live in
+        // main.rs too, so searching the whole file would satisfy itself.
+        let production_src = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("main.rs always has a test module marker");
+        assert!(
+            production_src.contains("use winit::platform::wayland::WindowAttributesExtWayland;"),
+            "Wayland WindowAttributesExtWayland import removed: winit can no longer set the app_id"
+        );
+        assert!(
+            production_src.contains(r#".with_name("phantty", "phantty")"#),
+            "window app_id removed/renamed: niri would report app_id = None again (spec S2)"
+        );
     }
 }
