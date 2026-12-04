@@ -65,6 +65,10 @@ impl CellFlags {
     pub const STRIKETHROUGH: Self = Self(1 << 7);
     pub const WIDE_CHAR: Self = Self(1 << 8);
     pub const WIDE_SPACER: Self = Self(1 << 9);
+    /// Soft-wrap marker: this cell ends a row that continues in the next one, because
+    /// autowrap moved the cursor down instead of a hard newline. It rides on the last
+    /// cell of the row so it survives in `scrollback`, which stores bare `Vec<Cell>`.
+    pub const WRAPLINE: Self = Self(1 << 10);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {

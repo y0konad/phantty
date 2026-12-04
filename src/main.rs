@@ -38,6 +38,54 @@ struct CliArgs {
     command: Option<Vec<String>>,
 }
 
+/// Minimum grid width in cells: a full-width (double-cell) glyph must always fit.
+const MIN_GRID_COLS: usize = 2;
+const MIN_GRID_ROWS: usize = 1;
+
+/// Grid size in cells for a framebuffer of `width` x `height` pixels.
+///
+/// The integer cell metrics are the single authority: the usable area is the
+/// framebuffer minus the padding on both sides, divided down on each axis, and the
+/// leftover pixels stay background margin instead of stretching into a partial cell.
+fn grid_dimensions(
+    width: u32,
+    height: u32,
+    padding_x: u32,
+    padding_y: u32,
+    cell_width: usize,
+    cell_height: usize,
+) -> (usize, usize) {
+    let cell_width = cell_width.max(1);
+    let cell_height = cell_height.max(1);
+    let usable_w = width.saturating_sub(padding_x.saturating_mul(2)) as usize;
+    let usable_h = height.saturating_sub(padding_y.saturating_mul(2)) as usize;
+    let cols = (usable_w / cell_width).max(MIN_GRID_COLS);
+    let rows = (usable_h / cell_height).max(MIN_GRID_ROWS);
+    (cols, rows)
+}
+
+/// Map a pointer position to a grid cell `(row, col)` of a `cols` x `rows` grid.
+/// Coordinates outside the framebuffer (or inside the padding or the leftover
+/// margin) clamp into `0..rows` / `0..cols` (S2).
+fn pixel_to_cell_pos(
+    x: f64,
+    y: f64,
+    padding_x: u32,
+    padding_y: u32,
+    cell_width: usize,
+    cell_height: usize,
+    cols: usize,
+    rows: usize,
+) -> (usize, usize) {
+    let cell_width = cell_width.max(1);
+    let cell_height = cell_height.max(1);
+    let px = (x as isize - padding_x as isize).max(0) as usize;
+    let py = (y as isize - padding_y as isize).max(0) as usize;
+    let col = (px / cell_width).min(cols.saturating_sub(1));
+    let row = (py / cell_height).min(rows.saturating_sub(1));
+    (row, col)
+}
+
 fn parse_cli() -> Option<CliArgs> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut config_path = None;
@@ -181,9 +229,16 @@ impl App {
         })
     }
 
-    fn spawn_pty_and_reader(&mut self, cols: u16, rows: u16) -> Result<(), String> {
-        let pty = Pty::spawn(&self.config.shell, self.command.as_deref(), cols, rows)
-            .map_err(|e| format!("Failed to spawn PTY: {}", e))?;
+    fn spawn_pty_and_reader(&mut self, cols: usize, rows: usize) -> Result<(), String> {
+        let pty = Pty::spawn(
+            &self.config.shell,
+            self.command.as_deref(),
+            cols,
+            rows,
+            self.fonts.cell_width,
+            self.fonts.cell_height,
+        )
+        .map_err(|e| format!("Failed to spawn PTY: {}", e))?;
 
         let fd = pty.master_fd();
         let alive = pty.alive_flag();
@@ -273,19 +328,31 @@ impl App {
     }
 
     fn grid_size_for_pixels(&self, width: u32, height: u32) -> (usize, usize) {
-        let usable_w = width.saturating_sub(self.config.window_padding_x * 2) as usize;
-        let usable_h = height.saturating_sub(self.config.window_padding_y * 2) as usize;
-        let cols = (usable_w / self.fonts.cell_width).max(1);
-        let rows = (usable_h / self.fonts.cell_height).max(1);
-        (cols, rows)
+        grid_dimensions(
+            width,
+            height,
+            self.config.window_padding_x,
+            self.config.window_padding_y,
+            self.fonts.cell_width,
+            self.fonts.cell_height,
+        )
     }
 
     fn pixel_to_cell(&self, x: f64, y: f64) -> (usize, usize) {
-        let px = (x as isize - self.config.window_padding_x as isize).max(0) as usize;
-        let py = (y as isize - self.config.window_padding_y as isize).max(0) as usize;
-        let col = px / self.fonts.cell_width;
-        let row = py / self.fonts.cell_height;
-        (row, col)
+        let (cols, rows) = {
+            let t = self.term.lock().unwrap();
+            (t.cols, t.rows)
+        };
+        pixel_to_cell_pos(
+            x,
+            y,
+            self.config.window_padding_x,
+            self.config.window_padding_y,
+            self.fonts.cell_width,
+            self.fonts.cell_height,
+            cols,
+            rows,
+        )
     }
 
     fn handle_resize(&mut self, width: u32, height: u32) {
@@ -302,13 +369,11 @@ impl App {
             let mut t = self.term.lock().unwrap();
             t.resize(cols, rows);
         }
-        if let Some(ref pty) = self.pty {
-            let _ = pty.resize(
-                cols.min(u16::MAX as usize) as u16,
-                rows.min(u16::MAX as usize) as u16,
-                width.min(u16::MAX as u32) as u16,
-                height.min(u16::MAX as u32) as u16,
-            );
+        // S9: the PTY geometry is the grid in cells plus the grid in pixels, from the
+        // same integer cell metrics the grid uses -- never the window size.
+        let (cell_width, cell_height) = (self.fonts.cell_width, self.fonts.cell_height);
+        if let Some(ref mut pty) = self.pty {
+            let _ = pty.resize(cols, rows, cell_width, cell_height);
         }
     }
 
@@ -456,11 +521,11 @@ impl ApplicationHandler<UserEvent> for App {
                 .expect("Failed to create window"),
         );
 
-        let scale = window.scale_factor() as f32;
-        if (scale - 1.0).abs() > 0.01 {
-            self.scale_factor = scale;
-            self.fonts.set_size(self.config.font_size * scale);
-        }
+        // S7: apply the real scale factor even when it is only a fraction away from
+        // the size the atlas was loaded with; `set_size` re-rasterizes on any real
+        // physical change and stays a no-op when nothing changed.
+        self.scale_factor = window.scale_factor() as f32;
+        self.fonts.set_size(self.config.font_size * self.scale_factor);
 
         let context = Context::new(Arc::clone(&window)).expect("Failed to create softbuffer context");
         let mut surface =
@@ -481,10 +546,7 @@ impl ApplicationHandler<UserEvent> for App {
         self._sb_context = Some(context);
         self.surface = Some(surface);
 
-        if let Err(e) = self.spawn_pty_and_reader(
-            cols.min(u16::MAX as usize) as u16,
-            rows.min(u16::MAX as usize) as u16,
-        ) {
+        if let Err(e) = self.spawn_pty_and_reader(cols, rows) {
             eprintln!("{}", e);
             event_loop.exit();
             return;
@@ -844,6 +906,7 @@ mod tests {
     use super::config::{parse_hex_color, Config, BUILTIN_THEMES};
     use super::term::cell::{CellFlags, Color, Rgb};
     use super::term::{CursorStyle, Terminal};
+    use super::{grid_dimensions, pixel_to_cell_pos};
 
     fn make_term(cols: usize, rows: usize) -> Terminal {
         Terminal::new(
@@ -1021,6 +1084,63 @@ mod tests {
         // Query unknown mode -> not recognized (0)
         t.process_bytes(b"\x1b[?9999$p");
         assert_eq!(t.take_pty_responses(), b"\x1b[?9999;0$y");
+    }
+
+    // --- S2: grid derivation from the framebuffer and integer cell metrics ---
+
+    #[test]
+    fn grid_dimensions_floor_divide_and_keep_remainder_as_margin() {
+        // 100x40 px, 4 px padding, 8x10 cells: 92/8 = 11 cols (+4 px margin),
+        // 32/10 = 3 rows (+2 px margin).
+        assert_eq!(grid_dimensions(100, 40, 4, 4, 8, 10), (11, 3));
+        // 0 padding is a valid configuration too.
+        assert_eq!(grid_dimensions(80, 30, 0, 0, 8, 10), (10, 3));
+    }
+
+    #[test]
+    fn grid_dimensions_enforce_a_two_column_one_row_minimum() {
+        // usable width smaller than one cell
+        assert_eq!(grid_dimensions(7, 9, 0, 0, 8, 10), (2, 1));
+        // exactly one cell fits
+        assert_eq!(grid_dimensions(8, 10, 0, 0, 8, 10), (2, 1));
+        // padding larger than the window itself
+        assert_eq!(grid_dimensions(4, 4, 8, 8, 8, 10), (2, 1));
+        // two cells wide is the first size above the minimum
+        assert_eq!(grid_dimensions(16, 20, 0, 0, 8, 10), (2, 2));
+    }
+
+    #[test]
+    fn pixel_to_cell_clamps_into_the_grid() {
+        let (cols, rows) = (11, 3);
+        // inside the top/left padding: first cell
+        assert_eq!(pixel_to_cell_pos(1.0, 2.0, 4, 4, 8, 10, cols, rows), (0, 0));
+        // second cell of both axes
+        assert_eq!(pixel_to_cell_pos(12.5, 14.0, 4, 4, 8, 10, cols, rows), (1, 1));
+        // inside the bottom/right margin: the last real cell, never past the grid
+        assert_eq!(pixel_to_cell_pos(99.0, 39.0, 4, 4, 8, 10, cols, rows), (2, 10));
+        // far outside the window still clamps into the grid
+        assert_eq!(pixel_to_cell_pos(5000.0, 5000.0, 4, 4, 8, 10, cols, rows), (2, 10));
+    }
+
+    // --- S7: one set of integer cell metrics feeds both axes of the math ---
+
+    #[test]
+    fn grid_and_pixel_math_share_the_same_integer_cell_metrics() {
+        let (cell_w, cell_h) = (9usize, 17usize);
+        let (pad, fb_w, fb_h) = (8u32, 200u32, 100u32);
+        let (cols, rows) = grid_dimensions(fb_w, fb_h, pad, pad, cell_w, cell_h);
+        assert_eq!((cols, rows), (20, 4)); // 184/9 = 20, 84/17 = 4
+
+        // The first pixel of each cell maps back to that same cell: the grid math
+        // and the pointer math consume the very same integer metrics.
+        for (col, row) in [(0usize, 0usize), (1, 1), (cols - 1, rows - 1)] {
+            let x = (pad as usize + col * cell_w) as f64;
+            let y = (pad as usize + row * cell_h) as f64;
+            assert_eq!(
+                pixel_to_cell_pos(x, y, pad, pad, cell_w, cell_h, cols, rows),
+                (row, col)
+            );
+        }
     }
 
     // Regression guard for the Wayland app_id (spec S2): winit publishes

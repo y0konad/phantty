@@ -7,28 +7,68 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// Build the `winsize` the kernel and the child must see (S9).
+///
+/// `ws_col` / `ws_row` are the grid in cells and `ws_xpixel` / `ws_ypixel` are the
+/// grid in pixels, derived from the very same integer cell metrics the grid uses:
+/// window padding and the sub-cell remainder never reach the PTY geometry. Every
+/// field saturates into the `u16` range the kernel struct carries.
+pub fn winsize_for(
+    cols: usize,
+    rows: usize,
+    cell_width: usize,
+    cell_height: usize,
+) -> libc::winsize {
+    let cols = cols.clamp(1, u16::MAX as usize) as u16;
+    let rows = rows.clamp(1, u16::MAX as usize) as u16;
+    let to_u16 = |px: usize| px.min(u16::MAX as usize) as u16;
+    libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: to_u16((cols as usize).saturating_mul(cell_width)),
+        ws_ypixel: to_u16((rows as usize).saturating_mul(cell_height)),
+    }
+}
+
+/// Whether `next` is an effective size change over `previous` (S9, second clause).
+///
+/// The kernel compares the whole `winsize` struct and raises `SIGWINCH` on any field
+/// change, so a repeat write is at best useless and at worst a signal storm for the
+/// child: only a real difference warrants the `TIOCSWINSZ` ioctl.
+fn winsize_differs(previous: Option<libc::winsize>, next: libc::winsize) -> bool {
+    match previous {
+        None => true,
+        Some(prev) => {
+            prev.ws_col != next.ws_col
+                || prev.ws_row != next.ws_row
+                || prev.ws_xpixel != next.ws_xpixel
+                || prev.ws_ypixel != next.ws_ypixel
+        }
+    }
+}
+
 pub struct Pty {
     master_fd: RawFd,
     child_pid: libc::pid_t,
     alive: Arc<AtomicBool>,
+    /// Last `winsize` the kernel was told about, so an unchanged size skips the ioctl.
+    last_winsize: libc::winsize,
 }
 
 impl Pty {
     /// Spawn a shell or custom command attached to a new pseudoterminal.
+    /// `cell_width` / `cell_height` are the grid metrics the pixel geometry derives from.
     pub fn spawn(
         shell: &str,
         command: Option<&[String]>,
-        cols: u16,
-        rows: u16,
+        cols: usize,
+        rows: usize,
+        cell_width: usize,
+        cell_height: usize,
     ) -> io::Result<Self> {
         let mut master: RawFd = -1;
         let mut slave: RawFd = -1;
-        let ws = libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
+        let ws = winsize_for(cols, rows, cell_width, cell_height);
 
         // Open PTY pair
         let ret = unsafe {
@@ -151,6 +191,7 @@ impl Pty {
             master_fd: master,
             child_pid: pid,
             alive: Arc::new(AtomicBool::new(true)),
+            last_winsize: ws,
         })
     }
 
@@ -187,20 +228,75 @@ impl Pty {
         Ok(())
     }
 
-    /// Notify the kernel & child process of a terminal resize.
-    pub fn resize(&self, cols: u16, rows: u16, pixel_w: u16, pixel_h: u16) -> io::Result<()> {
-        let ws = libc::winsize {
-            ws_row: rows.max(1),
-            ws_col: cols.max(1),
-            ws_xpixel: pixel_w,
-            ws_ypixel: pixel_h,
-        };
+    /// Notify the kernel & child process of a terminal resize. The `winsize` carries
+    /// the grid in cells plus the grid in pixels (S9); an unchanged size is a no-op.
+    pub fn resize(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        cell_width: usize,
+        cell_height: usize,
+    ) -> io::Result<()> {
+        let ws = winsize_for(cols, rows, cell_width, cell_height);
+        if !winsize_differs(Some(self.last_winsize), ws) {
+            return Ok(());
+        }
         let ret = unsafe { libc::ioctl(self.master_fd, libc::TIOCSWINSZ, &ws) };
         if ret != 0 {
             Err(io::Error::last_os_error())
         } else {
+            self.last_winsize = ws;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{winsize_differs, winsize_for};
+
+    #[test]
+    fn winsize_carries_the_grid_in_cells_and_in_grid_pixels() {
+        // 80 x 24 cells with an 8 x 17 metric: the kernel must see the grid, not
+        // the framebuffer (padding and the sub-cell remainder stay in phantty).
+        let ws = winsize_for(80, 24, 8, 17);
+        assert_eq!(ws.ws_col, 80);
+        assert_eq!(ws.ws_row, 24);
+        assert_eq!(ws.ws_xpixel, 640);
+        assert_eq!(ws.ws_ypixel, 408);
+    }
+
+    #[test]
+    fn winsize_clamps_into_the_u16_range_without_panicking() {
+        let ws = winsize_for(70_000, 5_000, 8, 17);
+        assert_eq!(ws.ws_col, u16::MAX);
+        assert_eq!(ws.ws_row, 5_000);
+        assert_eq!(ws.ws_xpixel, u16::MAX);
+        assert_eq!(ws.ws_ypixel, u16::MAX);
+    }
+
+    #[test]
+    fn identical_winsize_is_not_sent_again() {
+        let ws = winsize_for(80, 24, 8, 17);
+        assert!(winsize_differs(None, ws), "the first size is always sent");
+        assert!(
+            !winsize_differs(Some(ws), winsize_for(80, 24, 8, 17)),
+            "the same tuple twice must skip the ioctl"
+        );
+    }
+
+    #[test]
+    fn changed_pixel_size_is_sent() {
+        let ws = winsize_for(80, 24, 8, 17);
+        assert!(winsize_differs(Some(ws), winsize_for(80, 24, 9, 17)));
+        assert!(winsize_differs(Some(ws), winsize_for(80, 24, 8, 18)));
+    }
+
+    #[test]
+    fn changed_cell_size_is_sent() {
+        let ws = winsize_for(80, 24, 8, 17);
+        assert!(winsize_differs(Some(ws), winsize_for(81, 24, 8, 17)));
+        assert!(winsize_differs(Some(ws), winsize_for(80, 25, 8, 17)));
     }
 }
 

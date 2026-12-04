@@ -103,12 +103,11 @@ impl FontAtlas {
 
     /// Change font size live (Ctrl++ / Ctrl+- / Ctrl+0) and clear raster cache.
     pub fn set_size(&mut self, new_size: f32) {
-        let clamped = new_size.clamp(6.0, 72.0);
-        if (clamped - self.font_size).abs() < 0.1 {
+        let Some(size) = font_size_change(self.font_size, new_size) else {
             return;
-        }
-        self.font_size = clamped;
-        let (cw, ch, bl) = compute_cell_metrics(&self.regular.as_ref(), clamped);
+        };
+        self.font_size = size;
+        let (cw, ch, bl) = compute_cell_metrics(&self.regular.as_ref(), size);
         self.cell_width = cw;
         self.cell_height = ch;
         self.baseline = bl;
@@ -201,6 +200,26 @@ fn pt_to_px(pt: f32) -> f32 {
     pt * (96.0 / 72.0)
 }
 
+const MIN_FONT_SIZE: f32 = 6.0;
+const MAX_FONT_SIZE: f32 = 72.0;
+
+/// Resolve a requested physical font size into the supported range.
+fn clamp_font_size(requested: f32) -> f32 {
+    requested.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+}
+
+/// The physical size a reload must apply to `current`, or `None` when nothing changes.
+///
+/// Any real difference re-rasterizes, because a sub-pixel tolerance would keep the
+/// cell metrics measured at the previous scale factor (S7).
+fn font_size_change(current: f32, requested: f32) -> Option<f32> {
+    let clamped = clamp_font_size(requested);
+    if !clamped.is_finite() || clamped == current {
+        return None;
+    }
+    Some(clamped)
+}
+
 fn compute_cell_metrics(font: &FontRef<'_>, size_pt: f32) -> (usize, usize, i32) {
     let scaled = font.as_scaled(PxScale::from(pt_to_px(size_pt)));
     let cell_width = (scaled.h_advance(font.glyph_id('M')).ceil() as usize).max(4);
@@ -231,5 +250,33 @@ fn resolve_font_path(family: &str, style: &str) -> Option<PathBuf> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- S7: a physical size change always re-rasterizes ---
+
+    #[test]
+    fn font_size_change_reloads_on_any_physical_difference() {
+        // A sub-pixel difference still yields new cell metrics at another scale factor.
+        assert_eq!(font_size_change(16.0, 16.05), Some(16.05));
+        assert_eq!(font_size_change(16.0, 15.95), Some(15.95));
+        // An identical size is a no-op.
+        assert_eq!(font_size_change(16.0, 16.0), None);
+        // The supported range still clamps.
+        assert_eq!(font_size_change(16.0, 100.0), Some(MAX_FONT_SIZE));
+        assert_eq!(font_size_change(16.0, 1.0), Some(MIN_FONT_SIZE));
+        // Garbage never reaches the rasterizer.
+        assert_eq!(font_size_change(16.0, f32::NAN), None);
+    }
+
+    #[test]
+    fn pt_to_px_uses_96_dpi() {
+        assert!((pt_to_px(12.0) - 16.0).abs() < 1e-6);
+        assert!((pt_to_px(9.0) - 12.0).abs() < 1e-6);
+        assert!(pt_to_px(0.0).abs() < 1e-6);
     }
 }
