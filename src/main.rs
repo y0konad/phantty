@@ -510,6 +510,9 @@ impl ApplicationHandler<UserEvent> for App {
             // winit publishes the Wayland "general" name as the window app_id, so the
             // compositor and phantty.desktop (StartupWMClass=phantty) can match it.
             .with_name("phantty", "phantty")
+            // No title strip: the emulator draws only its grid, and the compositor
+            // still closes the window (niri: Mod+Shift+Q on the focused window).
+            .with_decorations(false)
             .with_inner_size(LogicalSize::new(
                 self.config.window_width,
                 self.config.window_height,
