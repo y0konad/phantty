@@ -415,16 +415,35 @@ impl Terminal {
             return;
         }
         let cols_changed = new_cols != self.cols;
-        let old_cols = self.cols;
         let old_rows = self.rows;
-        let reflowed = cols_changed && !self.in_alt_screen;
 
-        // S8: a column change on the primary screen reflows soft-wrapped lines (the
-        // alternate screen is never reflowed, it is truncated and repainted by the app).
-        // S5: otherwise a vertical change moves whole lines between the grid and
-        // scrollback instead of discarding them, so text survives shrink-then-grow.
-        if reflowed {
-            self.reflow(new_cols, new_rows);
+        // S8/S12: a column change reflows the primary screen wherever it lives. While the
+        // alternate screen owns the display, the primary grid is the hidden `alt_grid`,
+        // so that one reflows (with its backed-up cursor) and the visible alternate grid
+        // stays on the truncate/fill path below. S5: a vertical-only change moves whole
+        // lines between the grid and scrollback so text survives shrink-then-grow.
+        if cols_changed {
+            if self.in_alt_screen {
+                // The primary grid is reflowed exactly once, here; the vertical
+                // push/pull accounting is part of that pass, never run on top of it.
+                Self::reflow_screen(
+                    &mut self.scrollback,
+                    self.scrollback_limit,
+                    &mut self.alt_grid,
+                    &mut self.main_cursor_backup,
+                    new_cols,
+                    new_rows,
+                );
+            } else {
+                Self::reflow_screen(
+                    &mut self.scrollback,
+                    self.scrollback_limit,
+                    &mut self.grid,
+                    &mut self.cursor,
+                    new_cols,
+                    new_rows,
+                );
+            }
         } else if new_rows < old_rows {
             let removed = old_rows - new_rows;
             // Push only as many top lines as the cursor needs to stay visible; the
@@ -475,28 +494,20 @@ impl Terminal {
             }
         }
 
-        // S3: horizontal fit and wide-half repair on both screens.
-        for row in self.grid.iter_mut() {
-            fit_cells(&mut row.cells, new_cols);
-            row.dirty = true;
-        }
-        if new_rows > self.alt_grid.len() {
-            for _ in self.alt_grid.len()..new_rows {
-                self.alt_grid.push(Row::new(new_cols));
+        // S3/S8: whichever grid did not reflow is fitted by truncate/fill. The reflowed
+        // screen already has exactly `new_rows` rows of `new_cols` cells, so for it this
+        // pass is a no-op; the alternate buffer is never reflowed.
+        for grid in [&mut self.grid, &mut self.alt_grid] {
+            if new_rows > grid.len() {
+                for _ in grid.len()..new_rows {
+                    grid.push(Row::new(new_cols));
+                }
+            } else {
+                grid.truncate(new_rows);
             }
-        } else {
-            self.alt_grid.truncate(new_rows);
-        }
-        for row in self.alt_grid.iter_mut() {
-            fit_cells(&mut row.cells, new_cols);
-            row.dirty = true;
-        }
-
-        // Scrollback rows are displayable too: a narrower grid must not let a stale
-        // wide glyph overdraw the right margin. A reflowed screen already fits.
-        if cols_changed && new_cols < old_cols && !reflowed {
-            for cells in self.scrollback.iter_mut() {
-                fit_cells(cells, new_cols);
+            for row in grid.iter_mut() {
+                fit_cells(&mut row.cells, new_cols);
+                row.dirty = true;
             }
         }
 
@@ -566,32 +577,40 @@ impl Terminal {
         self.full_redraw = true;
     }
 
-    // === S8: primary-screen reflow ===
+    // === S8/S12: primary-screen reflow ===
 
-    /// Reflow the primary screen (scrollback + grid) at `new_cols`.
+    /// Reflow a primary screen at `new_cols`: its grid plus the shared scrollback.
     ///
     /// Rows whose predecessor carries the soft-wrap marker are joined into one logical
     /// line and re-split at the new width, the marker moving to every produced row but
     /// the last of its line. The tail of the document stays on screen so the view does
-    /// not jump, the overflow goes back into scrollback in order, and the cursor keeps
-    /// its position on the same text. Never called for the alternate screen.
-    fn reflow(&mut self, new_cols: usize, new_rows: usize) {
+    /// not jump, the overflow goes back into scrollback in order, and `cursor` keeps its
+    /// position on the same text (S11). The grid is passed in because the primary screen
+    /// lives in `grid` normally and in `alt_grid` while the alternate screen is active
+    /// (S12); the visible alternate buffer itself is never reflowed.
+    fn reflow_screen(
+        scrollback: &mut VecDeque<Vec<Cell>>,
+        scrollback_limit: usize,
+        grid: &mut Vec<Row>,
+        cursor: &mut Cursor,
+        new_cols: usize,
+        new_rows: usize,
+    ) {
         let new_cols = new_cols.max(1);
         let new_rows = new_rows.max(1);
-        let scrollback_len = self.scrollback.len();
-        let cursor_row_abs = scrollback_len + self.cursor.row;
+        let scrollback_len = scrollback.len();
+        let cursor_row_abs = scrollback_len + cursor.row;
 
         // 1. Join the soft-wrapped rows into logical lines, locating the cursor on it.
-        let mut lines: Vec<Vec<Cell>> = Vec::with_capacity(scrollback_len + self.grid.len());
+        let mut lines: Vec<Vec<Cell>> = Vec::with_capacity(scrollback_len + grid.len());
         let mut cursor_line = 0usize;
         let mut cursor_offset = 0usize;
         let mut current: Vec<Cell> = Vec::new();
         {
-            let rows = self
-                .scrollback
+            let rows = scrollback
                 .iter()
                 .map(|cells| cells.as_slice())
-                .chain(self.grid.iter().map(|row| row.cells.as_slice()));
+                .chain(grid.iter().map(|row| row.cells.as_slice()));
             for (idx, cells) in rows.enumerate() {
                 let offset_in_line = current.len();
                 // The marker is re-derived per produced row, so drop it while copying.
@@ -602,7 +621,7 @@ impl Terminal {
                 }));
                 if idx == cursor_row_abs {
                     cursor_line = lines.len();
-                    cursor_offset = offset_in_line + self.cursor.col;
+                    cursor_offset = offset_in_line + cursor.col;
                 }
                 if !row_is_wrapped(cells) {
                     trim_line_tail(&mut current);
@@ -617,8 +636,8 @@ impl Terminal {
 
         // 2. Re-split every logical line at the new width.
         let mut visual: Vec<Vec<Cell>> = Vec::with_capacity(lines.len() + new_rows);
-        let mut cursor_visual = 0usize;
-        let mut cursor_col = 0usize;
+        let mut cursor_base = 0usize;
+        let mut cursor_rows = 0usize;
         for (line_idx, line) in lines.iter().enumerate() {
             let base = visual.len();
             let mut start = 0usize;
@@ -645,19 +664,40 @@ impl Terminal {
                 set_row_wrapped(row, true);
             }
             if line_idx == cursor_line {
-                // The cursor keeps its logical offset while that offset is content;
-                // past the end of the line it stays on the last row, clamped in width.
-                if cursor_offset < line.len() && cursor_offset / new_cols < rows_in_line {
-                    cursor_visual = base + cursor_offset / new_cols;
-                    cursor_col = cursor_offset % new_cols;
-                } else {
-                    cursor_visual = base + rows_in_line - 1;
-                    cursor_col = self.cursor.col.min(new_cols - 1);
-                }
+                cursor_base = base;
+                cursor_rows = rows_in_line;
             }
         }
 
-        // 3. Trailing blank rows carry no content: drop them instead of letting them
+        // 3. Place the cursor where its logical text ends (S11): never up to
+        //    `new_cols - 1` cells past it, which is what a shell prompt with the cursor
+        //    resting after the last character must not become.
+        let line_len = lines[cursor_line].len();
+        let rows_in_line = cursor_rows.max(1);
+        let cursor_visual: usize;
+        let cursor_col: usize;
+        if cursor_offset < line_len {
+            // Inside the text: the logical offset names the same cell.
+            cursor_visual = cursor_base + cursor_offset / new_cols;
+            cursor_col = cursor_offset % new_cols;
+        } else {
+            // At or past the end of the text: sit right after the last character.
+            let end_col = line_len % new_cols;
+            if end_col != 0 {
+                cursor_visual = cursor_base + rows_in_line - 1;
+                cursor_col = end_col;
+            } else if cursor_base + rows_in_line < visual.len() {
+                // The text fills whole rows and a following row does exist.
+                cursor_visual = cursor_base + rows_in_line;
+                cursor_col = 0;
+            } else {
+                // Exactly full with nothing after it: the last cell of the last row.
+                cursor_visual = cursor_base + rows_in_line - 1;
+                cursor_col = new_cols - 1;
+            }
+        }
+
+        // 4. Trailing blank rows carry no content: drop them instead of letting them
         //    push real text into scrollback, then keep the tail of the document visible.
         while visual.len() > 1
             && visual.len() - 1 > cursor_visual
@@ -673,14 +713,14 @@ impl Terminal {
             start = cursor_visual;
         }
 
-        // 4. Rebuild scrollback (bounded) and grid, and map the cursor back.
+        // 5. Rebuild scrollback (bounded) and grid, and map the cursor back.
         let mut new_scrollback: VecDeque<Vec<Cell>> = VecDeque::new();
         for cells in visual.drain(..start) {
-            if self.scrollback_limit == 0 {
+            if scrollback_limit == 0 {
                 // Scrollback disabled: the overflow is simply discarded.
                 continue;
             }
-            if new_scrollback.len() >= self.scrollback_limit {
+            if new_scrollback.len() >= scrollback_limit {
                 new_scrollback.pop_front();
             }
             new_scrollback.push_back(cells);
@@ -696,10 +736,10 @@ impl Terminal {
             new_grid.push(Row::new(new_cols));
         }
         new_grid.truncate(new_rows);
-        self.scrollback = new_scrollback;
-        self.grid = new_grid;
-        self.cursor.row = cursor_visual.saturating_sub(start).min(new_rows - 1);
-        self.cursor.col = cursor_col.min(new_cols - 1);
+        *scrollback = new_scrollback;
+        *grid = new_grid;
+        cursor.row = cursor_visual.saturating_sub(start).min(new_rows - 1);
+        cursor.col = cursor_col.min(new_cols - 1);
     }
 
     // === Internal grid manipulation helpers used by parser.rs ===
@@ -1256,10 +1296,12 @@ mod tests {
 
     #[test]
     fn reflow_never_merges_hard_newlines() {
-        let mut t = make_term(8, 4);
+        // Five rows so the cursor row the S11 rule reserves at the end of the exactly
+        // filled "efgh" line does not push text out of this grid.
+        let mut t = make_term(8, 5);
         t.process_bytes(b"abcd\r\nefgh");
 
-        t.resize(2, 4);
+        t.resize(2, 5);
         assert_eq!(grid_line(&t, 0), "ab");
         assert_eq!(grid_line(&t, 1), "cd");
         assert_eq!(grid_line(&t, 2), "ef");
@@ -1273,7 +1315,7 @@ mod tests {
         assert!(!row_wrapped(&t, 3));
 
         // Widening again keeps the two hard lines apart.
-        t.resize(8, 4);
+        t.resize(8, 5);
         assert_eq!(grid_line(&t, 0).trim_end(), "abcd");
         assert_eq!(grid_line(&t, 1).trim_end(), "efgh");
         assert!(!row_wrapped(&t, 0));
@@ -1379,6 +1421,103 @@ mod tests {
                 assert!(cells[last - 1].flags.contains(CellFlags::WIDE_CHAR));
             }
         }
+    }
+
+    // --- S12: a column resize in the alternate screen reflows the hidden primary ---
+
+    #[test]
+    fn column_resize_in_the_alt_screen_reflows_the_hidden_primary() {
+        let content: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEF\r\nnext";
+
+        // The primary screen resized to 10 columns outside the alternate screen is the
+        // reference the hidden-primary path has to match.
+        let mut plain = make_term(40, 4);
+        plain.process_bytes(content);
+        plain.resize(10, 4);
+        let expected: Vec<String> = (0..4).map(|row| grid_line(&plain, row)).collect();
+        let truncated: Vec<String> = {
+            // What a plain truncate would leave: the two long rows cut after 10 cells.
+            let mut cut = make_term(40, 4);
+            cut.process_bytes(content);
+            cut.grid
+                .iter_mut()
+                .map(|row| row.cells.iter().take(10).map(|c| c.c).collect::<String>())
+                .collect()
+        };
+        assert_ne!(expected, truncated, "the reference must differ from a truncation");
+
+        let mut t = make_term(40, 4);
+        t.process_bytes(content);
+        t.process_bytes(b"\x1b[?1049h");
+        t.process_bytes(b"0123456789abcdef"); // the TUI's own full-width line
+        t.resize(10, 4);
+        // S8 still holds for the visible alternate screen: it truncates, never reflows.
+        assert_eq!(grid_line(&t, 0), "0123456789");
+        assert_eq!(grid_line(&t, 1).trim_end(), "");
+
+        t.process_bytes(b"\x1b[?1049l");
+        let after: Vec<String> = (0..4).map(|row| grid_line(&t, row)).collect();
+        assert_eq!(
+            after, expected,
+            "the hidden primary grid must be reflowed while the alt screen is active"
+        );
+        assert_ne!(after, truncated, "it must not be a truncated copy");
+        // The wrap marker survived, so widening again still joins the logical line.
+        assert!(row_wrapped(&t, 0));
+    }
+
+    // --- S11: the cursor sits at the end of its logical text after a reflow ---
+
+    #[test]
+    fn reflow_puts_the_cursor_at_the_end_of_the_prompt_text() {
+        let mut t = make_term(40, 4);
+        t.process_bytes(b"user@host:~$ ");
+        assert_eq!((t.cursor.row, t.cursor.col), (0, 13));
+
+        t.resize(10, 4);
+        assert_eq!(grid_line(&t, 0).trim_end(), "user@host:");
+        assert_eq!(grid_line(&t, 1).trim_end(), "~$");
+        assert_eq!(
+            (t.cursor.row, t.cursor.col),
+            (1, 2),
+            "the cursor rests at the end of the prompt text, with no gap of blanks"
+        );
+
+        // Typing continues right after the text instead of into a gap.
+        t.process_bytes(b"l");
+        assert_eq!(grid_line(&t, 1).trim_end(), "~$l");
+    }
+
+    #[test]
+    fn reflow_puts_the_cursor_at_the_end_of_a_long_line() {
+        let mut t = make_term(80, 4);
+        let line: String = "abcdefghijklmnopqrstuvwxyz".repeat(2) + "abcdefghijklmnopqrstuvw";
+        assert_eq!(line.len(), 75);
+        t.process_bytes(line.as_bytes());
+        assert_eq!((t.cursor.row, t.cursor.col), (0, 75));
+
+        t.resize(20, 4);
+        assert_eq!(grid_line(&t, 3).trim_end(), "ijklmnopqrstuvw");
+        assert_eq!(t.grid[3].cells.len(), 20, "the last row is padded to the grid width");
+        assert_eq!(
+            (t.cursor.row, t.cursor.col),
+            (3, 15),
+            "the cursor sits one past the last character of the reflowed line"
+        );
+    }
+
+    #[test]
+    fn reflow_puts_the_cursor_on_the_last_cell_when_the_text_fills_whole_rows() {
+        let mut t = make_term(40, 4);
+        t.process_bytes(b"\x1b[4;1Habcdefghij");
+        assert_eq!((t.cursor.row, t.cursor.col), (3, 10));
+
+        t.resize(5, 4);
+        // 10 cells fill two 5-column rows exactly and no row follows, so the cursor
+        // rests on the last cell instead of opening a trailing blank row.
+        assert_eq!(grid_line(&t, 2).trim_end(), "abcde");
+        assert_eq!(grid_line(&t, 3).trim_end(), "fghij");
+        assert_eq!((t.cursor.row, t.cursor.col), (3, 4));
     }
 
     // --- S3: wide-glyph boundary repair after truncation on the right ---
