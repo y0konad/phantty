@@ -1,0 +1,1010 @@
+//! Phantty — Ultra-lightweight, zero-idle-CPU terminal emulator in Rust inspired by Ghostty.
+
+mod config;
+mod font;
+mod input;
+mod pty;
+mod renderer;
+mod term;
+
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use softbuffer::{Context, Surface};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Window, WindowAttributes, WindowId};
+
+use config::{Config, BUILTIN_THEMES};
+use font::FontAtlas;
+use pty::Pty;
+use term::{GridPoint, MouseMode, Selection, Terminal};
+
+#[derive(Debug)]
+enum UserEvent {
+    PtyOutput,
+    PtyExited,
+}
+
+struct CliArgs {
+    config_path: Option<PathBuf>,
+    command: Option<Vec<String>>,
+}
+
+fn parse_cli() -> Option<CliArgs> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_path = None;
+    let mut command = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "+list-themes" => {
+                for t in BUILTIN_THEMES {
+                    println!("{}", t.name);
+                }
+                return None;
+            }
+            "+show-config" => {
+                let cfg = Config::load(config_path.as_deref());
+                print!("{}", cfg.format_display());
+                return None;
+            }
+            "--version" | "-v" => {
+                println!("phantty {}", env!("CARGO_PKG_VERSION"));
+                return None;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "phantty {} — Ultra-lightweight Rust terminal inspired by Ghostty\n\n\
+                     USAGE:\n  phantty [OPTIONS] [-e COMMAND [ARGS...]]\n\n\
+                     OPTIONS:\n  \
+                     +list-themes          List built-in color themes\n  \
+                     +show-config          Print effective configuration\n  \
+                     --config <PATH>       Load configuration from PATH\n  \
+                     -e <CMD> [ARGS...]    Execute command instead of default shell\n  \
+                     -v, --version         Print version\n  \
+                     -h, --help            Print this help\n\n\
+                     SHORTCUTS:\n  \
+                     Ctrl+Shift+C / V      Copy / Paste\n  \
+                     Ctrl+= / - / 0        Zoom font in / out / reset\n  \
+                     Shift+PgUp / PgDn     Scrollback navigation\n  \
+                     Ctrl+Shift+R          Reload config",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return None;
+            }
+            "--config" | "-c" => {
+                if let Some(p) = args.get(i + 1) {
+                    config_path = Some(PathBuf::from(p));
+                    i += 1;
+                }
+            }
+            "-e" => {
+                if i + 1 < args.len() {
+                    command = Some(args[i + 1..].to_vec());
+                }
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    Some(CliArgs {
+        config_path,
+        command,
+    })
+}
+
+struct App {
+    config_path: Option<PathBuf>,
+    config: Config,
+    base_font_size: f32,
+    command: Option<Vec<String>>,
+    proxy: EventLoopProxy<UserEvent>,
+
+    window: Option<Arc<Window>>,
+    _sb_context: Option<Context<Arc<Window>>>,
+    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+
+    fonts: FontAtlas,
+    term: Arc<Mutex<Terminal>>,
+    pty: Option<Pty>,
+    redraw_pending: Arc<AtomicBool>,
+
+    modifiers: ModifiersState,
+    scale_factor: f32,
+    focused: bool,
+    mouse_pos: (f64, f64),
+    mouse_down: bool,
+    scroll_pixel_accum: f64,
+    last_click_time: Instant,
+    click_count: u8,
+    clipboard: Option<arboard::Clipboard>,
+}
+
+impl App {
+    fn new(cli: CliArgs, proxy: EventLoopProxy<UserEvent>) -> Result<Self, String> {
+        let config = Config::load(cli.config_path.as_deref());
+        let base_font_size = config.font_size;
+        let fonts = FontAtlas::load(&config.font_family, config.font_size)?;
+
+        let init_cols = ((config.window_width.saturating_sub(config.window_padding_x * 2)) as usize
+            / fonts.cell_width)
+            .max(10);
+        let init_rows = ((config.window_height.saturating_sub(config.window_padding_y * 2))
+            as usize
+            / fonts.cell_height)
+            .max(4);
+
+        let term = Arc::new(Mutex::new(Terminal::new(
+            init_cols,
+            init_rows,
+            config.scrollback_limit,
+            config.cursor_style,
+            config.foreground,
+            config.background,
+        )));
+
+        let clipboard = arboard::Clipboard::new().ok();
+
+        Ok(Self {
+            config_path: cli.config_path,
+            config,
+            base_font_size,
+            command: cli.command,
+            proxy,
+            window: None,
+            _sb_context: None,
+            surface: None,
+            fonts,
+            term,
+            pty: None,
+            redraw_pending: Arc::new(AtomicBool::new(false)),
+            modifiers: ModifiersState::empty(),
+            scale_factor: 1.0,
+            focused: true,
+            mouse_pos: (0.0, 0.0),
+            mouse_down: false,
+            scroll_pixel_accum: 0.0,
+            last_click_time: Instant::now() - Duration::from_secs(10),
+            click_count: 0,
+            clipboard,
+        })
+    }
+
+    fn spawn_pty_and_reader(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        let pty = Pty::spawn(&self.config.shell, self.command.as_deref(), cols, rows)
+            .map_err(|e| format!("Failed to spawn PTY: {}", e))?;
+
+        let fd = pty.master_fd();
+        let alive = pty.alive_flag();
+        let term = Arc::clone(&self.term);
+        let redraw_pending = Arc::clone(&self.redraw_pending);
+        let proxy = self.proxy.clone();
+
+        // Dedicated kernel-blocking reader thread: 0% CPU when idle!
+        std::thread::Builder::new()
+            .name("pty-reader".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; 65536];
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+
+                let mut sync_deferred = false;
+                while alive.load(Ordering::Relaxed) {
+                    // Block infinitely (-1) when idle for 0.0% CPU; use 200ms safety timeout
+                    // only while an app is inside DEC Mode 2026 synchronized output.
+                    let timeout_ms = if sync_deferred { 200 } else { -1 };
+                    let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                    if ready < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    if ready == 0 {
+                        // Safety timeout expired during synchronized output: flush frame
+                        sync_deferred = false;
+                        if !redraw_pending.swap(true, Ordering::AcqRel) {
+                            let _ = proxy.send_event(UserEvent::PtyOutput);
+                        }
+                        continue;
+                    }
+                    if pfd.revents & libc::POLLIN != 0 {
+                        let n = unsafe {
+                            libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                        };
+                        if n <= 0 {
+                            break;
+                        }
+                        let (responses, in_sync) = {
+                            let mut t = term.lock().unwrap();
+                            t.process_bytes(&buf[..n as usize]);
+                            (t.take_pty_responses(), t.modes.synchronized_output)
+                        };
+                        if !responses.is_empty() {
+                            let mut off = 0;
+                            while off < responses.len() {
+                                let w = unsafe {
+                                    libc::write(
+                                        fd,
+                                        responses[off..].as_ptr() as *const libc::c_void,
+                                        responses.len() - off,
+                                    )
+                                };
+                                if w <= 0 {
+                                    break;
+                                }
+                                off += w as usize;
+                            }
+                        }
+                        if in_sync {
+                            sync_deferred = true;
+                        } else {
+                            sync_deferred = false;
+                            // Coalesce bursts of PTY output into a single wakeup event
+                            if !redraw_pending.swap(true, Ordering::AcqRel) {
+                                let _ = proxy.send_event(UserEvent::PtyOutput);
+                            }
+                        }
+                    } else if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                        break;
+                    }
+                }
+                let _ = proxy.send_event(UserEvent::PtyExited);
+            })
+            .map_err(|e| format!("Failed to spawn PTY reader thread: {}", e))?;
+
+        self.pty = Some(pty);
+        Ok(())
+    }
+
+    fn grid_size_for_pixels(&self, width: u32, height: u32) -> (usize, usize) {
+        let usable_w = width.saturating_sub(self.config.window_padding_x * 2) as usize;
+        let usable_h = height.saturating_sub(self.config.window_padding_y * 2) as usize;
+        let cols = (usable_w / self.fonts.cell_width).max(1);
+        let rows = (usable_h / self.fonts.cell_height).max(1);
+        (cols, rows)
+    }
+
+    fn pixel_to_cell(&self, x: f64, y: f64) -> (usize, usize) {
+        let px = (x as isize - self.config.window_padding_x as isize).max(0) as usize;
+        let py = (y as isize - self.config.window_padding_y as isize).max(0) as usize;
+        let col = px / self.fonts.cell_width;
+        let row = py / self.fonts.cell_height;
+        (row, col)
+    }
+
+    fn handle_resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if let Some(ref mut surface) = self.surface {
+            if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
+                let _ = surface.resize(w, h);
+            }
+        }
+        let (cols, rows) = self.grid_size_for_pixels(width, height);
+        {
+            let mut t = self.term.lock().unwrap();
+            t.resize(cols, rows);
+        }
+        if let Some(ref pty) = self.pty {
+            let _ = pty.resize(
+                cols.min(u16::MAX as usize) as u16,
+                rows.min(u16::MAX as usize) as u16,
+                width.min(u16::MAX as u32) as u16,
+                height.min(u16::MAX as u32) as u16,
+            );
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        let text = {
+            let t = self.term.lock().unwrap();
+            t.selected_text()
+        };
+        if let Some(txt) = text {
+            self.set_clipboard_text(&txt);
+        }
+    }
+
+    fn set_clipboard_text(&mut self, text: &str) {
+        if let Some(ref mut cb) = self.clipboard {
+            let _ = cb.set_text(text.to_string());
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        let text = self
+            .clipboard
+            .as_mut()
+            .and_then(|cb| cb.get_text().ok());
+        if let Some(txt) = text {
+            let bracketed = {
+                let mut t = self.term.lock().unwrap();
+                t.reset_display_offset();
+                t.modes.bracketed_paste
+            };
+            if let Some(ref pty) = self.pty {
+                if bracketed {
+                    let _ = pty.write_all(b"\x1b[200~");
+                    let _ = pty.write_all(txt.as_bytes());
+                    let _ = pty.write_all(b"\x1b[201~");
+                } else {
+                    let _ = pty.write_all(txt.as_bytes());
+                }
+            }
+        }
+    }
+
+    fn reload_config(&mut self) {
+        self.config = Config::load(self.config_path.as_deref());
+        self.base_font_size = self.config.font_size;
+        if let Ok(new_fonts) =
+            FontAtlas::load(&self.config.font_family, self.config.font_size * self.scale_factor)
+        {
+            self.fonts = new_fonts;
+        }
+        {
+            let mut t = self.term.lock().unwrap();
+            t.theme_fg = self.config.foreground;
+            t.theme_bg = self.config.background;
+            t.cursor.style = self.config.cursor_style;
+            t.mark_all_dirty();
+        }
+        if let Some(sz) = self.window.as_ref().map(|w| w.inner_size()) {
+            self.handle_resize(sz.width, sz.height);
+            self.request_redraw();
+        }
+    }
+
+    fn zoom_font(&mut self, new_size: f32) {
+        self.fonts.set_size(new_size * self.scale_factor);
+        if let Some(sz) = self.window.as_ref().map(|w| w.inner_size()) {
+            self.handle_resize(sz.width, sz.height);
+            self.request_redraw();
+        }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(ref win) = self.window {
+            win.request_redraw();
+        }
+    }
+
+    fn redraw(&mut self) {
+        self.redraw_pending.store(false, Ordering::Release);
+        let Some(ref win) = self.window else {
+            return;
+        };
+        let sz = win.inner_size();
+        if sz.width == 0 || sz.height == 0 {
+            return;
+        }
+
+        // Sync window title & OSC 52 clipboard if needed
+        let (new_title, osc_clip) = {
+            let mut t = self.term.lock().unwrap();
+            let title = if t.title_dirty {
+                t.title_dirty = false;
+                Some(t.title.clone())
+            } else {
+                None
+            };
+            let clip = t.clipboard_write.take();
+            (title, clip)
+        };
+        if let Some(title) = new_title {
+            win.set_title(&title);
+        }
+        if let Some(clip) = osc_clip {
+            self.set_clipboard_text(&clip);
+        }
+
+        let Some(ref mut surface) = self.surface else {
+            return;
+        };
+        if let Ok(mut buffer) = surface.buffer_mut() {
+            let mut t = self.term.lock().unwrap();
+            renderer::render_terminal(
+                &mut buffer,
+                sz.width as usize,
+                sz.height as usize,
+                &mut t,
+                &mut self.fonts,
+                &self.config,
+                self.focused,
+            );
+            let _ = buffer.present();
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+
+        let attrs = WindowAttributes::default()
+            .with_title("Phantty")
+            .with_inner_size(LogicalSize::new(
+                self.config.window_width,
+                self.config.window_height,
+            ));
+
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .expect("Failed to create window"),
+        );
+
+        let scale = window.scale_factor() as f32;
+        if (scale - 1.0).abs() > 0.01 {
+            self.scale_factor = scale;
+            self.fonts.set_size(self.config.font_size * scale);
+        }
+
+        let context = Context::new(Arc::clone(&window)).expect("Failed to create softbuffer context");
+        let mut surface =
+            Surface::new(&context, Arc::clone(&window)).expect("Failed to create softbuffer surface");
+
+        let sz = window.inner_size();
+        if let (Some(w), Some(h)) = (NonZeroU32::new(sz.width), NonZeroU32::new(sz.height)) {
+            let _ = surface.resize(w, h);
+        }
+
+        let (cols, rows) = self.grid_size_for_pixels(sz.width, sz.height);
+        {
+            let mut t = self.term.lock().unwrap();
+            t.resize(cols, rows);
+        }
+
+        self.window = Some(window);
+        self._sb_context = Some(context);
+        self.surface = Some(surface);
+
+        if let Err(e) = self.spawn_pty_and_reader(
+            cols.min(u16::MAX as usize) as u16,
+            rows.min(u16::MAX as usize) as u16,
+        ) {
+            eprintln!("{}", e);
+            event_loop.exit();
+            return;
+        }
+
+        self.request_redraw();
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::PtyOutput => {
+                self.request_redraw();
+            }
+            UserEvent::PtyExited => {
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                self.handle_resize(size.width, size.height);
+                self.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let new_scale = scale_factor as f32;
+                let logical_size = self.fonts.font_size / self.scale_factor;
+                self.scale_factor = new_scale;
+                self.fonts.set_size(logical_size * new_scale);
+                if let Some(sz) = self.window.as_ref().map(|w| w.inner_size()) {
+                    self.handle_resize(sz.width, sz.height);
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                let send_focus = {
+                    let t = self.term.lock().unwrap();
+                    t.modes.focus_events
+                };
+                if send_focus {
+                    if let Some(ref pty) = self.pty {
+                        let seq = if focused { b"\x1b[I" } else { b"\x1b[O" };
+                        let _ = pty.write_all(seq);
+                    }
+                }
+                self.request_redraw();
+            }
+            WindowEvent::ModifiersChanged(new_mods) => {
+                self.modifiers = new_mods.state();
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                let ctrl = self.modifiers.control_key();
+                let shift = self.modifiers.shift_key();
+
+                // Built-in Ghostty-style shortcuts
+                if ctrl && shift {
+                    match &event.logical_key {
+                        Key::Character(s) if s.eq_ignore_ascii_case("c") => {
+                            self.copy_selection();
+                            return;
+                        }
+                        Key::Character(s) if s.eq_ignore_ascii_case("v") => {
+                            self.paste_clipboard();
+                            return;
+                        }
+                        Key::Character(s) if s.eq_ignore_ascii_case("r") => {
+                            self.reload_config();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Font zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0
+                if ctrl && !self.modifiers.alt_key() {
+                    let current_logical = self.fonts.font_size / self.scale_factor;
+                    match &event.logical_key {
+                        Key::Character(s) if s == "=" || s == "+" => {
+                            self.zoom_font(current_logical + 1.0);
+                            return;
+                        }
+                        Key::Character(s) if s == "-" => {
+                            self.zoom_font(current_logical - 1.0);
+                            return;
+                        }
+                        Key::Character(s) if s == "0" => {
+                            self.zoom_font(self.base_font_size);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Scrollback navigation: Shift+PageUp / Shift+PageDown
+                if shift && !ctrl && !self.modifiers.alt_key() {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::PageUp) => {
+                            let mut t = self.term.lock().unwrap();
+                            let page = (t.rows / 2).max(1) as isize;
+                            t.scroll_display(page);
+                            drop(t);
+                            self.request_redraw();
+                            return;
+                        }
+                        Key::Named(NamedKey::PageDown) => {
+                            let mut t = self.term.lock().unwrap();
+                            let page = (t.rows / 2).max(1) as isize;
+                            t.scroll_display(-page);
+                            drop(t);
+                            self.request_redraw();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                let modes = {
+                    let mut t = self.term.lock().unwrap();
+                    t.reset_display_offset();
+                    t.selection = None;
+                    t.modes
+                };
+
+                if let Some(bytes) = input::encode_key(&event, self.modifiers, &modes) {
+                    if let Some(ref pty) = self.pty {
+                        let _ = pty.write_all(&bytes);
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse_pos = (position.x, position.y);
+                let (row, col) = self.pixel_to_cell(position.x, position.y);
+
+                let (mouse_mode, sgr_mouse) = {
+                    let t = self.term.lock().unwrap();
+                    (t.modes.mouse_mode, t.modes.sgr_mouse)
+                };
+
+                if mouse_mode != MouseMode::None && !self.modifiers.shift_key() {
+                    if sgr_mouse
+                        && (mouse_mode == MouseMode::AnyEvent
+                            || (mouse_mode == MouseMode::ButtonEvent && self.mouse_down))
+                    {
+                        let code = if self.mouse_down { 32 } else { 35 };
+                        let seq = input::encode_sgr_mouse(code, col, row, true);
+                        if let Some(ref pty) = self.pty {
+                            let _ = pty.write_all(&seq);
+                        }
+                    }
+                    return;
+                }
+
+                if self.mouse_down {
+                    let mut t = self.term.lock().unwrap();
+                    let pt = t.viewport_to_grid_point(row, col);
+                    if let Some(ref mut sel) = t.selection {
+                        if sel.end != pt {
+                            sel.end = pt;
+                            t.full_redraw = true;
+                            drop(t);
+                            self.request_redraw();
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (row, col) = self.pixel_to_cell(self.mouse_pos.0, self.mouse_pos.1);
+
+                let (mouse_mode, sgr_mouse) = {
+                    let t = self.term.lock().unwrap();
+                    (t.modes.mouse_mode, t.modes.sgr_mouse)
+                };
+
+                // Forward mouse to TUI apps unless Shift is held (Shift overrides for selection)
+                if mouse_mode != MouseMode::None && sgr_mouse && !self.modifiers.shift_key() {
+                    let code = match button {
+                        MouseButton::Left => 0,
+                        MouseButton::Middle => 1,
+                        MouseButton::Right => 2,
+                        _ => return,
+                    };
+                    let pressed = state == ElementState::Pressed;
+                    if button == MouseButton::Left {
+                        self.mouse_down = pressed;
+                    }
+                    let seq = input::encode_sgr_mouse(code, col, row, pressed);
+                    if let Some(ref pty) = self.pty {
+                        let _ = pty.write_all(&seq);
+                    }
+                    return;
+                }
+
+                match button {
+                    MouseButton::Left => {
+                        if state == ElementState::Pressed {
+                            self.mouse_down = true;
+                            let now = Instant::now();
+                            if now.duration_since(self.last_click_time) < Duration::from_millis(350)
+                            {
+                                self.click_count = (self.click_count % 3) + 1;
+                            } else {
+                                self.click_count = 1;
+                            }
+                            self.last_click_time = now;
+
+                            let mut t = self.term.lock().unwrap();
+                            let pt = t.viewport_to_grid_point(row, col);
+                            match self.click_count {
+                                1 => {
+                                    t.selection = Some(Selection { start: pt, end: pt });
+                                }
+                                2 => {
+                                    // Double-click: select word
+                                    let cells = t.visible_row(row.min(t.rows - 1));
+                                    let c_idx = col.min(cells.len().saturating_sub(1));
+                                    let is_word = |ch: char| {
+                                        ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '.' || ch == '/'
+                                    };
+                                    let mut start_c = c_idx;
+                                    while start_c > 0 && is_word(cells[start_c - 1].c) {
+                                        start_c -= 1;
+                                    }
+                                    let mut end_c = c_idx;
+                                    while end_c + 1 < cells.len() && is_word(cells[end_c + 1].c) {
+                                        end_c += 1;
+                                    }
+                                    t.selection = Some(Selection {
+                                        start: GridPoint { line: pt.line, col: start_c },
+                                        end: GridPoint { line: pt.line, col: end_c },
+                                    });
+                                }
+                                _ => {
+                                    // Triple-click: select entire line
+                                    let last_col = t.cols.saturating_sub(1);
+                                    t.selection = Some(Selection {
+                                        start: GridPoint { line: pt.line, col: 0 },
+                                        end: GridPoint { line: pt.line, col: last_col },
+                                    });
+                                }
+                            }
+                            t.full_redraw = true;
+                            drop(t);
+                            self.request_redraw();
+                        } else {
+                            self.mouse_down = false;
+                            // Clear empty single-click selection
+                            let mut t = self.term.lock().unwrap();
+                            if self.click_count == 1 {
+                                if let Some(sel) = t.selection {
+                                    if sel.start == sel.end {
+                                        t.selection = None;
+                                        t.full_redraw = true;
+                                        drop(t);
+                                        self.request_redraw();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    MouseButton::Middle if state == ElementState::Pressed => {
+                        self.paste_clipboard();
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => {
+                        self.scroll_pixel_accum = 0.0;
+                        (y * 3.0).round() as isize
+                    }
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        self.scroll_pixel_accum += pos.y;
+                        let step = self.fonts.cell_height.max(1) as f64;
+                        let whole = (self.scroll_pixel_accum / step).trunc() as isize;
+                        self.scroll_pixel_accum -= whole as f64 * step;
+                        whole
+                    }
+                };
+                if lines == 0 {
+                    return;
+                }
+
+                let (mouse_mode, sgr_mouse, in_alt) = {
+                    let t = self.term.lock().unwrap();
+                    (t.modes.mouse_mode, t.modes.sgr_mouse, t.in_alt_screen)
+                };
+
+                if mouse_mode != MouseMode::None && sgr_mouse {
+                    let (row, col) = self.pixel_to_cell(self.mouse_pos.0, self.mouse_pos.1);
+                    let code = if lines > 0 { 64 } else { 65 };
+                    let seq = input::encode_sgr_mouse(code, col, row, true);
+                    if let Some(ref pty) = self.pty {
+                        for _ in 0..lines.unsigned_abs().min(5) {
+                            let _ = pty.write_all(&seq);
+                        }
+                    }
+                } else if !in_alt {
+                    let mut t = self.term.lock().unwrap();
+                    t.scroll_display(lines);
+                    drop(t);
+                    self.request_redraw();
+                } else {
+                    // In alt screen without mouse mode (e.g. `less`), translate wheel to Up/Down arrows
+                    if let Some(ref pty) = self.pty {
+                        let seq = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
+                        for _ in 0..lines.unsigned_abs().min(5) {
+                            let _ = pty.write_all(seq);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    let Some(cli) = parse_cli() else {
+        return;
+    };
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .expect("Failed to create event loop");
+    // CRITICAL FOR 0% IDLE CPU: sleep in kernel until an input or PTY event arrives.
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    let proxy = event_loop.create_proxy();
+    let mut app = match App::new(cli, proxy) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("phantty error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("Event loop error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::config::{parse_hex_color, Config};
+    use super::term::cell::{CellFlags, Color, Rgb};
+    use super::term::{CursorStyle, Terminal};
+
+    fn make_term(cols: usize, rows: usize) -> Terminal {
+        Terminal::new(
+            cols,
+            rows,
+            100,
+            CursorStyle::Block,
+            Rgb::from_u32(0xFFFFFF),
+            Rgb::from_u32(0x282C34),
+        )
+    }
+
+    #[test]
+    fn test_basic_text_and_autowrap() {
+        let mut t = make_term(5, 3);
+        t.process_bytes(b"HelloWorld");
+        let r0: String = t.grid[0].cells.iter().map(|c| c.c).collect();
+        let r1: String = t.grid[1].cells.iter().map(|c| c.c).collect();
+        assert_eq!(r0, "Hello");
+        assert_eq!(r1, "World");
+        assert!(t.cursor.pending_wrap);
+        assert_eq!(t.cursor.row, 1);
+        assert_eq!(t.cursor.col, 4);
+    }
+
+    #[test]
+    fn test_sgr_truecolor_and_attributes() {
+        let mut t = make_term(20, 5);
+        t.process_bytes(b"\x1b[1;3;4;38;2;10;20;30;48;5;196mA\x1b[0mB");
+        let a = t.grid[0].cells[0];
+        assert_eq!(a.c, 'A');
+        assert!(a.flags.contains(CellFlags::BOLD));
+        assert!(a.flags.contains(CellFlags::ITALIC));
+        assert!(a.flags.contains(CellFlags::UNDERLINE));
+        assert_eq!(a.fg, Color::Rgb(Rgb::new(10, 20, 30)));
+        assert_eq!(a.bg, Color::Indexed(196));
+
+        let b = t.grid[0].cells[1];
+        assert_eq!(b.c, 'B');
+        assert!(b.flags.is_empty());
+        assert_eq!(b.fg, Color::DefaultFg);
+        assert_eq!(b.bg, Color::DefaultBg);
+    }
+
+    #[test]
+    fn test_alt_screen_preserves_primary() {
+        let mut t = make_term(10, 4);
+        t.process_bytes(b"Primary");
+        t.process_bytes(b"\x1b[?1049hAltScreen");
+        assert!(t.in_alt_screen);
+        let alt_row: String = t.grid[0].cells.iter().map(|c| c.c).collect();
+        assert_eq!(alt_row.trim_end(), "AltScreen");
+
+        t.process_bytes(b"\x1b[?1049l");
+        assert!(!t.in_alt_screen);
+        let prim_row: String = t.grid[0].cells.iter().map(|c| c.c).collect();
+        assert_eq!(prim_row.trim_end(), "Primary");
+    }
+
+    #[test]
+    fn test_scrollback_and_dsr_query() {
+        let mut t = make_term(10, 2);
+        t.process_bytes(b"Line1\r\nLine2\r\nLine3");
+        assert_eq!(t.scrollback.len(), 1);
+        let sb0: String = t.scrollback[0].iter().map(|c| c.c).collect();
+        assert_eq!(sb0.trim_end(), "Line1");
+
+        // DSR cursor position query
+        t.process_bytes(b"\x1b[6n");
+        let resp = t.take_pty_responses();
+        assert_eq!(resp, b"\x1b[2;6R");
+    }
+
+    #[test]
+    fn test_scroll_region() {
+        let mut t = make_term(10, 4);
+        t.process_bytes(b"Header\r\nRow1\r\nRow2\r\nFooter");
+        // Set scroll region to lines 2..3 (1-based)
+        t.process_bytes(b"\x1b[2;3r\x1b[3;1H\nNewRow");
+        let r0: String = t.grid[0].cells.iter().map(|c| c.c).collect();
+        let r1: String = t.grid[1].cells.iter().map(|c| c.c).collect();
+        let r2: String = t.grid[2].cells.iter().map(|c| c.c).collect();
+        let r3: String = t.grid[3].cells.iter().map(|c| c.c).collect();
+        assert_eq!(r0.trim_end(), "Header");
+        assert_eq!(r1.trim_end(), "Row2");
+        assert_eq!(r2.trim_end(), "NewRow");
+        assert_eq!(r3.trim_end(), "Footer");
+    }
+
+    #[test]
+    fn test_ghostty_config_parsing() {
+        let mut cfg = Config::default();
+        cfg.apply_str(
+            r#"
+            # Comment
+            theme = tokyo-night
+            font-size = 16
+            cursor-style = bar
+            window-padding-x = 12
+            background = #112233
+            palette = 1=#ff0000
+            "#,
+        );
+        assert_eq!(cfg.theme_name, "tokyo-night");
+        assert_eq!(cfg.font_size, 16.0);
+        assert_eq!(cfg.cursor_style, CursorStyle::Bar);
+        assert_eq!(cfg.window_padding_x, 12);
+        assert_eq!(cfg.background, parse_hex_color("#112233").unwrap());
+        assert_eq!(cfg.palette[1], Rgb::new(255, 0, 0));
+    }
+
+    #[test]
+    fn test_wide_chars_and_selection() {
+        let mut t = make_term(10, 3);
+        t.process_bytes("A中B".as_bytes());
+        assert_eq!(t.grid[0].cells[0].c, 'A');
+        assert_eq!(t.grid[0].cells[1].c, '中');
+        assert!(t.grid[0].cells[1].flags.contains(CellFlags::WIDE_CHAR));
+        assert!(t.grid[0].cells[2].flags.contains(CellFlags::WIDE_SPACER));
+        assert_eq!(t.grid[0].cells[3].c, 'B');
+
+        t.selection = Some(super::term::Selection {
+            start: super::term::GridPoint { line: 0, col: 0 },
+            end: super::term::GridPoint { line: 0, col: 3 },
+        });
+        assert_eq!(t.selected_text().as_deref(), Some("A中B"));
+    }
+
+    #[test]
+    fn test_osc_color_query_and_resize_safety() {
+        let mut t = make_term(10, 4);
+        t.process_bytes(b"\x1b]11;?\x07");
+        let resp = String::from_utf8(t.take_pty_responses()).unwrap();
+        assert_eq!(resp, "\x1b]11;rgb:2828/2c2c/3434\x07");
+
+        // Shrinking to 1x1 must never panic
+        t.resize(1, 1);
+        t.process_bytes(b"XYZ\r\n");
+        assert_eq!(t.cols, 1);
+        assert_eq!(t.rows, 1);
+    }
+
+    #[test]
+    fn test_synchronized_output_mode_2026_and_decrqm() {
+        let mut t = make_term(20, 4);
+        assert!(!t.modes.synchronized_output);
+
+        // Query mode 2026 before enabling -> reset (2)
+        t.process_bytes(b"\x1b[?2026$p");
+        assert_eq!(t.take_pty_responses(), b"\x1b[?2026;2$y");
+
+        // Enable DEC Mode 2026 (Synchronized Output)
+        t.process_bytes(b"\x1b[?2026hHello Sync");
+        assert!(t.modes.synchronized_output);
+
+        // Query mode 2026 while enabled -> set (1)
+        t.process_bytes(b"\x1b[?2026$p");
+        assert_eq!(t.take_pty_responses(), b"\x1b[?2026;1$y");
+
+        // Disable DEC Mode 2026
+        t.process_bytes(b"\x1b[?2026l");
+        assert!(!t.modes.synchronized_output);
+
+        // Query unknown mode -> not recognized (0)
+        t.process_bytes(b"\x1b[?9999$p");
+        assert_eq!(t.take_pty_responses(), b"\x1b[?9999;0$y");
+    }
+}

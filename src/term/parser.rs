@@ -1,0 +1,557 @@
+//! VTE (`vte::Perform`) implementation for full xterm-256color / VT100 / TrueColor support.
+
+use base64::Engine;
+use vte::{Params, Perform};
+
+use super::cell::{CellFlags, Color, Rgb};
+use super::{CursorStyle, MouseMode, Terminal};
+
+impl Perform for Terminal {
+    fn print(&mut self, c: char) {
+        self.put_char(c);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x07 => {
+                // BEL — visual/silent bell (no CPU spin)
+            }
+            0x08 => {
+                // BS (Backspace)
+                self.cursor.pending_wrap = false;
+                if self.cursor.col > 0 {
+                    self.cursor.col -= 1;
+                }
+            }
+            0x09 => {
+                // HT (Horizontal Tab)
+                self.tab_forward(1);
+            }
+            0x0A | 0x0B | 0x0C => {
+                // LF, VT, FF
+                self.linefeed();
+                if self.modes.linefeed_new_line {
+                    self.cursor.col = 0;
+                }
+            }
+            0x0D => {
+                // CR (Carriage Return)
+                self.cursor.pending_wrap = false;
+                self.cursor.col = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        match (intermediates, byte) {
+            // DECSC: Save cursor
+            ([], b'7') => self.save_cursor(),
+            // DECRC: Restore cursor
+            ([], b'8') => self.restore_cursor(),
+            // IND: Index (move down 1 line, scroll if at bottom)
+            ([], b'D') => self.linefeed(),
+            // NEL: Next Line
+            ([], b'E') => {
+                self.cursor.col = 0;
+                self.linefeed();
+            }
+            // HTS: Horizontal Tab Set
+            ([], b'H') => self.set_tab_stop(),
+            // RI: Reverse Index
+            ([], b'M') => self.reverse_index(),
+            // RIS: Full Reset
+            ([], b'c') => self.reset(),
+            // DECALN: Screen Alignment Pattern (fill with 'E')
+            ([b'#'], b'8') => {
+                let mut e_cell = super::cell::Cell::default();
+                e_cell.c = 'E';
+                for row in &mut self.grid {
+                    row.clear(e_cell);
+                }
+                self.cursor.row = 0;
+                self.cursor.col = 0;
+                self.cursor.pending_wrap = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        if ignore {
+            return;
+        }
+
+        let first = |default: usize| -> usize {
+            params
+                .iter()
+                .next()
+                .and_then(|sub| sub.first().copied())
+                .map(|v| if v == 0 { default } else { v as usize })
+                .unwrap_or(default)
+        };
+
+        let nth = |idx: usize, default: usize| -> usize {
+            params
+                .iter()
+                .nth(idx)
+                .and_then(|sub| sub.first().copied())
+                .map(|v| if v == 0 { default } else { v as usize })
+                .unwrap_or(default)
+        };
+
+        let first_raw = |default: u16| -> u16 {
+            params
+                .iter()
+                .next()
+                .and_then(|sub| sub.first().copied())
+                .unwrap_or(default)
+        };
+
+        match (intermediates, action) {
+            // ICH: Insert Blank Characters
+            ([], '@') => self.insert_blank_chars(first(1)),
+            // CUU: Cursor Up
+            ([], 'A') => {
+                self.cursor.pending_wrap = false;
+                let n = first(1);
+                let limit = if self.cursor.row >= self.scroll_top {
+                    self.scroll_top
+                } else {
+                    0
+                };
+                self.cursor.row = self.cursor.row.saturating_sub(n).max(limit);
+            }
+            // CUD / VPR: Cursor Down
+            ([], 'B') | ([], 'e') => {
+                self.cursor.pending_wrap = false;
+                let n = first(1);
+                let limit = if self.cursor.row <= self.scroll_bottom {
+                    self.scroll_bottom
+                } else {
+                    self.rows - 1
+                };
+                self.cursor.row = (self.cursor.row + n).min(limit);
+            }
+            // CUF / HPR: Cursor Forward
+            ([], 'C') | ([], 'a') => {
+                self.cursor.pending_wrap = false;
+                self.cursor.col = (self.cursor.col + first(1)).min(self.cols - 1);
+            }
+            // CUB: Cursor Backward
+            ([], 'D') => {
+                self.cursor.pending_wrap = false;
+                self.cursor.col = self.cursor.col.saturating_sub(first(1));
+            }
+            // CNL: Cursor Next Line
+            ([], 'E') => {
+                self.cursor.pending_wrap = false;
+                self.cursor.row = (self.cursor.row + first(1)).min(self.rows - 1);
+                self.cursor.col = 0;
+            }
+            // CPL: Cursor Previous Line
+            ([], 'F') => {
+                self.cursor.pending_wrap = false;
+                self.cursor.row = self.cursor.row.saturating_sub(first(1));
+                self.cursor.col = 0;
+            }
+            // CHA / HPA: Cursor Horizontal Absolute
+            ([], 'G') | ([], '`') => {
+                self.cursor.pending_wrap = false;
+                self.cursor.col = first(1).saturating_sub(1).min(self.cols - 1);
+            }
+            // CUP / HVP: Cursor Position
+            ([], 'H') | ([], 'f') => {
+                let row = nth(0, 1);
+                let col = nth(1, 1);
+                self.set_cursor_pos(row, col);
+            }
+            // CHT: Cursor Forward Tabulation
+            ([], 'I') => self.tab_forward(first(1)),
+            // ED: Erase in Display
+            ([], 'J') => self.erase_in_display(first_raw(0)),
+            // EL: Erase in Line
+            ([], 'K') => self.erase_in_line(first_raw(0)),
+            // IL: Insert Lines
+            ([], 'L') => self.insert_lines(first(1)),
+            // DL: Delete Lines
+            ([], 'M') => self.delete_lines(first(1)),
+            // DCH: Delete Characters
+            ([], 'P') => self.delete_chars(first(1)),
+            // SU: Scroll Up
+            ([], 'S') => self.scroll_up(first(1)),
+            // SD: Scroll Down
+            ([], 'T') => self.scroll_down(first(1)),
+            // ECH: Erase Characters
+            ([], 'X') => self.erase_chars(first(1)),
+            // CBT: Cursor Backward Tabulation
+            ([], 'Z') => self.tab_backward(first(1)),
+            // VPA: Vertical Line Position Absolute
+            ([], 'd') => {
+                self.cursor.pending_wrap = false;
+                let row = first(1).saturating_sub(1);
+                if self.modes.origin_mode {
+                    self.cursor.row = (self.scroll_top + row).min(self.scroll_bottom);
+                } else {
+                    self.cursor.row = row.min(self.rows - 1);
+                }
+            }
+            // TBC: Tab Clear
+            ([], 'g') => self.clear_tab_stop(first_raw(0)),
+            // SM: Set Mode (ANSI)
+            ([], 'h') => {
+                for param in params.iter() {
+                    if let Some(&p) = param.first() {
+                        match p {
+                            4 => self.modes.insert_mode = true,
+                            20 => self.modes.linefeed_new_line = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // RM: Reset Mode (ANSI)
+            ([], 'l') => {
+                for param in params.iter() {
+                    if let Some(&p) = param.first() {
+                        match p {
+                            4 => self.modes.insert_mode = false,
+                            20 => self.modes.linefeed_new_line = false,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // DECSET: Private Set Mode (?...)
+            ([b'?'], 'h') => {
+                for param in params.iter() {
+                    if let Some(&p) = param.first() {
+                        self.set_private_mode(p, true);
+                    }
+                }
+            }
+            // DECRST: Private Reset Mode (?...)
+            ([b'?'], 'l') => {
+                for param in params.iter() {
+                    if let Some(&p) = param.first() {
+                        self.set_private_mode(p, false);
+                    }
+                }
+            }
+            // SGR: Select Graphic Rendition
+            ([], 'm') => self.handle_sgr(params),
+            // DSR: Device Status Report
+            ([], 'n') => match first_raw(0) {
+                5 => self.pty_responses.extend_from_slice(b"\x1b[0n"),
+                6 => {
+                    let row = if self.modes.origin_mode {
+                        self.cursor.row.saturating_sub(self.scroll_top) + 1
+                    } else {
+                        self.cursor.row + 1
+                    };
+                    let col = self.cursor.col + 1;
+                    let resp = format!("\x1b[{};{}R", row, col);
+                    self.pty_responses.extend_from_slice(resp.as_bytes());
+                }
+                _ => {}
+            },
+            // DA1: Primary Device Attributes (VT220 + ANSI color)
+            ([], 'c') => {
+                if first_raw(0) == 0 {
+                    self.pty_responses.extend_from_slice(b"\x1b[?62;22c");
+                }
+            }
+            // DA2: Secondary Device Attributes
+            ([b'>'], 'c') => {
+                if first_raw(0) == 0 {
+                    self.pty_responses.extend_from_slice(b"\x1b[>1;10;0c");
+                }
+            }
+            // DECRQM: Request DEC Private Mode (CSI ? Ps $ p)
+            ([b'?', b'$'], 'p') => {
+                let mode = first_raw(0);
+                let status = self.query_private_mode(mode);
+                let resp = format!("\x1b[?{};{}$y", mode, status);
+                self.pty_responses.extend_from_slice(resp.as_bytes());
+            }
+            // DECSCUSR: Set Cursor Style (CSI Ps SP q)
+            ([b' '], 'q') => {
+                self.cursor.style = match first_raw(0) {
+                    0 | 1 | 2 => CursorStyle::Block,
+                    3 | 4 => CursorStyle::Underline,
+                    5 | 6 => CursorStyle::Bar,
+                    _ => self.cursor.style,
+                };
+                self.grid[self.cursor.row].dirty = true;
+            }
+            // DECSTBM: Set Top and Bottom Margins (Scroll Region)
+            ([], 'r') => {
+                let top = nth(0, 1).saturating_sub(1);
+                let bottom = nth(1, self.rows).saturating_sub(1).min(self.rows - 1);
+                if top < bottom {
+                    self.scroll_top = top;
+                    self.scroll_bottom = bottom;
+                    self.set_cursor_pos(1, 1);
+                }
+            }
+            // SCOSC: Save Cursor Position
+            ([], 's') => self.save_cursor(),
+            // SCORC: Restore Cursor Position
+            ([], 'u') => self.restore_cursor(),
+            // REP: Repeat preceding graphic character (optional, safe ignore)
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        if params.is_empty() {
+            return;
+        }
+        let terminator: &[u8] = if bell_terminated { b"\x07" } else { b"\x1b\\" };
+        let cmd = std::str::from_utf8(params[0]).unwrap_or("");
+
+        match cmd {
+            // OSC 0 / 2: Set Window Title
+            "0" | "2" => {
+                if let Some(title_bytes) = params.get(1) {
+                    if let Ok(title) = std::str::from_utf8(title_bytes) {
+                        self.title = title.to_string();
+                        self.title_dirty = true;
+                    }
+                }
+            }
+            // OSC 10: Query Foreground Color (used by vim/nvim/lazygit for dark/light detection!)
+            "10" => {
+                if params.get(1).copied() == Some(b"?") {
+                    let c = self.theme_fg;
+                    let resp = format!(
+                        "\x1b]10;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}",
+                        c.r, c.r, c.g, c.g, c.b, c.b
+                    );
+                    self.pty_responses.extend_from_slice(resp.as_bytes());
+                    self.pty_responses.extend_from_slice(terminator);
+                }
+            }
+            // OSC 11: Query Background Color
+            "11" => {
+                if params.get(1).copied() == Some(b"?") {
+                    let c = self.theme_bg;
+                    let resp = format!(
+                        "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}",
+                        c.r, c.r, c.g, c.g, c.b, c.b
+                    );
+                    self.pty_responses.extend_from_slice(resp.as_bytes());
+                    self.pty_responses.extend_from_slice(terminator);
+                }
+            }
+            // OSC 52: Clipboard write (e.g. from tmux / nvim / yazi)
+            "52" => {
+                if let Some(b64) = params.get(2) {
+                    if *b64 != b"?" {
+                        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if let Ok(text) = String::from_utf8(decoded) {
+                                self.clipboard_write = Some(text);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: char) {}
+    fn put(&mut self, _byte: u8) {}
+    fn unhook(&mut self) {}
+}
+
+impl Terminal {
+    fn set_private_mode(&mut self, mode: u16, enable: bool) {
+        match mode {
+            // DECCKM: Application Cursor Keys
+            1 => self.modes.app_cursor = enable,
+            // DECOM: Origin Mode
+            6 => {
+                self.modes.origin_mode = enable;
+                self.set_cursor_pos(1, 1);
+            }
+            // DECAWM: Auto-Wrap Mode
+            7 => self.modes.autowrap = enable,
+            // DECTCEM: Text Cursor Enable Mode
+            25 => {
+                self.cursor.visible = enable;
+                self.grid[self.cursor.row].dirty = true;
+            }
+            // Alternate screen buffer variants
+            47 | 1047 => {
+                if enable {
+                    self.enter_alt_screen(false, true);
+                } else {
+                    self.leave_alt_screen(false);
+                }
+            }
+            1048 => {
+                if enable {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            1049 => {
+                if enable {
+                    self.enter_alt_screen(true, true);
+                } else {
+                    self.leave_alt_screen(true);
+                }
+            }
+            // Mouse reporting modes
+            1000 => {
+                self.modes.mouse_mode = if enable {
+                    MouseMode::Normal
+                } else {
+                    MouseMode::None
+                };
+            }
+            1002 => {
+                self.modes.mouse_mode = if enable {
+                    MouseMode::ButtonEvent
+                } else {
+                    MouseMode::None
+                };
+            }
+            1003 => {
+                self.modes.mouse_mode = if enable {
+                    MouseMode::AnyEvent
+                } else {
+                    MouseMode::None
+                };
+            }
+            1004 => self.modes.focus_events = enable,
+            1006 => self.modes.sgr_mouse = enable,
+            2004 => self.modes.bracketed_paste = enable,
+            2026 => self.modes.synchronized_output = enable,
+            _ => {}
+        }
+    }
+
+    /// Return DECRPM status for a DEC private mode:
+    /// 0 = not recognized, 1 = set, 2 = reset.
+    fn query_private_mode(&self, mode: u16) -> u8 {
+        let enabled = match mode {
+            1 => self.modes.app_cursor,
+            6 => self.modes.origin_mode,
+            7 => self.modes.autowrap,
+            25 => self.cursor.visible,
+            47 | 1047 | 1049 => self.in_alt_screen,
+            1000 => self.modes.mouse_mode == MouseMode::Normal,
+            1002 => self.modes.mouse_mode == MouseMode::ButtonEvent,
+            1003 => self.modes.mouse_mode == MouseMode::AnyEvent,
+            1004 => self.modes.focus_events,
+            1006 => self.modes.sgr_mouse,
+            2004 => self.modes.bracketed_paste,
+            2026 => self.modes.synchronized_output,
+            _ => return 0,
+        };
+        if enabled { 1 } else { 2 }
+    }
+
+    fn handle_sgr(&mut self, params: &Params) {
+        if params.is_empty() {
+            self.reset_sgr();
+            return;
+        }
+
+        let mut iter = params.iter();
+        while let Some(sub) = iter.next() {
+            let code = sub[0];
+            match code {
+                0 => self.reset_sgr(),
+                1 => self.template.flags.insert(CellFlags::BOLD),
+                2 => self.template.flags.insert(CellFlags::DIM),
+                3 => self.template.flags.insert(CellFlags::ITALIC),
+                4 => self.template.flags.insert(CellFlags::UNDERLINE),
+                5 | 6 => self.template.flags.insert(CellFlags::BLINK),
+                7 => self.template.flags.insert(CellFlags::INVERSE),
+                8 => self.template.flags.insert(CellFlags::HIDDEN),
+                9 => self.template.flags.insert(CellFlags::STRIKETHROUGH),
+                21 | 22 => {
+                    self.template.flags.remove(CellFlags::BOLD);
+                    self.template.flags.remove(CellFlags::DIM);
+                }
+                23 => self.template.flags.remove(CellFlags::ITALIC),
+                24 => self.template.flags.remove(CellFlags::UNDERLINE),
+                25 => self.template.flags.remove(CellFlags::BLINK),
+                27 => self.template.flags.remove(CellFlags::INVERSE),
+                28 => self.template.flags.remove(CellFlags::HIDDEN),
+                29 => self.template.flags.remove(CellFlags::STRIKETHROUGH),
+                // Standard foreground 30..=37
+                30..=37 => self.template.fg = Color::Indexed((code - 30) as u8),
+                // Extended foreground (256-color or 24-bit RGB, both ';' and ':' formats)
+                38 => {
+                    if let Some(color) = Self::parse_extended_color(sub, &mut iter) {
+                        self.template.fg = color;
+                    }
+                }
+                39 => self.template.fg = Color::DefaultFg,
+                // Standard background 40..=47
+                40..=47 => self.template.bg = Color::Indexed((code - 40) as u8),
+                // Extended background
+                48 => {
+                    if let Some(color) = Self::parse_extended_color(sub, &mut iter) {
+                        self.template.bg = color;
+                    }
+                }
+                49 => self.template.bg = Color::DefaultBg,
+                // Bright foreground 90..=97
+                90..=97 => self.template.fg = Color::Indexed((code - 90 + 8) as u8),
+                // Bright background 100..=107
+                100..=107 => self.template.bg = Color::Indexed((code - 100 + 8) as u8),
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_extended_color<'a, I>(sub: &[u16], iter: &mut I) -> Option<Color>
+    where
+        I: Iterator<Item = &'a [u16]>,
+    {
+        // Colon-separated subparams: e.g. 38:5:196 or 38:2::r:g:b or 38:2:r:g:b
+        if sub.len() > 1 {
+            match sub[1] {
+                5 if sub.len() >= 3 => return Some(Color::Indexed(sub[2].min(255) as u8)),
+                2 if sub.len() >= 6 => {
+                    // ITU T.416 format with colorspace id: 38:2:cs:r:g:b
+                    return Some(Color::Rgb(Rgb::new(
+                        sub[3].min(255) as u8,
+                        sub[4].min(255) as u8,
+                        sub[5].min(255) as u8,
+                    )));
+                }
+                2 if sub.len() >= 5 => {
+                    return Some(Color::Rgb(Rgb::new(
+                        sub[2].min(255) as u8,
+                        sub[3].min(255) as u8,
+                        sub[4].min(255) as u8,
+                    )));
+                }
+                _ => return None,
+            }
+        }
+
+        // Semicolon-separated params: 38;5;idx or 38;2;r;g;b
+        let kind = iter.next()?.first().copied()?;
+        match kind {
+            5 => {
+                let idx = iter.next()?.first().copied()?;
+                Some(Color::Indexed(idx.min(255) as u8))
+            }
+            2 => {
+                let r = iter.next()?.first().copied()?.min(255) as u8;
+                let g = iter.next()?.first().copied()?.min(255) as u8;
+                let b = iter.next()?.first().copied()?.min(255) as u8;
+                Some(Color::Rgb(Rgb::new(r, g, b)))
+            }
+            _ => None,
+        }
+    }
+}
