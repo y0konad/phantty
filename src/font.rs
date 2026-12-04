@@ -60,6 +60,12 @@ pub struct FontAtlas {
     italic: Option<MappedFont>,
     fallback: Option<MappedFont>,
     pub font_size: f32,
+    /// The one `PxScale` every path uses (S4): the integer cell metrics, the glyph
+    /// rasterization and the baseline are all derived from this single value, so a
+    /// glyph can never be rasterized at a size that disagrees with its cell. It is
+    /// produced only by [`resolve_scale`] and shared by every font face, which keeps
+    /// bold/italic/fallback glyphs in the same em as the primary face.
+    scale: PxScale,
     pub cell_width: usize,
     pub cell_height: usize,
     pub baseline: i32,
@@ -86,7 +92,9 @@ impl FontAtlas {
             .filter(|p| p != &regular_path)
             .and_then(|p| MappedFont::open(&p).ok());
 
-        let (cell_width, cell_height, baseline) = compute_cell_metrics(&regular.as_ref(), font_size);
+        let scale = resolve_scale(&regular.as_ref(), font_size);
+        let (cell_width, cell_height, baseline) =
+            compute_cell_metrics(&regular.as_ref(), scale);
 
         Ok(Self {
             regular,
@@ -94,6 +102,7 @@ impl FontAtlas {
             italic,
             fallback,
             font_size,
+            scale,
             cell_width,
             cell_height,
             baseline,
@@ -107,7 +116,8 @@ impl FontAtlas {
             return;
         };
         self.font_size = size;
-        let (cw, ch, bl) = compute_cell_metrics(&self.regular.as_ref(), size);
+        self.scale = resolve_scale(&self.regular.as_ref(), size);
+        let (cw, ch, bl) = compute_cell_metrics(&self.regular.as_ref(), self.scale);
         self.cell_width = cw;
         self.cell_height = ch;
         self.baseline = bl;
@@ -130,7 +140,8 @@ impl FontAtlas {
 
     fn rasterize_glyph(&self, c: char, style: FontStyle) -> CachedGlyph {
         let font = self.select_font(c, style);
-        let scale = PxScale::from(pt_to_px(self.font_size));
+        // Same scale as the cell metrics (S4); see `FontAtlas::scale`.
+        let scale = self.scale;
         let scaled = font.as_scaled(scale);
         let glyph_id = font.glyph_id(c);
         let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(0.0, 0.0));
@@ -196,8 +207,35 @@ impl FontAtlas {
 }
 
 #[inline]
-fn pt_to_px(pt: f32) -> f32 {
+fn em_px(pt: f32) -> f32 {
     pt * (96.0 / 72.0)
+}
+
+/// The `PxScale` a font must be scaled by so that `size_pt` really is `size_pt`.
+///
+/// `ab_glyph`'s `PxScale` is the pixel *text height* (ascent - descent), not an em
+/// (`scale.rs:5-17`), which is why a hand-rolled `pt * 96/72` fed straight into
+/// `PxScale` shrinks text by `units_per_em / height_unscaled`: 13 pt rendered at an
+/// em of ~13.1 px (cell 8 x 18 px) instead of 17.33 px. `Font::pt_to_px_scale`
+/// (`font.rs:73-78`) performs the em -> text-height conversion from the font's own
+/// metrics. The scale is uniform (`x == y`), so the glyph advances stay proportional
+/// to the cell width.
+fn resolve_scale(font: &FontRef<'_>, size_pt: f32) -> PxScale {
+    fallback_aware_scale(size_pt, font.pt_to_px_scale(size_pt))
+}
+
+/// Pure core of [`resolve_scale`], so the no-`units_per_em` path is testable.
+///
+/// A font that reports no usable `units_per_em` (or a degenerate, zero/non-finite
+/// text height) cannot be em-scaled without panicking or rendering nothing, so the
+/// em size itself becomes the text height, clamped to the supported font-size range
+/// like every other request. Metrics stay self-consistent, just not typographically
+/// exact, which is the pre-existing behaviour for such fonts.
+fn fallback_aware_scale(size_pt: f32, resolved: Option<PxScale>) -> PxScale {
+    match resolved {
+        Some(scale) if scale.y.is_finite() && scale.y > 0.0 => scale,
+        _ => PxScale::from(em_px(clamp_font_size(size_pt))),
+    }
 }
 
 const MIN_FONT_SIZE: f32 = 6.0;
@@ -220,8 +258,8 @@ fn font_size_change(current: f32, requested: f32) -> Option<f32> {
     Some(clamped)
 }
 
-fn compute_cell_metrics(font: &FontRef<'_>, size_pt: f32) -> (usize, usize, i32) {
-    let scaled = font.as_scaled(PxScale::from(pt_to_px(size_pt)));
+fn compute_cell_metrics(font: &FontRef<'_>, scale: PxScale) -> (usize, usize, i32) {
+    let scaled = font.as_scaled(scale);
     let cell_width = (scaled.h_advance(font.glyph_id('M')).ceil() as usize).max(4);
     let ascent = scaled.ascent().ceil() as i32;
     let descent = (-scaled.descent()).ceil() as i32;
@@ -274,9 +312,168 @@ mod tests {
     }
 
     #[test]
-    fn pt_to_px_uses_96_dpi() {
-        assert!((pt_to_px(12.0) - 16.0).abs() < 1e-6);
-        assert!((pt_to_px(9.0) - 12.0).abs() < 1e-6);
-        assert!(pt_to_px(0.0).abs() < 1e-6);
+    fn em_px_is_the_96_dpi_em() {
+        // Still the documented fallback for fonts with no `units_per_em`.
+        assert!((em_px(12.0) - 16.0).abs() < 1e-6);
+        assert!((em_px(9.0) - 12.0).abs() < 1e-6);
+        assert!(em_px(0.0).abs() < 1e-6);
+    }
+
+    // --- S2/S3: a font-size is a typographic point size (em = pt * 96/72) ---
+
+    /// A real font file resolved through `fc-match`, so the metrics tests exercise
+    /// the same loader the terminal uses instead of a hand-built stub.
+    fn test_font_bytes() -> (Vec<u8>, PathBuf) {
+        let path = resolve_font_path("monospace", "regular")
+            .expect("fc-match could not resolve any monospace font");
+        let bytes = std::fs::read(&path).expect("resolved font file is readable");
+        (bytes, path)
+    }
+
+    #[test]
+    fn cell_metrics_follow_the_em_size() {
+        let (bytes, _) = test_font_bytes();
+        let font = FontRef::try_from_slice(&bytes).expect("font parses");
+        let upem = font.units_per_em().expect("a real font declares units_per_em");
+        let em = 13.0 * 96.0 / 72.0;
+        let expected = (font.h_advance_unscaled(font.glyph_id('M')) / upem * em).ceil() as usize;
+        let (cell_width, _, _) = compute_cell_metrics(&font, resolve_scale(&font, 13.0));
+        assert_eq!(cell_width, expected.max(4));
+    }
+
+    /// S3: `PxScale` is a text height, so the em-equivalent scale for a font is
+    /// `em * height_unscaled / units_per_em`, which is exactly what the library's
+    /// `pt_to_px_scale` returns.
+    #[test]
+    fn resolved_scale_is_em_equivalent() {
+        let (bytes, _) = test_font_bytes();
+        let font = FontRef::try_from_slice(&bytes).expect("font parses");
+        let upem = font.units_per_em().expect("a real font declares units_per_em");
+        let height = font.height_unscaled();
+        for pt in [6.0f32, 9.0, 13.0, 26.0] {
+            let scale = resolve_scale(&font, pt);
+            let em = pt * 96.0 / 72.0;
+            assert!(
+                (scale.y * upem / height - em).abs() < 1e-3,
+                "{pt} pt must scale to an em of {em} px, got {scale:?}"
+            );
+            assert!((scale.x - scale.y).abs() < 1e-3, "uniform scale expected");
+            // The scaled font reports the same em for the font's own ascent.
+            let scaled = font.as_scaled(scale);
+            assert!(scaled.ascent() > 0.0);
+            assert!(
+                (scaled.ascent() * upem / font.ascent_unscaled() - em).abs() < 1e-2,
+                "scaled ascent must be the same em"
+            );
+        }
+    }
+
+    /// S3: a font with no usable `units_per_em` must not panic and must keep the
+    /// documented em-size fallback instead of silently rendering nothing.
+    #[test]
+    fn font_without_units_per_em_falls_back_to_the_em_size() {
+        assert_eq!(fallback_aware_scale(13.0, None), PxScale::from(em_px(13.0)));
+        // A degenerate resolution (zero or non-finite text height) is unusable too.
+        assert_eq!(
+            fallback_aware_scale(13.0, Some(PxScale::from(0.0))),
+            PxScale::from(em_px(13.0))
+        );
+        assert_eq!(
+            fallback_aware_scale(13.0, Some(PxScale::from(f32::NAN))),
+            PxScale::from(em_px(13.0))
+        );
+        // A usable resolution is passed through untouched.
+        let resolved = PxScale::from(22.88);
+        assert_eq!(fallback_aware_scale(13.0, Some(resolved)), resolved);
+    }
+
+    /// S5: scaling stays linear, with and without a font to measure.
+    #[test]
+    fn doubling_the_point_size_doubles_the_scale() {
+        let (bytes, _) = test_font_bytes();
+        let font = FontRef::try_from_slice(&bytes).expect("font parses");
+        let one = resolve_scale(&font, 13.0);
+        let two = resolve_scale(&font, 26.0);
+        assert!((two.y / one.y - 2.0).abs() < 1e-3, "{} vs {}", one.y, two.y);
+        assert!((two.x / one.x - 2.0).abs() < 1e-3);
+        // The fontless fallback path is linear too.
+        assert!((em_px(26.0) / em_px(13.0) - 2.0).abs() < 1e-3);
+    }
+
+    /// S4 (structural): the atlas holds exactly one `PxScale`; cell metrics and glyph
+    /// rasterization both read it, so they cannot drift apart again.
+    #[test]
+    fn metrics_and_rasterizer_share_one_scale() {
+        let mut atlas = FontAtlas::load("monospace", 13.0).expect("monospace font loads");
+        let expected = {
+            let font = atlas.regular.as_ref();
+            resolve_scale(&font, 13.0)
+        };
+        assert_eq!(atlas.scale, expected, "the atlas scale comes from resolve_scale");
+        let metrics = {
+            let font = atlas.regular.as_ref();
+            compute_cell_metrics(&font, atlas.scale)
+        };
+        assert_eq!(
+            (atlas.cell_width, atlas.cell_height, atlas.baseline),
+            metrics,
+            "cell metrics use the stored scale"
+        );
+        let bounds = {
+            let font = atlas.regular.as_ref();
+            let scaled = font.as_scaled(atlas.scale);
+            let glyph = font
+                .glyph_id('M')
+                .with_scale_and_position(atlas.scale, ab_glyph::point(0.0, 0.0));
+            scaled.outline_glyph(glyph).map(|o| o.px_bounds())
+        }
+        .expect("'M' has an outline");
+        let glyph = atlas.get_glyph('M', FontStyle::Regular);
+        assert_eq!(
+            (glyph.metrics.width, glyph.metrics.height),
+            (
+                bounds.width().ceil().max(0.0) as usize,
+                bounds.height().ceil().max(0.0) as usize
+            ),
+            "the rasterizer must use the same scale as the cell metrics"
+        );
+    }
+
+    /// S5 measurement, without opening a window:
+    /// `cargo test cell_metrics_report_for_13_and_26_pt -- --nocapture`.
+    #[test]
+    fn cell_metrics_report_for_13_and_26_pt() {
+        let jetbrains = resolve_font_path("JetBrainsMono Nerd Font Mono", "regular")
+            .filter(|p| p.to_string_lossy().contains("JetBrains"))
+            .or_else(|| {
+                resolve_font_path("JetBrains Mono", "regular")
+                    .filter(|p| p.to_string_lossy().contains("JetBrains"))
+            });
+        let (bytes, used) = match jetbrains {
+            Some(path) => (std::fs::read(&path).expect("font file is readable"), path),
+            None => test_font_bytes(),
+        };
+        let font = FontRef::try_from_slice(&bytes).expect("font parses");
+        let mut measured = Vec::new();
+        for pt in [13.0f32, 26.0] {
+            let (cell_width, cell_height, _) = compute_cell_metrics(&font, resolve_scale(&font, pt));
+            let cols = 1680 / cell_width;
+            println!(
+                "{} at {pt} pt: cell {cell_width} x {cell_height} px, {cols} columns across 1680 px",
+                used.display()
+            );
+            measured.push((cell_width, cell_height, cols));
+        }
+        let (w13, h13, cols13) = measured[0];
+        let (w26, h26, _) = measured[1];
+        assert!(w26 + 2 >= 2 * w13 && w26 <= 2 * w13, "cell width stays linear");
+        assert!(h26 + 2 >= 2 * h13 && h26 <= 2 * h13, "cell height stays linear");
+        // The specific numbers belong to JetBrains Mono (units_per_em 1000, ascender
+        // 1020, descender -300, advance 600), so they are only pinned for that font.
+        if used.to_string_lossy().contains("JetBrains") {
+            assert!((10..=12).contains(&w13), "13 pt cell width ~11 px, got {w13}");
+            assert!((22..=25).contains(&h13), "13 pt cell height ~23 px, got {h13}");
+            assert!((148..=156).contains(&cols13), "~152 columns, got {cols13}");
+        }
     }
 }
