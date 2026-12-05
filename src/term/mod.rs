@@ -1079,6 +1079,8 @@ impl Terminal {
             let removed = old_rows - new_rows;
             // Push only as many top lines as the cursor needs to stay visible; the
             // rest come off the bottom, so nothing above the cursor is lost.
+            // S4: on a not-yet-started grid the cursor sits on row 0, so this is 0 and
+            // a startup shrink never fills the scrollback with blank lines.
             let push = if self.in_alt_screen || self.scrollback_limit == 0 {
                 0
             } else {
@@ -1307,7 +1309,14 @@ impl Terminal {
         let rows_in_line = cursor_rows.max(1);
         let cursor_visual: usize;
         let cursor_col: usize;
-        if cursor_offset < line_len {
+        if line_len == 0 {
+            // S4: an empty line has no text to sit after, so the cursor keeps its
+            // column on that same (blank) row. Asking whether a following row exists
+            // would answer yes on a fresh grid -- every row below is blank -- and park
+            // the cursor one row down, which is exactly the startup cursor shift.
+            cursor_visual = cursor_base;
+            cursor_col = cursor_offset.min(new_cols - 1);
+        } else if cursor_offset < line_len {
             // Inside the text: the logical offset names the same cell.
             cursor_visual = cursor_base + cursor_offset / new_cols;
             cursor_col = cursor_offset % new_cols;
@@ -3196,6 +3205,105 @@ mod tests {
             decode_png(&corrupt).is_none(),
             "corrupt pixel data is rejected, not drawn"
         );
+    }
+
+    // --- S3/S4: startup sizing must not move the cursor or fill the scrollback ---
+
+    /// `App::new` builds the grid from the configured window size, `resumed` sizes it
+    /// again from the real window and the first `Resized` event resizes it once more --
+    /// all before the PTY produced a single byte (main.rs). S4: none of that may
+    /// disturb a fresh grid, because the first line a program prints must sit on row 0.
+    #[test]
+    fn startup_sizing_keeps_a_fresh_terminal_on_row_zero() {
+        let mut t = make_term(210, 75);
+        assert_eq!((t.cursor.row, t.cursor.col), (0, 0));
+
+        t.resize(186, 65);
+        assert_eq!(
+            (t.cursor.row, t.cursor.col),
+            (0, 0),
+            "the first startup resize moved the cursor"
+        );
+        assert!(
+            t.scrollback.is_empty(),
+            "the first startup resize filled the scrollback"
+        );
+
+        t.resize(186, 66);
+        assert_eq!(
+            (t.cursor.row, t.cursor.col),
+            (0, 0),
+            "the second startup resize moved the cursor down"
+        );
+        assert!(
+            t.scrollback.is_empty(),
+            "the second startup resize filled the scrollback"
+        );
+
+        // The first bytes a program writes therefore land on row 0.
+        t.process_bytes(b"MARKER");
+        assert_eq!(grid_line(&t, 0).trim_end(), "MARKER");
+        assert_eq!((t.cursor.row, t.cursor.col), (0, 6));
+    }
+
+    #[test]
+    fn startup_sizing_never_moves_the_cursor_or_fills_the_scrollback() {
+        // Every shape a startup can take: both axes shrunk, grown then shrunk, a
+        // single row difference, one axis at a time, and repeated narrowings.
+        let sequences: [&[(usize, usize)]; 6] = [
+            &[(186, 65), (186, 66)],
+            &[(120, 40), (186, 65)],
+            &[(209, 74)],
+            &[(209, 75)],
+            &[(210, 74)],
+            &[(186, 65), (186, 66), (150, 50), (186, 65)],
+        ];
+        for sequence in sequences {
+            let mut t = make_term(210, 75);
+            for &(cols, rows) in sequence {
+                t.resize(cols, rows);
+                assert_eq!(
+                    (t.cursor.row, t.cursor.col),
+                    (0, 0),
+                    "resizing to {cols}x{rows} in {sequence:?} moved the cursor"
+                );
+                assert!(
+                    t.scrollback.is_empty(),
+                    "resizing to {cols}x{rows} in {sequence:?} filled the scrollback"
+                );
+            }
+        }
+    }
+
+    // S4: the startup guard covers the blank startup screen only -- real output must
+    // still be preserved by a shrink and restored by the following grow.
+    #[test]
+    fn after_output_a_resize_still_pushes_lines_into_scrollback() {
+        let mut t = make_term(12, 4);
+        // Startup sizing happens on the blank grid: nothing to preserve, nothing to push.
+        t.resize(10, 4);
+        assert!(t.scrollback.is_empty(), "the blank startup grid pushed lines");
+
+        t.process_bytes(b"one\r\ntwo\r\nthree\r\nfour");
+        assert_eq!((t.cursor.row, t.cursor.col), (3, 4));
+
+        // The same vertical shrink, now with real output on screen, still pushes.
+        t.resize(10, 2);
+        assert_eq!(t.scrollback.len(), 2, "a shrink after output pushes lines");
+        assert_eq!(scrollback_line(&t, 0).trim_end(), "one");
+        assert_eq!(scrollback_line(&t, 1).trim_end(), "two");
+        assert_eq!(grid_line(&t, 0).trim_end(), "three");
+        assert_eq!(grid_line(&t, 1).trim_end(), "four");
+        assert_eq!((t.cursor.row, t.cursor.col), (1, 4));
+
+        // ...and the grow pulls them back, round-tripping the text and the cursor.
+        t.resize(10, 4);
+        assert!(t.scrollback.is_empty(), "grow pulls the pushed lines back on screen");
+        assert_eq!(grid_line(&t, 0).trim_end(), "one");
+        assert_eq!(grid_line(&t, 1).trim_end(), "two");
+        assert_eq!(grid_line(&t, 2).trim_end(), "three");
+        assert_eq!(grid_line(&t, 3).trim_end(), "four");
+        assert_eq!((t.cursor.row, t.cursor.col), (3, 4));
     }
 
     // --- S4/S5: an accepted sequence becomes a placed, anchored image ---
