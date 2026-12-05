@@ -183,7 +183,11 @@ impl App {
     fn new(cli: CliArgs, proxy: EventLoopProxy<UserEvent>) -> Result<Self, String> {
         let config = Config::load(cli.config_path.as_deref());
         let base_font_size = config.font_size;
-        let fonts = FontAtlas::load(&config.font_family, config.font_size)?;
+        let fonts = FontAtlas::load(
+            &config.font_family,
+            config.font_size,
+            config.line_trim as usize,
+        )?;
 
         let init_cols = ((config.window_width.saturating_sub(config.window_padding_x * 2)) as usize
             / fonts.cell_width)
@@ -427,9 +431,11 @@ impl App {
     fn reload_config(&mut self) {
         self.config = Config::load(self.config_path.as_deref());
         self.base_font_size = self.config.font_size;
-        if let Ok(new_fonts) =
-            FontAtlas::load(&self.config.font_family, self.config.font_size * self.scale_factor)
-        {
+        if let Ok(new_fonts) = FontAtlas::load(
+            &self.config.font_family,
+            self.config.font_size * self.scale_factor,
+            self.config.line_trim as usize,
+        ) {
             self.fonts = new_fonts;
         }
         {
@@ -1160,6 +1166,31 @@ mod tests {
                 (row, col)
             );
         }
+    }
+
+    // S5: the trim reaches the integers the terminal reports. Both `FontAtlas::load`
+    // call sites (startup and `reload_config`) take the configured value, and the
+    // resize/resume paths publish `fonts.cell_width`/`fonts.cell_height` through
+    // `set_pixel_metrics`, so the grid math, `pixel_to_cell`, the `CSI 14 t`/`CSI 16 t`
+    // answers, the PTY `winsize` and the renderer's baseline all read the same trimmed
+    // numbers.
+    #[test]
+    fn the_configured_line_trim_reaches_the_published_pixel_metrics() {
+        // Only the non-test part of the file, so this cannot satisfy itself.
+        let production_src = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("main.rs always has a test module marker");
+        assert_eq!(
+            production_src.matches("config.line_trim as usize").count(),
+            2,
+            "both FontAtlas::load call sites (startup and reload) must pass line-trim"
+        );
+        assert!(
+            production_src.matches("t.set_pixel_metrics(").count() >= 2,
+            "the resize and resume paths must publish the atlas metrics"
+        );
+        assert!(production_src.contains("self.fonts.cell_height,"));
     }
 
     // Regression guard for the Wayland app_id (spec S2): winit publishes

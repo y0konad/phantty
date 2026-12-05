@@ -184,6 +184,12 @@ pub fn find_theme(name: &str) -> Option<&'static Theme> {
         .find(|t| t.name.eq_ignore_ascii_case(&needle))
 }
 
+/// Documented ceiling for `line-trim` (S3/S4): the most pixels the cell may lose from
+/// its top. Larger values are clamped instead of rejected, like every other integer
+/// key here. `font.rs` uses the same constant when it applies the trim to the cell
+/// metrics, so the config range and the metrics arithmetic cannot disagree.
+pub const MAX_LINE_TRIM: u32 = 8;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub font_family: String,
@@ -198,6 +204,8 @@ pub struct Config {
     pub cursor_style: CursorStyle,
     pub window_padding_x: u32,
     pub window_padding_y: u32,
+    /// Pixels of the cell's leading removed from the top (S3); `0` is today's rendering.
+    pub line_trim: u32,
     pub scrollback_limit: usize,
     pub shell: String,
     pub window_width: u32,
@@ -221,6 +229,7 @@ impl Default for Config {
             cursor_style: CursorStyle::Block,
             window_padding_x: 8,
             window_padding_y: 8,
+            line_trim: 0,
             scrollback_limit: 10_000,
             shell,
             window_width: 960,
@@ -343,6 +352,11 @@ impl Config {
                         self.window_padding_y = py.min(128);
                     }
                 }
+                "line-trim" => {
+                    if let Ok(t) = val.parse::<u32>() {
+                        self.line_trim = t.min(MAX_LINE_TRIM);
+                    }
+                }
                 "scrollback-limit" => {
                     if let Ok(lim) = val.parse::<usize>() {
                         self.scrollback_limit = lim.min(1_000_000);
@@ -385,6 +399,7 @@ impl Config {
              cursor-style = {}\n\
              window-padding-x = {}\n\
              window-padding-y = {}\n\
+             line-trim = {}\n\
              scrollback-limit = {}\n\
              shell = {}\n",
             self.font_family,
@@ -402,6 +417,7 @@ impl Config {
             style_str,
             self.window_padding_x,
             self.window_padding_y,
+            self.line_trim,
             self.scrollback_limit,
             self.shell,
         )
@@ -415,4 +431,46 @@ pub fn parse_hex_color(s: &str) -> Option<Rgb> {
     }
     let val = u32::from_str_radix(hex, 16).ok()?;
     Some(Rgb::from_u32(val))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- S3: `line-trim` is an integer key in the same style as the other integers ---
+
+    #[test]
+    fn line_trim_defaults_to_zero_and_parses_an_integer() {
+        assert_eq!(Config::default().line_trim, 0, "an untouched config must render as today");
+        let mut cfg = Config::default();
+        cfg.apply_str("line-trim = 2");
+        assert_eq!(cfg.line_trim, 2);
+    }
+
+    #[test]
+    fn line_trim_clamps_out_of_range_and_ignores_garbage() {
+        let mut cfg = Config::default();
+        cfg.apply_str(&format!("line-trim = {}", MAX_LINE_TRIM + 1));
+        assert_eq!(cfg.line_trim, MAX_LINE_TRIM);
+        // Same convention as the other integer keys (`window-padding-x`, `font-size`):
+        // an unparseable value changes nothing instead of erroring out.
+        cfg.apply_str("line-trim = 3");
+        cfg.apply_str("line-trim = abc");
+        assert_eq!(cfg.line_trim, 3);
+        cfg.apply_str("line-trim = -2");
+        assert_eq!(cfg.line_trim, 3);
+        cfg.apply_str("line-trim =");
+        assert_eq!(cfg.line_trim, 3);
+    }
+
+    #[test]
+    fn format_display_round_trips_line_trim() {
+        let mut cfg = Config::default();
+        cfg.apply_str("line-trim = 2");
+        let text = cfg.format_display();
+        assert!(text.contains("line-trim = 2"), "missing line-trim in:\n{text}");
+        let mut reloaded = Config::default();
+        reloaded.apply_str(&text);
+        assert_eq!(reloaded.line_trim, 2);
+    }
 }

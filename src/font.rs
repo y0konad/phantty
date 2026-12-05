@@ -10,6 +10,8 @@ use std::process::Command;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use memmap2::Mmap;
 
+use crate::config::MAX_LINE_TRIM;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontStyle {
     Regular,
@@ -69,11 +71,14 @@ pub struct FontAtlas {
     pub cell_width: usize,
     pub cell_height: usize,
     pub baseline: i32,
+    /// Pixels of the cell's leading removed from the top (S3). `0` reproduces the
+    /// metrics this atlas computed before the key existed.
+    pub line_trim: usize,
     cache: HashMap<(char, FontStyle), CachedGlyph>,
 }
 
 impl FontAtlas {
-    pub fn load(family: &str, font_size: f32) -> Result<Self, String> {
+    pub fn load(family: &str, font_size: f32, line_trim: usize) -> Result<Self, String> {
         let regular_path = resolve_font_path(family, "regular")
             .or_else(|| resolve_font_path("monospace", "regular"))
             .ok_or_else(|| format!("No monospace font found for family '{}'", family))?;
@@ -93,8 +98,9 @@ impl FontAtlas {
             .and_then(|p| MappedFont::open(&p).ok());
 
         let scale = resolve_scale(&regular.as_ref(), font_size);
+        let line_trim = line_trim.min(MAX_LINE_TRIM as usize);
         let (cell_width, cell_height, baseline) =
-            compute_cell_metrics(&regular.as_ref(), scale);
+            compute_cell_metrics(&regular.as_ref(), scale, line_trim);
 
         Ok(Self {
             regular,
@@ -106,6 +112,7 @@ impl FontAtlas {
             cell_width,
             cell_height,
             baseline,
+            line_trim,
             cache: HashMap::with_capacity(128),
         })
     }
@@ -117,7 +124,7 @@ impl FontAtlas {
         };
         self.font_size = size;
         self.scale = resolve_scale(&self.regular.as_ref(), size);
-        let (cw, ch, bl) = compute_cell_metrics(&self.regular.as_ref(), self.scale);
+        let (cw, ch, bl) = compute_cell_metrics(&self.regular.as_ref(), self.scale, self.line_trim);
         self.cell_width = cw;
         self.cell_height = ch;
         self.baseline = bl;
@@ -258,15 +265,46 @@ fn font_size_change(current: f32, requested: f32) -> Option<f32> {
     Some(clamped)
 }
 
-fn compute_cell_metrics(font: &FontRef<'_>, scale: PxScale) -> (usize, usize, i32) {
+fn compute_cell_metrics(
+    font: &FontRef<'_>,
+    scale: PxScale,
+    line_trim: usize,
+) -> (usize, usize, i32) {
     let scaled = font.as_scaled(scale);
     let cell_width = (scaled.h_advance(font.glyph_id('M')).ceil() as usize).max(4);
     let ascent = scaled.ascent().ceil() as i32;
     let descent = (-scaled.descent()).ceil() as i32;
     let line_gap = scaled.line_gap().ceil().max(0.0) as i32;
-    let cell_height = ((ascent + descent + line_gap) as usize).max(8);
-    let baseline = ascent + (line_gap / 2);
-    (cell_width, cell_height, baseline)
+    trimmed_cell_metrics(cell_width, ascent, descent, line_gap, line_trim)
+}
+
+/// The documented floor for a cell height in pixels (S4), unchanged by the trim.
+const MIN_CELL_HEIGHT: usize = 8;
+
+/// Pure core of [`compute_cell_metrics`]: the trim arithmetic on already-rounded font
+/// metrics, so it is testable against known metric pairs without loading a font.
+///
+/// `line_trim` raises the text inside its cell by that many pixels (S3): the baseline
+/// moves up by exactly the trim and the cell shrinks by exactly the trim, which keeps
+/// every row aligned on the same grid. `line_trim = 0` reproduces the pre-trim metrics
+/// byte for byte, and the trim never takes the cell below [`MIN_CELL_HEIGHT`] or below
+/// the glyph ink height `ascent + descent - trim` (S4). The renderer clips only at the
+/// viewport, so descenders are still drawn when the baseline rises. Values above
+/// [`MAX_LINE_TRIM`] are clamped here as well, so a caller cannot bypass the config
+/// range.
+fn trimmed_cell_metrics(
+    cell_width: usize,
+    ascent: i32,
+    descent: i32,
+    line_gap: i32,
+    line_trim: usize,
+) -> (usize, usize, i32) {
+    let trim = line_trim.min(MAX_LINE_TRIM as usize) as i32;
+    // `line_gap >= 0`, so `ascent + descent + line_gap - trim >= ascent + descent - trim`:
+    // whenever the floor wins it is already at or above the ink height.
+    let height = (ascent + descent + line_gap - trim).max(MIN_CELL_HEIGHT as i32) as usize;
+    let baseline = ascent + (line_gap / 2) - trim;
+    (cell_width, height, baseline)
 }
 
 fn resolve_font_path(family: &str, style: &str) -> Option<PathBuf> {
@@ -337,7 +375,7 @@ mod tests {
         let upem = font.units_per_em().expect("a real font declares units_per_em");
         let em = 13.0 * 96.0 / 72.0;
         let expected = (font.h_advance_unscaled(font.glyph_id('M')) / upem * em).ceil() as usize;
-        let (cell_width, _, _) = compute_cell_metrics(&font, resolve_scale(&font, 13.0));
+        let (cell_width, _, _) = compute_cell_metrics(&font, resolve_scale(&font, 13.0), 0);
         assert_eq!(cell_width, expected.max(4));
     }
 
@@ -404,7 +442,7 @@ mod tests {
     /// rasterization both read it, so they cannot drift apart again.
     #[test]
     fn metrics_and_rasterizer_share_one_scale() {
-        let mut atlas = FontAtlas::load("monospace", 13.0).expect("monospace font loads");
+        let mut atlas = FontAtlas::load("monospace", 13.0, 0).expect("monospace font loads");
         let expected = {
             let font = atlas.regular.as_ref();
             resolve_scale(&font, 13.0)
@@ -412,7 +450,7 @@ mod tests {
         assert_eq!(atlas.scale, expected, "the atlas scale comes from resolve_scale");
         let metrics = {
             let font = atlas.regular.as_ref();
-            compute_cell_metrics(&font, atlas.scale)
+            compute_cell_metrics(&font, atlas.scale, atlas.line_trim)
         };
         assert_eq!(
             (atlas.cell_width, atlas.cell_height, atlas.baseline),
@@ -439,6 +477,99 @@ mod tests {
         );
     }
 
+    // --- S3/S4: `line-trim` raises the text and shrinks the cell by the same amount ---
+
+    /// The S2 measurement as a known metric pair: ascent 14, descent 4, line gap 3 gives
+    /// today's 21 px cell with the baseline at 15 (14 + 3/2), i.e. 8 px of dead space
+    /// above the first ink. Ten percent of 21 px is the 2 px the user asked for (S1).
+    const KNOWN: (i32, i32, i32) = (14, 4, 3);
+
+    #[test]
+    fn line_trim_zero_reproduces_todays_metrics() {
+        let (ascent, descent, line_gap) = KNOWN;
+        let (w, h, bl) = trimmed_cell_metrics(11, ascent, descent, line_gap, 0);
+        // The pre-trim formula, written out independently so a silent drift in
+        // `trimmed_cell_metrics` cannot pass this test.
+        let expected_h = ((ascent + descent + line_gap) as usize).max(8);
+        let expected_bl = ascent + (line_gap / 2);
+        assert_eq!((w, h, bl), (11, expected_h, expected_bl));
+        assert_eq!((h, bl), (21, 15), "the default rendering must stay byte-identical");
+    }
+
+    #[test]
+    fn line_trim_moves_the_baseline_up_and_shrinks_the_cell_by_itself() {
+        let (ascent, descent, line_gap) = KNOWN;
+        let (_, plain_h, plain_bl) = trimmed_cell_metrics(11, ascent, descent, line_gap, 0);
+        let (w, h, bl) = trimmed_cell_metrics(11, ascent, descent, line_gap, 2);
+        assert_eq!(h, plain_h - 2, "the cell shrinks by exactly the trim");
+        assert_eq!(bl, plain_bl - 2, "the baseline rises by exactly the trim");
+        assert_eq!(w, 11, "the trim is vertical only");
+        // The visible consequence (S3): the same text area gains rows. 210 px of
+        // height fits 10 rows at 21 px and 11 rows at 19 px.
+        assert_eq!((210 / plain_h, 210 / h), (10, 11));
+    }
+
+    #[test]
+    fn the_cell_never_shrinks_below_the_floor_or_the_ink_height() {
+        let (ascent, descent, line_gap) = (12, 3, 1); // 16 px cell, 15 px of ink
+        let (_, plain_h, plain_bl) = trimmed_cell_metrics(9, ascent, descent, line_gap, 0);
+        assert_eq!(plain_h, 16);
+        // trim 8 on a 16 px cell asks for exactly the floor.
+        let (_, h8, bl8) = trimmed_cell_metrics(9, ascent, descent, line_gap, 8);
+        assert_eq!(h8, MIN_CELL_HEIGHT);
+        assert_eq!(bl8, plain_bl - 8);
+        // Every reachable trim keeps the documented floor and the ink height (S4).
+        for trim in 0..=MAX_LINE_TRIM as usize {
+            let (_, h, _) = trimmed_cell_metrics(9, ascent, descent, line_gap, trim);
+            assert!(h >= MIN_CELL_HEIGHT, "trim {trim} gave {h}, below the floor");
+            assert!(
+                h as i32 >= ascent + descent - trim as i32,
+                "trim {trim} cut into the ink height with a {h} px cell"
+            );
+        }
+        // Values beyond the clamp cannot escape it either.
+        let (_, huge, huge_bl) = trimmed_cell_metrics(9, ascent, descent, line_gap, usize::MAX);
+        assert_eq!(huge, MIN_CELL_HEIGHT);
+        assert_eq!(huge_bl, plain_bl - MAX_LINE_TRIM as i32);
+    }
+
+    /// S5: `main.rs` publishes exactly `fonts.cell_height` / `fonts.cell_width` through
+    /// `set_pixel_metrics` and the renderer places glyphs at `fonts.baseline`, so pinning
+    /// these three integers pins everything that consumes the cell height.
+    #[test]
+    fn atlas_publishes_the_trimmed_metrics_to_the_terminal() {
+        let (bytes, _) = test_font_bytes();
+        let font = FontRef::try_from_slice(&bytes).expect("font parses");
+        let scale = resolve_scale(&font, 13.0);
+        let expected = compute_cell_metrics(&font, scale, 2);
+        let atlas = FontAtlas::load("monospace", 13.0, 2).expect("monospace font loads");
+        assert_eq!(atlas.line_trim, 2);
+        assert_eq!(
+            (atlas.cell_width, atlas.cell_height, atlas.baseline),
+            expected,
+            "the published pixel metrics must be the trimmed ones"
+        );
+        let plain = FontAtlas::load("monospace", 13.0, 0).expect("monospace font loads");
+        assert_eq!(atlas.cell_height, plain.cell_height - 2);
+        assert_eq!(atlas.baseline, plain.baseline - 2);
+    }
+
+    /// Reload/zoom path: re-rasterizing for a new size must not reset the trim.
+    #[test]
+    fn a_size_change_keeps_the_trim() {
+        let mut atlas = FontAtlas::load("monospace", 13.0, 2).expect("monospace font loads");
+        atlas.set_size(26.0);
+        let expected = {
+            let font = atlas.regular.as_ref();
+            compute_cell_metrics(&font, atlas.scale, 2)
+        };
+        assert_eq!(atlas.line_trim, 2, "re-rasterizing must not reset the trim");
+        assert_eq!(
+            (atlas.cell_width, atlas.cell_height, atlas.baseline),
+            expected
+        );
+    }
+
     /// S5 measurement, without opening a window:
     /// `cargo test cell_metrics_report_for_13_and_26_pt -- --nocapture`.
     #[test]
@@ -456,7 +587,8 @@ mod tests {
         let font = FontRef::try_from_slice(&bytes).expect("font parses");
         let mut measured = Vec::new();
         for pt in [13.0f32, 26.0] {
-            let (cell_width, cell_height, _) = compute_cell_metrics(&font, resolve_scale(&font, pt));
+            let (cell_width, cell_height, _) =
+                compute_cell_metrics(&font, resolve_scale(&font, pt), 0);
             let cols = 1680 / cell_width;
             println!(
                 "{} at {pt} pt: cell {cell_width} x {cell_height} px, {cols} columns across 1680 px",
