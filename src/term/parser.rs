@@ -441,6 +441,9 @@ impl Terminal {
         let mut preserve_aspect_ratio = true;
         let mut declared_size: Option<usize> = None;
 
+        // vte records at most 16 OSC params (`MAX_OSC_PARAMS` in vte's parser) and drops the
+        // bytes after the 16th field, so 14+ unknown `key=value` fields ahead of the body leave
+        // no ':' in the rejoin above and the image is dropped. Documented, not worked around.
         for pair in args.split(|&b| b == b';') {
             let Some(eq) = pair.iter().position(|&b| b == b'=') else {
                 continue;

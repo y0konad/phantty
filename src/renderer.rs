@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::font::{FontAtlas, FontStyle};
 use crate::term::cell::{resolve_color, CellFlags, Rgb};
-use crate::term::{CursorStyle, DecodedImage, ImagePlacement, Terminal};
+use crate::term::{CursorStyle, DecodedImage, ImagePlacement, Terminal, MAX_IMAGE_PIXELS};
 
 /// Fast integer alpha blend of `fg` over `bg` using 8-bit coverage `alpha` (0..=255).
 #[inline(always)]
@@ -92,6 +92,11 @@ pub fn draw_image(
 ) {
     let placement = image.placement;
     if placement.target_width == 0 || placement.target_height == 0 || image.rgba.len() < 4 {
+        return;
+    }
+    // Defence in depth: never iterate a box past the pixel budget, even if a future producer of
+    // `ImagePlacement` hands the renderer one.
+    if placement.target_width.saturating_mul(placement.target_height) > MAX_IMAGE_PIXELS {
         return;
     }
     let (clip_x0, clip_y0, clip_x1, clip_y1) = clip;
@@ -294,28 +299,25 @@ pub fn render_terminal(
         (pad_x + term.cols.saturating_mul(cw)).min(width),
         (pad_y + term.rows.saturating_mul(ch)).min(height),
     );
-    // An image belongs to the screen it was emitted on, and phantty has no per-screen image
-    // model yet: the alternate screen (vim, lazygit, a fullscreen pi view) owns its own buffer,
-    // so it draws no images rather than leaking the primary screen's images onto itself.
-    if !term.in_alt_screen {
-        for image in term.images() {
-            if !image.inline {
-                continue;
-            }
-            let Some(view_row) = term.image_view_top(image.line, image.rows()) else {
-                continue;
-            };
-            let (x, y) = image_origin(
-                image.col,
-                view_row,
-                cw,
-                ch,
-                pad_x,
-                pad_y,
-                image.pixels.placement,
-            );
-            draw_image(buf, width, height, x, y, image_clip, &image.pixels);
+    // An image only draws on the screen it was emitted on, so leaving the alternate screen
+    // cannot paint an app's images over the shell's rows (and vice versa).
+    for image in term.images() {
+        if !image.draws_on_current_screen(term.in_alt_screen) {
+            continue;
         }
+        let Some(view_row) = term.image_view_top(image.line, image.rows()) else {
+            continue;
+        };
+        let (x, y) = image_origin(
+            image.col,
+            view_row,
+            cw,
+            ch,
+            pad_x,
+            pad_y,
+            image.pixels.placement,
+        );
+        draw_image(buf, width, height, x, y, image_clip, &image.pixels);
     }
 
     // Subtle scrollback indicator on right edge when scrolled up

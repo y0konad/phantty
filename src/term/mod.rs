@@ -293,12 +293,23 @@ pub struct StoredImage {
     pub inline: bool,
     /// Decoded pixels and where they go.
     pub pixels: DecodedImage,
+    /// The screen the image was emitted on. An image only draws on its own screen, so leaving
+    /// the alternate screen cannot paint alt-screen images over the shell's rows.
+    pub alt_screen: bool,
 }
 
 impl StoredImage {
-    /// Bytes this image costs the store: the pixel buffer plus its own bookkeeping.
+    /// Bytes this image costs the store: the pixel buffer, the decoded name and the image's own
+    /// bookkeeping.
     fn memory_bytes(&self) -> usize {
-        self.pixels.rgba.len() + std::mem::size_of::<Self>()
+        self.pixels.rgba.len()
+            + self.name.as_ref().map_or(0, |name| name.len())
+            + std::mem::size_of::<Self>()
+    }
+
+    /// Whether this image belongs on the screen that is currently showing.
+    pub fn draws_on_current_screen(&self, in_alt_screen: bool) -> bool {
+        self.inline && self.alt_screen == in_alt_screen
     }
 
     /// Cell rows the image reserves below its anchor line.
@@ -306,14 +317,6 @@ impl StoredImage {
         self.pixels.placement.rows
     }
 
-}
-
-#[inline]
-fn round_div(value: usize, divisor: usize) -> usize {
-    if divisor == 0 {
-        return 0;
-    }
-    (value + divisor / 2) / divisor
 }
 
 /// Cut raw PTY bytes into segments that each end at an OSC terminator: `BEL` (`0x07`) or
@@ -367,6 +370,20 @@ impl<'a> Iterator for OscSegments<'a> {
 /// Only PNG is decoded today: that is what pi-tui sends (`pi-tui/dist/terminal-image.js:283`)
 /// and the only format the iTerm2 path is proven with.
 pub fn decode_png(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    decode_png_with_budget(bytes, MAX_IMAGE_PIXELS)
+}
+
+/// Whether a `width`x`height` canvas is inside the pixel budget. Checked against the PNG header
+/// before any pixel work, so a hostile file cannot stall the reader thread under the terminal
+/// mutex by claiming a huge canvas.
+fn pixel_budget_allows(width: u32, height: u32, max_pixels: usize) -> bool {
+    let pixels = (width as u64).saturating_mul(height as u64);
+    pixels > 0 && pixels <= max_pixels as u64
+}
+
+/// `decode_png` with an explicit pixel budget, so the budget check can be tested without
+/// encoding a multi-megapixel image.
+fn decode_png_with_budget(bytes: &[u8], max_pixels: usize) -> Option<(usize, usize, Vec<u8>)> {
     let mut decoder = png::Decoder::new_with_limits(
         std::io::Cursor::new(bytes),
         png::Limits {
@@ -378,6 +395,11 @@ pub fn decode_png(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
         png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
     );
     let mut reader = decoder.read_info().ok()?;
+    // The header gives the canvas size before a single pixel is decoded.
+    let info = reader.info();
+    if !pixel_budget_allows(info.width, info.height, max_pixels) {
+        return None;
+    }
     let buffer_size = reader.output_buffer_size()?;
     if buffer_size > MAX_IMAGE_MEMORY_BYTES {
         return None;
@@ -433,114 +455,182 @@ fn to_rgba8(
     Some(rgba)
 }
 
+/// Hard ceiling on the pixel box of one image and on the pixels decoded from one PNG:
+/// 8 Mi pixels is 32 MiB of RGBA, accepts a 4K screenshot (3840x2160 = 8.3M) and rejects the
+/// 4000x4000 case that used to block the reader thread. It is the bound on the renderer's
+/// per-frame work as well, so no size can make a frame take unbounded time.
+pub const MAX_IMAGE_PIXELS: usize = 8 * 1024 * 1024;
+
+/// Geometry a placement must respect: the integer cell metrics, the text-area width used when
+/// both axes are `auto`, and the grid the image is being placed into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageBounds {
+    /// Width of one cell in pixels.
+    pub cell_width: usize,
+    /// Height of one cell in pixels.
+    pub cell_height: usize,
+    /// Text-area width in pixels (the grid extent the renderer draws into).
+    pub viewport_width: usize,
+    /// Grid width in cells: a span wider than this is not on screen.
+    pub grid_cols: usize,
+    /// Grid height in rows: a span taller than this is not on screen.
+    pub grid_rows: usize,
+}
+
+/// pi-tui caps an inline image at `min(terminal columns - 2, 60)` cells wide and at
+/// `ceil(that * cell_width / cell_height)` rows tall (`pi-tui/dist/components/image.js:96-106`,
+/// `dist/terminal-image.js:427-455`) *before* it emits `width=<n>;height=auto`. Since the emitted
+/// width is the cell-ceiled one, deriving the height from it alone overshoots pi's reservation by
+/// one row on a height-clamped (portrait) image, which shifts the whole frame down. Reproducing
+/// the cap is what makes the rows this terminal reserves equal to the rows the client already
+/// filled with blank lines.
+const CLIENT_MAX_IMAGE_COLS: usize = 60;
+
+/// Rows that client reserves for an automatically sized image in this grid: the cell ceiling of
+/// its column cap, never more than the grid itself.
+fn client_row_cap(bounds: ImageBounds) -> usize {
+    if bounds.cell_width == 0 || bounds.cell_height == 0 {
+        return 1;
+    }
+    let cols = bounds
+        .grid_cols
+        .saturating_sub(2)
+        .clamp(1, CLIENT_MAX_IMAGE_COLS);
+    cols.saturating_mul(bounds.cell_width)
+        .div_ceil(bounds.cell_height)
+        .max(1)
+}
+
 /// Derive the cell span and the pixel box of an image from what the client requested and the
 /// terminal's integer cell metrics (S4).
 ///
 /// - `Cells(n)` reserves `n` cells; `Cells(0)` is treated as `Auto`, because iTerm2 clients
-///   send `width=0` to mean "derive it".
-/// - An `Auto` axis is derived from the image's own aspect ratio, so the flag
-///   `preserveAspectRatio` can never distort a derived axis.
-/// - When both axes are explicit the client has already chosen the box: with
-///   `preserveAspectRatio` (the iTerm2 default) the picture is fitted inside it and centred,
-///   with `preserveAspectRatio=0` it fills (and therefore stretches into) the box.
+///   send `width=0` to mean "derive it". A span larger than the grid is rejected, never clamped.
+/// - An `Auto` axis is derived from the image's own aspect ratio with the same float arithmetic
+///   pi uses (`ceil(height * (width_px / image_width) / cell_height)`), so the reserved rows
+///   agree with the ones the emitting TUI already emitted blank lines for.
+/// - The picture is fitted inside the reserved cell box with one uniform scale and centred, so
+///   it can never spill into the rows reserved for the text that follows. Only
+///   `preserveAspectRatio=0` with both axes explicit fills (and therefore stretches into) the box.
 ///
-/// Returns `None` when the pixel geometry is unknown or the image is empty: an image that
-/// cannot be placed is dropped, never drawn at a guess.
-#[allow(clippy::too_many_arguments)]
+/// Returns `None` for any request that cannot be drawn safely: unknown metrics, an empty image,
+/// a span outside the grid, or a pixel box past `MAX_IMAGE_PIXELS`. Nothing is clamped
+/// silently: a dropped image leaves the grid and the cursor untouched.
 pub fn place_image(
     image_width: usize,
     image_height: usize,
     width: CellSpan,
     height: CellSpan,
     preserve_aspect_ratio: bool,
-    cell_width: usize,
-    cell_height: usize,
-    viewport_width: usize,
+    bounds: ImageBounds,
 ) -> Option<ImagePlacement> {
-    if image_width == 0 || image_height == 0 || cell_width == 0 || cell_height == 0 {
+    let ImageBounds {
+        cell_width,
+        cell_height,
+        viewport_width,
+        grid_cols,
+        grid_rows,
+    } = bounds;
+    if image_width == 0
+        || image_height == 0
+        || cell_width == 0
+        || cell_height == 0
+        || grid_cols == 0
+        || grid_rows == 0
+    {
         return None;
     }
     let explicit = |span: CellSpan| match span {
         CellSpan::Cells(n) if n > 0 => Some(n),
         _ => None,
     };
-    let explicit_width = explicit(width);
-    let explicit_height = explicit(height);
+    let explicit_cols = explicit(width);
+    let explicit_rows = explicit(height);
+    // A span larger than the grid it was placed into is not drawable: reject it instead of
+    // clamping, so the client's own row accounting is never silently contradicted.
+    if explicit_cols.is_some_and(|cols| cols > grid_cols)
+        || explicit_rows.is_some_and(|rows| rows > grid_rows)
+    {
+        return None;
+    }
 
-    Some(match (explicit_width, explicit_height) {
-        (Some(cols), Some(rows)) => {
-            let box_width = cols * cell_width;
-            let box_height = rows * cell_height;
-            if !preserve_aspect_ratio {
-                ImagePlacement {
-                    cols,
-                    rows,
-                    target_width: box_width,
-                    target_height: box_height,
-                    offset_x: 0,
-                    offset_y: 0,
-                }
-            } else if box_width * image_height <= box_height * image_width {
-                let target_height = round_div(box_width * image_height, image_width);
-                ImagePlacement {
-                    cols,
-                    rows,
-                    target_width: box_width,
-                    target_height,
-                    offset_x: 0,
-                    offset_y: box_height.saturating_sub(target_height) / 2,
-                }
-            } else {
-                let target_width = round_div(box_height * image_width, image_height);
-                ImagePlacement {
-                    cols,
-                    rows,
-                    target_width,
-                    target_height: box_height,
-                    offset_x: box_width.saturating_sub(target_width) / 2,
-                    offset_y: 0,
-                }
-            }
-        }
+    // Caps for a *derived* axis. An explicit span is only bounded by the grid: the client asked
+    // for those exact cells, so its aspect ratio is fitted inside them instead.
+    let derived_cols_cap = grid_cols.min(CLIENT_MAX_IMAGE_COLS).max(1);
+    let derived_rows_cap = client_row_cap(bounds).min(grid_rows).max(1);
+
+    let image_w = image_width as f64;
+    let image_h = image_height as f64;
+    let cell_w = cell_width as f64;
+    let cell_h = cell_height as f64;
+    // pi derives the rows from the unrounded scale (`pi-tui/dist/terminal-image.js:432-441`),
+    // not from the cell-rounded width, and the difference decides whether the image fits the
+    // rows the client reserved.
+    let rows_for_width = |target_width_px: usize| -> usize {
+        let scaled_height = image_h * (target_width_px as f64 / image_w);
+        ((scaled_height / cell_h).ceil() as usize).clamp(1, derived_rows_cap)
+    };
+    let cols_for_height = |target_height_px: usize| -> usize {
+        let scaled_width = image_w * (target_height_px as f64 / image_h);
+        ((scaled_width / cell_w).ceil() as usize).clamp(1, derived_cols_cap)
+    };
+
+    let (cols, rows) = match (explicit_cols, explicit_rows) {
+        (Some(cols), Some(rows)) => (cols, rows),
         (Some(cols), None) => {
-            let target_width = cols * cell_width;
-            let target_height = round_div(target_width * image_height, image_width);
-            ImagePlacement {
-                cols,
-                rows: target_height.div_ceil(cell_height).max(1),
-                target_width,
-                target_height,
-                offset_x: 0,
-                offset_y: 0,
-            }
+            let target_width_px = cols.checked_mul(cell_width)?;
+            (cols, rows_for_width(target_width_px))
         }
         (None, Some(rows)) => {
-            let target_height = rows * cell_height;
-            let target_width = round_div(target_height * image_width, image_height);
-            ImagePlacement {
-                cols: target_width.div_ceil(cell_width).max(1),
-                rows,
-                target_width,
-                target_height,
-                offset_x: 0,
-                offset_y: 0,
-            }
+            let target_height_px = rows.checked_mul(cell_height)?;
+            (cols_for_height(target_height_px), rows)
         }
         (None, None) => {
-            // Nothing was requested: fill the text area's width and derive the rows, which is
-            // what a client that never learned the cell size (S2) expects to see.
-            let cols = (viewport_width / cell_width).max(1);
-            let target_width = cols * cell_width;
-            let target_height = round_div(target_width * image_height, image_width);
-            ImagePlacement {
-                cols,
-                rows: target_height.div_ceil(cell_height).max(1),
-                target_width,
-                target_height,
-                offset_x: 0,
-                offset_y: 0,
-            }
+            // Nothing was requested: use the text area's width and derive the rows.
+            let cols = (viewport_width / cell_width).clamp(1, derived_cols_cap);
+            let target_width_px = cols.checked_mul(cell_width)?;
+            (cols, rows_for_width(target_width_px))
         }
+    };
+    if cols == 0 || rows == 0 || cols > grid_cols || rows > grid_rows {
+        return None;
+    }
+
+    let box_width = cols.checked_mul(cell_width)?;
+    let box_height = rows.checked_mul(cell_height)?;
+    let (target_width, target_height, offset_x, offset_y) =
+        if explicit_cols.is_some() && explicit_rows.is_some() && !preserve_aspect_ratio {
+            (box_width, box_height, 0, 0)
+        } else {
+            let scale = f64::min(box_width as f64 / image_w, box_height as f64 / image_h);
+            let target_width = ((image_w * scale).round() as usize).clamp(1, box_width);
+            let target_height = ((image_h * scale).round() as usize).clamp(1, box_height);
+            // A derived axis leaves less than one cell of slack, which is not worth centring:
+            // the picture starts at the anchor. An explicit box is letterboxed and centred.
+            if explicit_cols.is_some() && explicit_rows.is_some() {
+                (
+                    target_width,
+                    target_height,
+                    (box_width - target_width) / 2,
+                    (box_height - target_height) / 2,
+                )
+            } else {
+                (target_width, target_height, 0, 0)
+            }
+        };
+    // The pixel box is what the renderer iterates every frame: it has its own hard budget, and
+    // the multiplication is checked so no input can wrap it.
+    let pixels = target_width.checked_mul(target_height)?;
+    if pixels > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    Some(ImagePlacement {
+        cols,
+        rows,
+        target_width,
+        target_height,
+        offset_x,
+        offset_y,
     })
 }
 
@@ -752,9 +842,13 @@ impl Terminal {
             image.width,
             image.height,
             image.preserve_aspect_ratio,
-            self.pixel_metrics.cell_width,
-            self.pixel_metrics.cell_height,
-            self.pixel_metrics.viewport_width,
+            ImageBounds {
+                cell_width: self.pixel_metrics.cell_width,
+                cell_height: self.pixel_metrics.cell_height,
+                viewport_width: self.pixel_metrics.viewport_width,
+                grid_cols: self.cols,
+                grid_rows: self.rows,
+            },
         ) else {
             return false;
         };
@@ -769,6 +863,7 @@ impl Terminal {
                 rgba,
                 placement,
             },
+            alt_screen: self.in_alt_screen,
         };
         let cost = stored.memory_bytes();
         if cost > self.image_memory_limit {
@@ -2718,12 +2813,169 @@ mod tests {
         );
     }
 
+    // --- ADVISORY: decode-time and store-time budgets ---
+
+    /// CRC-32 (IEEE) so a hand-made PNG chunk passes the decoder's checks.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    }
+
+    /// A PNG whose header claims `width`x`height` and whose pixel data is junk: the shape of the
+    /// hostile file the budget exists for. `read_info` accepts it, so only the header-dimension
+    /// check can stop it before the decoder allocates `width * height * 4` bytes.
+    fn hostile_png(width: u32, height: u32) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, no interlace
+        png_chunk(&mut png, b"IHDR", &ihdr);
+        png_chunk(&mut png, b"IDAT", &[0x78, 0x9c, 0x00, 0x00, 0x00, 0x00]);
+        png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn a_payload_past_the_pixel_budget_is_rejected_from_its_header() {
+        let png = red_green_png(); // 2x1 = 2 pixels
+        assert!(
+            decode_png_with_budget(&png, 2).is_some(),
+            "an image exactly at the budget decodes"
+        );
+        assert!(
+            decode_png_with_budget(&png, 1).is_none(),
+            "an image past the budget is rejected before any pixel work"
+        );
+
+        assert!(pixel_budget_allows(3840, 2160, MAX_IMAGE_PIXELS), "a 4K screenshot fits");
+        assert!(
+            !pixel_budget_allows(4000, 4000, MAX_IMAGE_PIXELS),
+            "4000x4000 (16 Mi pixels) is past the budget"
+        );
+        assert!(
+            decode_png(&hostile_png(4000, 4000)).is_none(),
+            "a hostile 4000x4000 header is dropped before its 64 MiB buffer is allocated"
+        );
+    }
+
+    #[test]
+    fn the_image_store_counts_the_decoded_name_in_its_memory() {
+        use base64::Engine as _;
+        let mut t = make_term(20, 6);
+        t.set_pixel_metrics(9, 18, 180, 108);
+        let long_name = "x".repeat(4096);
+        let name64 = base64::engine::general_purpose::STANDARD.encode(&long_name);
+        t.process_bytes(&osc_file_sequence(
+            &format!("inline=1;width=2;name={}", name64),
+            &red_green_png(),
+        ));
+        let image = &t.images()[0];
+        assert_eq!(image.name.as_deref(), Some(long_name.as_str()));
+        assert!(
+            t.image_memory_bytes >= image.pixels.rgba.len() + long_name.len(),
+            "the store must account for the decoded name, not only the pixels"
+        );
+    }
+
+    // --- ADVISORY: an alt-screen image must not leak onto the primary screen ---
+
+    #[test]
+    fn an_alt_screen_image_does_not_leak_onto_the_primary_screen() {
+        let mut t = make_term(20, 6);
+        t.set_pixel_metrics(9, 18, 180, 108);
+        t.process_bytes(b"\x1b[?1049h");
+        assert!(t.in_alt_screen, "the sequence switched to the alternate screen");
+        t.process_bytes(&osc_file_sequence("inline=1;width=2", &red_green_png()));
+        assert_eq!(t.images().len(), 1);
+        assert!(
+            t.images()[0].draws_on_current_screen(true),
+            "the image belongs to the screen it was emitted on"
+        );
+
+        t.process_bytes(b"\x1b[?1049l");
+        assert!(!t.in_alt_screen, "back on the primary screen");
+        assert!(
+            !t.images()[0].draws_on_current_screen(t.in_alt_screen),
+            "the alt-screen image must not be drawn over the shell's rows"
+        );
+
+        // The mirror case: a primary-screen image never draws on the alternate screen.
+        let mut p = make_term(20, 6);
+        p.set_pixel_metrics(9, 18, 180, 108);
+        p.process_bytes(&osc_file_sequence("inline=1;width=2", &red_green_png()));
+        assert!(p.images()[0].draws_on_current_screen(false));
+        assert!(!p.images()[0].draws_on_current_screen(true));
+    }
+
+    // --- BLOCKER: an explicit span must be bounded by the grid it lands in ---
+
+    #[test]
+    fn an_absurdly_wide_span_is_rejected_without_overflowing() {
+        let mut t = make_term(20, 6);
+        t.set_pixel_metrics(9, 18, 180, 108);
+        t.process_bytes(b"ab");
+        let cursor_before = (t.cursor.row, t.cursor.col);
+
+        for span in ["1000000", "1000000000000", "18446744073709551615"] {
+            let png = red_green_png();
+            let wide = format!("inline=1;width={}", span);
+            t.process_bytes(&osc_file_sequence(&wide, &png));
+            assert!(
+                t.images().is_empty(),
+                "width={} must be rejected, not placed",
+                span
+            );
+            let tall = format!("inline=1;height={}", span);
+            t.process_bytes(&osc_file_sequence(&tall, &png));
+            assert!(
+                t.images().is_empty(),
+                "height={} must be rejected, not placed",
+                span
+            );
+            assert_eq!(grid_line(&t, 0).trim_end(), "ab", "the grid must not change");
+            assert_eq!(
+                (t.cursor.row, t.cursor.col),
+                cursor_before,
+                "the cursor must not move"
+            );
+        }
+    }
+
     // --- S4: the cell span and pixel box an image is scaled into ---
+
+    fn bounds(cell_width: usize, cell_height: usize, viewport_width: usize, grid_cols: usize, grid_rows: usize) -> ImageBounds {
+        ImageBounds {
+            cell_width,
+            cell_height,
+            viewport_width,
+            grid_cols,
+            grid_rows,
+        }
+    }
 
     #[test]
     fn placement_derives_the_rows_from_an_explicit_width() {
         // 200x75 image, 8x16 cell, 10 cells wide: 80px wide, 30px tall, so 2 rows.
-        let p = place_image(200, 75, CellSpan::Cells(10), CellSpan::Auto, true, 8, 16, 0)
+        let p = place_image(200, 75, CellSpan::Cells(10), CellSpan::Auto, true, bounds(8, 16, 0, 10, 6))
             .expect("an explicit width is placeable");
         assert_eq!((p.cols, p.rows), (10, 2), "80x30px inside 8x16 cells is 10x2 cells");
         assert_eq!((p.target_width, p.target_height), (80, 30), "no distortion on the derived axis");
@@ -2733,7 +2985,7 @@ mod tests {
     #[test]
     fn placement_derives_the_columns_from_an_explicit_height() {
         // 100x50 image, 10x20 cell, 3 rows tall: 60px tall, 120px wide, so 12 columns.
-        let p = place_image(100, 50, CellSpan::Auto, CellSpan::Cells(3), true, 10, 20, 0)
+        let p = place_image(100, 50, CellSpan::Auto, CellSpan::Cells(3), true, bounds(10, 20, 0, 12, 3))
             .expect("an explicit height is placeable");
         assert_eq!((p.cols, p.rows), (12, 3), "120x60px inside 10x20 cells is 12x3 cells");
         assert_eq!((p.target_width, p.target_height), (120, 60));
@@ -2742,7 +2994,7 @@ mod tests {
     #[test]
     fn placement_fits_an_auto_span_inside_the_viewport() {
         // Both axes auto: fill the text area's width (400px = 40 cells) and derive the rows.
-        let p = place_image(100, 50, CellSpan::Auto, CellSpan::Auto, true, 10, 20, 400)
+        let p = place_image(100, 50, CellSpan::Auto, CellSpan::Auto, true, bounds(10, 20, 400, 40, 10))
             .expect("both-auto is placeable when the metrics are known");
         assert_eq!((p.cols, p.rows), (40, 10), "400x200px inside 10x20 cells is 40x10 cells");
         assert_eq!((p.target_width, p.target_height), (400, 200));
@@ -2751,7 +3003,7 @@ mod tests {
     #[test]
     fn placement_with_two_explicit_axes_follows_the_aspect_ratio_flag() {
         // 4x2 cells of 8x16px is a 32x32 box; the 200x75 image does not fit it undistorted.
-        let stretched = place_image(200, 75, CellSpan::Cells(4), CellSpan::Cells(2), false, 8, 16, 0)
+        let stretched = place_image(200, 75, CellSpan::Cells(4), CellSpan::Cells(2), false, bounds(8, 16, 0, 4, 2))
             .expect("an explicit box is placeable");
         assert_eq!(
             (stretched.target_width, stretched.target_height),
@@ -2760,7 +3012,7 @@ mod tests {
         );
         assert_eq!((stretched.offset_x, stretched.offset_y), (0, 0));
 
-        let fitted = place_image(200, 75, CellSpan::Cells(4), CellSpan::Cells(2), true, 8, 16, 0)
+        let fitted = place_image(200, 75, CellSpan::Cells(4), CellSpan::Cells(2), true, bounds(8, 16, 0, 4, 2))
             .expect("an explicit box is placeable");
         assert_eq!(
             (fitted.target_width, fitted.target_height),
@@ -2774,22 +3026,96 @@ mod tests {
         );
 
         // `width=0` is not a width: iTerm2 clients send it for "auto".
-        let zero = place_image(100, 50, CellSpan::Cells(0), CellSpan::Cells(2), true, 8, 16, 0)
+        let zero = place_image(100, 50, CellSpan::Cells(0), CellSpan::Cells(2), true, bounds(8, 16, 0, 8, 2))
             .expect("Cells(0) falls back to auto");
         assert_eq!((zero.cols, zero.rows), (8, 2), "Cells(0) derives the width");
     }
 
     #[test]
+    fn a_pixel_box_past_the_budget_is_rejected() {
+        // 200x100 cells of 100x100px would be a 20000x10000 pixel box: 200 Mi pixels.
+        let b = bounds(100, 100, 200 * 100, 200, 100);
+        assert!(
+            place_image(10, 10, CellSpan::Cells(200), CellSpan::Cells(100), false, b).is_none(),
+            "a pixel box past MAX_IMAGE_PIXELS is rejected, never handed to the renderer"
+        );
+        let small = place_image(10, 10, CellSpan::Cells(28), CellSpan::Cells(28), false, b)
+            .expect("a box below the budget is placeable");
+        assert!(
+            small.target_width * small.target_height <= MAX_IMAGE_PIXELS,
+            "every accepted placement stays inside the budget"
+        );
+    }
+
+    #[test]
+    fn placement_matches_the_emitted_reservation_on_portrait_images() {
+        // pi sizes an inline image to at most min(columns - 2, 60) cells wide and at most
+        // ceil(that * cell_width / cell_height) rows tall before it emits
+        // `width=<columns>;height=auto` (`pi-tui/dist/components/image.js:96-106`,
+        // `dist/terminal-image.js:427-441`). Reproducing that cap is what makes the reserved
+        // rows equal to the rows pi already left blank; the four images below are the ones the
+        // verifier measured in a 62-column terminal of 9x18 cells.
+        let b = bounds(9, 18, 62 * 9, 62, 40);
+        for (image_w, image_h, cols, rows) in [
+            (1000, 1400, 43, 30),
+            (1179, 2556, 28, 30),
+            (800, 1200, 40, 30),
+            (1080, 2400, 27, 30),
+        ] {
+            let p = place_image(
+                image_w,
+                image_h,
+                CellSpan::Cells(cols),
+                CellSpan::Auto,
+                true,
+                b,
+            )
+            .expect("the emitted span is placeable");
+            assert_eq!(
+                (p.cols, p.rows),
+                (cols, rows),
+                "{}x{} at width={} must reserve pi's rows, not one row more",
+                image_w,
+                image_h,
+                cols
+            );
+        }
+    }
+
+    #[test]
+    fn a_portrait_image_does_not_overflow_the_rows_it_reserved() {
+        // The same relation end to end: the drawn box must fit the reserved rows, so the text
+        // pi writes after the image cannot end up under it.
+        let mut t = make_term(62, 40);
+        t.set_pixel_metrics(9, 18, 62 * 9, 40 * 18);
+        t.process_bytes(&osc_file_sequence(
+            "inline=1;width=43;height=auto",
+            &sample_png(png::ColorType::Rgba, 100, 140, &vec![0u8; 100 * 140 * 4]),
+        ));
+        let image = &t.images()[0];
+        let placement = image.pixels.placement;
+        assert_eq!(placement.rows, 30, "the reserved rows match pi's");
+        assert!(
+            placement.target_height <= placement.rows * 18,
+            "the pixel box must fit inside the reserved rows"
+        );
+        assert_eq!(
+            t.cursor.row, 29,
+            "the cursor lands on the last reserved row"
+        );
+    }
+
+    #[test]
     fn placement_needs_known_cell_metrics() {
         assert!(
-            place_image(10, 10, CellSpan::Cells(2), CellSpan::Auto, true, 0, 16, 0).is_none(),
+            place_image(10, 10, CellSpan::Cells(2), CellSpan::Auto, true, bounds(0, 16, 0, 4, 4)).is_none(),
             "without a cell width there is no pixel box"
         );
         assert!(
-            place_image(10, 10, CellSpan::Cells(2), CellSpan::Auto, true, 8, 0, 0).is_none(),
+            place_image(10, 10, CellSpan::Cells(2), CellSpan::Auto, true, bounds(8, 0, 0, 4, 4)).is_none(),
             "without a cell height there is no row count"
         );
-        assert!(place_image(0, 10, CellSpan::Auto, CellSpan::Auto, true, 8, 16, 80).is_none());
+        assert!(place_image(0, 10, CellSpan::Auto, CellSpan::Auto, true, bounds(8, 16, 80, 10, 5)).is_none());
     }
 
     // --- S4: PNG decoding ---
