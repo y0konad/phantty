@@ -1239,6 +1239,7 @@ dependencies = [
  "base64",
  "libc",
  "memmap2",
+ "png",
  "softbuffer",
  "unicode-width",
  "vte",

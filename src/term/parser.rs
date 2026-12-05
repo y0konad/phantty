@@ -4,7 +4,7 @@ use base64::Engine;
 use vte::{Params, Perform};
 
 use super::cell::{CellFlags, Color, Rgb};
-use super::{CursorStyle, MouseMode, Terminal};
+use super::{CellSpan, CursorStyle, InlineImage, MouseMode, Terminal, MAX_INLINE_IMAGE_BYTES};
 
 impl Perform for Terminal {
     fn print(&mut self, c: char) {
@@ -267,6 +267,27 @@ impl Perform for Terminal {
                     self.pty_responses.extend_from_slice(b"\x1b[>1;10;0c");
                 }
             }
+            // Window / text-area size reports (`CSI Ps t`). pi-tui sends `CSI 16 t` to
+            // learn the cell size before it emits inline images and scales from the answer.
+            ([], 't') => match first_raw(0) {
+                // CSI 16 t: cell size in pixels -> CSI 6 ; cell height ; cell width t
+                16 => {
+                    let m = self.pixel_metrics;
+                    if m.cell_known() {
+                        let resp = format!("\x1b[6;{};{}t", m.cell_height, m.cell_width);
+                        self.pty_responses.extend_from_slice(resp.as_bytes());
+                    }
+                }
+                // CSI 14 t: text area in pixels -> CSI 4 ; height ; width t
+                14 => {
+                    let m = self.pixel_metrics;
+                    if m.viewport_known() {
+                        let resp = format!("\x1b[4;{};{}t", m.viewport_height, m.viewport_width);
+                        self.pty_responses.extend_from_slice(resp.as_bytes());
+                    }
+                }
+                _ => {}
+            },
             // DECRQM: Request DEC Private Mode (CSI ? Ps $ p)
             ([b'?', b'$'], 'p') => {
                 let mode = first_raw(0);
@@ -356,6 +377,9 @@ impl Perform for Terminal {
                     }
                 }
             }
+            // OSC 1337: iTerm2 proprietary sequences. Only `File=` (inline images) is
+            // supported; every other 1337 command is ignored, never answered.
+            "1337" => self.osc_1337(params),
             _ => {}
         }
     }
@@ -365,7 +389,115 @@ impl Perform for Terminal {
     fn unhook(&mut self) {}
 }
 
+/// Parse a `width=` / `height=` argument: an explicit cell count or `auto`. A value that
+/// is neither keeps the previous span instead of failing the whole image.
+fn parse_cell_span(value: &[u8]) -> CellSpan {
+    match std::str::from_utf8(value).ok().and_then(|v| v.parse().ok()) {
+        Some(cells) => CellSpan::Cells(cells),
+        None => CellSpan::Auto,
+    }
+}
+
+/// Sniff the mime guess from the magic bytes. PNG is the format pi-tui sends, and the only
+/// one this terminal decodes, so anything else keeps `None` for the renderer to reject.
+fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
+    const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if bytes.starts_with(&PNG_MAGIC) {
+        Some("image/png")
+    } else {
+        None
+    }
+}
+
 impl Terminal {
+    /// `OSC 1337` — iTerm2 proprietary commands. Only the `File=` inline-image form is
+    /// handled; anything else under this command is ignored, so an unknown 1337 sequence
+    /// can never corrupt the grid. Malformed arguments are ignored one by one and a
+    /// malformed body drops the whole image: the terminal state stays untouched.
+    fn osc_1337(&mut self, params: &[&[u8]]) {
+        // vte splits an OSC on ';', so the arguments arrive as separate params and the
+        // base64 body sits after the first ':' of the last one. Rejoin them to get the
+        // exact `File=<args>:<base64>` shape back.
+        let mut joined = Vec::new();
+        for (idx, part) in params.iter().skip(1).enumerate() {
+            if idx > 0 {
+                joined.push(b';');
+            }
+            joined.extend_from_slice(part);
+        }
+        let Some(colon) = joined.iter().position(|&b| b == b':') else {
+            return;
+        };
+        let (args, rest) = joined.split_at(colon);
+        let payload = &rest[1..];
+        let Some(args) = args.strip_prefix(b"File=".as_slice()) else {
+            return;
+        };
+
+        let mut inline = false;
+        let mut name: Option<String> = None;
+        let mut width = CellSpan::Auto;
+        let mut height = CellSpan::Auto;
+        let mut preserve_aspect_ratio = true;
+        let mut declared_size: Option<usize> = None;
+
+        for pair in args.split(|&b| b == b';') {
+            let Some(eq) = pair.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            let (key, value) = pair.split_at(eq);
+            let value = &value[1..];
+            match key {
+                b"inline" => inline = value == b"1",
+                b"name" => {
+                    name = base64::engine::general_purpose::STANDARD
+                        .decode(value)
+                        .ok()
+                        .and_then(|raw| String::from_utf8(raw).ok())
+                }
+                b"width" => width = parse_cell_span(value),
+                b"height" => height = parse_cell_span(value),
+                b"preserveAspectRatio" => preserve_aspect_ratio = value != b"0",
+                b"size" => {
+                    declared_size = std::str::from_utf8(value).ok().and_then(|v| v.parse().ok())
+                }
+                // Any other key is ignored: an unknown argument is not an error.
+                _ => {}
+            }
+        }
+
+        // Reject an impossible payload before doing any work: an empty body, a declared
+        // size past the limit, or a base64 body too long to decode into the limit.
+        if payload.is_empty() {
+            return;
+        }
+        if declared_size.is_some_and(|size| size > MAX_INLINE_IMAGE_BYTES) {
+            return;
+        }
+        if payload.len() / 4 * 3 > MAX_INLINE_IMAGE_BYTES {
+            return;
+        }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload) else {
+            return;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_INLINE_IMAGE_BYTES {
+            return;
+        }
+        let mime = sniff_mime(&bytes);
+
+        self.pending_images.push(InlineImage {
+            bytes,
+            mime,
+            inline,
+            name,
+            width,
+            height,
+            preserve_aspect_ratio,
+            row: self.cursor.row,
+            col: self.cursor.col,
+        });
+    }
+
     fn set_private_mode(&mut self, mode: u16, enable: bool) {
         match mode {
             // DECCKM: Application Cursor Keys

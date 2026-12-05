@@ -365,13 +365,21 @@ impl App {
             }
         }
         let (cols, rows) = self.grid_size_for_pixels(width, height);
+        let (cell_width, cell_height) = (self.fonts.cell_width, self.fonts.cell_height);
         {
             let mut t = self.term.lock().unwrap();
             t.resize(cols, rows);
+            // S2: publish the geometry the renderer draws with, so `CSI 16 t` / `CSI 14 t`
+            // report the real numbers instead of the 9x18 fallback.
+            t.set_pixel_metrics(
+                cell_width,
+                cell_height,
+                cols * cell_width,
+                rows * cell_height,
+            );
         }
         // S9: the PTY geometry is the grid in cells plus the grid in pixels, from the
         // same integer cell metrics the grid uses -- never the window size.
-        let (cell_width, cell_height) = (self.fonts.cell_width, self.fonts.cell_height);
         if let Some(ref mut pty) = self.pty {
             let _ = pty.resize(cols, rows, cell_width, cell_height);
         }
@@ -540,9 +548,17 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         let (cols, rows) = self.grid_size_for_pixels(sz.width, sz.height);
+        let (cell_width, cell_height) = (self.fonts.cell_width, self.fonts.cell_height);
         {
             let mut t = self.term.lock().unwrap();
             t.resize(cols, rows);
+            // S2: the PTY is spawned right below and may ask for the cell size at once.
+            t.set_pixel_metrics(
+                cell_width,
+                cell_height,
+                cols * cell_width,
+                rows * cell_height,
+            );
         }
 
         self.window = Some(window);

@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::font::{FontAtlas, FontStyle};
 use crate::term::cell::{resolve_color, CellFlags, Rgb};
-use crate::term::{CursorStyle, Terminal};
+use crate::term::{CursorStyle, DecodedImage, ImagePlacement, Terminal};
 
 /// Fast integer alpha blend of `fg` over `bg` using 8-bit coverage `alpha` (0..=255).
 #[inline(always)]
@@ -42,6 +42,81 @@ fn fill_rect(
     for row in y..y_end {
         let start = row * buf_w + x;
         buf[start..start + (x_end - x)].fill(color);
+    }
+}
+
+/// Nearest-neighbour source pixel index for destination index `dst` of a box `dst_len`
+/// samples long mapped onto `src_len` source pixels. Integer arithmetic only, so the scaling
+/// of one frame cannot depend on floating-point rounding.
+#[inline]
+pub fn nearest_source_index(dst: usize, dst_len: usize, src_len: usize) -> usize {
+    if dst_len == 0 || src_len == 0 {
+        return 0;
+    }
+    ((dst * src_len) / dst_len).min(src_len - 1)
+}
+
+/// Top-left pixel of an image anchored at cell column `col` and viewport row `view_row`,
+/// including the window padding and the letterbox offset of its placement. `view_row` is
+/// signed because an image may start above the viewport.
+#[allow(clippy::too_many_arguments)]
+pub fn image_origin(
+    col: usize,
+    view_row: isize,
+    cell_width: usize,
+    cell_height: usize,
+    pad_x: usize,
+    pad_y: usize,
+    placement: ImagePlacement,
+) -> (isize, isize) {
+    (
+        pad_x as isize + col as isize * cell_width as isize + placement.offset_x as isize,
+        pad_y as isize + view_row * cell_height as isize + placement.offset_y as isize,
+    )
+}
+
+/// Composite one decoded inline image into the framebuffer at pixel `(x, y)` (S5), using
+/// nearest-neighbour scaling, alpha blending over whatever the cell pass already drew, and
+/// clipping to both the image box and the `clip` rectangle (`x0, y0, x1, y1`, exclusive end).
+///
+/// `x`/`y` are signed so an image that starts above or left of the viewport still draws its
+/// visible part.
+pub fn draw_image(
+    buf: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    x: isize,
+    y: isize,
+    clip: (usize, usize, usize, usize),
+    image: &DecodedImage,
+) {
+    let placement = image.placement;
+    if placement.target_width == 0 || placement.target_height == 0 || image.rgba.len() < 4 {
+        return;
+    }
+    let (clip_x0, clip_y0, clip_x1, clip_y1) = clip;
+    for dy in 0..placement.target_height {
+        let dst_y = y + dy as isize;
+        if dst_y < clip_y0 as isize || dst_y >= clip_y1 as isize || dst_y >= buf_h as isize {
+            continue;
+        }
+        let src_row = nearest_source_index(dy, placement.target_height, image.height) * image.width * 4;
+        let row_offset = dst_y as usize * buf_w;
+        for dx in 0..placement.target_width {
+            let dst_x = x + dx as isize;
+            if dst_x < clip_x0 as isize || dst_x >= clip_x1 as isize || dst_x >= buf_w as isize {
+                continue;
+            }
+            let src = src_row + nearest_source_index(dx, placement.target_width, image.width) * 4;
+            let alpha = image.rgba[src + 3];
+            if alpha == 0 {
+                continue;
+            }
+            let fg = Rgb::new(image.rgba[src], image.rgba[src + 1], image.rgba[src + 2]);
+            let index = row_offset + dst_x as usize;
+            let bg = Rgb::from_u32(buf[index]);
+            buf[index] = blend(bg, fg, alpha);
+        }
     }
 }
 
@@ -209,6 +284,40 @@ pub fn render_terminal(
         }
     }
 
+    // S5: inline images composite over the finished cell pass and under nothing, so text
+    // drawn after the image (or by the next frame) cannot erase them within their span. The
+    // anchor is an absolute line, so `image_view_top` resolves the scrollback and the scroll
+    // offset: an image whose line scrolled out returns `None` and is not drawn at all.
+    let image_clip = (
+        pad_x,
+        pad_y,
+        (pad_x + term.cols.saturating_mul(cw)).min(width),
+        (pad_y + term.rows.saturating_mul(ch)).min(height),
+    );
+    // An image belongs to the screen it was emitted on, and phantty has no per-screen image
+    // model yet: the alternate screen (vim, lazygit, a fullscreen pi view) owns its own buffer,
+    // so it draws no images rather than leaking the primary screen's images onto itself.
+    if !term.in_alt_screen {
+        for image in term.images() {
+            if !image.inline {
+                continue;
+            }
+            let Some(view_row) = term.image_view_top(image.line, image.rows()) else {
+                continue;
+            };
+            let (x, y) = image_origin(
+                image.col,
+                view_row,
+                cw,
+                ch,
+                pad_x,
+                pad_y,
+                image.pixels.placement,
+            );
+            draw_image(buf, width, height, x, y, image_clip, &image.pixels);
+        }
+    }
+
     // Subtle scrollback indicator on right edge when scrolled up
     if !term.in_alt_screen && term.display_offset > 0 && !term.scrollback.is_empty() {
         let total = term.scrollback.len() + term.rows;
@@ -235,4 +344,122 @@ pub fn render_terminal(
         row.dirty = false;
     }
     term.full_redraw = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::term::{DecodedImage, ImagePlacement};
+
+    fn decoded(
+        width: usize,
+        height: usize,
+        rgba: &[u8],
+        target_width: usize,
+        target_height: usize,
+    ) -> DecodedImage {
+        DecodedImage {
+            width,
+            height,
+            rgba: rgba.to_vec(),
+            placement: ImagePlacement {
+                cols: 1,
+                rows: 1,
+                target_width,
+                target_height,
+                offset_x: 0,
+                offset_y: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn nearest_neighbour_scaling_maps_the_source_box_exactly() {
+        // Identity.
+        assert_eq!(nearest_source_index(3, 8, 8), 3);
+        // Downscale 200 source pixels into 8 destination pixels.
+        let down: Vec<usize> = (0..8).map(|dst| nearest_source_index(dst, 8, 200)).collect();
+        assert_eq!(down, vec![0, 25, 50, 75, 100, 125, 150, 175]);
+        // Non-integer ratio: 10 source pixels into 3 destination pixels (3.33 each).
+        let non_integer: Vec<usize> = (0..3).map(|dst| nearest_source_index(dst, 3, 10)).collect();
+        assert_eq!(non_integer, vec![0, 3, 6]);
+        // Upscale 3 source pixels into 7 destination pixels (2.33 each).
+        let up: Vec<usize> = (0..7).map(|dst| nearest_source_index(dst, 7, 3)).collect();
+        assert_eq!(up, vec![0, 0, 0, 1, 1, 2, 2]);
+        assert_eq!(nearest_source_index(0, 1, 0), 0, "an empty source never panics");
+    }
+
+    #[test]
+    fn draw_image_scales_and_blends_into_the_buffer() {
+        let mut buf = vec![0u32; 4 * 2];
+        // A 2x1 image stretched into a 4x2 box: each source pixel covers two columns.
+        let image = decoded(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255], 4, 2);
+        draw_image(&mut buf, 4, 2, 0, 0, (0, 0, 4, 2), &image);
+
+        let red = Rgb::new(255, 0, 0).to_u32();
+        let blue = Rgb::new(0, 0, 255).to_u32();
+        assert_eq!(buf, vec![red, red, blue, blue, red, red, blue, blue]);
+    }
+
+    #[test]
+    fn draw_image_blends_alpha_over_the_pixels_already_there() {
+        let mut buf = vec![0u32; 1];
+        let half_white = decoded(1, 1, &[255, 255, 255, 128], 1, 1);
+        draw_image(&mut buf, 1, 1, 0, 0, (0, 0, 1, 1), &half_white);
+        assert_eq!(
+            buf[0],
+            Rgb::new(128, 128, 128).to_u32(),
+            "alpha 128 over black is a 50% blend, not a replacement"
+        );
+
+        // A fully transparent pixel leaves the cell background untouched.
+        let mut buf = vec![Rgb::new(10, 20, 30).to_u32()];
+        let clear = decoded(1, 1, &[255, 255, 255, 0], 1, 1);
+        draw_image(&mut buf, 1, 1, 0, 0, (0, 0, 1, 1), &clear);
+        assert_eq!(buf[0], Rgb::new(10, 20, 30).to_u32());
+    }
+
+    #[test]
+    fn image_origin_adds_the_padding_and_the_letterbox_offset() {
+        let placement = ImagePlacement {
+            cols: 2,
+            rows: 3,
+            target_width: 16,
+            target_height: 24,
+            offset_x: 4,
+            offset_y: 6,
+        };
+        assert_eq!(
+            image_origin(5, 2, 8, 16, 3, 7, placement),
+            // pad_x + col*cell_width + offset_x, pad_y + row*cell_height + offset_y
+            (3 + 5 * 8 + 4, 7 + 2 * 16 + 6),
+            "an image at column 5, viewport row 2, inside the padded window"
+        );
+        assert_eq!(
+            image_origin(0, -1, 8, 16, 3, 7, placement).1,
+            7 - 16 + 6,
+            "an image starting above the viewport keeps its signed pixel offset"
+        );
+    }
+
+    #[test]
+    fn draw_image_clips_at_the_viewport_edges() {
+        let mut buf = vec![0u32; 4 * 2];
+        let green = Rgb::new(0, 255, 0).to_u32();
+        let image = decoded(2, 2, &[0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255], 2, 2);
+        // Anchored at (3, 1) of a 4x2 viewport: exactly one pixel is inside the clip rect.
+        draw_image(&mut buf, 4, 2, 3, 1, (0, 0, 4, 2), &image);
+        assert_eq!(buf[3 + 4], green, "the last visible pixel is drawn");
+        assert_eq!(
+            buf.iter().filter(|px| **px == green).count(),
+            1,
+            "nothing outside the viewport is touched"
+        );
+
+        // The same image starting above the viewport draws only its lower rows.
+        let mut buf = vec![0u32; 4 * 2];
+        draw_image(&mut buf, 4, 2, 0, -1, (0, 0, 4, 2), &image);
+        assert_eq!(buf[0], green, "row 0 shows the image's second row");
+        assert_eq!(buf[4], 0, "the rows below the image stay empty");
+    }
 }

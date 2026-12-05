@@ -22,6 +22,34 @@ pub enum MouseMode {
     AnyEvent,    // ?1003
 }
 
+/// Integer pixel geometry of the viewport, published by the window layer because only it
+/// knows the real cell metrics. `0` means "unknown": the size-report queries stay
+/// unanswered rather than handing a program a bogus `0x0` cell size it would then use to
+/// scale images.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PixelMetrics {
+    /// Width of one terminal cell in physical pixels.
+    pub cell_width: usize,
+    /// Height of one terminal cell in physical pixels.
+    pub cell_height: usize,
+    /// Width of the text area (the grid extent the renderer draws into) in pixels.
+    pub viewport_width: usize,
+    /// Height of the text area (the grid extent the renderer draws into) in pixels.
+    pub viewport_height: usize,
+}
+
+impl PixelMetrics {
+    /// The cell size is answerable only when both cell dimensions are known.
+    fn cell_known(self) -> bool {
+        self.cell_width > 0 && self.cell_height > 0
+    }
+
+    /// The text area is answerable only when both viewport dimensions are known.
+    fn viewport_known(self) -> bool {
+        self.viewport_width > 0 && self.viewport_height > 0
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Cursor {
     pub row: usize,
@@ -179,6 +207,343 @@ impl Selection {
     }
 }
 
+/// Largest inline-image payload accepted from the PTY, in decoded bytes. Anything bigger is
+/// dropped so a hostile or broken program cannot grow the terminal's heap without bound.
+pub const MAX_INLINE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Requested size of an inline image along one axis (S4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellSpan {
+    /// Derive the span from the reported cell size (S2), preserving the aspect ratio.
+    Auto,
+    /// An explicit span in terminal cells.
+    Cells(usize),
+}
+
+/// One parsed iTerm2 inline image. This is the parser's record: the terminal decodes and
+/// stores it as soon as the sequence completes (`Terminal::store_image`), so it never lives
+/// beyond that step and keeps only what the sequence declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    /// Decoded file bytes, exactly as they arrived (PNG for pi-tui).
+    pub bytes: Vec<u8>,
+    /// Mime type sniffed from the magic bytes, `None` when unrecognised.
+    pub mime: Option<&'static str>,
+    /// `inline=1` was present: the image is meant to be drawn, not saved to disk.
+    pub inline: bool,
+    /// Decoded `name=<base64>` argument, when the sequence carried one.
+    pub name: Option<String>,
+    /// Requested width in cells.
+    pub width: CellSpan,
+    /// Requested height in cells.
+    pub height: CellSpan,
+    /// `preserveAspectRatio`: true unless the sequence says `0`, as in iTerm2.
+    pub preserve_aspect_ratio: bool,
+    /// Cursor row (a grid row; stored as the absolute line `scrollback.len() + row`).
+    pub row: usize,
+    /// Cursor column where the image starts.
+    pub col: usize,
+}
+
+/// Memory ceiling for the decoded images the terminal keeps for drawing. The oldest image is
+/// evicted first when a new one would cross it.
+pub const MAX_IMAGE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Pixel box an inline image occupies inside its cell span (S4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImagePlacement {
+    /// Reserved width in terminal cells.
+    pub cols: usize,
+    /// Reserved height in terminal rows.
+    pub rows: usize,
+    /// Pixel box the image is scaled into, never wider than `cols` cells and never taller
+    /// than `rows` rows, so it cannot spill into the cells reserved for following text.
+    pub target_width: usize,
+    pub target_height: usize,
+    /// Offset of the pixel box inside the cell box, non-zero only when an explicit box is
+    /// letterboxed to keep the aspect ratio.
+    pub offset_x: usize,
+    pub offset_y: usize,
+}
+
+/// Decoded RGBA8 pixels of an inline image plus the box they are drawn into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedImage {
+    /// Source width in pixels.
+    pub width: usize,
+    /// Source height in pixels.
+    pub height: usize,
+    /// RGBA8, exactly `width * height * 4` bytes, row-major.
+    pub rgba: Vec<u8>,
+    /// The cell span and pixel box this image is scaled into.
+    pub placement: ImagePlacement,
+}
+
+/// An inline image the terminal owns: decoded, placed and anchored to the absolute grid line
+/// it was emitted at, so scrolling keeps it attached to its content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredImage {
+    /// Absolute line (`scrollback.len() + grid row`, the `GridPoint` numbering) of the anchor.
+    pub line: usize,
+    /// Column the image starts at.
+    pub col: usize,
+    /// `name=` from the sequence, when it carried one.
+    pub name: Option<String>,
+    /// `inline=1`: the image is meant to be drawn. iTerm2 downloads `inline=0` instead.
+    pub inline: bool,
+    /// Decoded pixels and where they go.
+    pub pixels: DecodedImage,
+}
+
+impl StoredImage {
+    /// Bytes this image costs the store: the pixel buffer plus its own bookkeeping.
+    fn memory_bytes(&self) -> usize {
+        self.pixels.rgba.len() + std::mem::size_of::<Self>()
+    }
+
+    /// Cell rows the image reserves below its anchor line.
+    pub fn rows(&self) -> usize {
+        self.pixels.placement.rows
+    }
+
+}
+
+#[inline]
+fn round_div(value: usize, divisor: usize) -> usize {
+    if divisor == 0 {
+        return 0;
+    }
+    (value + divisor / 2) / divisor
+}
+
+/// Cut raw PTY bytes into segments that each end at an OSC terminator: `BEL` (`0x07`) or
+/// `ST` (`ESC \\`). An OSC payload cannot contain a BEL and every `ST` ends some sequence, so
+/// each inline-image OSC completes exactly one segment.
+fn osc_terminated_segments(bytes: &[u8]) -> OscSegments<'_> {
+    OscSegments {
+        bytes,
+        start: 0,
+        pos: 0,
+    }
+}
+
+struct OscSegments<'a> {
+    bytes: &'a [u8],
+    start: usize,
+    pos: usize,
+}
+
+impl<'a> Iterator for OscSegments<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.start >= self.bytes.len() {
+            return None;
+        }
+        let mut end = self.bytes.len();
+        let mut i = self.pos;
+        while i < self.bytes.len() {
+            if self.bytes[i] == 0x07 {
+                end = i + 1;
+                break;
+            }
+            if self.bytes[i] == 0x1b && self.bytes.get(i + 1) == Some(&b'\\') {
+                end = i + 2;
+                break;
+            }
+            i += 1;
+        }
+        self.pos = end;
+        let segment = &self.bytes[self.start..end];
+        self.start = end;
+        Some(segment)
+    }
+}
+
+/// Decode a PNG payload into RGBA8. Every failure (not a PNG, truncated, corrupt, larger than
+/// the image memory ceiling) returns `None` so the caller drops the image silently instead of
+/// drawing part of it.
+///
+/// Only PNG is decoded today: that is what pi-tui sends (`pi-tui/dist/terminal-image.js:283`)
+/// and the only format the iTerm2 path is proven with.
+pub fn decode_png(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(bytes),
+        png::Limits {
+            bytes: MAX_IMAGE_MEMORY_BYTES,
+        },
+    );
+    // 8-bit samples with an alpha channel, so every accepted PNG lands in one uniform shape.
+    decoder.set_transformations(
+        png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let buffer_size = reader.output_buffer_size()?;
+    if buffer_size > MAX_IMAGE_MEMORY_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; buffer_size];
+    let frame = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(frame.buffer_size());
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let rgba = to_rgba8(&buf, frame.color_type, frame.line_size, width, height)?;
+    Some((width, height, rgba))
+}
+
+/// Normalise one decoded PNG frame to RGBA8, dropping the row padding the decoder may add.
+fn to_rgba8(
+    buf: &[u8],
+    color_type: png::ColorType,
+    line_size: usize,
+    width: usize,
+    height: usize,
+) -> Option<Vec<u8>> {
+    let channels = match color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        // `EXPAND` turns indexed images into RGB(A) before we ever see them.
+        png::ColorType::Indexed => return None,
+    };
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row_bytes = width.checked_mul(channels)?;
+    if line_size < row_bytes || buf.len() < line_size.checked_mul(height)? {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(width.checked_mul(height)?.checked_mul(4)?);
+    for row in 0..height {
+        let start = row * line_size;
+        for pixel in buf[start..start + row_bytes].chunks_exact(channels) {
+            match color_type {
+                png::ColorType::Grayscale => rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 255]),
+                png::ColorType::GrayscaleAlpha => {
+                    rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]])
+                }
+                png::ColorType::Rgb => {
+                    rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255])
+                }
+                _ => rgba.extend_from_slice(pixel),
+            }
+        }
+    }
+    Some(rgba)
+}
+
+/// Derive the cell span and the pixel box of an image from what the client requested and the
+/// terminal's integer cell metrics (S4).
+///
+/// - `Cells(n)` reserves `n` cells; `Cells(0)` is treated as `Auto`, because iTerm2 clients
+///   send `width=0` to mean "derive it".
+/// - An `Auto` axis is derived from the image's own aspect ratio, so the flag
+///   `preserveAspectRatio` can never distort a derived axis.
+/// - When both axes are explicit the client has already chosen the box: with
+///   `preserveAspectRatio` (the iTerm2 default) the picture is fitted inside it and centred,
+///   with `preserveAspectRatio=0` it fills (and therefore stretches into) the box.
+///
+/// Returns `None` when the pixel geometry is unknown or the image is empty: an image that
+/// cannot be placed is dropped, never drawn at a guess.
+#[allow(clippy::too_many_arguments)]
+pub fn place_image(
+    image_width: usize,
+    image_height: usize,
+    width: CellSpan,
+    height: CellSpan,
+    preserve_aspect_ratio: bool,
+    cell_width: usize,
+    cell_height: usize,
+    viewport_width: usize,
+) -> Option<ImagePlacement> {
+    if image_width == 0 || image_height == 0 || cell_width == 0 || cell_height == 0 {
+        return None;
+    }
+    let explicit = |span: CellSpan| match span {
+        CellSpan::Cells(n) if n > 0 => Some(n),
+        _ => None,
+    };
+    let explicit_width = explicit(width);
+    let explicit_height = explicit(height);
+
+    Some(match (explicit_width, explicit_height) {
+        (Some(cols), Some(rows)) => {
+            let box_width = cols * cell_width;
+            let box_height = rows * cell_height;
+            if !preserve_aspect_ratio {
+                ImagePlacement {
+                    cols,
+                    rows,
+                    target_width: box_width,
+                    target_height: box_height,
+                    offset_x: 0,
+                    offset_y: 0,
+                }
+            } else if box_width * image_height <= box_height * image_width {
+                let target_height = round_div(box_width * image_height, image_width);
+                ImagePlacement {
+                    cols,
+                    rows,
+                    target_width: box_width,
+                    target_height,
+                    offset_x: 0,
+                    offset_y: box_height.saturating_sub(target_height) / 2,
+                }
+            } else {
+                let target_width = round_div(box_height * image_width, image_height);
+                ImagePlacement {
+                    cols,
+                    rows,
+                    target_width,
+                    target_height: box_height,
+                    offset_x: box_width.saturating_sub(target_width) / 2,
+                    offset_y: 0,
+                }
+            }
+        }
+        (Some(cols), None) => {
+            let target_width = cols * cell_width;
+            let target_height = round_div(target_width * image_height, image_width);
+            ImagePlacement {
+                cols,
+                rows: target_height.div_ceil(cell_height).max(1),
+                target_width,
+                target_height,
+                offset_x: 0,
+                offset_y: 0,
+            }
+        }
+        (None, Some(rows)) => {
+            let target_height = rows * cell_height;
+            let target_width = round_div(target_height * image_width, image_height);
+            ImagePlacement {
+                cols: target_width.div_ceil(cell_width).max(1),
+                rows,
+                target_width,
+                target_height,
+                offset_x: 0,
+                offset_y: 0,
+            }
+        }
+        (None, None) => {
+            // Nothing was requested: fill the text area's width and derive the rows, which is
+            // what a client that never learned the cell size (S2) expects to see.
+            let cols = (viewport_width / cell_width).max(1);
+            let target_width = cols * cell_width;
+            let target_height = round_div(target_width * image_height, image_width);
+            ImagePlacement {
+                cols,
+                rows: target_height.div_ceil(cell_height).max(1),
+                target_width,
+                target_height,
+                offset_x: 0,
+                offset_y: 0,
+            }
+        }
+    })
+}
+
 pub struct Terminal {
     pub cols: usize,
     pub rows: usize,
@@ -211,6 +576,20 @@ pub struct Terminal {
     pub pty_responses: Vec<u8>,
     /// Queued clipboard text from OSC 52.
     pub clipboard_write: Option<String>,
+
+    /// Integer pixel metrics behind the `CSI 16 t` / `CSI 14 t` reports (S2).
+    pub pixel_metrics: PixelMetrics,
+
+    /// Parsed inline images waiting to be decoded and stored; filled by the OSC 1337 parser.
+    pending_images: Vec<InlineImage>,
+
+    /// Decoded inline images the renderer draws, oldest first, bounded by
+    /// `image_memory_limit`.
+    images: VecDeque<StoredImage>,
+    /// Bytes currently held by `images` (pixels plus bookkeeping).
+    image_memory_bytes: usize,
+    /// Ceiling for `image_memory_bytes`; the oldest image is evicted first.
+    image_memory_limit: usize,
 
     /// Theme foreground/background for OSC 10/11 color queries.
     pub theme_fg: Rgb,
@@ -261,6 +640,11 @@ impl Terminal {
             full_redraw: true,
             pty_responses: Vec::new(),
             clipboard_write: None,
+            pixel_metrics: PixelMetrics::default(),
+            pending_images: Vec::new(),
+            images: VecDeque::new(),
+            image_memory_bytes: 0,
+            image_memory_limit: MAX_IMAGE_MEMORY_BYTES,
             theme_fg,
             theme_bg,
             vte_parser: vte::Parser::new(),
@@ -272,16 +656,168 @@ impl Terminal {
     }
 
     /// Feed raw bytes from the PTY through the VTE parser.
+    ///
+    /// The chunk is cut after every OSC terminator (BEL or ST) so an inline image is decoded,
+    /// placed and stored -- including its cursor advance -- before the bytes that follow the
+    /// sequence are parsed. pi writes the image sequence in the middle of a frame and keeps
+    /// writing the frame in the same write (`pi-tui/dist/components/image.js`, the iTerm2
+    /// branch of `Image.render`; `pi-tui/dist/tui-main-screen.js:440`), so storing the image
+    /// only once the whole chunk is parsed would position the rest of the frame over it.
+    /// Cutting anywhere is safe: the vte parser keeps its state between `advance` calls.
     pub fn process_bytes(&mut self, bytes: &[u8]) {
         // Temporarily move parser out to satisfy borrow checker cleanly with zero overhead
         let mut parser = std::mem::replace(&mut self.vte_parser, vte::Parser::new());
-        parser.advance(self, bytes);
+        for segment in osc_terminated_segments(bytes) {
+            if segment.is_empty() {
+                continue;
+            }
+            parser.advance(self, segment);
+            self.accept_pending_images();
+        }
         self.vte_parser = parser;
     }
 
     /// Drain any pending responses that should be written back to the PTY.
     pub fn take_pty_responses(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.pty_responses)
+    }
+
+    /// The inline images the renderer draws, oldest first.
+    pub fn images(&self) -> &VecDeque<StoredImage> {
+        &self.images
+    }
+
+    /// Lower (or raise) the memory ceiling of the image store; evicts at once when the new
+    /// limit is already crossed. Only tests need to move it today: a real build always keeps
+    /// the 64 MiB default.
+    #[cfg(test)]
+    pub fn set_image_memory_limit(&mut self, bytes: usize) {
+        self.image_memory_limit = bytes;
+        self.trim_images();
+    }
+
+    /// Viewport row where an anchored image starts, or `None` when no part of it is inside the
+    /// viewport. The row is negative when the image starts above the viewport, so the caller
+    /// clips the rows above it (S5: scrolling moves the image with the grid, and an image
+    /// whose line scrolled out is not drawn).
+    pub fn image_view_top(&self, line: usize, rows: usize) -> Option<isize> {
+        if rows == 0 || self.rows == 0 {
+            return None;
+        }
+        let view_top = if self.in_alt_screen {
+            0
+        } else {
+            self.scrollback
+                .len()
+                .saturating_sub(self.display_offset.min(self.scrollback.len()))
+        };
+        let image_top = line as isize;
+        let image_bottom = image_top + rows as isize;
+        let view_bottom = view_top as isize + self.rows as isize;
+        if image_bottom <= view_top as isize || image_top >= view_bottom {
+            return None;
+        }
+        Some(image_top - view_top as isize)
+    }
+
+    /// Absolute line of a grid row, in the numbering `viewport_to_grid_point` uses: the
+    /// scrollback length on the primary screen, and 0 on the alternate screen, which has no
+    /// scrollback of its own.
+    pub fn absolute_line(&self, row: usize) -> usize {
+        let scrollback_len = if self.in_alt_screen {
+            0
+        } else {
+            self.scrollback.len()
+        };
+        scrollback_len + row
+    }
+
+    /// Decode, place and store the images the parser queued, in arrival order.
+    fn accept_pending_images(&mut self) {
+        for image in std::mem::take(&mut self.pending_images) {
+            self.store_image(image);
+        }
+    }
+
+    /// Decode one parsed image and add it to the store (S4). Returns `false` -- and changes
+    /// nothing at all -- when the payload is not a decodable PNG, the cell metrics are still
+    /// unknown, or the image alone would cross the memory ceiling.
+    pub fn store_image(&mut self, image: InlineImage) -> bool {
+        let Some((width, height, rgba)) = decode_png(&image.bytes) else {
+            return false;
+        };
+        let Some(placement) = place_image(
+            width,
+            height,
+            image.width,
+            image.height,
+            image.preserve_aspect_ratio,
+            self.pixel_metrics.cell_width,
+            self.pixel_metrics.cell_height,
+            self.pixel_metrics.viewport_width,
+        ) else {
+            return false;
+        };
+        let stored = StoredImage {
+            line: self.absolute_line(image.row),
+            col: image.col,
+            name: image.name,
+            inline: image.inline,
+            pixels: DecodedImage {
+                width,
+                height,
+                rgba,
+                placement,
+            },
+        };
+        let cost = stored.memory_bytes();
+        if cost > self.image_memory_limit {
+            return false;
+        }
+        if stored.inline {
+            // S5, from pi's own emission: the sequence sits on the image's LAST row. pi
+            // reserves the rows with empty lines, moves up rows-1 to the image's first row and
+            // draws, then keeps writing the frame with "\r\n" + the next line in the same
+            // write (`pi-tui/dist/components/image.js`, the iTerm2 branch of `Image.render`).
+            // So the cursor must end on the last row of the span: one row lower would push
+            // the following text into the image, one row higher would open a gap.
+            self.cursor.pending_wrap = false;
+            self.cursor.row = (self.cursor.row + stored.pixels.placement.rows - 1).min(self.rows - 1);
+        }
+        self.image_memory_bytes += cost;
+        self.images.push_back(stored);
+        self.trim_images();
+        true
+    }
+
+    /// Evict the oldest images until the store fits its memory ceiling.
+    fn trim_images(&mut self) {
+        while self.image_memory_bytes > self.image_memory_limit {
+            let Some(oldest) = self.images.pop_front() else {
+                self.image_memory_bytes = 0;
+                break;
+            };
+            self.image_memory_bytes = self.image_memory_bytes.saturating_sub(oldest.memory_bytes());
+        }
+    }
+
+    /// Publish the integer pixel geometry the renderer actually uses: the cell size and the
+    /// text-area extent (window minus padding, floored to whole cells). The window layer
+    /// owns the real numbers, so it must call this on every grid resize and font change;
+    /// otherwise the `CSI 16 t` / `CSI 14 t` reports would disagree with what is drawn.
+    pub fn set_pixel_metrics(
+        &mut self,
+        cell_width: usize,
+        cell_height: usize,
+        viewport_width: usize,
+        viewport_height: usize,
+    ) {
+        self.pixel_metrics = PixelMetrics {
+            cell_width,
+            cell_height,
+            viewport_width,
+            viewport_height,
+        };
     }
 
     /// Fetch the cell slice for a visible viewport row `0..self.rows`,
@@ -1163,6 +1699,9 @@ impl Terminal {
         self.tab_stops = Self::default_tab_stops(self.cols);
         self.display_offset = 0;
         self.selection = None;
+        // A full reset blanks the screen, so the images drawn on it must not outlive it.
+        self.images.clear();
+        self.image_memory_bytes = 0;
         for row in &mut self.grid {
             row.clear(Cell::default());
         }
@@ -1727,5 +2266,652 @@ mod tests {
         assert!(end.line < total, "selection end {} escaped {} lines", end.line, total);
         assert!(start.line < total);
         assert!(end.col < t.cols);
+    }
+
+    // --- S2: the pixel-size reports pi-tui asks for before emitting inline images ---
+
+    #[test]
+    fn csi_16_t_reports_the_cell_size_in_pixels() {
+        let mut t = make_term(10, 5);
+        t.set_pixel_metrics(9, 18, 90, 90);
+        t.process_bytes(b"\x1b[16t");
+        assert_eq!(
+            String::from_utf8(t.take_pty_responses()).unwrap(),
+            "\x1b[6;18;9t",
+            "CSI 16 t answers CSI 6 ; cell height ; cell width t"
+        );
+    }
+
+    #[test]
+    fn csi_16_t_is_silent_when_the_cell_metrics_are_unknown() {
+        let mut t = make_term(10, 5);
+        t.process_bytes(b"\x1b[16t");
+        assert!(
+            t.take_pty_responses().is_empty(),
+            "an unknown cell size must go unanswered, never reported as 0x0"
+        );
+    }
+
+    #[test]
+    fn csi_14_t_reports_the_text_area_in_pixels() {
+        let mut t = make_term(100, 60);
+        t.set_pixel_metrics(9, 18, 900, 1080);
+        t.process_bytes(b"\x1b[14t");
+        assert_eq!(
+            String::from_utf8(t.take_pty_responses()).unwrap(),
+            "\x1b[4;1080;900t",
+            "CSI 14 t answers CSI 4 ; height ; width t"
+        );
+
+        // Other `CSI t` variants stay unanswered: phantty reports sizes, it does not
+        // implement window resizing from the application.
+        t.process_bytes(b"\x1b[18t");
+        assert!(t.take_pty_responses().is_empty(), "CSI 18 t is not implemented");
+    }
+
+    #[test]
+    fn csi_14_t_is_silent_when_the_viewport_is_unknown() {
+        let mut t = make_term(10, 5);
+        t.process_bytes(b"\x1b[14t");
+        assert!(
+            t.take_pty_responses().is_empty(),
+            "an unknown text area must go unanswered, never reported as 0x0"
+        );
+    }
+
+    // --- S3: iTerm2 inline images (`OSC 1337 ; File = <args> : <base64>`) ---
+
+    /// Build the exact escape sequence pi-tui emits for an inline image.
+    fn osc_file_sequence(args: &str, payload: &[u8]) -> Vec<u8> {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+        format!("\x1b]1337;File={}:{}\x07", args, b64).into_bytes()
+    }
+
+    #[test]
+    fn osc_1337_file_parses_name_and_preserve_aspect_ratio() {
+        use base64::Engine as _;
+        let name_b64 = base64::engine::general_purpose::STANDARD.encode("picture.png");
+        let mut t = make_term(20, 6);
+        t.set_pixel_metrics(8, 16, 160, 96);
+        t.process_bytes(&osc_file_sequence(
+            &format!(
+                "inline=1;preserveAspectRatio=0;width=2;height=2;name={}",
+                name_b64
+            ),
+            &red_green_png(),
+        ));
+
+        let images = t.images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(
+            images[0].name.as_deref(),
+            Some("picture.png"),
+            "name= is base64-encoded and must be decoded, not ignored"
+        );
+        assert_eq!(
+            (
+                images[0].pixels.placement.target_width,
+                images[0].pixels.placement.target_height
+            ),
+            (16, 32),
+            "preserveAspectRatio=0 fills the explicit 2x2 cell box (16x32px)"
+        );
+
+        // Both arguments default the way iTerm2 does: no name, aspect ratio preserved.
+        let mut d = make_term(20, 6);
+        d.set_pixel_metrics(8, 16, 160, 96);
+        d.process_bytes(&osc_file_sequence("inline=1;width=2;height=2", &red_green_png()));
+        let images = d.images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].name, None, "no name= means no name");
+        assert_eq!(
+            (
+                images[0].pixels.placement.target_width,
+                images[0].pixels.placement.target_height
+            ),
+            (16, 8),
+            "by default the 2x1 image is fitted into the box, not stretched"
+        );
+        assert_eq!(
+            images[0].pixels.placement.offset_y, 12,
+            "the leftover rows of the box are split above and below"
+        );
+    }
+
+    #[test]
+    fn an_undecodable_payload_does_not_store_an_image() {
+        let mut t = make_term(20, 6);
+        t.set_pixel_metrics(8, 16, 160, 96);
+        t.process_bytes(&osc_file_sequence("inline=1", b"GIF89a-not-a-png"));
+        assert!(
+            t.images().is_empty(),
+            "only PNG is decoded, so a guessed format never reaches the renderer"
+        );
+    }
+
+    // --- S3/S4: a malformed or undecodable sequence must change nothing at all ---
+
+    #[test]
+    fn malformed_osc_1337_sequences_store_nothing_and_leave_the_terminal_untouched() {
+        let mut t = make_term(10, 3);
+        t.set_pixel_metrics(8, 16, 80, 48);
+        t.process_bytes(b"abc");
+        let grid_before: Vec<String> = (0..3).map(|row| grid_line(&t, row)).collect();
+        let cursor_before = (t.cursor.row, t.cursor.col, t.cursor.pending_wrap);
+        let png = red_green_png();
+
+        let cases: Vec<Vec<u8>> = vec![
+            // bad base64 body
+            b"\x1b]1337;File=inline=1:not-base64!!\x07".to_vec(),
+            // no ':' separating args from the body
+            b"\x1b]1337;File=inline=1;size=3\x07".to_vec(),
+            // a known command prefix but not `File=`
+            b"\x1b]1337;SetMark\x07".to_vec(),
+            b"\x1b]1337;CurrentDir=/tmp\x07".to_vec(),
+            // `File=` with an empty body
+            b"\x1b]1337;File=inline=1:\x07".to_vec(),
+            // an empty `File=` body terminated by ST instead of BEL
+            b"\x1b]1337;File=inline=1:\x1b\\".to_vec(),
+            // a payload that is not a PNG at all
+            osc_file_sequence("inline=1;width=3", b"GIF89a-not-a-png"),
+            // a real PNG cut in half
+            osc_file_sequence("inline=1;width=3", &png[..png.len() / 2]),
+        ];
+
+        for seq in &cases {
+            t.process_bytes(seq);
+            assert!(
+                t.images().is_empty(),
+                "{:?} must not store an image",
+                String::from_utf8_lossy(seq)
+            );
+            let grid_now: Vec<String> = (0..3).map(|row| grid_line(&t, row)).collect();
+            assert_eq!(grid_now, grid_before, "the grid must not change");
+            assert_eq!(
+                (t.cursor.row, t.cursor.col, t.cursor.pending_wrap),
+                cursor_before,
+                "the cursor must not move"
+            );
+        }
+
+        // An unknown key inside a valid sequence is ignored, not fatal (S3).
+        t.process_bytes(&osc_file_sequence("inline=1;bogus=7;width=3", &png));
+        assert_eq!(
+            t.images().len(),
+            1,
+            "an unknown key must not drop a valid image"
+        );
+        assert_eq!(t.images()[0].pixels.placement.cols, 3);
+    }
+
+    #[test]
+    fn an_oversized_inline_image_is_rejected_without_touching_the_terminal() {
+        use base64::Engine as _;
+        let mut t = make_term(10, 3);
+        t.set_pixel_metrics(8, 16, 80, 48);
+        t.process_bytes(b"ok");
+        let cursor_before = (t.cursor.row, t.cursor.col);
+
+        // A body that decodes past the documented limit, even though `size=` understates it.
+        let b64_len = MAX_INLINE_IMAGE_BYTES / 3 * 4 + 8;
+        let oversized = format!(
+            "\x1b]1337;File=inline=1;size=1:{}\x07",
+            "A".repeat(b64_len)
+        );
+        t.process_bytes(oversized.as_bytes());
+        assert!(t.images().is_empty(), "an oversized body is dropped");
+
+        // A declared size past the limit is rejected too, without decoding anything.
+        let declared = format!(
+            "\x1b]1337;File=inline=1;size={}:{}\x07",
+            MAX_INLINE_IMAGE_BYTES + 1,
+            base64::engine::general_purpose::STANDARD.encode(red_green_png())
+        );
+        t.process_bytes(declared.as_bytes());
+        assert!(
+            t.images().is_empty(),
+            "a declared size past the limit is dropped"
+        );
+
+        assert_eq!(grid_line(&t, 0).trim_end(), "ok", "the grid is untouched");
+        assert_eq!((t.cursor.row, t.cursor.col), cursor_before, "the cursor did not move");
+    }
+
+    // --- S3: an accepted image sequence leaves no other state behind ---
+
+    #[test]
+    fn printing_and_reports_still_work_after_an_image_sequence() {
+        let mut t = make_term(20, 4);
+        t.set_pixel_metrics(8, 16, 160, 64);
+        // A single-row image: the cursor advance is zero rows, so the assertions below are
+        // only about the parser leaving no other state behind.
+        t.process_bytes(&osc_file_sequence(
+            "inline=1;width=2;height=auto",
+            &red_green_png(),
+        ));
+        assert_eq!(t.images().len(), 1);
+        assert_eq!(
+            (t.cursor.row, t.cursor.col),
+            (0, 0),
+            "a one-row image leaves the cursor at its anchor"
+        );
+
+        // Text, a DSR reply and the cell-size report all still work right after.
+        t.process_bytes(b"hi\x1b[6n\x1b[16t");
+        assert_eq!(grid_line(&t, 0).trim_end(), "hi");
+        assert_eq!(t.cursor.col, 2);
+        assert_eq!(
+            String::from_utf8(t.take_pty_responses()).unwrap(),
+            "\x1b[1;3R\x1b[6;16;8t",
+            "the image sequence must not leak into later replies"
+        );
+    }
+
+    // --- PRESERVE: the CSI reports sharing the dispatch with the new `CSI t` arm ---
+
+    #[test]
+    fn device_status_and_attribute_reports_are_unchanged() {
+        let mut t = make_term(10, 4);
+        t.process_bytes(b"\x1b[5n\x1b[6n\x1b[c\x1b[>c");
+        assert_eq!(
+            String::from_utf8(t.take_pty_responses()).unwrap(),
+            "\x1b[0n\x1b[1;1R\x1b[?62;22c\x1b[>1;10;0c",
+            "DSR, DA1 and DA2 keep their exact replies"
+        );
+    }
+
+    // --- S5: the cursor rule, decided from what pi actually emits ---
+
+    #[test]
+    fn an_image_leaves_the_cursor_on_its_last_row() {
+        let mut t = make_term(10, 6);
+        t.set_pixel_metrics(8, 8, 80, 48);
+        t.process_bytes(&osc_file_sequence(
+            "inline=1;width=2;height=auto",
+            &square_png(),
+        ));
+        assert_eq!(
+            t.images()[0].pixels.placement.rows,
+            2,
+            "a 16x16px image in 8x8 cells is two rows tall"
+        );
+        assert_eq!(
+            t.cursor.row, 1,
+            "iTerm2 leaves the cursor on the image's last row, not below it"
+        );
+        assert_eq!(t.cursor.col, 0, "the column is untouched");
+    }
+
+    #[test]
+    fn a_non_inline_image_is_stored_but_does_not_move_the_cursor() {
+        // `inline=0` asks iTerm2 to save the file instead of displaying it, so it must not
+        // take up screen rows. phantty only stores it (the renderer skips `inline == false`).
+        let mut t = make_term(10, 6);
+        t.set_pixel_metrics(8, 8, 80, 48);
+        t.process_bytes(&osc_file_sequence(
+            "inline=0;width=2;height=auto",
+            &square_png(),
+        ));
+        assert_eq!(t.images().len(), 1, "the payload is still accepted and stored");
+        assert!(!t.images()[0].inline);
+        assert_eq!(
+            (t.cursor.row, t.cursor.col),
+            (0, 0),
+            "a non-inline image must not advance the cursor"
+        );
+    }
+
+    #[test]
+    fn the_frame_pi_writes_after_an_image_lands_below_it() {
+        // pi reserves the image's rows with empty lines, writes the sequence on the last of
+        // them after moving up rows-1 (`pi-tui/dist/components/image.js`), and then keeps
+        // writing the frame -- the next "\r\n" is in the same write. phantty must therefore
+        // advance the cursor before parsing those bytes, or the next line lands on the image.
+        let mut t = make_term(10, 6);
+        t.set_pixel_metrics(8, 8, 80, 48);
+        let mut chunk = osc_file_sequence("inline=1;width=2;height=auto", &square_png());
+        chunk.extend_from_slice(b"\r\nAFTER");
+        t.process_bytes(&chunk);
+
+        assert_eq!(
+            grid_line(&t, 2).trim_end(),
+            "AFTER",
+            "the line pi writes after the image belongs below it"
+        );
+        assert_eq!(
+            grid_line(&t, 1).trim_end(),
+            "",
+            "the image rows must stay free of text"
+        );
+    }
+
+    // --- S4: the memory ceiling of the image store ---
+
+    #[test]
+    fn the_image_store_evicts_the_oldest_image_at_its_memory_cap() {
+        use base64::Engine as _;
+        let name = |n: &str| base64::engine::general_purpose::STANDARD.encode(n);
+        let mut t = make_term(20, 6);
+        t.set_pixel_metrics(8, 16, 160, 96);
+        let png = red_green_png();
+
+        t.process_bytes(&osc_file_sequence(
+            &format!("inline=1;width=2;name={}", name("1")),
+            &png,
+        ));
+        assert_eq!(t.images().len(), 1);
+        let unit = t.image_memory_bytes;
+        assert!(unit > 0, "a stored image has a non-zero cost");
+        t.set_image_memory_limit(unit * 2);
+
+        t.process_bytes(&osc_file_sequence(
+            &format!("inline=1;width=2;name={}", name("2")),
+            &png,
+        ));
+        t.process_bytes(&osc_file_sequence(
+            &format!("inline=1;width=2;name={}", name("3")),
+            &png,
+        ));
+
+        let names: Vec<String> = t
+            .images()
+            .iter()
+            .map(|image| image.name.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["2".to_string(), "3".to_string()],
+            "the oldest image is evicted first"
+        );
+        assert!(
+            t.image_memory_bytes <= t.image_memory_limit,
+            "the store never stays above its ceiling"
+        );
+
+        // Lowering the ceiling evicts what no longer fits, and an image bigger than the whole
+        // ceiling is rejected instead of flushing the store.
+        t.set_image_memory_limit(unit / 2);
+        assert!(t.images().is_empty(), "the store shrinks to fit a lower ceiling");
+        t.process_bytes(&osc_file_sequence(
+            &format!("inline=1;width=2;name={}", name("4")),
+            &png,
+        ));
+        assert!(
+            t.images().is_empty(),
+            "an image that cannot fit at all is dropped"
+        );
+    }
+
+    #[test]
+    fn a_full_reset_clears_the_image_store() {
+        let mut t = make_term(10, 6);
+        t.set_pixel_metrics(8, 8, 80, 48);
+        t.process_bytes(&osc_file_sequence("inline=1;width=2", &red_green_png()));
+        assert_eq!(t.images().len(), 1);
+
+        t.process_bytes(b"\x1bc"); // RIS: full reset
+        assert!(
+            t.images().is_empty(),
+            "RIS blanks the screen, so the images drawn on it must go too"
+        );
+        assert_eq!(t.image_memory_bytes, 0, "the memory accounting is released");
+    }
+
+    // --- S5: the anchor is an absolute line, so scrolling moves the image with its content ---
+
+    #[test]
+    fn an_image_stays_attached_to_its_line_through_scrolling() {
+        let mut t = make_term(20, 4);
+        t.set_pixel_metrics(8, 16, 160, 64);
+        t.process_bytes(b"a\r\nb\r\n");
+        t.process_bytes(&osc_file_sequence("inline=1;width=2", &red_green_png()));
+        let anchor = t.images()[0].line;
+        assert_eq!(anchor, 2, "the anchor is the absolute line of the cursor");
+        assert_eq!(
+            t.image_view_top(anchor, 1),
+            Some(2),
+            "the image is visible two rows into the viewport"
+        );
+
+        // Push the image's line into the scrollback.
+        for line in 0..8 {
+            t.process_bytes(format!("x{}\r\n", line).as_bytes());
+        }
+        assert!(!t.scrollback.is_empty(), "the content above scrolled back");
+        assert_eq!(
+            t.images()[0].line,
+            anchor,
+            "scrolling must not renumber the anchor: it belongs to its line"
+        );
+        assert_eq!(
+            t.image_view_top(anchor, 1),
+            None,
+            "an image whose line scrolled out of the viewport is not drawn"
+        );
+
+        // Scrolling the display back to that line makes it visible again.
+        let offset = t.scrollback.len() - anchor;
+        t.scroll_display(offset as isize);
+        assert_eq!(
+            t.image_view_top(anchor, 1),
+            Some(0),
+            "scrolling back shows the image on the top row again"
+        );
+    }
+
+    #[test]
+    fn a_new_image_anchors_below_the_existing_scrollback() {
+        let mut t = make_term(20, 3);
+        t.set_pixel_metrics(8, 16, 160, 48);
+        for line in 0..6 {
+            t.process_bytes(format!("x{}\r\n", line).as_bytes());
+        }
+        assert!(!t.scrollback.is_empty());
+        let scrolled = t.scrollback.len();
+        let row = t.cursor.row;
+        t.process_bytes(&osc_file_sequence("inline=1;width=2", &red_green_png()));
+        assert_eq!(
+            t.images()[0].line,
+            scrolled + row,
+            "a new anchor counts the lines already in the scrollback"
+        );
+    }
+
+    // --- S4: the cell span and pixel box an image is scaled into ---
+
+    #[test]
+    fn placement_derives_the_rows_from_an_explicit_width() {
+        // 200x75 image, 8x16 cell, 10 cells wide: 80px wide, 30px tall, so 2 rows.
+        let p = place_image(200, 75, CellSpan::Cells(10), CellSpan::Auto, true, 8, 16, 0)
+            .expect("an explicit width is placeable");
+        assert_eq!((p.cols, p.rows), (10, 2), "80x30px inside 8x16 cells is 10x2 cells");
+        assert_eq!((p.target_width, p.target_height), (80, 30), "no distortion on the derived axis");
+        assert_eq!((p.offset_x, p.offset_y), (0, 0));
+    }
+
+    #[test]
+    fn placement_derives_the_columns_from_an_explicit_height() {
+        // 100x50 image, 10x20 cell, 3 rows tall: 60px tall, 120px wide, so 12 columns.
+        let p = place_image(100, 50, CellSpan::Auto, CellSpan::Cells(3), true, 10, 20, 0)
+            .expect("an explicit height is placeable");
+        assert_eq!((p.cols, p.rows), (12, 3), "120x60px inside 10x20 cells is 12x3 cells");
+        assert_eq!((p.target_width, p.target_height), (120, 60));
+    }
+
+    #[test]
+    fn placement_fits_an_auto_span_inside_the_viewport() {
+        // Both axes auto: fill the text area's width (400px = 40 cells) and derive the rows.
+        let p = place_image(100, 50, CellSpan::Auto, CellSpan::Auto, true, 10, 20, 400)
+            .expect("both-auto is placeable when the metrics are known");
+        assert_eq!((p.cols, p.rows), (40, 10), "400x200px inside 10x20 cells is 40x10 cells");
+        assert_eq!((p.target_width, p.target_height), (400, 200));
+    }
+
+    #[test]
+    fn placement_with_two_explicit_axes_follows_the_aspect_ratio_flag() {
+        // 4x2 cells of 8x16px is a 32x32 box; the 200x75 image does not fit it undistorted.
+        let stretched = place_image(200, 75, CellSpan::Cells(4), CellSpan::Cells(2), false, 8, 16, 0)
+            .expect("an explicit box is placeable");
+        assert_eq!(
+            (stretched.target_width, stretched.target_height),
+            (32, 32),
+            "preserveAspectRatio=0 fills the requested box"
+        );
+        assert_eq!((stretched.offset_x, stretched.offset_y), (0, 0));
+
+        let fitted = place_image(200, 75, CellSpan::Cells(4), CellSpan::Cells(2), true, 8, 16, 0)
+            .expect("an explicit box is placeable");
+        assert_eq!(
+            (fitted.target_width, fitted.target_height),
+            (32, 12),
+            "the default fits the box undistorted"
+        );
+        assert_eq!(
+            (fitted.offset_x, fitted.offset_y),
+            (0, 10),
+            "the leftover cell rows are split above and below"
+        );
+
+        // `width=0` is not a width: iTerm2 clients send it for "auto".
+        let zero = place_image(100, 50, CellSpan::Cells(0), CellSpan::Cells(2), true, 8, 16, 0)
+            .expect("Cells(0) falls back to auto");
+        assert_eq!((zero.cols, zero.rows), (8, 2), "Cells(0) derives the width");
+    }
+
+    #[test]
+    fn placement_needs_known_cell_metrics() {
+        assert!(
+            place_image(10, 10, CellSpan::Cells(2), CellSpan::Auto, true, 0, 16, 0).is_none(),
+            "without a cell width there is no pixel box"
+        );
+        assert!(
+            place_image(10, 10, CellSpan::Cells(2), CellSpan::Auto, true, 8, 0, 0).is_none(),
+            "without a cell height there is no row count"
+        );
+        assert!(place_image(0, 10, CellSpan::Auto, CellSpan::Auto, true, 8, 16, 80).is_none());
+    }
+
+    // --- S4: PNG decoding ---
+
+    /// Encode a PNG with the same crate the terminal decodes with, so the test data is a real
+    /// image rather than hand-rolled bytes.
+    fn sample_png(color: png::ColorType, width: u32, height: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer.write_image_data(data).expect("png data");
+        }
+        out
+    }
+
+    /// Two opaque pixels: red then green, 2x1 RGBA.
+    fn red_green_png() -> Vec<u8> {
+        sample_png(
+            png::ColorType::Rgba,
+            2,
+            1,
+            &[255, 0, 0, 255, 0, 255, 0, 255],
+        )
+    }
+
+    /// A solid 2x2 RGBA image, two cell rows tall in an 8x8 cell.
+    fn square_png() -> Vec<u8> {
+        sample_png(
+            png::ColorType::Rgba,
+            2,
+            2,
+            &[
+                0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
+            ],
+        )
+    }
+
+    #[test]
+    fn a_png_payload_decodes_to_rgba8_pixels() {
+        let png = sample_png(
+            png::ColorType::Rgba,
+            2,
+            1,
+            &[255, 0, 0, 255, 0, 0, 255, 128],
+        );
+        let (width, height, rgba) = decode_png(&png).expect("a valid PNG decodes");
+        assert_eq!((width, height), (2, 1), "the header dimensions are reported");
+        assert_eq!(
+            rgba,
+            vec![255, 0, 0, 255, 0, 0, 255, 128],
+            "RGBA8 is returned unchanged, alpha included"
+        );
+    }
+
+    #[test]
+    fn a_grayscale_png_is_expanded_to_rgba() {
+        let png = sample_png(png::ColorType::Grayscale, 2, 1, &[10, 200]);
+        let (_, _, rgba) = decode_png(&png).expect("grayscale is a supported PNG color type");
+        assert_eq!(rgba, vec![10, 10, 10, 255, 200, 200, 200, 255]);
+    }
+
+    #[test]
+    fn junk_and_truncated_payloads_do_not_decode() {
+        assert!(decode_png(b"not a png at all").is_none(), "junk has no header");
+        assert!(decode_png(b"").is_none(), "an empty payload has nothing to decode");
+        let png = red_green_png();
+        assert!(
+            decode_png(&png[..png.len() / 2]).is_none(),
+            "a truncated PNG fails cleanly instead of panicking"
+        );
+        let mut corrupt = png.clone();
+        let middle = corrupt.len() / 2;
+        corrupt[middle] ^= 0xFF;
+        assert!(
+            decode_png(&corrupt).is_none(),
+            "corrupt pixel data is rejected, not drawn"
+        );
+    }
+
+    // --- S4/S5: an accepted sequence becomes a placed, anchored image ---
+
+    #[test]
+    fn an_osc_1337_file_sequence_stores_a_placed_image() {
+        let mut t = make_term(20, 8);
+        t.set_pixel_metrics(8, 16, 160, 128);
+        t.process_bytes(b"\x1b[3;5H");
+
+        let png = red_green_png();
+        let args = format!("inline=1;size={};width=3;height=auto", png.len());
+        t.process_bytes(&osc_file_sequence(&args, &png));
+
+        let images = t.images();
+        assert_eq!(images.len(), 1, "one sequence stores one image");
+        let image = &images[0];
+        assert_eq!(
+            (image.pixels.width, image.pixels.height),
+            (2, 1),
+            "the decoded pixel dimensions are kept"
+        );
+        assert_eq!(
+            image.pixels.rgba,
+            vec![255, 0, 0, 255, 0, 255, 0, 255],
+            "the stored pixels are the decoded RGBA8 data"
+        );
+        assert_eq!(
+            (
+                image.pixels.placement.cols,
+                image.pixels.placement.rows,
+                image.pixels.placement.target_width,
+                image.pixels.placement.target_height
+            ),
+            (3, 1, 24, 12),
+            "width=3 cells of 8x16px, height derived from the aspect ratio"
+        );
+        assert_eq!(
+            (image.line, image.col),
+            (2, 4),
+            "the image is anchored where the cursor was when the sequence arrived"
+        );
+        assert!(image.inline, "inline=1 marks the image as drawable");
     }
 }
