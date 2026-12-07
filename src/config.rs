@@ -196,8 +196,9 @@ pub struct Config {
     pub font_size: f32,
     pub theme_name: String,
     pub background: Rgb,
-    /// Background opacity in `0.0..=1.0` (1.0 = fully opaque; values below 1.0 blend
-    /// the background with what is behind the window).
+    /// Background opacity in `0.0..=1.0` (1.0 = fully opaque). The default 0.75 means
+    /// 75% opaque / 25% transparent: the background is blended with what is behind the
+    /// window. The default background stays pure black (`#000000`).
     pub background_opacity: f32,
     pub foreground: Rgb,
     pub cursor_color: Rgb,
@@ -224,7 +225,7 @@ impl Default for Config {
             font_size: 14.0,
             theme_name: theme.name.to_string(),
             background: theme.background,
-            background_opacity: 1.0,
+            background_opacity: 0.75,
             foreground: theme.foreground,
             cursor_color: theme.cursor,
             selection_bg: theme.selection_bg,
@@ -494,9 +495,9 @@ mod tests {
     }
 
     #[test]
-    fn background_opacity_defaults_to_opaque_and_parses_float_or_percent() {
+    fn background_opacity_defaults_to_75_percent_and_parses_float_or_percent() {
         let default = Config::default();
-        assert_eq!(default.background_opacity, 1.0);
+        assert!((default.background_opacity - 0.75).abs() < 1e-5);
         assert_eq!(default.background, Rgb::from_u32(0x000000));
         let mut cfg = Config::default();
         cfg.apply_str("background-opacity = 85%");

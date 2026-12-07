@@ -34,7 +34,7 @@ Sintaxis propia `key = value` de Phantty:
 font-family = "JetBrainsMono Nerd Font Mono"
 font-size = 14
 theme = phantty-default
-background-opacity = 1.00
+background-opacity = 0.75
 # Otros temas: catppuccin-mocha, tokyo-night, gruvbox-dark, dracula, nord
 cursor-style = block
 window-padding-x = 8
