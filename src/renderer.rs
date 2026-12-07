@@ -7,6 +7,7 @@ use crate::term::cell::{resolve_color, CellFlags, Rgb};
 use crate::term::{CursorStyle, DecodedImage, ImagePlacement, Terminal, MAX_IMAGE_PIXELS};
 
 /// Fast integer alpha blend of `fg` over `bg` using 8-bit coverage `alpha` (0..=255).
+#[cfg(test)]
 #[inline(always)]
 fn blend(bg: Rgb, fg: Rgb, alpha: u8) -> u32 {
     if alpha == 0 {
@@ -21,6 +22,46 @@ fn blend(bg: Rgb, fg: Rgb, alpha: u8) -> u32 {
     let g = (fg.g as u32 * a + bg.g as u32 * inv + 127) / 255;
     let b = (fg.b as u32 * a + bg.b as u32 * inv + 127) / 255;
     (r << 16) | (g << 8) | b
+}
+
+/// Premultiplied ARGB8888 pixel (`0xAARRGGBB`) for Wayland `wl_shm::Format::Argb8888`.
+#[inline(always)]
+pub fn premul_argb(c: Rgb, alpha: u8) -> u32 {
+    if alpha == 255 {
+        return 0xFF00_0000 | ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32);
+    }
+    if alpha == 0 {
+        return 0;
+    }
+    let a = alpha as u32;
+    let r = (c.r as u32 * a + 127) / 255;
+    let g = (c.g as u32 * a + 127) / 255;
+    let b = (c.b as u32 * a + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Porter-Duff `SRC_OVER` of an opaque RGB foreground with 8-bit coverage `cov` over a
+/// premultiplied ARGB8888 destination pixel. Keeps glyphs/images 100% opaque on translucent bg.
+#[inline(always)]
+pub fn blend_over_premul(dst: u32, fg: Rgb, cov: u8) -> u32 {
+    if cov == 0 {
+        return dst;
+    }
+    if cov == 255 {
+        return 0xFF00_0000 | ((fg.r as u32) << 16) | ((fg.g as u32) << 8) | (fg.b as u32);
+    }
+    let a_s = cov as u32;
+    let inv = 255 - a_s;
+    let a_d = (dst >> 24) & 0xFF;
+    let r_d = (dst >> 16) & 0xFF;
+    let g_d = (dst >> 8) & 0xFF;
+    let b_d = dst & 0xFF;
+
+    let out_a = (a_s + (a_d * inv + 127) / 255).min(255);
+    let out_r = ((fg.r as u32 * a_s + r_d * inv + 127) / 255).min(255);
+    let out_g = ((fg.g as u32 * a_s + g_d * inv + 127) / 255).min(255);
+    let out_b = ((fg.b as u32 * a_s + b_d * inv + 127) / 255).min(255);
+    (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
 }
 
 #[inline(always)]
@@ -81,6 +122,7 @@ pub fn image_origin(
 ///
 /// `x`/`y` are signed so an image that starts above or left of the viewport still draws its
 /// visible part.
+#[cfg(test)]
 pub fn draw_image(
     buf: &mut [u32],
     buf_w: usize,
@@ -99,20 +141,26 @@ pub fn draw_image(
     if placement.target_width.saturating_mul(placement.target_height) > MAX_IMAGE_PIXELS {
         return;
     }
+    let (src_x, src_y, src_w, src_h) = image.source_rect_clamped();
+    if src_w == 0 || src_h == 0 {
+        return;
+    }
     let (clip_x0, clip_y0, clip_x1, clip_y1) = clip;
     for dy in 0..placement.target_height {
         let dst_y = y + dy as isize;
         if dst_y < clip_y0 as isize || dst_y >= clip_y1 as isize || dst_y >= buf_h as isize {
             continue;
         }
-        let src_row = nearest_source_index(dy, placement.target_height, image.height) * image.width * 4;
+        let sy = src_y + nearest_source_index(dy, placement.target_height, src_h);
+        let src_row = sy * image.width * 4;
         let row_offset = dst_y as usize * buf_w;
         for dx in 0..placement.target_width {
             let dst_x = x + dx as isize;
             if dst_x < clip_x0 as isize || dst_x >= clip_x1 as isize || dst_x >= buf_w as isize {
                 continue;
             }
-            let src = src_row + nearest_source_index(dx, placement.target_width, image.width) * 4;
+            let sx = src_x + nearest_source_index(dx, placement.target_width, src_w);
+            let src = src_row + sx * 4;
             let alpha = image.rgba[src + 3];
             if alpha == 0 {
                 continue;
@@ -125,7 +173,154 @@ pub fn draw_image(
     }
 }
 
-/// Render the terminal viewport into the softbuffer pixel slice (`0x00RRGGBB`).
+/// Composite an inline image over a premultiplied ARGB8888 framebuffer so images stay opaque
+/// on translucent terminal backgrounds.
+fn draw_image_premul(
+    buf: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    x: isize,
+    y: isize,
+    clip: (usize, usize, usize, usize),
+    image: &DecodedImage,
+) {
+    let placement = image.placement;
+    if placement.target_width == 0 || placement.target_height == 0 || image.rgba.len() < 4 {
+        return;
+    }
+    if placement.target_width.saturating_mul(placement.target_height) > MAX_IMAGE_PIXELS {
+        return;
+    }
+    let (src_x, src_y, src_w, src_h) = image.source_rect_clamped();
+    if src_w == 0 || src_h == 0 {
+        return;
+    }
+    let (clip_x0, clip_y0, clip_x1, clip_y1) = clip;
+    for dy in 0..placement.target_height {
+        let dst_y = y + dy as isize;
+        if dst_y < clip_y0 as isize || dst_y >= clip_y1 as isize || dst_y >= buf_h as isize {
+            continue;
+        }
+        let sy = src_y + nearest_source_index(dy, placement.target_height, src_h);
+        let src_row = sy * image.width * 4;
+        let row_offset = dst_y as usize * buf_w;
+        for dx in 0..placement.target_width {
+            let dst_x = x + dx as isize;
+            if dst_x < clip_x0 as isize || dst_x >= clip_x1 as isize || dst_x >= buf_w as isize {
+                continue;
+            }
+            let sx = src_x + nearest_source_index(dx, placement.target_width, src_w);
+            let src = src_row + sx * 4;
+            let alpha = image.rgba[src + 3];
+            if alpha == 0 {
+                continue;
+            }
+            let fg = Rgb::new(image.rgba[src], image.rgba[src + 1], image.rgba[src + 2]);
+            let index = row_offset + dst_x as usize;
+            buf[index] = blend_over_premul(buf[index], fg, alpha);
+        }
+    }
+}
+
+/// Draw a top-right notification badge (black background, crisp white border, white text).
+pub fn draw_toast(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    fonts: &mut FontAtlas,
+    label: &str,
+) {
+    if width == 0 || height == 0 || label.is_empty() {
+        return;
+    }
+    let cw = fonts.cell_width.max(1);
+    let ch = fonts.cell_height.max(1);
+    let baseline = fonts.baseline;
+    let char_count = label.chars().count();
+    let pad_x = 12usize;
+    let pad_y = 6usize;
+    let margin = 12usize;
+    let border = 1usize;
+
+    let box_w = (char_count * cw + pad_x * 2 + border * 2).min(width);
+    let box_h = (ch + pad_y * 2 + border * 2).min(height);
+    if box_w <= border * 2 || box_h <= border * 2 {
+        return;
+    }
+
+    let x0 = width.saturating_sub(box_w + margin);
+    let y0 = margin.min(height.saturating_sub(box_h));
+
+    let black = premul_argb(Rgb::new(0, 0, 0), 255);
+    let white = premul_argb(Rgb::new(255, 255, 255), 255);
+    let white_rgb = Rgb::new(255, 255, 255);
+
+    // Opaque pure-black interior
+    fill_rect(buf, width, height, x0, y0, box_w, box_h, black);
+    // Crisp 1px white border on all 4 edges
+    fill_rect(buf, width, height, x0, y0, box_w, border, white);
+    fill_rect(
+        buf,
+        width,
+        height,
+        x0,
+        y0 + box_h.saturating_sub(border),
+        box_w,
+        border,
+        white,
+    );
+    fill_rect(buf, width, height, x0, y0, border, box_h, white);
+    fill_rect(
+        buf,
+        width,
+        height,
+        x0 + box_w.saturating_sub(border),
+        y0,
+        border,
+        box_h,
+        white,
+    );
+
+    // Centered white text
+    let text_x = x0 + border + pad_x;
+    let text_y = y0 + border + pad_y;
+    for (idx, c) in label.chars().enumerate() {
+        if c == ' ' {
+            continue;
+        }
+        let glyph = fonts.get_glyph(c, FontStyle::Bold);
+        let gm = glyph.metrics;
+        if gm.width == 0 || gm.height == 0 {
+            continue;
+        }
+        let px = text_x + idx * cw;
+        let gx_start = px as i32 + gm.xmin;
+        let gy_start = text_y as i32 + baseline + gm.y_offset;
+        for gy in 0..gm.height {
+            let dst_y = gy_start + gy as i32;
+            if dst_y < (y0 + border) as i32 || dst_y >= (y0 + box_h - border) as i32 {
+                continue;
+            }
+            let row_off = dst_y as usize * width;
+            let bmp_off = gy * gm.width;
+            for gx in 0..gm.width {
+                let cov = glyph.bitmap[bmp_off + gx];
+                if cov == 0 {
+                    continue;
+                }
+                let dst_x = gx_start + gx as i32;
+                if dst_x < (x0 + border) as i32 || dst_x >= (x0 + box_w - border) as i32 {
+                    continue;
+                }
+                let i = row_off + dst_x as usize;
+                buf[i] = blend_over_premul(buf[i], white_rgb, cov);
+            }
+        }
+    }
+}
+
+/// Render the terminal viewport into the pixel slice (premultiplied ARGB8888).
+#[allow(clippy::too_many_arguments)]
 pub fn render_terminal(
     buf: &mut [u32],
     width: usize,
@@ -134,12 +329,14 @@ pub fn render_terminal(
     fonts: &mut FontAtlas,
     config: &Config,
     focused: bool,
+    toast: Option<&str>,
 ) {
     if width == 0 || height == 0 || buf.len() < width * height {
         return;
     }
 
-    let bg_u32 = config.background.to_u32();
+    let bg_alpha = (config.background_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let bg_u32 = premul_argb(config.background, bg_alpha);
     // Always fill background cleanly (a single memset of ~2MB takes ~0.15ms on modern CPUs
     // and guarantees zero artifacts on resize, Wayland buffer swaps, or padding areas).
     buf[..width * height].fill(bg_u32);
@@ -207,14 +404,26 @@ pub fn render_terminal(
             }
 
             let is_cursor_cell = cursor_visible && row_idx == cursor_row && col_idx == cursor_col;
-            if is_cursor_cell && cursor_style == CursorStyle::Block && focused {
+            let is_solid_cursor =
+                is_cursor_cell && cursor_style == CursorStyle::Block && focused;
+            if is_solid_cursor {
                 bg = config.cursor_color;
                 fg = config.background;
             }
 
             // Draw cell background if different from window background
             if bg != config.background {
-                fill_rect(buf, width, height, px, py, draw_w, ch, bg.to_u32());
+                let cell_bg_alpha = if is_solid_cursor { 255 } else { bg_alpha };
+                fill_rect(
+                    buf,
+                    width,
+                    height,
+                    px,
+                    py,
+                    draw_w,
+                    ch,
+                    premul_argb(bg, cell_bg_alpha),
+                );
             }
 
             // Draw glyph
@@ -249,7 +458,8 @@ pub fn render_terminal(
                             if dst_x < 0 || dst_x >= width as i32 {
                                 continue;
                             }
-                            buf[row_off + dst_x as usize] = blend(bg, fg, cov);
+                            let idx = row_off + dst_x as usize;
+                            buf[idx] = blend_over_premul(buf[idx], fg, cov);
                         }
                     }
                 }
@@ -258,18 +468,18 @@ pub fn render_terminal(
             // Underline
             if cell.flags.contains(CellFlags::UNDERLINE) {
                 let uy = (py + ch.saturating_sub(2)).min(height - 1);
-                fill_rect(buf, width, height, px, uy, draw_w, 1, fg.to_u32());
+                fill_rect(buf, width, height, px, uy, draw_w, 1, premul_argb(fg, 255));
             }
 
             // Strikethrough
             if cell.flags.contains(CellFlags::STRIKETHROUGH) {
                 let sy = (py + ch / 2).min(height - 1);
-                fill_rect(buf, width, height, px, sy, draw_w, 1, fg.to_u32());
+                fill_rect(buf, width, height, px, sy, draw_w, 1, premul_argb(fg, 255));
             }
 
             // Cursor overlays (bar, underline, or hollow block when unfocused)
             if is_cursor_cell {
-                let cur_u32 = config.cursor_color.to_u32();
+                let cur_u32 = premul_argb(config.cursor_color, 255);
                 match cursor_style {
                     CursorStyle::Block if !focused => {
                         fill_rect(buf, width, height, px, py, draw_w, 1, cur_u32);
@@ -317,7 +527,7 @@ pub fn render_terminal(
             pad_y,
             image.pixels.placement,
         );
-        draw_image(buf, width, height, x, y, image_clip, &image.pixels);
+        draw_image_premul(buf, width, height, x, y, image_clip, &image.pixels);
     }
 
     // Subtle scrollback indicator on right edge when scrolled up
@@ -337,8 +547,13 @@ pub fn render_terminal(
             thumb_y,
             bar_w,
             thumb_h,
-            config.selection_bg.to_u32(),
+            premul_argb(config.selection_bg, 220),
         );
+    }
+
+    // Universal top-right "COPIED" / "COPIED ALL" notification badge (above text, cursor, and inline images)
+    if let Some(label) = toast {
+        draw_toast(buf, width, height, fonts, label);
     }
 
     // Clear dirty flags
@@ -363,7 +578,7 @@ mod tests {
         DecodedImage {
             width,
             height,
-            rgba: rgba.to_vec(),
+            rgba: std::sync::Arc::new(rgba.to_vec()),
             placement: ImagePlacement {
                 cols: 1,
                 rows: 1,
@@ -372,6 +587,7 @@ mod tests {
                 offset_x: 0,
                 offset_y: 0,
             },
+            source_rect: None,
         }
     }
 
@@ -463,5 +679,60 @@ mod tests {
         draw_image(&mut buf, 4, 2, 0, -1, (0, 0, 4, 2), &image);
         assert_eq!(buf[0], green, "row 0 shows the image's second row");
         assert_eq!(buf[4], 0, "the rows below the image stay empty");
+    }
+
+    #[test]
+    fn draw_image_respects_source_rect_crop() {
+        let mut buf = vec![0u32; 2];
+        // 2x2 image: top row red, bottom row blue.
+        let mut image = decoded(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 255, 0, 0, 255, // row 0: red
+                0, 0, 255, 255, 0, 0, 255, 255, // row 1: blue
+            ],
+            2,
+            1,
+        );
+        image.source_rect = Some((0, 1, 2, 1));
+        draw_image(&mut buf, 2, 1, 0, 0, (0, 0, 2, 1), &image);
+        let blue = Rgb::new(0, 0, 255).to_u32();
+        assert_eq!(buf, vec![blue, blue]);
+    }
+
+    #[test]
+    fn premul_argb_and_blend_keep_foreground_opaque_over_translucent_bg() {
+        let bg = premul_argb(Rgb::new(40, 44, 52), 194);
+        assert_eq!((bg >> 24) & 0xFF, 194, "background alpha must be 76% (194/255)");
+        let full_fg = blend_over_premul(bg, Rgb::new(255, 255, 255), 255);
+        assert_eq!(full_fg, 0xFFFF_FFFF, "fully covered glyph pixel must be 100% opaque white");
+        let zero_fg = blend_over_premul(bg, Rgb::new(255, 255, 255), 0);
+        assert_eq!(zero_fg, bg, "zero coverage leaves translucent background untouched");
+    }
+
+    #[test]
+    fn draw_toast_renders_black_box_with_white_border_top_right() {
+        let mut fonts = FontAtlas::load("monospace", 14.0, 0).expect("system monospace font");
+        let (w, h) = (320usize, 120usize);
+        for label in ["COPIED", "COPIED ALL"] {
+            let mut buf = vec![0xC228_2C34u32; w * h];
+            draw_toast(&mut buf, w, h, &mut fonts, label);
+
+            let cw = fonts.cell_width.max(1);
+            let ch = fonts.cell_height.max(1);
+            let box_w = label.chars().count() * cw + 24 + 2;
+            let box_h = ch + 12 + 2;
+            let x0 = w - (box_w + 12);
+            let y0 = 12;
+
+            // Top-left and bottom-right corners of the badge are pure opaque white border.
+            assert_eq!(buf[y0 * w + x0], 0xFFFF_FFFF);
+            assert_eq!(buf[(y0 + box_h - 1) * w + (x0 + box_w - 1)], 0xFFFF_FFFF);
+            // Interior padding pixel is pure opaque black.
+            assert_eq!(buf[(y0 + 2) * w + (x0 + 2)], 0xFF00_0000);
+            // Pixel outside the badge remains untouched translucent background.
+            assert_eq!(buf[0], 0xC228_2C34);
+        }
     }
 }

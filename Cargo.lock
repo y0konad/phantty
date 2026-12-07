@@ -1240,9 +1240,11 @@ dependencies = [
  "libc",
  "memmap2",
  "png",
+ "raw-window-handle",
  "softbuffer",
  "unicode-width",
  "vte",
+ "wayland-client",
  "winit",
 ]
 

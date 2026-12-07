@@ -34,6 +34,7 @@ Sintaxis propia `key = value` de Phantty:
 font-family = "JetBrainsMono Nerd Font Mono"
 font-size = 14
 theme = phantty-default
+background-opacity = 1.00
 # Otros temas: catppuccin-mocha, tokyo-night, gruvbox-dark, dracula, nord
 cursor-style = block
 window-padding-x = 8
@@ -42,6 +43,7 @@ scrollback-limit = 10000
 ```
 
 ## Atajos de teclado
+- Seleccionar con el mouse (arrastrar / doble clic / triple clic): Copia automáticamente y muestra `Copied` arriba a la derecha (también ante copias OSC 52 desde `pi`, `opencode`, `nvim`)
 - `Ctrl + Shift + C` / `Ctrl + Shift + V`: Copiar / Pegar
 - `Ctrl + =` / `Ctrl + -` / `Ctrl + 0`: Aumentar / Reducir / Restablecer tamaño de fuente
 - `Shift + RePág` / `Shift + AvPág`: Navegar por el historial (scrollback)

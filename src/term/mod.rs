@@ -1,9 +1,11 @@
 //! Core terminal state machine, grid, scrollback ring buffer, and selection.
 
 pub mod cell;
+pub mod kitty;
 pub mod parser;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use cell::{Cell, CellFlags, Color, Rgb};
 
@@ -274,9 +276,27 @@ pub struct DecodedImage {
     /// Source height in pixels.
     pub height: usize,
     /// RGBA8, exactly `width * height * 4` bytes, row-major.
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<Vec<u8>>,
     /// The cell span and pixel box this image is scaled into.
     pub placement: ImagePlacement,
+    /// Optional source-rectangle crop `(x, y, w, h)` in pixels (used by Kitty scrolling).
+    pub source_rect: Option<(usize, usize, usize, usize)>,
+}
+
+impl DecodedImage {
+    /// Source rectangle clamped to valid image bounds `(x, y, w, h)`.
+    pub fn source_rect_clamped(&self) -> (usize, usize, usize, usize) {
+        match self.source_rect {
+            Some((x, y, w, h)) => {
+                let sx = x.min(self.width.saturating_sub(1));
+                let sy = y.min(self.height.saturating_sub(1));
+                let sw = w.min(self.width.saturating_sub(sx));
+                let sh = h.min(self.height.saturating_sub(sy));
+                (sx, sy, sw, sh)
+            }
+            None => (0, 0, self.width, self.height),
+        }
+    }
 }
 
 /// An inline image the terminal owns: decoded, placed and anchored to the absolute grid line
@@ -296,12 +316,18 @@ pub struct StoredImage {
     /// The screen the image was emitted on. An image only draws on its own screen, so leaving
     /// the alternate screen cannot paint alt-screen images over the shell's rows.
     pub alt_screen: bool,
+    /// Kitty image ID when created by the Kitty graphics protocol (`None` for iTerm2).
+    pub kitty_id: Option<u32>,
 }
 
 impl StoredImage {
     /// Bytes this image costs the store: the pixel buffer, the decoded name and the image's own
-    /// bookkeeping.
+    /// bookkeeping. Kitty placements share their pixel buffer with `KittyStore` via `Arc`, so
+    /// only their placement bookkeeping is counted here.
     fn memory_bytes(&self) -> usize {
+        if self.kitty_id.is_some() {
+            return std::mem::size_of::<Self>();
+        }
         self.pixels.rgba.len()
             + self.name.as_ref().map_or(0, |name| name.len())
             + std::mem::size_of::<Self>()
@@ -685,6 +711,8 @@ pub struct Terminal {
     pub theme_fg: Rgb,
     pub theme_bg: Rgb,
 
+    apc_scanner: kitty::ApcScanner,
+    kitty_store: kitty::KittyStore,
     vte_parser: vte::Parser,
 }
 
@@ -737,6 +765,8 @@ impl Terminal {
             image_memory_limit: MAX_IMAGE_MEMORY_BYTES,
             theme_fg,
             theme_bg,
+            apc_scanner: kitty::ApcScanner::new(),
+            kitty_store: kitty::KittyStore::new(),
             vte_parser: vte::Parser::new(),
         }
     }
@@ -755,16 +785,187 @@ impl Terminal {
     /// only once the whole chunk is parsed would position the rest of the frame over it.
     /// Cutting anywhere is safe: the vte parser keeps its state between `advance` calls.
     pub fn process_bytes(&mut self, bytes: &[u8]) {
-        // Temporarily move parser out to satisfy borrow checker cleanly with zero overhead
+        // Temporarily move scanner & parser out to satisfy borrow checker cleanly with zero overhead
+        let mut scanner = std::mem::take(&mut self.apc_scanner);
         let mut parser = std::mem::replace(&mut self.vte_parser, vte::Parser::new());
-        for segment in osc_terminated_segments(bytes) {
-            if segment.is_empty() {
-                continue;
+
+        scanner.scan(bytes, |event| match event {
+            kitty::ApcEvent::Normal(normal) => {
+                for segment in osc_terminated_segments(normal) {
+                    if segment.is_empty() {
+                        continue;
+                    }
+                    parser.advance(self, segment);
+                    self.accept_pending_images();
+                }
             }
-            parser.advance(self, segment);
-            self.accept_pending_images();
-        }
+            kitty::ApcEvent::Kitty(kitty_body) => {
+                self.handle_kitty_graphics(kitty_body);
+            }
+        });
+
         self.vte_parser = parser;
+        self.apc_scanner = scanner;
+    }
+
+    fn handle_kitty_graphics(&mut self, body: &[u8]) {
+        let (cmd, payload) = kitty::parse_kitty_command(body);
+
+        match cmd.action {
+            b'q' => {
+                if cmd.quiet == 0 && cmd.id != 0 {
+                    self.pty_responses
+                        .extend_from_slice(format!("\x1b_Gi={};OK\x1b\\", cmd.id).as_bytes());
+                }
+            }
+            b'd' => {
+                let before = self.images.len();
+                match cmd.delete {
+                    b'a' => {
+                        let alt = self.in_alt_screen;
+                        self.retain_images(|img| !(img.kitty_id.is_some() && img.alt_screen == alt));
+                    }
+                    b'A' => {
+                        self.retain_images(|img| img.kitty_id.is_none());
+                        self.kitty_store.clear();
+                    }
+                    b'i' if cmd.id != 0 => {
+                        self.retain_images(|img| img.kitty_id != Some(cmd.id));
+                    }
+                    b'I' if cmd.id != 0 => {
+                        self.retain_images(|img| img.kitty_id != Some(cmd.id));
+                        self.kitty_store.remove_upload(cmd.id);
+                    }
+                    _ => {}
+                }
+                if self.images.len() != before {
+                    self.full_redraw = true;
+                }
+            }
+            b'p' => {
+                if cmd.id == 0 {
+                    return;
+                }
+                let Some(uploaded) = self.kitty_store.get(cmd.id).cloned() else {
+                    if cmd.quiet <= 1 {
+                        self.pty_responses.extend_from_slice(
+                            format!("\x1b_Gi={};ENOENT:image not found\x1b\\", cmd.id).as_bytes(),
+                        );
+                    }
+                    return;
+                };
+                self.place_kitty_image(&uploaded, &cmd, self.cursor.row, self.cursor.col);
+            }
+            b'T' | b't' => {
+                let Some((first_cmd, row, col, full_b64)) = self.kitty_store.accumulate_transmit(
+                    cmd,
+                    payload,
+                    self.cursor.row,
+                    self.cursor.col,
+                ) else {
+                    return;
+                };
+                let Some(uploaded) = kitty::decode_kitty_payload(&first_cmd, &full_b64) else {
+                    if first_cmd.quiet <= 1 && first_cmd.id != 0 {
+                        self.pty_responses.extend_from_slice(
+                            format!("\x1b_Gi={};EINVAL:decode failed\x1b\\", first_cmd.id)
+                                .as_bytes(),
+                        );
+                    }
+                    return;
+                };
+                if first_cmd.id != 0 {
+                    self.kitty_store.insert_upload(first_cmd.id, uploaded.clone());
+                }
+                if first_cmd.action == b'T' {
+                    self.place_kitty_image(&uploaded, &first_cmd, row, col);
+                }
+                if first_cmd.quiet == 0 && first_cmd.id != 0 {
+                    self.pty_responses
+                        .extend_from_slice(format!("\x1b_Gi={};OK\x1b\\", first_cmd.id).as_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn place_kitty_image(
+        &mut self,
+        uploaded: &kitty::KittyUploadedImage,
+        cmd: &kitty::KittyCommand,
+        row: usize,
+        col: usize,
+    ) {
+        let bounds = ImageBounds {
+            cell_width: self.pixel_metrics.cell_width,
+            cell_height: self.pixel_metrics.cell_height,
+            viewport_width: self.pixel_metrics.viewport_width,
+            grid_cols: self.cols,
+            grid_rows: self.rows,
+        };
+        let Some(decoded) = kitty::build_kitty_decoded_image(uploaded, cmd, bounds) else {
+            return;
+        };
+        let placement_rows = decoded.placement.rows;
+        let placement_cols = decoded.placement.cols;
+        let stored = StoredImage {
+            line: self.absolute_line(row.min(self.rows.saturating_sub(1))),
+            col: col.min(self.cols.saturating_sub(1)),
+            name: None,
+            inline: true,
+            pixels: decoded,
+            alt_screen: self.in_alt_screen,
+            kitty_id: Some(cmd.id),
+        };
+        let cost = stored.memory_bytes();
+        self.image_memory_bytes += cost;
+        self.images.push_back(stored);
+        self.trim_images();
+        if !cmd.no_move_cursor {
+            self.cursor.pending_wrap = false;
+            self.cursor.col = (col + placement_cols).min(self.cols.saturating_sub(1));
+            self.cursor.row = (row + placement_rows.saturating_sub(1)).min(self.rows.saturating_sub(1));
+        }
+        self.full_redraw = true;
+    }
+
+    /// Drop the oldest scrollback line and keep primary-screen image anchors aligned
+    /// with the shifted absolute line indices.
+    fn evict_oldest_scrollback_line(&mut self) {
+        if self.scrollback.pop_front().is_none() {
+            return;
+        }
+        let mut new_bytes = 0usize;
+        self.images.retain_mut(|img| {
+            let keep = if img.alt_screen {
+                true
+            } else if img.line > 0 {
+                img.line -= 1;
+                true
+            } else {
+                false
+            };
+            if keep {
+                new_bytes += img.memory_bytes();
+            }
+            keep
+        });
+        self.image_memory_bytes = new_bytes;
+    }
+
+    fn retain_images<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&StoredImage) -> bool,
+    {
+        let mut new_bytes = 0usize;
+        self.images.retain(|img| {
+            let kept = keep(img);
+            if kept {
+                new_bytes += img.memory_bytes();
+            }
+            kept
+        });
+        self.image_memory_bytes = new_bytes;
     }
 
     /// Drain any pending responses that should be written back to the PTY.
@@ -860,10 +1061,12 @@ impl Terminal {
             pixels: DecodedImage {
                 width,
                 height,
-                rgba,
+                rgba: Arc::new(rgba),
                 placement,
+                source_rect: None,
             },
             alt_screen: self.in_alt_screen,
+            kitty_id: None,
         };
         let cost = stored.memory_bytes();
         if cost > self.image_memory_limit {
@@ -1038,6 +1241,66 @@ impl Terminal {
         }
     }
 
+    /// Extract all terminal text (scrollback + visible screen on primary screen,
+    /// or visible screen on alternate screen), preserving soft-wrapped lines and
+    /// trimming trailing blank rows at the bottom.
+    pub fn all_text(&self) -> Option<String> {
+        let sb_len = if self.in_alt_screen {
+            0
+        } else {
+            self.scrollback.len()
+        };
+        let total = sb_len + self.rows;
+        if total == 0 {
+            return None;
+        }
+
+        let mut lines: Vec<(String, bool)> = Vec::with_capacity(total);
+        for line_idx in 0..total {
+            let cells: &[Cell] = if line_idx < sb_len {
+                &self.scrollback[line_idx]
+            } else {
+                &self.grid[line_idx - sb_len].cells
+            };
+            let wrapped = cells
+                .last()
+                .map(|c| c.flags.contains(CellFlags::WRAPLINE))
+                .unwrap_or(false);
+            let mut line_str = String::with_capacity(cells.len());
+            for cell in cells {
+                if !cell.flags.contains(CellFlags::WIDE_SPACER) {
+                    line_str.push(cell.c);
+                }
+            }
+            lines.push((line_str, wrapped));
+        }
+
+        while let Some((last, _)) = lines.last() {
+            if last.trim_end_matches(' ').is_empty() {
+                lines.pop();
+            } else {
+                break;
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+
+        let len = lines.len();
+        let mut out = String::new();
+        for (idx, (line, wrapped)) in lines.into_iter().enumerate() {
+            if wrapped && idx + 1 < len {
+                out.push_str(&line);
+            } else {
+                out.push_str(line.trim_end_matches(' '));
+                if idx + 1 < len {
+                    out.push('\n');
+                }
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
     /// Resize the terminal grid safely.
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
         let new_cols = new_cols.max(1);
@@ -1087,11 +1350,11 @@ impl Terminal {
                 removed.min((self.cursor.row + 1).saturating_sub(new_rows))
             };
             if push > 0 {
-                let pushed = self.grid.drain(0..push).map(|row| row.cells);
+                let pushed: Vec<Vec<Cell>> = self.grid.drain(0..push).map(|row| row.cells).collect();
                 for mut cells in pushed {
                     fit_cells(&mut cells, new_cols);
                     if self.scrollback.len() >= self.scrollback_limit {
-                        self.scrollback.pop_front();
+                        self.evict_oldest_scrollback_line();
                     }
                     self.scrollback.push_back(cells);
                 }
@@ -1144,11 +1407,16 @@ impl Terminal {
             }
         }
 
+        let was_full_screen_scroll = self.scroll_top == 0 && self.scroll_bottom + 1 == old_rows;
+
         self.cols = new_cols;
         self.rows = new_rows;
 
-        // S6: the DECSTBM region is reset only when it no longer fits.
-        if self.scroll_top > self.scroll_bottom
+        // S6: keep a custom DECSTBM sub-region when it still fits, but always expand
+        // the default full-screen scroll region to match the new row count so output
+        // fills the whole window and overflows into scrollback.
+        if was_full_screen_scroll
+            || self.scroll_top > self.scroll_bottom
             || self.scroll_top >= new_rows
             || self.scroll_bottom >= new_rows
         {
@@ -1521,7 +1789,7 @@ impl Terminal {
             let mut removed = self.grid.remove(top);
             if save_to_scrollback {
                 if self.scrollback.len() >= self.scrollback_limit {
-                    self.scrollback.pop_front();
+                    self.evict_oldest_scrollback_line();
                 }
                 self.scrollback.push_back(removed.cells);
                 if self.display_offset > 0 && self.display_offset < self.scrollback.len() {
@@ -1656,15 +1924,45 @@ impl Terminal {
                 self.erase_in_line(1);
             }
             2 => {
-                // Entire display
+                // Entire display: also clear visible images on the current screen
+                // (keeping uploaded Kitty data so placement-only reuse never breaks).
                 for r in 0..self.rows {
                     self.grid[r].clear(blank);
                 }
+                let alt = self.in_alt_screen;
+                let sb_len = self.scrollback.len();
+                self.retain_images(|img| {
+                    if alt {
+                        !img.alt_screen
+                    } else {
+                        img.alt_screen || img.line < sb_len
+                    }
+                });
+                self.full_redraw = true;
             }
             3 => {
-                // Clear scrollback buffer (xterm extension)
+                // Clear scrollback buffer (xterm extension) and drop/shift primary images.
+                let old_sb = self.scrollback.len();
                 self.scrollback.clear();
                 self.display_offset = 0;
+                if old_sb > 0 {
+                    let mut new_bytes = 0usize;
+                    self.images.retain_mut(|img| {
+                        let keep = if img.alt_screen {
+                            true
+                        } else if img.line >= old_sb {
+                            img.line -= old_sb;
+                            true
+                        } else {
+                            false
+                        };
+                        if keep {
+                            new_bytes += img.memory_bytes();
+                        }
+                        keep
+                    });
+                    self.image_memory_bytes = new_bytes;
+                }
                 self.full_redraw = true;
             }
             _ => {}
@@ -1720,6 +2018,9 @@ impl Terminal {
             for row in &mut self.grid {
                 row.clear(blank);
             }
+            // Purge any stale alt-screen images left behind if a previous fullscreen app
+            // terminated abnormally without deleting its placements.
+            self.retain_images(|img| !img.alt_screen);
             self.cursor.row = 0;
             self.cursor.col = 0;
             self.cursor.pending_wrap = false;
@@ -1806,6 +2107,8 @@ impl Terminal {
         // A full reset blanks the screen, so the images drawn on it must not outlive it.
         self.images.clear();
         self.image_memory_bytes = 0;
+        self.kitty_store.clear();
+        self.apc_scanner.reset();
         for row in &mut self.grid {
             row.clear(Cell::default());
         }
@@ -2312,6 +2615,33 @@ mod tests {
 
         t.resize(10, 3);
         assert_eq!((t.scroll_top, t.scroll_bottom), (0, 2));
+    }
+
+    #[test]
+    fn growing_terminal_expands_default_scroll_region_and_preserves_scrollback() {
+        // Simulates startup: Terminal::new(80, 24) resized to 50 rows by the compositor.
+        let mut t = make_term(20, 24);
+        assert_eq!((t.scroll_top, t.scroll_bottom), (0, 23));
+
+        t.resize(20, 50);
+        assert_eq!(
+            (t.scroll_top, t.scroll_bottom),
+            (0, 49),
+            "default full-screen scroll region must grow with the window"
+        );
+
+        // Emit 70 lines: rows 0..49 must fill downward and 20+ lines must enter scrollback.
+        for i in 0..70 {
+            t.process_bytes(format!("line-{i}\r\n").as_bytes());
+        }
+        assert_eq!(t.cursor.row, 49, "cursor must reach the bottom of the grown window");
+        assert!(
+            t.scrollback.len() >= 20,
+            "overflowing lines must be saved in scrollback (got {})",
+            t.scrollback.len()
+        );
+        t.scroll_display(10);
+        assert_eq!(t.display_offset, 10, "scrolling up into scrollback must move the viewport");
     }
 
     #[test]
@@ -3328,7 +3658,7 @@ mod tests {
         );
         assert_eq!(
             image.pixels.rgba,
-            vec![255, 0, 0, 255, 0, 255, 0, 255],
+            Arc::new(vec![255, 0, 0, 255, 0, 255, 0, 255]),
             "the stored pixels are the decoded RGBA8 data"
         );
         assert_eq!(
@@ -3347,5 +3677,34 @@ mod tests {
             "the image is anchored where the cursor was when the sequence arrived"
         );
         assert!(image.inline, "inline=1 marks the image as drawable");
+    }
+
+    #[test]
+    fn all_text_includes_scrollback_joins_soft_wraps_and_trims_trailing_blanks() {
+        let mut t = make_term(8, 3);
+        assert_eq!(t.all_text(), None, "empty terminal returns None");
+
+        // Push two lines into scrollback and leave a soft-wrapped line + trailing blank row on screen.
+        t.process_bytes(b"first\r\nsecond\r\n1234567890");
+        assert_eq!(
+            t.all_text().as_deref(),
+            Some("first\nsecond\n1234567890"),
+            "all_text must include scrollback and rejoin soft-wrapped rows"
+        );
+    }
+
+    #[test]
+    fn all_text_uses_only_alt_screen_when_active() {
+        let mut t = make_term(12, 4);
+        t.process_bytes(b"shell-1\r\nshell-2\r\nshell-3\r\nshell-4\r\nshell-5\r\n");
+        assert!(!t.scrollback.is_empty());
+
+        // Enter alternate screen (like opencode / vim / pi) and draw two lines.
+        t.process_bytes(b"\x1b[?1049hTUI top\r\nTUI body");
+        assert_eq!(
+            t.all_text().as_deref(),
+            Some("TUI top\nTUI body"),
+            "alt screen all_text must not leak primary scrollback"
+        );
     }
 }

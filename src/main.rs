@@ -5,15 +5,14 @@ mod font;
 mod input;
 mod pty;
 mod renderer;
+mod surface;
 mod term;
 
-use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -25,6 +24,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use config::{Config, BUILTIN_THEMES};
 use font::FontAtlas;
 use pty::Pty;
+use surface::PresentSurface;
 use term::{GridPoint, MouseMode, Selection, Terminal};
 
 #[derive(Debug)]
@@ -122,6 +122,7 @@ fn parse_cli() -> Option<CliArgs> {
                      -h, --help            Print this help\n\n\
                      SHORTCUTS:\n  \
                      Ctrl+Shift+C / V      Copy / Paste\n  \
+                     Ctrl+Shift+A          Copy all terminal text\n  \
                      Ctrl+= / - / 0        Zoom font in / out / reset\n  \
                      Shift+PgUp / PgDn     Scrollback navigation\n  \
                      Ctrl+Shift+R          Reload config",
@@ -160,8 +161,7 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
 
     window: Option<Arc<Window>>,
-    _sb_context: Option<Context<Arc<Window>>>,
-    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    surface: Option<PresentSurface>,
 
     fonts: FontAtlas,
     term: Arc<Mutex<Terminal>>,
@@ -177,6 +177,7 @@ struct App {
     last_click_time: Instant,
     click_count: u8,
     clipboard: Option<arboard::Clipboard>,
+    copied_toast: Option<(Instant, &'static str)>,
 }
 
 impl App {
@@ -215,7 +216,6 @@ impl App {
             command: cli.command,
             proxy,
             window: None,
-            _sb_context: None,
             surface: None,
             fonts,
             term,
@@ -230,6 +230,7 @@ impl App {
             last_click_time: Instant::now() - Duration::from_secs(10),
             click_count: 0,
             clipboard,
+            copied_toast: None,
         })
     }
 
@@ -364,9 +365,7 @@ impl App {
             return;
         }
         if let Some(ref mut surface) = self.surface {
-            if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
-                let _ = surface.resize(w, h);
-            }
+            surface.resize(width, height);
         }
         let (cols, rows) = self.grid_size_for_pixels(width, height);
         let (cell_width, cell_height) = (self.fonts.cell_width, self.fonts.cell_height);
@@ -395,13 +394,32 @@ impl App {
             t.selected_text()
         };
         if let Some(txt) = text {
-            self.set_clipboard_text(&txt);
+            self.set_clipboard_text(&txt, "COPIED");
         }
     }
 
-    fn set_clipboard_text(&mut self, text: &str) {
+    fn copy_all(&mut self) {
+        let text = {
+            let t = self.term.lock().unwrap();
+            t.all_text()
+        };
+        if let Some(txt) = text {
+            self.set_clipboard_text(&txt, "COPIED ALL");
+        }
+    }
+
+    fn set_clipboard_text(&mut self, text: &str, toast_label: &'static str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
         if let Some(ref mut cb) = self.clipboard {
-            let _ = cb.set_text(text.to_string());
+            if cb.set_text(text.to_string()).is_ok() {
+                self.copied_toast = Some((Instant::now() + Duration::from_millis(1400), toast_label));
+                self.request_redraw();
+            }
         }
     }
 
@@ -491,25 +509,28 @@ impl App {
             win.set_title(&title);
         }
         if let Some(clip) = osc_clip {
-            self.set_clipboard_text(&clip);
+            self.set_clipboard_text(&clip, "COPIED");
         }
+
+        let toast = match self.copied_toast {
+            Some((until, label)) if Instant::now() < until => Some(label),
+            Some(_) => {
+                self.copied_toast = None;
+                None
+            }
+            None => None,
+        };
 
         let Some(ref mut surface) = self.surface else {
             return;
         };
-        if let Ok(mut buffer) = surface.buffer_mut() {
-            let mut t = self.term.lock().unwrap();
-            renderer::render_terminal(
-                &mut buffer,
-                sz.width as usize,
-                sz.height as usize,
-                &mut t,
-                &mut self.fonts,
-                &self.config,
-                self.focused,
-            );
-            let _ = buffer.present();
-        }
+        let mut t = self.term.lock().unwrap();
+        let fonts = &mut self.fonts;
+        let config = &self.config;
+        let focused = self.focused;
+        surface.present_with(sz.width as usize, sz.height as usize, |buffer, w, h| {
+            renderer::render_terminal(buffer, w, h, &mut t, fonts, config, focused, toast);
+        });
     }
 }
 
@@ -527,6 +548,7 @@ impl ApplicationHandler<UserEvent> for App {
             // No title strip: the emulator draws only its grid, and the compositor
             // still closes the window (niri: Mod+Shift+Q on the focused window).
             .with_decorations(false)
+            .with_transparent(true)
             .with_inner_size(LogicalSize::new(
                 self.config.window_width,
                 self.config.window_height,
@@ -544,14 +566,11 @@ impl ApplicationHandler<UserEvent> for App {
         self.scale_factor = window.scale_factor() as f32;
         self.fonts.set_size(self.config.font_size * self.scale_factor);
 
-        let context = Context::new(Arc::clone(&window)).expect("Failed to create softbuffer context");
         let mut surface =
-            Surface::new(&context, Arc::clone(&window)).expect("Failed to create softbuffer surface");
+            PresentSurface::new(Arc::clone(&window)).expect("Failed to create framebuffer surface");
 
         let sz = window.inner_size();
-        if let (Some(w), Some(h)) = (NonZeroU32::new(sz.width), NonZeroU32::new(sz.height)) {
-            let _ = surface.resize(w, h);
-        }
+        surface.resize(sz.width, sz.height);
 
         let (cols, rows) = self.grid_size_for_pixels(sz.width, sz.height);
         let (cell_width, cell_height) = (self.fonts.cell_width, self.fonts.cell_height);
@@ -568,7 +587,6 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         self.window = Some(window);
-        self._sb_context = Some(context);
         self.surface = Some(surface);
 
         if let Err(e) = self.spawn_pty_and_reader(cols, rows) {
@@ -646,6 +664,10 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         Key::Character(s) if s.eq_ignore_ascii_case("v") => {
                             self.paste_clipboard();
+                            return;
+                        }
+                        Key::Character(s) if s.eq_ignore_ascii_case("a") || s == "\x01" => {
+                            self.copy_all();
                             return;
                         }
                         Key::Character(s) if s.eq_ignore_ascii_case("r") => {
@@ -751,13 +773,20 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 let (row, col) = self.pixel_to_cell(self.mouse_pos.0, self.mouse_pos.1);
 
-                let (mouse_mode, sgr_mouse) = {
+                let (mouse_mode, sgr_mouse, has_selection) = {
                     let t = self.term.lock().unwrap();
-                    (t.modes.mouse_mode, t.modes.sgr_mouse)
+                    (t.modes.mouse_mode, t.modes.sgr_mouse, t.selection.is_some())
                 };
 
                 // Forward mouse to TUI apps unless Shift is held (Shift overrides for selection)
-                if mouse_mode != MouseMode::None && sgr_mouse && !self.modifiers.shift_key() {
+                // or we are completing an active drag selection.
+                let finishing_selection =
+                    button == MouseButton::Left && state == ElementState::Released && self.mouse_down && has_selection;
+                if mouse_mode != MouseMode::None
+                    && sgr_mouse
+                    && !self.modifiers.shift_key()
+                    && !finishing_selection
+                {
                     let code = match button {
                         MouseButton::Left => 0,
                         MouseButton::Middle => 1,
@@ -828,17 +857,23 @@ impl ApplicationHandler<UserEvent> for App {
                             self.request_redraw();
                         } else {
                             self.mouse_down = false;
-                            // Clear empty single-click selection
-                            let mut t = self.term.lock().unwrap();
-                            if self.click_count == 1 {
-                                if let Some(sel) = t.selection {
-                                    if sel.start == sel.end {
+                            // Clear empty single-click selection; otherwise copy-on-select!
+                            let should_copy = {
+                                let mut t = self.term.lock().unwrap();
+                                match t.selection {
+                                    Some(sel) if self.click_count == 1 && sel.start == sel.end => {
                                         t.selection = None;
                                         t.full_redraw = true;
-                                        drop(t);
-                                        self.request_redraw();
+                                        false
                                     }
+                                    Some(_) => true,
+                                    None => false,
                                 }
+                            };
+                            if should_copy {
+                                self.copy_selection();
+                            } else {
+                                self.request_redraw();
                             }
                         }
                     }
@@ -896,6 +931,20 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some((until, _)) = self.copied_toast {
+            if Instant::now() >= until {
+                self.copied_toast = None;
+                self.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(until));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }

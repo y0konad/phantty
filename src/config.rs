@@ -21,7 +21,7 @@ pub const BUILTIN_THEMES: &[Theme] = &[
     // Phantty default dark aesthetic
     Theme {
         name: "phantty-default",
-        background: Rgb::from_u32(0x282C34),
+        background: Rgb::from_u32(0x000000),
         foreground: Rgb::from_u32(0xFFFFFF),
         cursor: Rgb::from_u32(0xFFFFFF),
         selection_bg: Rgb::from_u32(0x3E4451),
@@ -196,6 +196,9 @@ pub struct Config {
     pub font_size: f32,
     pub theme_name: String,
     pub background: Rgb,
+    /// Background opacity in `0.0..=1.0` (1.0 = fully opaque; values below 1.0 blend
+    /// the background with what is behind the window).
+    pub background_opacity: f32,
     pub foreground: Rgb,
     pub cursor_color: Rgb,
     pub selection_bg: Rgb,
@@ -221,6 +224,7 @@ impl Default for Config {
             font_size: 14.0,
             theme_name: theme.name.to_string(),
             background: theme.background,
+            background_opacity: 1.0,
             foreground: theme.foreground,
             cursor_color: theme.cursor,
             selection_bg: theme.selection_bg,
@@ -301,6 +305,19 @@ impl Config {
                 "background" => {
                     if let Some(c) = parse_hex_color(val) {
                         self.background = c;
+                    }
+                }
+                "background-opacity" => {
+                    if let Some(pct) = val.strip_suffix('%') {
+                        if let Ok(p) = pct.trim().parse::<f32>() {
+                            if p.is_finite() {
+                                self.background_opacity = (p / 100.0).clamp(0.0, 1.0);
+                            }
+                        }
+                    } else if let Ok(op) = val.parse::<f32>() {
+                        if op.is_finite() {
+                            self.background_opacity = op.clamp(0.0, 1.0);
+                        }
                     }
                 }
                 "foreground" => {
@@ -394,6 +411,7 @@ impl Config {
              font-size = {}\n\
              theme = {}\n\
              background = #{:02x}{:02x}{:02x}\n\
+             background-opacity = {:.2}\n\
              foreground = #{:02x}{:02x}{:02x}\n\
              cursor-color = #{:02x}{:02x}{:02x}\n\
              cursor-style = {}\n\
@@ -408,6 +426,7 @@ impl Config {
             self.background.r,
             self.background.g,
             self.background.b,
+            self.background_opacity,
             self.foreground.r,
             self.foreground.g,
             self.foreground.b,
@@ -472,5 +491,20 @@ mod tests {
         let mut reloaded = Config::default();
         reloaded.apply_str(&text);
         assert_eq!(reloaded.line_trim, 2);
+    }
+
+    #[test]
+    fn background_opacity_defaults_to_opaque_and_parses_float_or_percent() {
+        let default = Config::default();
+        assert_eq!(default.background_opacity, 1.0);
+        assert_eq!(default.background, Rgb::from_u32(0x000000));
+        let mut cfg = Config::default();
+        cfg.apply_str("background-opacity = 85%");
+        assert!((cfg.background_opacity - 0.85).abs() < 1e-5);
+        cfg.apply_str("background-opacity = 0.50");
+        assert!((cfg.background_opacity - 0.50).abs() < 1e-5);
+        cfg.apply_str("background-opacity = 2.0");
+        assert_eq!(cfg.background_opacity, 1.0);
+        assert!(cfg.format_display().contains("background-opacity = 1.00"));
     }
 }

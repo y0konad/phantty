@@ -8,6 +8,8 @@ license = "MIT"
 [dependencies]
 winit = "0.30"
 softbuffer = "0.4"
+wayland-client = "0.31"
+raw-window-handle = "0.6"
 vte = "0.15"
 ab_glyph = "0.2"
 memmap2 = "0.9"

@@ -24,6 +24,7 @@ impl Rgb {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub const fn to_u32(self) -> u32 {
         ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
