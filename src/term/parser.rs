@@ -399,6 +399,123 @@ impl Perform for Terminal {
     fn unhook(&mut self) {}
 }
 
+/// Ceiling for one OSC payload, in bytes, counted after the `ESC ]` introducer.
+///
+/// vte buffers the whole OSC string in an unbounded `Vec` (`osc_raw`) until BEL or ST, so
+/// an unterminated sequence from a broken or hostile program would grow without bound.
+/// The budget leaves room for the largest inline image this terminal accepts (base64 is
+/// 4/3 of the raw size) plus its arguments, so a legitimate image still fits while every
+/// other OSC is bounded.
+pub const MAX_OSC_BYTES: usize = MAX_INLINE_IMAGE_BYTES / 3 * 4 + 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OscState {
+    Ground,
+    /// An `ESC` was forwarded; the next byte decides whether an OSC starts (`]`).
+    Esc,
+    /// Inside an OSC string, counting payload bytes against `MAX_OSC_BYTES`.
+    Osc,
+}
+
+/// Caps an OSC payload before it reaches `vte::Parser`.
+///
+/// Fed the same byte stream as the APC scanner, it forwards everything except the bytes
+/// of an OSC payload past `MAX_OSC_BYTES`: those are dropped until the terminator, which
+/// is always forwarded so the parser can leave the OSC state. Nothing is logged per byte.
+/// An `ESC` ends the string, exactly like vte's own OSC state, and CAN/SUB cancel it.
+pub struct OscLimiter {
+    state: OscState,
+    kept: usize,
+}
+
+impl Default for OscLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OscLimiter {
+    pub fn new() -> Self {
+        Self {
+            state: OscState::Ground,
+            kept: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Forward `bytes` to `out`, dropping an OSC payload past the cap.
+    pub fn filter<'a, F>(&mut self, bytes: &'a [u8], mut out: F)
+    where
+        F: FnMut(&'a [u8]),
+    {
+        let mut i = 0;
+        while i < bytes.len() {
+            match self.state {
+                OscState::Ground => {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != 0x1b {
+                        i += 1;
+                    }
+                    if i > start {
+                        out(&bytes[start..i]);
+                    }
+                    if i < bytes.len() {
+                        out(&bytes[i..=i]);
+                        self.state = OscState::Esc;
+                        i += 1;
+                    }
+                }
+                OscState::Esc => {
+                    let b = bytes[i];
+                    out(&bytes[i..=i]);
+                    i += 1;
+                    self.state = match b {
+                        b']' => {
+                            self.kept = 0;
+                            OscState::Osc
+                        }
+                        0x1b => OscState::Esc,
+                        _ => OscState::Ground,
+                    };
+                }
+                OscState::Osc => {
+                    match bytes[i] {
+                        // BEL terminates; ESC hands the state machine to the escape
+                        // state (vte dispatches the OSC there too); CAN/SUB cancel.
+                        0x07 | 0x18 | 0x1a => {
+                            out(&bytes[i..=i]);
+                            self.state = OscState::Ground;
+                            i += 1;
+                        }
+                        0x1b => {
+                            out(&bytes[i..=i]);
+                            self.state = OscState::Esc;
+                            i += 1;
+                        }
+                        _ => {
+                            let start = i;
+                            while i < bytes.len()
+                                && !matches!(bytes[i], 0x07 | 0x18 | 0x1a | 0x1b)
+                            {
+                                i += 1;
+                            }
+                            let budget = MAX_OSC_BYTES.saturating_sub(self.kept);
+                            let take = (i - start).min(budget);
+                            if take > 0 {
+                                out(&bytes[start..start + take]);
+                                self.kept += take;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Parse a `width=` / `height=` argument: an explicit cell count or `auto`. A value that
 /// is neither keeps the previous span instead of failing the whole image.
 fn parse_cell_span(value: &[u8]) -> CellSpan {
@@ -698,5 +815,86 @@ impl Terminal {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::term::cell::Rgb;
+
+    fn collect(limiter: &mut OscLimiter, chunks: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in chunks {
+            limiter.filter(chunk, |kept| out.extend_from_slice(kept));
+        }
+        out
+    }
+
+    #[test]
+    fn an_unterminated_osc_is_capped_before_vte_buffers_it() {
+        let mut t = Terminal::new(
+            20,
+            4,
+            100,
+            CursorStyle::Block,
+            Rgb::new(255, 255, 255),
+            Rgb::new(0, 0, 0),
+        );
+        let body = "A".repeat(MAX_OSC_BYTES + 4096);
+        t.process_bytes(format!("\x1b]0;{body}\x07").as_bytes());
+
+        // The BEL terminator still dispatches, with the payload clipped to the cap.
+        assert_eq!(t.title.len(), MAX_OSC_BYTES - 2, "the OSC payload is capped");
+        assert!(t.title.ends_with('A'));
+    }
+
+    #[test]
+    fn osc_cap_recovers_after_st_across_chunk_boundaries() {
+        let mut limiter = OscLimiter::new();
+        let mut input = Vec::new();
+        input.extend_from_slice(b"\x1b]1337;File=");
+        input.extend(std::iter::repeat(b'B').take(MAX_OSC_BYTES + 100));
+        input.extend_from_slice(b"\x1b\\ok");
+        input.extend_from_slice(b"\x1b]0;next\x07");
+
+        // One byte at a time: every ESC / ']' / ST boundary is split.
+        let mut out = Vec::new();
+        for b in &input {
+            limiter.filter(std::slice::from_ref(b), |kept| out.extend_from_slice(kept));
+        }
+
+        assert_eq!(
+            out.iter().filter(|&&b| b == b'B').count(),
+            MAX_OSC_BYTES - b"1337;File=".len()
+        );
+        assert!(
+            out.ends_with(b"\x1b\\ok\x1b]0;next\x07"),
+            "the ST is forwarded and parsing resumes after it"
+        );
+    }
+
+    #[test]
+    fn osc_cap_is_per_string_and_bel_terminator_is_kept() {
+        let mut limiter = OscLimiter::new();
+        let body = vec![b'C'; MAX_OSC_BYTES + 7];
+        let out = collect(
+            &mut limiter,
+            &[b"\x1b]0;", body.as_slice(), b"\x07tail", b"\x1b]1;short\x07"],
+        );
+
+        assert_eq!(
+            out.iter().filter(|&&b| b == b'C').count(),
+            MAX_OSC_BYTES - 2,
+            "the '0;' command prefix counts against the cap too"
+        );
+        assert!(out.ends_with(b"\x07tail\x1b]1;short\x07"));
+    }
+
+    #[test]
+    fn esc_ends_an_osc_exactly_like_vte() {
+        let mut limiter = OscLimiter::new();
+        let out = collect(&mut limiter, &[b"\x1b]0;abc\x1b[1m"]);
+        assert_eq!(out, b"\x1b]0;abc\x1b[1m");
     }
 }

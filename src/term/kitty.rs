@@ -18,6 +18,7 @@ use super::{
     decode_png, place_image, CellSpan, DecodedImage, ImageBounds, ImagePlacement,
     MAX_IMAGE_MEMORY_BYTES, MAX_IMAGE_PIXELS,
 };
+use super::parser::OscLimiter;
 
 /// Upper bound on an accumulated base64 Kitty payload (~24 MiB base64 ≈ 18 MiB raw).
 const MAX_KITTY_BASE64_BYTES: usize = 24 * 1024 * 1024;
@@ -45,6 +46,8 @@ pub struct ApcScanner {
     state: ApcState,
     buf: Vec<u8>,
     overflow: bool,
+    /// Caps OSC payloads before they reach vte's unbounded `osc_raw` buffer.
+    osc: OscLimiter,
 }
 
 impl Default for ApcScanner {
@@ -59,6 +62,7 @@ impl ApcScanner {
             state: ApcState::Ground,
             buf: Vec::new(),
             overflow: false,
+            osc: OscLimiter::new(),
         }
     }
 
@@ -66,17 +70,20 @@ impl ApcScanner {
         self.state = ApcState::Ground;
         self.buf.clear();
         self.overflow = false;
+        self.osc.reset();
     }
 
     /// Scan `bytes`, invoking `on_event` with slices of non-APC terminal data and
     /// Kitty APC bodies (after `ESC _ G`) in exact arrival order.
     ///
     /// Guarantees that all bytes preceding an APC are delivered before the APC event runs,
-    /// so cursor position and terminal state are exact at placement time.
+    /// so cursor position and terminal state are exact at placement time. OSC payloads run
+    /// through `OscLimiter` first, so an unterminated string cannot grow vte's buffer.
     pub fn scan<F>(&mut self, bytes: &[u8], mut on_event: F)
     where
         F: FnMut(ApcEvent<'_>),
     {
+        let mut osc = std::mem::take(&mut self.osc);
         let mut i = 0;
         let len = bytes.len();
 
@@ -89,8 +96,16 @@ impl ApcScanner {
                             match bytes.get(i + 1) {
                                 Some(&b'_') => {
                                     if i > start {
-                                        on_event(ApcEvent::Normal(&bytes[start..i]));
+                                        osc.filter(&bytes[start..i], |kept| {
+                                            on_event(ApcEvent::Normal(kept))
+                                        });
                                     }
+                                    // The introducer stays in the stream: vte's own state
+                                    // machine needs the ESC to leave an OSC/DCS, and the
+                                    // '_' to enter its APC state (closed by the ST below).
+                                    osc.filter(&bytes[i..i + 2], |kept| {
+                                        on_event(ApcEvent::Normal(kept))
+                                    });
                                     self.buf.clear();
                                     self.overflow = false;
                                     self.state = ApcState::InApc;
@@ -104,7 +119,9 @@ impl ApcScanner {
                                 None => {
                                     // Trailing ESC at end of chunk: hold until next chunk.
                                     if i > start {
-                                        on_event(ApcEvent::Normal(&bytes[start..i]));
+                                        osc.filter(&bytes[start..i], |kept| {
+                                            on_event(ApcEvent::Normal(kept))
+                                        });
                                     }
                                     self.state = ApcState::AfterEsc;
                                     i += 1;
@@ -116,18 +133,20 @@ impl ApcScanner {
                         }
                     }
                     if self.state == ApcState::Ground && i > start {
-                        on_event(ApcEvent::Normal(&bytes[start..i]));
+                        osc.filter(&bytes[start..i], |kept| on_event(ApcEvent::Normal(kept)));
                     }
                 }
                 ApcState::AfterEsc => {
                     if bytes[i] == b'_' {
+                        // The held ESC belongs to the APC introducer.
+                        osc.filter(b"\x1b_", |kept| on_event(ApcEvent::Normal(kept)));
                         self.buf.clear();
                         self.overflow = false;
                         self.state = ApcState::InApc;
                         i += 1;
                     } else {
                         // The held ESC was NOT an APC introducer; flush it to VTE first.
-                        on_event(ApcEvent::Normal(&[0x1b]));
+                        osc.filter(&[0x1b], |kept| on_event(ApcEvent::Normal(kept)));
                         self.state = ApcState::Ground;
                         // Re-process `bytes[i]` in Ground state.
                     }
@@ -150,6 +169,9 @@ impl ApcScanner {
                             self.overflow = false;
                             self.state = ApcState::Ground;
                             i += 1;
+                            // vte entered APC on the forwarded introducer; give it the
+                            // cancel byte too so it leaves that state.
+                            osc.filter(&bytes[i - 1..i], |kept| on_event(ApcEvent::Normal(kept)));
                             break;
                         }
                         i += 1;
@@ -171,6 +193,8 @@ impl ApcScanner {
                         self.buf.clear();
                         self.overflow = false;
                         self.state = ApcState::Ground;
+                        // Keep vte's state machine in sync with the APC it entered.
+                        osc.filter(b"\x1b\\", |kept| on_event(ApcEvent::Normal(kept)));
                     } else if b == 0x1b {
                         if !self.overflow {
                             self.push_apc_slice(&[0x1b]);
@@ -185,6 +209,8 @@ impl ApcScanner {
                 }
             }
         }
+
+        self.osc = osc;
     }
 
     fn push_apc_slice(&mut self, slice: &[u8]) {
@@ -424,13 +450,18 @@ impl KittyStore {
     }
 
     pub fn remove_upload(&mut self, id: u32) {
+        self.pending_chunk = None;
         if let Some(removed) = self.uploads.remove(&id) {
             self.memory_bytes = self.memory_bytes.saturating_sub(removed.memory_bytes());
             self.order.retain(|&existing| existing != id);
         }
     }
 
-    pub fn get(&self, id: u32) -> Option<&KittyUploadedImage> {
+    /// Look up an upload for placement. Any command that is not an upload chunk ends a
+    /// pending chunked upload, so this read discards it instead of letting a later chunk
+    /// complete it with the wrong command.
+    pub fn get(&mut self, id: u32) -> Option<&KittyUploadedImage> {
+        self.pending_chunk = None;
         self.uploads.get(&id)
     }
 
@@ -459,6 +490,10 @@ impl KittyStore {
 
     /// Feed a chunked or single-shot transmit command. Returns `Some((cmd, cursor_row, cursor_col, payload))`
     /// once the final chunk (`m=0`) completes, or `None` while still accumulating `m=1` chunks.
+    ///
+    /// A chunk continues the pending upload only when it repeats no image id or the same
+    /// id; a command for a different image discards the pending chunk rather than
+    /// completing it with the wrong command.
     pub fn accumulate_transmit(
         &mut self,
         cmd: KittyCommand,
@@ -467,23 +502,33 @@ impl KittyStore {
         cursor_col: usize,
     ) -> Option<(KittyCommand, usize, usize, Vec<u8>)> {
         if let Some(mut builder) = self.pending_chunk.take() {
-            if !builder.overflow {
-                if builder.base64_buf.len().saturating_add(payload.len()) > MAX_KITTY_BASE64_BYTES {
-                    builder.overflow = true;
-                    builder.base64_buf.clear();
-                } else {
-                    builder.base64_buf.extend_from_slice(payload);
+            if cmd.id == 0 || cmd.id == builder.cmd.id {
+                if !builder.overflow {
+                    if builder.base64_buf.len().saturating_add(payload.len()) > MAX_KITTY_BASE64_BYTES
+                    {
+                        builder.overflow = true;
+                        builder.base64_buf.clear();
+                    } else {
+                        builder.base64_buf.extend_from_slice(payload);
+                    }
                 }
+                if cmd.more {
+                    self.pending_chunk = Some(builder);
+                    return None;
+                }
+                if builder.overflow {
+                    return None;
+                }
+                return Some((
+                    builder.cmd,
+                    builder.cursor_row,
+                    builder.cursor_col,
+                    builder.base64_buf,
+                ));
             }
-            if cmd.more {
-                self.pending_chunk = Some(builder);
-                None
-            } else if builder.overflow {
-                None
-            } else {
-                Some((builder.cmd, builder.cursor_row, builder.cursor_col, builder.base64_buf))
-            }
-        } else if cmd.more {
+            // Different image id: the pending chunk is gone, handle `cmd` on its own.
+        }
+        if cmd.more {
             let mut base64_buf = Vec::new();
             let overflow = if payload.len() > MAX_KITTY_BASE64_BYTES {
                 true
@@ -812,6 +857,59 @@ mod tests {
         // ED 3 clears scrollback and drops the scrollback image too.
         t.process_bytes(b"\x1b[3J");
         assert!(t.images().is_empty());
+    }
+
+    // --- S5: a chunked upload belongs to one image id ---
+
+    #[test]
+    fn a_chunk_for_another_image_discards_the_pending_chunk() {
+        let mut t = test_term();
+        let png_bytes = make_png(2, 2, &[[255, 0, 0, 255]; 4].concat());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let mid = b64.len() / 2;
+        let seq = format!(
+            "\x1b[1;1H\x1b_Ga=T,f=100,q=2,C=1,c=2,r=1,i=1,m=1;{}\x1b\\\x1b_Ga=T,f=100,q=2,C=1,c=2,r=1,i=2,m=0;{}\x1b\\",
+            &b64[..mid],
+            &b64[mid..]
+        );
+        t.process_bytes(seq.as_bytes());
+
+        assert!(
+            t.images().is_empty(),
+            "a chunk for another image id must not complete the pending upload"
+        );
+    }
+
+    #[test]
+    fn a_non_upload_command_discards_the_pending_chunk() {
+        let mut t = test_term();
+        let png_bytes = make_png(2, 2, &[[0, 255, 0, 255]; 4].concat());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let mid = b64.len() / 2;
+        // Half an upload, a placement (not an upload), then the other half with no id.
+        let seq = format!(
+            "\x1b[1;1H\x1b_Ga=T,f=100,q=2,C=1,c=2,r=1,i=1,m=1;{}\x1b\\\x1b_Ga=p,i=1,q=2\x1b\\\x1b_Gm=0;{}\x1b\\",
+            &b64[..mid],
+            &b64[mid..]
+        );
+        t.process_bytes(seq.as_bytes());
+
+        assert!(
+            t.images().is_empty(),
+            "a non-upload command must discard the pending chunk"
+        );
+    }
+
+    // --- S6: the APC scanner keeps vte's state machine in sync ---
+
+    #[test]
+    fn an_apc_after_an_unterminated_osc_does_not_swallow_its_esc() {
+        let mut t = test_term();
+        // The OSC is never terminated before the APC: vte needs the ESC to leave it.
+        t.process_bytes(b"\x1b]0;hello\x1b_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\x1b\\X");
+
+        assert_eq!(t.title, "hello", "the OSC is dispatched when the APC starts");
+        assert_eq!(t.grid[0].cells[0].c, 'X', "parsing resumes after the APC");
     }
 }
 
