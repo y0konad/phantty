@@ -1337,6 +1337,8 @@ impl Terminal {
                     &mut self.main_cursor_backup,
                     new_cols,
                     new_rows,
+                    &mut self.images,
+                    &mut self.image_memory_bytes,
                 );
             } else {
                 Self::reflow_screen(
@@ -1346,6 +1348,8 @@ impl Terminal {
                     &mut self.cursor,
                     new_cols,
                     new_rows,
+                    &mut self.images,
+                    &mut self.image_memory_bytes,
                 );
             }
         } else if new_rows < old_rows {
@@ -1506,6 +1510,8 @@ impl Terminal {
         cursor: &mut Cursor,
         new_cols: usize,
         new_rows: usize,
+        images: &mut VecDeque<StoredImage>,
+        image_memory_bytes: &mut usize,
     ) {
         let new_cols = new_cols.max(1);
         let new_rows = new_rows.max(1);
@@ -1513,10 +1519,14 @@ impl Terminal {
         let cursor_row_abs = scrollback_len + cursor.row;
 
         // 1. Join the soft-wrapped rows into logical lines, locating the cursor on it.
+        //    `old_rows` remembers, for every old absolute row, the logical line it joined
+        //    and its offset inside it, so an image anchor can be carried across (S4).
         let mut lines: Vec<Vec<Cell>> = Vec::with_capacity(scrollback_len + grid.len());
+        let mut old_rows: Vec<(usize, usize)> = Vec::with_capacity(scrollback_len + grid.len());
         let mut cursor_line = 0usize;
         let mut cursor_offset = 0usize;
         let mut current: Vec<Cell> = Vec::new();
+        let mut rows_in_current_line = 0usize;
         {
             let rows = scrollback
                 .iter()
@@ -1524,6 +1534,8 @@ impl Terminal {
                 .chain(grid.iter().map(|row| row.cells.as_slice()));
             for (idx, cells) in rows.enumerate() {
                 let offset_in_line = current.len();
+                old_rows.push((lines.len(), rows_in_current_line));
+                rows_in_current_line += 1;
                 // The marker is re-derived per produced row, so drop it while copying.
                 current.extend(cells.iter().map(|cell| {
                     let mut cell = *cell;
@@ -1537,6 +1549,7 @@ impl Terminal {
                 if !row_is_wrapped(cells) {
                     trim_line_tail(&mut current);
                     lines.push(std::mem::take(&mut current));
+                    rows_in_current_line = 0;
                 }
             }
         }
@@ -1547,10 +1560,13 @@ impl Terminal {
 
         // 2. Re-split every logical line at the new width.
         let mut visual: Vec<Vec<Cell>> = Vec::with_capacity(lines.len() + new_rows);
+        let mut line_base: Vec<usize> = Vec::with_capacity(lines.len());
+        let mut line_rows: Vec<usize> = Vec::with_capacity(lines.len());
         let mut cursor_base = 0usize;
         let mut cursor_rows = 0usize;
         for (line_idx, line) in lines.iter().enumerate() {
             let base = visual.len();
+            line_base.push(base);
             let mut start = 0usize;
             loop {
                 let mut end = (start + new_cols).min(line.len());
@@ -1570,6 +1586,7 @@ impl Terminal {
                 }
             }
             let rows_in_line = visual.len() - base;
+            line_rows.push(rows_in_line);
             let last = visual.len() - 1;
             for row in visual[base..last].iter_mut() {
                 set_row_wrapped(row, true);
@@ -1632,16 +1649,33 @@ impl Terminal {
         }
 
         // 5. Rebuild scrollback (bounded) and grid, and map the cursor back.
+        //
+        // S3: nothing is dropped. The window is the tail of the document, unless the
+        // cursor sits above it: then the window starts on the cursor so it stays on its
+        // text. Every row outside the window goes to scrollback (respecting its cap):
+        // the rows before it in order, and the rows after it at the front. Scrollback
+        // only sits above the viewport, so the rows after the cursor have no place after
+        // it; parking them at the front keeps the history the user scrolls into next to
+        // the screen. The cap evicts from the front, as everywhere else, so those parked
+        // rows are the first to go when it is full.
+        let tail_start = (start + new_rows).min(total);
+        let tail: Vec<Vec<Cell>> = visual.split_off(tail_start);
         let mut new_scrollback: VecDeque<Vec<Cell>> = VecDeque::new();
-        for cells in visual.drain(..start) {
+        let push_bounded = |scrollback: &mut VecDeque<Vec<Cell>>, cells: Vec<Cell>| {
             if scrollback_limit == 0 {
                 // Scrollback disabled: the overflow is simply discarded.
-                continue;
+                return;
             }
-            if new_scrollback.len() >= scrollback_limit {
-                new_scrollback.pop_front();
+            if scrollback.len() >= scrollback_limit {
+                scrollback.pop_front();
             }
-            new_scrollback.push_back(cells);
+            scrollback.push_back(cells);
+        };
+        for cells in tail {
+            push_bounded(&mut new_scrollback, cells);
+        }
+        for cells in visual.drain(..start) {
+            push_bounded(&mut new_scrollback, cells);
         }
         let mut new_grid: Vec<Row> = visual
             .into_iter()
@@ -1654,6 +1688,50 @@ impl Terminal {
             new_grid.push(Row::new(new_cols));
         }
         new_grid.truncate(new_rows);
+
+        // S4: carry every primary-screen image anchor across the reflow. An old row maps
+        // to the first visual row its logical line produced for it; when a line is split
+        // differently that is an approximation -- the anchor keeps the start of its old
+        // row, not the exact cell -- but it stays attached to the same content and always
+        // lands inside the new document. An anchor evicted by the scrollback cap goes
+        // with its line, exactly like scrollback eviction does elsewhere.
+        let new_scrollback_len = new_scrollback.len();
+        let tail_len = total - tail_start;
+        let dropped = tail_len + start - new_scrollback_len;
+        let document_rows = new_scrollback_len + new_rows;
+        images.retain_mut(|image| {
+            if image.alt_screen {
+                // The alternate grid is truncated, never reflowed, and its images are
+                // addressed by grid row; leave them alone.
+                return true;
+            }
+            if old_rows.is_empty() {
+                image.line = image.line.min(document_rows.saturating_sub(1));
+                return true;
+            }
+            let old = image.line.min(old_rows.len() - 1);
+            let (line_idx, row_offset) = old_rows[old];
+            let base = line_base[line_idx];
+            let rows_in_line = line_rows[line_idx].max(1);
+            let visual_row =
+                (base + row_offset.min(rows_in_line - 1)).min(total.saturating_sub(1));
+            let position = if visual_row >= tail_start {
+                visual_row - tail_start
+            } else if visual_row < start {
+                tail_len + visual_row
+            } else {
+                image.line = (new_scrollback_len + (visual_row - start))
+                    .min(document_rows.saturating_sub(1));
+                return true;
+            };
+            if position < dropped {
+                return false;
+            }
+            image.line = position - dropped;
+            true
+        });
+        *image_memory_bytes = images.iter().map(|image| image.memory_bytes()).sum();
+
         *scrollback = new_scrollback;
         *grid = new_grid;
         cursor.row = cursor_visual.saturating_sub(start).min(new_rows - 1);
@@ -2180,8 +2258,11 @@ impl Terminal {
         self.tab_stops = Self::default_tab_stops(self.cols);
         self.display_offset = 0;
         self.selection = None;
-        // A full reset blanks the screen, so the images drawn on it must not outlive it.
+        // A full reset blanks the screen, so the images drawn on it must not outlive it --
+        // including the ones still queued from the segment being parsed, which are
+        // accepted right after this reset returns.
         self.images.clear();
+        self.pending_images.clear();
         self.image_memory_bytes = 0;
         self.kitty_store.clear();
         self.apc_scanner.reset();
@@ -2386,6 +2467,36 @@ mod tests {
             0,
             "a zero scrollback limit must keep nothing after reflow"
         );
+    }
+
+    #[test]
+    fn narrowing_with_the_cursor_above_the_tail_keeps_every_row() {
+        // Eight 5-cell lines on a 4-row screen: the first five have already scrolled off
+        // and the cursor is moved to the top visible row, so the reflow window would start
+        // on the cursor and leave the rows below it past the grid's end.
+        let mut t = make_term(8, 4);
+        for i in 1..=8 {
+            t.process_bytes(format!("row{i}0\r\n").as_bytes());
+        }
+        assert_eq!(t.scrollback.len(), 5, "the head of the output scrolled off");
+        t.process_bytes(b"\x1b[1;1H");
+
+        // Each 5-cell line now takes two rows, so the document doubles in height.
+        t.resize(4, 4);
+
+        let mut document: Vec<String> = t
+            .scrollback
+            .iter()
+            .map(|cells| cells.iter().map(|cell| cell.c).collect())
+            .collect();
+        document.extend((0..4).map(|row| grid_line(&t, row)));
+        for i in 1..=8 {
+            let marker = format!("row{i}");
+            assert!(
+                document.iter().any(|line| line.contains(&marker)),
+                "row {marker} was dropped; grid+scrollback = {document:?}"
+            );
+        }
     }
 
     #[test]
@@ -3168,6 +3279,25 @@ mod tests {
         assert_eq!(t.image_memory_bytes, 0, "the memory accounting is released");
     }
 
+    #[test]
+    fn a_full_reset_drops_an_image_queued_in_the_same_chunk() {
+        let mut t = make_term(10, 6);
+        t.set_pixel_metrics(8, 8, 80, 48);
+        // CAN ends the OSC (vte dispatches it) without splitting the chunk, so the image
+        // is still queued when the RIS that follows resets the screen; it used to be
+        // stored right after the reset.
+        let mut chunk = osc_file_sequence("inline=1;width=2", &red_green_png());
+        chunk.pop(); // the BEL the helper appends
+        chunk.push(0x18); // CAN
+        chunk.extend_from_slice(b"\x1bc"); // RIS
+        t.process_bytes(&chunk);
+        assert!(
+            t.images().is_empty(),
+            "an image queued before the reset must not be stored after it"
+        );
+        assert_eq!(t.image_memory_bytes, 0, "the memory accounting stays released");
+    }
+
     // --- S5: the anchor is an absolute line, so scrolling moves the image with its content ---
 
     #[test]
@@ -3208,6 +3338,22 @@ mod tests {
             Some(0),
             "scrolling back shows the image on the top row again"
         );
+    }
+
+    #[test]
+    fn an_image_anchor_follows_its_line_across_a_column_reflow() {
+        let mut t = make_term(20, 6);
+        t.set_pixel_metrics(8, 16, 160, 96);
+        t.process_bytes(b"abcdef\r\nghijkl\r\n");
+        t.process_bytes(&osc_file_sequence("inline=1;width=2", &red_green_png()));
+        assert_eq!(t.images()[0].line, 2, "anchored on the third line");
+
+        // Each hard line above now takes two rows, so the anchor moves from absolute
+        // line 2 to line 4 -- still on the same (empty) line, under the same cursor.
+        t.resize(3, 6);
+        assert_eq!(t.images()[0].line, 4);
+        assert_eq!(t.images()[0].line, t.absolute_line(t.cursor.row));
+        assert!(t.images()[0].line < t.scrollback.len() + t.rows);
     }
 
     #[test]
