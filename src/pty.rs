@@ -47,6 +47,32 @@ fn winsize_differs(previous: Option<libc::winsize>, next: libc::winsize) -> bool
     }
 }
 
+/// Write every byte of `data` through `write`, which reports how many bytes it
+/// accepted (S7).
+///
+/// A short write advances the slice and loops; a `0`-byte write on a non-empty
+/// slice can never make progress, so it is reported as `WriteZero` instead of
+/// spinning forever. `EINTR` is retried, any other error is returned as is.
+fn write_all_with<F>(mut data: &[u8], mut write: F) -> io::Result<()>
+where
+    F: FnMut(&[u8]) -> io::Result<usize>,
+{
+    while !data.is_empty() {
+        match write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "write returned 0 bytes on a non-empty buffer",
+                ))
+            }
+            Ok(n) => data = &data[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 pub struct Pty {
     master_fd: RawFd,
     child_pid: libc::pid_t,
@@ -207,25 +233,21 @@ impl Pty {
     }
 
     /// Write bytes to the PTY (handles partial writes and EINTR).
-    pub fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
-        while !data.is_empty() {
+    pub fn write_all(&self, data: &[u8]) -> io::Result<()> {
+        write_all_with(data, |buf| {
             let n = unsafe {
                 libc::write(
                     self.master_fd,
-                    data.as_ptr() as *const libc::c_void,
-                    data.len(),
+                    buf.as_ptr() as *const libc::c_void,
+                    buf.len(),
                 )
             };
             if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
             }
-            data = &data[n as usize..];
-        }
-        Ok(())
+        })
     }
 
     /// Notify the kernel & child process of a terminal resize. The `winsize` carries
@@ -253,7 +275,8 @@ impl Pty {
 
 #[cfg(test)]
 mod tests {
-    use super::{winsize_differs, winsize_for};
+    use super::{winsize_differs, winsize_for, write_all_with};
+    use std::io;
 
     #[test]
     fn winsize_carries_the_grid_in_cells_and_in_grid_pixels() {
@@ -297,6 +320,53 @@ mod tests {
         let ws = winsize_for(80, 24, 8, 17);
         assert!(winsize_differs(Some(ws), winsize_for(81, 24, 8, 17)));
         assert!(winsize_differs(Some(ws), winsize_for(80, 25, 8, 17)));
+    }
+
+    // --- S7 (hardening): write_all cannot spin on a 0-byte write ---
+
+    #[test]
+    fn zero_byte_write_is_an_error_instead_of_a_spin() {
+        let mut calls = 0usize;
+        let result = write_all_with(b"payload", |_buf| {
+            calls += 1;
+            Ok(0)
+        });
+        let err = result.expect_err("a 0-byte write must not loop forever");
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(calls, 1, "the loop must stop at the first 0-byte write");
+    }
+
+    #[test]
+    fn short_writes_advance_until_every_byte_is_written() {
+        let mut written = Vec::new();
+        let result = write_all_with(b"abcdefgh", |buf| {
+            let n = buf.len().min(3);
+            written.extend_from_slice(&buf[..n]);
+            Ok(n)
+        });
+        assert!(result.is_ok());
+        assert_eq!(written, b"abcdefgh");
+    }
+
+    #[test]
+    fn interrupted_write_is_retried_and_other_errors_propagate() {
+        let mut calls = 0usize;
+        let result = write_all_with(b"xy", |buf| {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(buf.len())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 2, "EINTR is retried, not returned");
+
+        let result = write_all_with(b"xy", |_buf| Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        assert_eq!(
+            result.expect_err("a real error stops the loop").kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 }
 

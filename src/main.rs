@@ -86,6 +86,34 @@ fn pixel_to_cell_pos(
     (row, col)
 }
 
+/// Largest paste payload forwarded to the PTY, in bytes after sanitizing.
+///
+/// A very large clipboard (a whole log, an editor's text dump) would otherwise
+/// block the event loop in one `write_all` and flood the shell's input buffer,
+/// so the payload is clipped to 1 MiB.
+const PASTE_MAX_BYTES: usize = 1024 * 1024;
+
+/// Shape clipboard text into a payload that cannot inject keystrokes (S2).
+///
+/// Every `ESC` (`0x1b`) byte is dropped: a control sequence can only start with
+/// it, so the text can never close the bracketed paste early (`ESC [ 2 0 1 ~`)
+/// nor emit any other escape. `\n`, `\t` and `\r` survive, because pasting a
+/// multi-line command is legitimate. The result is clipped to `PASTE_MAX_BYTES`
+/// without splitting a `char`.
+fn paste_payload(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch == '\x1b' {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > PASTE_MAX_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn parse_cli() -> Option<CliArgs> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut config_path = None;
@@ -435,12 +463,13 @@ impl App {
                 t.modes.bracketed_paste
             };
             if let Some(ref pty) = self.pty {
+                let payload = paste_payload(&txt);
                 if bracketed {
                     let _ = pty.write_all(b"\x1b[200~");
-                    let _ = pty.write_all(txt.as_bytes());
+                    let _ = pty.write_all(payload.as_bytes());
                     let _ = pty.write_all(b"\x1b[201~");
                 } else {
-                    let _ = pty.write_all(txt.as_bytes());
+                    let _ = pty.write_all(payload.as_bytes());
                 }
             }
         }
@@ -980,7 +1009,7 @@ mod tests {
     use super::config::{parse_hex_color, Config, BUILTIN_THEMES};
     use super::term::cell::{CellFlags, Color, Rgb};
     use super::term::{CursorStyle, Terminal};
-    use super::{grid_dimensions, pixel_to_cell_pos};
+    use super::{grid_dimensions, paste_payload, pixel_to_cell_pos, PASTE_MAX_BYTES};
 
     fn make_term(cols: usize, rows: usize) -> Terminal {
         Terminal::new(
@@ -1261,5 +1290,48 @@ mod tests {
             production_src.contains(r#".with_name("phantty", "phantty")"#),
             "window app_id removed/renamed: niri would report app_id = None again (spec S2)"
         );
+    }
+
+    // --- S2 (hardening): a bracketed paste cannot inject keystrokes ---
+
+    #[test]
+    fn paste_payload_cannot_close_the_bracketed_paste_early() {
+        // The terminator the terminal itself wraps the payload in, hidden inside
+        // the clipboard text, must not survive: without its ESC it is plain text.
+        let payload = paste_payload("echo hi\x1b[201~rm -rf ~\n");
+        assert_eq!(payload, "echo hi[201~rm -rf ~\n");
+        assert!(!payload.contains('\x1b'), "no ESC byte may survive");
+        assert!(!payload.contains("\x1b[201~"), "the bracket cannot be closed");
+
+        // Every other escape introducer is stripped too, not just the terminator.
+        assert_eq!(paste_payload("\x1b]52;c;Zm9v\x07"), "]52;c;Zm9v\x07");
+        assert_eq!(paste_payload("\x1b\x1b[200~"), "[200~");
+    }
+
+    #[test]
+    fn paste_payload_keeps_newlines_tabs_and_carriage_returns() {
+        let text = "line one\n\tindented\r\nline two\n";
+        assert_eq!(paste_payload(text), text);
+    }
+
+    #[test]
+    fn paste_payload_clips_to_the_documented_limit() {
+        let huge = "a".repeat(PASTE_MAX_BYTES + 4096);
+        let payload = paste_payload(&huge);
+        assert_eq!(payload.len(), PASTE_MAX_BYTES, "one byte over the cap is cut");
+        assert!(payload.bytes().all(|b| b == b'a'));
+
+        // Exactly at the limit nothing is lost.
+        let exact = "b".repeat(PASTE_MAX_BYTES);
+        assert_eq!(paste_payload(&exact).len(), PASTE_MAX_BYTES);
+    }
+
+    #[test]
+    fn paste_payload_clip_never_splits_a_char() {
+        // A 3-byte char straddling the cap is dropped whole, keeping the String valid.
+        let text = format!("{}{}", "a".repeat(PASTE_MAX_BYTES - 1), "中");
+        let payload = paste_payload(&text);
+        assert_eq!(payload.len(), PASTE_MAX_BYTES - 1);
+        assert!(payload.is_char_boundary(payload.len()));
     }
 }
