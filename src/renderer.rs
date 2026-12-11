@@ -5,6 +5,8 @@ use crate::config::Config;
 use crate::font::{FontAtlas, FontStyle};
 use crate::term::cell::{resolve_color, CellFlags, Rgb};
 use crate::term::{CursorStyle, DecodedImage, ImagePlacement, Terminal, MAX_IMAGE_PIXELS};
+use crate::windows::BarRow;
+use unicode_width::UnicodeWidthChar;
 
 /// Fast integer alpha blend of `fg` over `bg` using 8-bit coverage `alpha` (0..=255).
 #[cfg(test)]
@@ -319,6 +321,89 @@ pub fn draw_toast(
     }
 }
 
+/// Draw the tab bar on screen row 0 with phantty's own font (S1).
+///
+/// Each `BarSegment` owns `width` columns; the active one is highlighted across
+/// its whole slot. The text was already truncated to the slot by `Windows`, so
+/// this only lays the glyphs out cell by cell (wide chars take two columns).
+pub fn draw_bar(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    bar: &BarRow,
+    fonts: &mut FontAtlas,
+    config: &Config,
+) {
+    if width == 0 || height == 0 || bar.segments.is_empty() {
+        return;
+    }
+    let pad_x = config.window_padding_x as usize;
+    let pad_y = config.window_padding_y as usize;
+    let cw = fonts.cell_width.max(1);
+    let ch = fonts.cell_height.max(1);
+    let baseline = fonts.baseline;
+
+    let mut slot_col = 0usize;
+    let total_cols = bar.width();
+    for segment in &bar.segments {
+        let slot_x = pad_x + slot_col * cw;
+        let slot_w = segment.width.min(total_cols.saturating_sub(slot_col)) * cw;
+        let (bg, fg) = if segment.active {
+            (config.selection_bg, config.selection_fg)
+        } else {
+            (config.background, config.foreground)
+        };
+        if segment.active {
+            fill_rect(buf, width, height, slot_x, pad_y, slot_w, ch, premul_argb(bg, 255));
+        }
+
+        let mut col = 0usize;
+        for c in segment.text.chars() {
+            let cell_span = UnicodeWidthChar::width(c).unwrap_or(0);
+            if cell_span == 0 {
+                continue;
+            }
+            if col + cell_span > segment.width {
+                break;
+            }
+            if c != ' ' {
+                let glyph = fonts.get_glyph(c, FontStyle::Regular);
+                let gm = glyph.metrics;
+                if gm.width > 0 && gm.height > 0 {
+                    let px = slot_x + col * cw;
+                    let gx_start = px as i32 + gm.xmin;
+                    let gy_start = pad_y as i32 + baseline + gm.y_offset;
+                    for gy in 0..gm.height {
+                        let dst_y = gy_start + gy as i32;
+                        if dst_y < 0 || dst_y >= height as i32 {
+                            continue;
+                        }
+                        let row_off = dst_y as usize * width;
+                        let bmp_off = gy * gm.width;
+                        for gx in 0..gm.width {
+                            let cov = glyph.bitmap[bmp_off + gx];
+                            if cov == 0 {
+                                continue;
+                            }
+                            let dst_x = gx_start + gx as i32;
+                            if dst_x < slot_x as i32
+                                || dst_x >= (slot_x + slot_w) as i32
+                                || dst_x >= width as i32
+                            {
+                                continue;
+                            }
+                            let idx = row_off + dst_x as usize;
+                            buf[idx] = blend_over_premul(buf[idx], fg, cov);
+                        }
+                    }
+                }
+            }
+            col += cell_span;
+        }
+        slot_col += segment.width;
+    }
+}
+
 /// Render the terminal viewport into the pixel slice (premultiplied ARGB8888).
 #[allow(clippy::too_many_arguments)]
 pub fn render_terminal(
@@ -330,6 +415,7 @@ pub fn render_terminal(
     config: &Config,
     focused: bool,
     toast: Option<&str>,
+    bar: &BarRow,
 ) {
     if width == 0 || height == 0 || buf.len() < width * height {
         return;
@@ -346,6 +432,8 @@ pub fn render_terminal(
     let cw = fonts.cell_width;
     let ch = fonts.cell_height;
     let baseline = fonts.baseline;
+    // S1: the bar owns screen row 0, the visible window starts at row 1.
+    let grid_top = pad_y + ch;
 
     let cursor_visible = term.cursor.visible && term.display_offset == 0;
     let cursor_row = term.cursor.row;
@@ -353,7 +441,7 @@ pub fn render_terminal(
     let cursor_style = term.cursor.style;
 
     for row_idx in 0..term.rows {
-        let py = pad_y + row_idx * ch;
+        let py = grid_top + row_idx * ch;
         if py >= height {
             break;
         }
@@ -505,9 +593,9 @@ pub fn render_terminal(
     // offset: an image whose line scrolled out returns `None` and is not drawn at all.
     let image_clip = (
         pad_x,
-        pad_y,
+        grid_top,
         (pad_x + term.cols.saturating_mul(cw)).min(width),
-        (pad_y + term.rows.saturating_mul(ch)).min(height),
+        (grid_top + term.rows.saturating_mul(ch)).min(height),
     );
     // An image only draws on the screen it was emitted on, so leaving the alternate screen
     // cannot paint an app's images over the shell's rows (and vice versa).
@@ -524,7 +612,7 @@ pub fn render_terminal(
             cw,
             ch,
             pad_x,
-            pad_y,
+            grid_top,
             image.pixels.placement,
         );
         draw_image_premul(buf, width, height, x, y, image_clip, &image.pixels);
@@ -550,6 +638,10 @@ pub fn render_terminal(
             premul_argb(config.selection_bg, 220),
         );
     }
+
+    // The bar is cheap to blit and the buffer is fully repainted each frame, so it
+    // is redrawn with the frame; only window-state changes alter its content (S1).
+    draw_bar(buf, width, height, bar, fonts, config);
 
     // Universal top-right "COPIED" / "COPIED ALL" notification badge (above text, cursor, and inline images)
     if let Some(label) = toast {

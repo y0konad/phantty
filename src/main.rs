@@ -7,7 +7,9 @@ mod pty;
 mod renderer;
 mod surface;
 mod term;
+mod windows;
 
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +19,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -26,11 +28,22 @@ use font::FontAtlas;
 use pty::Pty;
 use surface::PresentSurface;
 use term::{GridPoint, MouseMode, Selection, Terminal};
+use windows::Windows;
 
 #[derive(Debug)]
 enum UserEvent {
     PtyOutput,
-    PtyExited,
+    /// The reader thread of the window with this id reached EOF/HUP.
+    PtyExited(u64),
+}
+
+/// Runtime state of one window: its own terminal, pty and child.
+/// The `id` lets a `PtyExited` event be matched back to this window even after
+/// the user closed or reordered the others.
+struct Tab {
+    id: u64,
+    term: Arc<Mutex<Terminal>>,
+    pty: Pty,
 }
 
 struct CliArgs {
@@ -151,6 +164,9 @@ fn parse_cli() -> Option<CliArgs> {
                      SHORTCUTS:\n  \
                      Ctrl+Shift+C / V      Copy / Paste\n  \
                      Ctrl+Shift+A          Copy all terminal text\n  \
+                     Ctrl+Shift+T / W      New / close window\n  \
+                     Ctrl+Shift+Left/Right Previous / next window\n  \
+                     Ctrl+Shift+1..9       Jump to window N\n  \
                      Ctrl+= / - / 0        Zoom font in / out / reset\n  \
                      Shift+PgUp / PgDn     Scrollback navigation\n  \
                      Ctrl+Shift+R          Reload config",
@@ -192,8 +208,14 @@ struct App {
     surface: Option<PresentSurface>,
 
     fonts: FontAtlas,
+    /// Alias to the active tab's terminal, kept in step with `windows`/`tabs`.
     term: Arc<Mutex<Terminal>>,
-    pty: Option<Pty>,
+    windows: Windows,
+    tabs: Vec<Tab>,
+    next_tab_id: u64,
+    /// Total screen rows (bar + visible window), from the last resize.
+    screen_rows: usize,
+    os_title: String,
     redraw_pending: Arc<AtomicBool>,
 
     modifiers: ModifiersState,
@@ -226,9 +248,10 @@ impl App {
             / fonts.cell_height)
             .max(4);
 
+        // The bar owns screen row 0, so the initial grid starts one row short.
         let term = Arc::new(Mutex::new(Terminal::new(
             init_cols,
-            init_rows,
+            init_rows.saturating_sub(1).max(1),
             config.scrollback_limit,
             config.cursor_style,
             config.foreground,
@@ -247,7 +270,11 @@ impl App {
             surface: None,
             fonts,
             term,
-            pty: None,
+            windows: Windows::new(),
+            tabs: Vec::new(),
+            next_tab_id: 0,
+            screen_rows: init_rows,
+            os_title: "Phantty".to_string(),
             redraw_pending: Arc::new(AtomicBool::new(false)),
             modifiers: ModifiersState::empty(),
             scale_factor: 1.0,
@@ -262,7 +289,14 @@ impl App {
         })
     }
 
-    fn spawn_pty_and_reader(&mut self, cols: usize, rows: usize) -> Result<(), String> {
+    /// Spawn the pty and its kernel-blocking reader for one window.
+    fn spawn_pty_and_reader(
+        &mut self,
+        term: Arc<Mutex<Terminal>>,
+        id: u64,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Pty, String> {
         let pty = Pty::spawn(
             &self.config.shell,
             self.command.as_deref(),
@@ -273,9 +307,19 @@ impl App {
         )
         .map_err(|e| format!("Failed to spawn PTY: {}", e))?;
 
-        let fd = pty.master_fd();
+        // The reader gets its own descriptor: closing a window drops the Pty (and
+        // its master fd) while the reader may still be blocked in poll, and a raw
+        // fd number could be reused by the next window's pty before it wakes.
+        let dup = unsafe { libc::dup(pty.master_fd()) };
+        if dup < 0 {
+            return Err(format!(
+                "Failed to duplicate PTY fd: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let reader_fd = unsafe { OwnedFd::from_raw_fd(dup) };
+        let fd = reader_fd.as_raw_fd();
         let alive = pty.alive_flag();
-        let term = Arc::clone(&self.term);
         let redraw_pending = Arc::clone(&self.redraw_pending);
         let proxy = self.proxy.clone();
 
@@ -352,12 +396,107 @@ impl App {
                         break;
                     }
                 }
-                let _ = proxy.send_event(UserEvent::PtyExited);
+                let _ = proxy.send_event(UserEvent::PtyExited(id));
+                // Closing the duplicated descriptor here (on drop) keeps it out of
+                // the fd table only after this reader is done with it.
+                drop(reader_fd);
             })
             .map_err(|e| format!("Failed to spawn PTY reader thread: {}", e))?;
 
-        self.pty = Some(pty);
+        Ok(pty)
+    }
+
+    /// The pty of the visible window (the only one that receives input).
+    fn active_pty(&self) -> Option<&Pty> {
+        let index = self.windows.active_index()?;
+        self.tabs.get(index).map(|tab| &tab.pty)
+    }
+
+    /// Point the `term` alias at the active tab.
+    ///
+    /// Selection and display offset live inside each `Terminal`, so switching
+    /// keeps them per window instead of resetting them (the smaller change).
+    fn activate(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get(index) {
+            self.term = Arc::clone(&tab.term);
+        }
+    }
+
+    /// Display name of the configured program (basename, for the bar fallback).
+    fn program_name(&self) -> String {
+        let raw = self
+            .command
+            .as_ref()
+            .and_then(|cmd| cmd.first())
+            .map(String::as_str)
+            .unwrap_or(&self.config.shell);
+        std::path::Path::new(raw)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(raw)
+            .to_string()
+    }
+
+    /// Create a window with its own terminal, pty and child, and focus it.
+    fn open_window(&mut self, cols: usize, total_rows: usize) -> Result<(), String> {
+        let rows = total_rows.saturating_sub(1).max(1);
+        let term = Arc::new(Mutex::new(Terminal::new(
+            cols,
+            rows,
+            self.config.scrollback_limit,
+            self.config.cursor_style,
+            self.config.foreground,
+            self.config.background,
+        )));
+        let (cell_width, cell_height) = (self.fonts.cell_width, self.fonts.cell_height);
+        {
+            let mut t = term.lock().unwrap();
+            t.set_pixel_metrics(
+                cell_width,
+                cell_height,
+                cols * cell_width,
+                rows * cell_height,
+            );
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        // Spawn before publishing the entry: a failure leaves the model untouched.
+        let pty = self.spawn_pty_and_reader(Arc::clone(&term), id, cols, rows)?;
+        let program = self.program_name();
+        let index = self.windows.push("", program);
+        self.tabs.push(Tab { id, term, pty });
+        self.activate(index);
         Ok(())
+    }
+
+    /// Close the window at `index` (S4) and exit when it was the last one.
+    fn close_window(&mut self, event_loop: &ActiveEventLoop, index: usize) {
+        if index >= self.windows.len() {
+            return;
+        }
+        // Dropping the tab drops its pty, which hangs up the child (Pty::drop).
+        let new_active = self.windows.close(index);
+        self.tabs.remove(index);
+        match new_active {
+            Some(active) => {
+                self.activate(active);
+                self.request_redraw();
+            }
+            None => event_loop.exit(),
+        }
+    }
+
+    /// Pull OSC 0/2 titles out of every terminal into the window model.
+    fn sync_window_titles(&mut self) {
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let mut term = tab.term.lock().unwrap();
+            if term.title_dirty {
+                term.title_dirty = false;
+                let title = term.title.clone();
+                drop(term);
+                self.windows.set_title(index, title);
+            }
+        }
     }
 
     fn grid_size_for_pixels(&self, width: u32, height: u32) -> (usize, usize) {
@@ -372,11 +511,14 @@ impl App {
     }
 
     fn pixel_to_cell(&self, x: f64, y: f64) -> (usize, usize) {
-        let (cols, rows) = {
+        let (cols, window_rows) = {
             let t = self.term.lock().unwrap();
             (t.cols, t.rows)
         };
-        pixel_to_cell_pos(
+        // Map through the full screen (bar included) so row 0 is the bar and the
+        // first window row is screen row 1.
+        let rows = self.screen_rows.max(window_rows + 1);
+        let (screen_row, col) = pixel_to_cell_pos(
             x,
             y,
             self.config.window_padding_x,
@@ -385,7 +527,8 @@ impl App {
             self.fonts.cell_height,
             cols,
             rows,
-        )
+        );
+        (windows::window_row(screen_row, rows).unwrap_or(0), col)
     }
 
     fn handle_resize(&mut self, width: u32, height: u32) {
@@ -396,23 +539,24 @@ impl App {
             surface.resize(width, height);
         }
         let (cols, rows) = self.grid_size_for_pixels(width, height);
+        self.screen_rows = rows;
+        // S1/S5: the bar takes screen row 0, every window gets `rows - 1` rows.
+        let window_rows = rows.saturating_sub(1).max(1);
         let (cell_width, cell_height) = (self.fonts.cell_width, self.fonts.cell_height);
-        {
-            let mut t = self.term.lock().unwrap();
-            t.resize(cols, rows);
+        for tab in &mut self.tabs {
+            let mut t = tab.term.lock().unwrap();
+            t.resize(cols, window_rows);
             // S2: publish the geometry the renderer draws with, so `CSI 16 t` / `CSI 14 t`
             // report the real numbers instead of the 9x18 fallback.
             t.set_pixel_metrics(
                 cell_width,
                 cell_height,
                 cols * cell_width,
-                rows * cell_height,
+                window_rows * cell_height,
             );
-        }
-        // S9: the PTY geometry is the grid in cells plus the grid in pixels, from the
-        // same integer cell metrics the grid uses -- never the window size.
-        if let Some(ref mut pty) = self.pty {
-            let _ = pty.resize(cols, rows, cell_width, cell_height);
+            // S9: the PTY geometry is the grid in cells plus the grid in pixels, from the
+            // same integer cell metrics the grid uses -- never the window size.
+            let _ = tab.pty.resize(cols, window_rows, cell_width, cell_height);
         }
     }
 
@@ -462,7 +606,7 @@ impl App {
                 t.reset_display_offset();
                 t.modes.bracketed_paste
             };
-            if let Some(ref pty) = self.pty {
+            if let Some(pty) = self.active_pty() {
                 let payload = paste_payload(&txt);
                 if bracketed {
                     let _ = pty.write_all(b"\x1b[200~");
@@ -485,8 +629,8 @@ impl App {
         ) {
             self.fonts = new_fonts;
         }
-        {
-            let mut t = self.term.lock().unwrap();
+        for tab in &self.tabs {
+            let mut t = tab.term.lock().unwrap();
             t.theme_fg = self.config.foreground;
             t.theme_bg = self.config.background;
             t.cursor.style = self.config.cursor_style;
@@ -514,7 +658,7 @@ impl App {
 
     fn redraw(&mut self) {
         self.redraw_pending.store(false, Ordering::Release);
-        let Some(ref win) = self.window else {
+        let Some(win) = self.window.as_ref().cloned() else {
             return;
         };
         let sz = win.inner_size();
@@ -522,21 +666,24 @@ impl App {
             return;
         }
 
-        // Sync window title & OSC 52 clipboard if needed
-        let (new_title, osc_clip) = {
-            let mut t = self.term.lock().unwrap();
-            let title = if t.title_dirty {
-                t.title_dirty = false;
-                Some(t.title.clone())
-            } else {
-                None
-            };
-            let clip = t.clipboard_write.take();
-            (title, clip)
-        };
-        if let Some(title) = new_title {
-            win.set_title(&title);
+        // Titles from every child feed the bar; the active one also names the OS window.
+        self.sync_window_titles();
+        if self.windows.is_empty() {
+            return;
         }
+        let active_title = self
+            .windows
+            .active()
+            .map(|entry| entry.title().to_string())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| "Phantty".to_string());
+        if active_title != self.os_title {
+            win.set_title(&active_title);
+            self.os_title = active_title;
+        }
+
+        // Sync OSC 52 clipboard if needed
+        let osc_clip = self.term.lock().unwrap().clipboard_write.take();
         if let Some(clip) = osc_clip {
             self.set_clipboard_text(&clip, "COPIED");
         }
@@ -554,11 +701,12 @@ impl App {
             return;
         };
         let mut t = self.term.lock().unwrap();
+        let bar = self.windows.bar_row(t.cols);
         let fonts = &mut self.fonts;
         let config = &self.config;
         let focused = self.focused;
         surface.present_with(sz.width as usize, sz.height as usize, |buffer, w, h| {
-            renderer::render_terminal(buffer, w, h, &mut t, fonts, config, focused, toast);
+            renderer::render_terminal(buffer, w, h, &mut t, fonts, config, focused, toast, &bar);
         });
     }
 }
@@ -602,23 +750,12 @@ impl ApplicationHandler<UserEvent> for App {
         surface.resize(sz.width, sz.height);
 
         let (cols, rows) = self.grid_size_for_pixels(sz.width, sz.height);
-        let (cell_width, cell_height) = (self.fonts.cell_width, self.fonts.cell_height);
-        {
-            let mut t = self.term.lock().unwrap();
-            t.resize(cols, rows);
-            // S2: the PTY is spawned right below and may ask for the cell size at once.
-            t.set_pixel_metrics(
-                cell_width,
-                cell_height,
-                cols * cell_width,
-                rows * cell_height,
-            );
-        }
+        self.screen_rows = rows;
 
         self.window = Some(window);
         self.surface = Some(surface);
 
-        if let Err(e) = self.spawn_pty_and_reader(cols, rows) {
+        if let Err(e) = self.open_window(cols, rows) {
             eprintln!("{}", e);
             event_loop.exit();
             return;
@@ -632,8 +769,11 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PtyOutput => {
                 self.request_redraw();
             }
-            UserEvent::PtyExited => {
-                event_loop.exit();
+            UserEvent::PtyExited(id) => {
+                // A child died: close its window (S4). The last one exits phantty.
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.close_window(event_loop, index);
+                }
             }
         }
     }
@@ -664,7 +804,7 @@ impl ApplicationHandler<UserEvent> for App {
                     t.modes.focus_events
                 };
                 if send_focus {
-                    if let Some(ref pty) = self.pty {
+                    if let Some(pty) = self.active_pty() {
                         let seq = if focused { b"\x1b[I" } else { b"\x1b[O" };
                         let _ = pty.write_all(seq);
                     }
@@ -683,6 +823,64 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 let ctrl = self.modifiers.control_key();
                 let shift = self.modifiers.shift_key();
+
+                // Window (tab) shortcuts, consumed before the shell sees them (S2).
+                // Letters match case-insensitively because Shift may hand us "T"/"W";
+                // digits use the physical key because Shift turns 1 into "!".
+                if ctrl && shift {
+                    match &event.logical_key {
+                        Key::Character(s) if s.eq_ignore_ascii_case("t") => {
+                            let cols = self.term.lock().unwrap().cols;
+                            if let Err(e) = self.open_window(cols, self.screen_rows) {
+                                eprintln!("{}", e);
+                            }
+                            self.request_redraw();
+                            return;
+                        }
+                        Key::Character(s) if s.eq_ignore_ascii_case("w") => {
+                            if let Some(index) = self.windows.active_index() {
+                                self.close_window(event_loop, index);
+                            }
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowRight) => {
+                            if let Some(index) = self.windows.next() {
+                                self.activate(index);
+                                self.request_redraw();
+                            }
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowLeft) => {
+                            if let Some(index) = self.windows.previous() {
+                                self.activate(index);
+                                self.request_redraw();
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        let number = match code {
+                            KeyCode::Digit1 => 1,
+                            KeyCode::Digit2 => 2,
+                            KeyCode::Digit3 => 3,
+                            KeyCode::Digit4 => 4,
+                            KeyCode::Digit5 => 5,
+                            KeyCode::Digit6 => 6,
+                            KeyCode::Digit7 => 7,
+                            KeyCode::Digit8 => 8,
+                            KeyCode::Digit9 => 9,
+                            _ => 0,
+                        };
+                        if number > 0 {
+                            if let Some(index) = self.windows.jump(number) {
+                                self.activate(index);
+                                self.request_redraw();
+                            }
+                            return;
+                        }
+                    }
+                }
 
                 // Built-in copy/paste/reload shortcuts
                 if ctrl && shift {
@@ -758,7 +956,7 @@ impl ApplicationHandler<UserEvent> for App {
                 };
 
                 if let Some(bytes) = input::encode_key(&event, self.modifiers, &modes) {
-                    if let Some(ref pty) = self.pty {
+                    if let Some(pty) = self.active_pty() {
                         let _ = pty.write_all(&bytes);
                     }
                 }
@@ -779,7 +977,7 @@ impl ApplicationHandler<UserEvent> for App {
                     {
                         let code = if self.mouse_down { 32 } else { 35 };
                         let seq = input::encode_sgr_mouse(code, col, row, true);
-                        if let Some(ref pty) = self.pty {
+                        if let Some(pty) = self.active_pty() {
                             let _ = pty.write_all(&seq);
                         }
                     }
@@ -827,7 +1025,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.mouse_down = pressed;
                     }
                     let seq = input::encode_sgr_mouse(code, col, row, pressed);
-                    if let Some(ref pty) = self.pty {
+                    if let Some(pty) = self.active_pty() {
                         let _ = pty.write_all(&seq);
                     }
                     return;
@@ -939,7 +1137,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let (row, col) = self.pixel_to_cell(self.mouse_pos.0, self.mouse_pos.1);
                     let code = if lines > 0 { 64 } else { 65 };
                     let seq = input::encode_sgr_mouse(code, col, row, true);
-                    if let Some(ref pty) = self.pty {
+                    if let Some(pty) = self.active_pty() {
                         for _ in 0..lines.unsigned_abs().min(5) {
                             let _ = pty.write_all(&seq);
                         }
@@ -951,7 +1149,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.request_redraw();
                 } else {
                     // In alt screen without mouse mode (e.g. `less`), translate wheel to Up/Down arrows
-                    if let Some(ref pty) = self.pty {
+                    if let Some(pty) = self.active_pty() {
                         let seq = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
                         for _ in 0..lines.unsigned_abs().min(5) {
                             let _ = pty.write_all(seq);
