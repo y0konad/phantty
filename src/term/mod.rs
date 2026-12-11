@@ -711,6 +711,11 @@ pub struct Terminal {
     pub theme_fg: Rgb,
     pub theme_bg: Rgb,
 
+    /// OSC 133 command-status coloring: input span (absolute row, col) and scroll counter.
+    lines_scrolled: i64,
+    cmd_start: Option<(i64, usize)>,
+    cmd_end: Option<(i64, usize)>,
+
     apc_scanner: kitty::ApcScanner,
     kitty_store: kitty::KittyStore,
     vte_parser: vte::Parser,
@@ -765,6 +770,9 @@ impl Terminal {
             image_memory_limit: MAX_IMAGE_MEMORY_BYTES,
             theme_fg,
             theme_bg,
+            lines_scrolled: 0,
+            cmd_start: None,
+            cmd_end: None,
             apc_scanner: kitty::ApcScanner::new(),
             kitty_store: kitty::KittyStore::new(),
             vte_parser: vte::Parser::new(),
@@ -1309,6 +1317,8 @@ impl Terminal {
             return;
         }
         let cols_changed = new_cols != self.cols;
+        self.cmd_start = None;
+        self.cmd_end = None;
         let old_rows = self.rows;
 
         // S8/S12: a column change reflows the primary screen wherever it lives. While the
@@ -1736,6 +1746,68 @@ impl Terminal {
         }
     }
 
+    /// OSC 133 semantic prompt marks: `B` = input starts, `C` = command runs,
+    /// `D;code` = finished. The typed command is tinted green (exit 0) or red.
+    pub(crate) fn semantic_mark(&mut self, kind: u8, code: Option<i32>) {
+        if self.in_alt_screen {
+            return;
+        }
+        let here = (self.lines_scrolled + self.cursor.row as i64, self.cursor.col);
+        match kind {
+            b'A' => {
+                self.cmd_start = None;
+                self.cmd_end = None;
+            }
+            b'B' => self.cmd_start = Some(here),
+            b'C' => {
+                if self.cmd_start.is_some() {
+                    self.cmd_end = Some(here);
+                }
+            }
+            b'D' => {
+                if let (Some(start), Some(end)) = (self.cmd_start.take(), self.cmd_end.take()) {
+                    let color = Color::Indexed(if code.unwrap_or(0) == 0 { 2 } else { 1 });
+                    self.tint_span(start, end, color);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tint_span(&mut self, start: (i64, usize), end: (i64, usize), color: Color) {
+        let cols = self.cols;
+        let first = start.0 * cols as i64 + start.1 as i64;
+        let last = end.0 * cols as i64 + end.1 as i64;
+        for pos in first..last {
+            let (abs, col) = (pos.div_euclid(cols as i64), pos.rem_euclid(cols as i64) as usize);
+            let rel = abs - self.lines_scrolled;
+            let cells: &mut Vec<Cell> = if rel >= 0 {
+                match self.grid.get_mut(rel as usize) {
+                    Some(r) => {
+                        r.dirty = true;
+                        &mut r.cells
+                    }
+                    None => continue,
+                }
+            } else {
+                let idx = self.scrollback.len() as i64 + rel;
+                if idx < 0 {
+                    continue;
+                }
+                match self.scrollback.get_mut(idx as usize) {
+                    Some(c) => c,
+                    None => continue,
+                }
+            };
+            if let Some(cell) = cells.get_mut(col) {
+                if cell.c != ' ' {
+                    cell.fg = color;
+                }
+            }
+        }
+        self.full_redraw = true;
+    }
+
     /// Hard line feed (LF / VT / FF / IND / NEL): the row being left ends the logical
     /// line, so it drops the soft-wrap marker before the cursor moves on (S8).
     pub(crate) fn linefeed(&mut self) {
@@ -1784,6 +1856,10 @@ impl Terminal {
 
         let save_to_scrollback =
             !self.in_alt_screen && top == 0 && bottom == self.rows - 1 && self.scrollback_limit > 0;
+
+        if !self.in_alt_screen && top == 0 && bottom == self.rows - 1 {
+            self.lines_scrolled += n as i64;
+        }
 
         for _ in 0..n {
             let mut removed = self.grid.remove(top);
@@ -3706,5 +3782,15 @@ mod tests {
             Some("TUI top\nTUI body"),
             "alt screen all_text must not leak primary scrollback"
         );
+    }
+
+    #[test]
+    fn osc_133_tints_command_by_exit_status() {
+        let mut t = Terminal::new(20, 4, 100, CursorStyle::Block, Rgb::from_u32(0xFFFFFF), Rgb::from_u32(0));
+        t.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+        assert_eq!(t.grid[0].cells[2].fg, Color::Indexed(2));
+        assert_eq!(t.grid[0].cells[0].fg, Color::DefaultFg);
+        t.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07zz\r\n\x1b]133;C\x07\x1b]133;D;127\x07");
+        assert_eq!(t.grid[1].cells[2].fg, Color::Indexed(1));
     }
 }

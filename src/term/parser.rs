@@ -380,6 +380,16 @@ impl Perform for Terminal {
             // OSC 1337: iTerm2 proprietary sequences. Only `File=` (inline images) is
             // supported; every other 1337 command is ignored, never answered.
             "1337" => self.osc_1337(params),
+            // OSC 133: shell integration marks (A/B/C/D;exit)
+            "133" => {
+                if let Some(k) = params.get(1).and_then(|p| p.first()).copied() {
+                    let code = params
+                        .get(2)
+                        .and_then(|p| std::str::from_utf8(p).ok())
+                        .and_then(|p| p.parse().ok());
+                    self.semantic_mark(k, code);
+                }
+            }
             _ => {}
         }
     }
