@@ -43,6 +43,10 @@ scrollback-limit = 10000
 ```
 
 ## Atajos de teclado
+- `Ctrl + Shift + T`: Abrir una ventana nueva (pestaña) con su propia shell
+- `Ctrl + Shift + W`: Cerrar la ventana activa; el foco pasa a la vecina
+- `Ctrl + Shift + →` / `Ctrl + Shift + ←`: Ventana siguiente / anterior
+- `Ctrl + Shift + 1..9`: Saltar a la ventana N
 - Seleccionar con el mouse (arrastrar / doble clic / triple clic): Copia automáticamente y muestra `Copied` arriba a la derecha (también ante copias OSC 52 desde `pi`, `opencode`, `nvim`)
 - `Ctrl + Shift + C` / `Ctrl + Shift + V`: Copiar / Pegar
 - `Ctrl + =` / `Ctrl + -` / `Ctrl + 0`: Aumentar / Reducir / Restablecer tamaño de fuente
