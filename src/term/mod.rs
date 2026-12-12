@@ -686,7 +686,23 @@ pub struct Terminal {
 
     pub title: String,
     pub title_dirty: bool,
+    /// Whole-frame invalidation flag: `true` means the next `take_dirty_rows` reports a
+    /// full repaint instead of a per-row mask.
     pub full_redraw: bool,
+
+    /// Reusable per-row dirty mask handed out by `take_dirty_rows`, one entry per row.
+    #[allow(dead_code)] // consumed by the renderer in a follow-up change
+    dirty_mask: Vec<bool>,
+    /// Cursor/selection/offset seen at the last `take_dirty_rows`. Changes made outside
+    /// this module (`parser.rs` writes `cursor` directly, `main.rs` owns `selection`)
+    /// are folded into the mask by comparing against these instead of marking every
+    /// write site.
+    #[allow(dead_code)] // consumed by the renderer in a follow-up change
+    observed_cursor: Cursor,
+    #[allow(dead_code)] // consumed by the renderer in a follow-up change
+    observed_selection: Option<Selection>,
+    #[allow(dead_code)] // consumed by the renderer in a follow-up change
+    observed_display_offset: usize,
 
     /// Queued bytes to send back to the PTY (e.g. DSR cursor position, DA1/DA2, OSC 10/11).
     pub pty_responses: Vec<u8>,
@@ -761,6 +777,10 @@ impl Terminal {
             title: String::from("Phantty"),
             title_dirty: false,
             full_redraw: true,
+            dirty_mask: vec![false; rows],
+            observed_cursor: cursor,
+            observed_selection: None,
+            observed_display_offset: 0,
             pty_responses: Vec::new(),
             clipboard_write: None,
             pixel_metrics: PixelMetrics::default(),
@@ -943,6 +963,11 @@ impl Terminal {
         if self.scrollback.pop_front().is_none() {
             return;
         }
+        // The visible window over scrollback shifted: a scrolled-up viewport can no
+        // longer be described row by row.
+        if self.display_offset > 0 {
+            self.full_redraw = true;
+        }
         let mut new_bytes = 0usize;
         self.images.retain_mut(|img| {
             let keep = if img.alt_screen {
@@ -1089,6 +1114,16 @@ impl Terminal {
             // the following text into the image, one row higher would open a gap.
             self.cursor.pending_wrap = false;
             self.cursor.row = (self.cursor.row + stored.pixels.placement.rows - 1).min(self.rows - 1);
+            // The image covers the rows ending at the cursor: repaint all of them.
+            let first = self
+                .cursor
+                .row
+                .saturating_sub(stored.pixels.placement.rows.saturating_sub(1));
+            for row in first..=self.cursor.row {
+                if let Some(grid_row) = self.grid.get_mut(row) {
+                    grid_row.dirty = true;
+                }
+            }
         }
         self.image_memory_bytes += cost;
         self.images.push_back(stored);
@@ -1104,6 +1139,8 @@ impl Terminal {
                 break;
             };
             self.image_memory_bytes = self.image_memory_bytes.saturating_sub(oldest.memory_bytes());
+            // An evicted image disappears from the screen.
+            self.full_redraw = true;
         }
     }
 
@@ -1485,11 +1522,92 @@ impl Terminal {
         self.full_redraw = true;
     }
 
+    /// Mark every row of both screens dirty: the next `take_dirty_rows` reports a full
+    /// repaint.
     pub fn mark_all_dirty(&mut self) {
-        for row in &mut self.grid {
+        for row in self.grid.iter_mut().chain(self.alt_grid.iter_mut()) {
             row.dirty = true;
         }
         self.full_redraw = true;
+    }
+
+    /// Consume the dirty-row mask for the visible screen.
+    ///
+    /// `None` means the whole frame must be repainted (a full repaint was requested or an
+    /// external change invalidated it). Otherwise the slice holds one flag per row and is
+    /// reused on the next call; each row's mark is cleared as it is consumed, so a change
+    /// is reported exactly once.
+    #[allow(dead_code)] // consumed by the renderer in a follow-up change
+    pub fn take_dirty_rows(&mut self) -> Option<&[bool]> {
+        self.reconcile_external_changes();
+        if self.full_redraw {
+            self.full_redraw = false;
+            for row in &mut self.grid {
+                row.dirty = false;
+            }
+            self.observe_current_state();
+            return None;
+        }
+        self.dirty_mask.clear();
+        self.dirty_mask
+            .extend(self.grid.iter_mut().map(|row| std::mem::take(&mut row.dirty)));
+        self.observe_current_state();
+        Some(&self.dirty_mask)
+    }
+
+    /// Whether `row` would be repainted by the next `take_dirty_rows`. Unlike
+    /// `take_dirty_rows` this never clears the marks.
+    #[allow(dead_code)] // consumed by the renderer in a follow-up change
+    pub fn is_dirty(&self, row: usize) -> bool {
+        if self.full_redraw
+            || self.selection != self.observed_selection
+            || self.display_offset != self.observed_display_offset
+        {
+            return true;
+        }
+        let Some(grid_row) = self.grid.get(row) else {
+            return false;
+        };
+        if grid_row.dirty {
+            return true;
+        }
+        let (prev, cur) = (self.observed_cursor, self.cursor);
+        let cursor_changed = prev.row != cur.row
+            || prev.col != cur.col
+            || prev.visible != cur.visible
+            || prev.style != cur.style;
+        cursor_changed && (row == prev.row || row == cur.row)
+    }
+
+    /// Fold changes made outside this module into the dirty state: `parser.rs` moves
+    /// `cursor` directly and `main.rs` owns `selection`, so they are compared against
+    /// what the last consumer saw instead of being marked at every write site.
+    #[allow(dead_code)] // consumed by the renderer in a follow-up change
+    fn reconcile_external_changes(&mut self) {
+        if self.selection != self.observed_selection
+            || self.display_offset != self.observed_display_offset
+        {
+            self.full_redraw = true;
+        }
+        let (prev, cur) = (self.observed_cursor, self.cursor);
+        let cursor_changed = prev.row != cur.row
+            || prev.col != cur.col
+            || prev.visible != cur.visible
+            || prev.style != cur.style;
+        if cursor_changed {
+            for row in [prev.row, cur.row] {
+                if let Some(grid_row) = self.grid.get_mut(row) {
+                    grid_row.dirty = true;
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)] // consumed by the renderer in a follow-up change
+    fn observe_current_state(&mut self) {
+        self.observed_cursor = self.cursor;
+        self.observed_selection = self.selection;
+        self.observed_display_offset = self.display_offset;
     }
 
     // === S8/S12: primary-screen reflow ===
@@ -1890,7 +2008,11 @@ impl Terminal {
     /// line, so it drops the soft-wrap marker before the cursor moves on (S8).
     pub(crate) fn linefeed(&mut self) {
         let row = self.cursor.row;
+        let changed = row_is_wrapped(&self.grid[row].cells);
         set_row_wrapped(&mut self.grid[row].cells, false);
+        if changed {
+            self.grid[row].dirty = true;
+        }
         self.advance_row();
     }
 
@@ -1898,7 +2020,11 @@ impl Terminal {
     /// keeps the soft-wrap marker that lets a later reflow join the two rows (S8).
     fn wrap_linefeed(&mut self) {
         let row = self.cursor.row;
+        let changed = !row_is_wrapped(&self.grid[row].cells);
         set_row_wrapped(&mut self.grid[row].cells, true);
+        if changed {
+            self.grid[row].dirty = true;
+        }
         self.advance_row();
     }
 
@@ -3939,4 +4065,160 @@ mod tests {
         t.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07zz\r\n\x1b]133;C\x07\x1b]133;D;127\x07");
         assert_eq!(t.grid[1].cells[2].fg, Color::Indexed(1));
     }
+
+    // --- Dirty-row tracking: the mask must cover everything that can change on screen ---
+
+    fn dirty_setup(cols: usize, rows: usize) -> Terminal {
+        let mut t = make_term(cols, rows);
+        t.process_bytes(b"alpha\r\nbravo\r\ncharlie\r\ndelta\r\necho\r\nfoxtrot");
+        // Consume the initial full repaint and every mark the setup produced.
+        let _ = t.take_dirty_rows();
+        t
+    }
+
+    fn snapshot(t: &Terminal) -> Vec<Vec<Cell>> {
+        t.grid.iter().map(|row| row.cells.clone()).collect()
+    }
+
+    /// The mask may be a full repaint (`None`); otherwise every row whose cells differ
+    /// from the snapshot -- char, foreground, background and flags via `Cell`'s equality --
+    /// must be marked dirty.
+    fn assert_changed_rows_are_dirty(t: &mut Terminal, before: &[Vec<Cell>], what: &str) {
+        let mask: Vec<bool> = match t.take_dirty_rows() {
+            None => return,
+            Some(mask) => mask.to_vec(),
+        };
+        assert_eq!(mask.len(), t.rows, "{what}: mask length");
+        for (row, old) in before.iter().enumerate() {
+            let Some(new) = t.grid.get(row) else { continue };
+            if *old != new.cells {
+                assert!(
+                    mask[row],
+                    "{what}: row {row} changed but is not marked dirty"
+                );
+            }
+        }
+        for (row, dirty) in mask.iter().enumerate().skip(before.len()) {
+            assert!(*dirty, "{what}: new row {row} is not marked dirty");
+        }
+    }
+
+    #[test]
+    fn every_mutation_marks_the_rows_it_changes() {
+        type Op = Box<dyn Fn(&mut Terminal)>;
+        let cases: Vec<(&str, Op)> = vec![
+            ("print one char", Box::new(|t| t.process_bytes(b"X"))),
+            (
+                "print at last column",
+                Box::new(|t| {
+                    t.cursor.col = t.cols - 1;
+                    t.process_bytes(b"Z");
+                }),
+            ),
+            (
+                "wide cjk at last column",
+                Box::new(|t| {
+                    t.cursor.col = t.cols - 1;
+                    t.process_bytes("世".as_bytes());
+                }),
+            ),
+            (
+                "newline at bottom row",
+                Box::new(|t| {
+                    t.cursor.row = t.rows - 1;
+                    t.process_bytes(b"\n");
+                }),
+            ),
+            ("erase line", Box::new(|t| t.process_bytes(b"\x1b[2K"))),
+            ("erase display", Box::new(|t| t.process_bytes(b"\x1b[2J"))),
+            ("insert line", Box::new(|t| t.process_bytes(b"\x1b[2L"))),
+            ("delete line", Box::new(|t| t.process_bytes(b"\x1b[2M"))),
+            ("cursor left", Box::new(|t| t.process_bytes(b"\x1b[3D"))),
+            ("cursor up", Box::new(|t| t.process_bytes(b"\x1b[2A"))),
+            ("cursor jump", Box::new(|t| t.process_bytes(b"\x1b[2;5H"))),
+            (
+                "enter alternate screen",
+                Box::new(|t| t.process_bytes(b"\x1b[?1049h")),
+            ),
+            (
+                "leave alternate screen",
+                Box::new(|t| {
+                    t.process_bytes(b"\x1b[?1049h");
+                    let _ = t.take_dirty_rows();
+                    t.process_bytes(b"\x1b[?1049l");
+                }),
+            ),
+            (
+                "set selection",
+                Box::new(|t| {
+                    t.selection = Some(Selection {
+                        start: GridPoint { line: 0, col: 0 },
+                        end: GridPoint { line: 1, col: 3 },
+                    })
+                }),
+            ),
+            ("resize", Box::new(|t| t.resize(t.cols + 3, t.rows - 1))),
+            ("scroll viewport", Box::new(|t| t.scroll_display(2))),
+        ];
+
+        for (what, op) in cases {
+            let mut t = dirty_setup(10, 4);
+            let before = snapshot(&t);
+            op(&mut t);
+            assert_changed_rows_are_dirty(&mut t, &before, what);
+        }
+    }
+
+    #[test]
+    fn cursor_movement_dirties_the_row_it_leaves_and_the_row_it_enters() {
+        let mut t = make_term(10, 5);
+        let _ = t.take_dirty_rows();
+        let from = t.cursor.row;
+        t.process_bytes(b"\x1b[4;7H");
+        let to = t.cursor.row;
+        assert_ne!(from, to, "the jump moved the cursor");
+        assert!(t.is_dirty(from), "the row the cursor left");
+        assert!(t.is_dirty(to), "the row the cursor entered");
+        let mask = t
+            .take_dirty_rows()
+            .expect("a cursor move alone never forces a full repaint");
+        assert!(mask[from] && mask[to]);
+    }
+
+    #[test]
+    fn cursor_visibility_and_shape_changes_dirty_their_row() {
+        let mut t = make_term(10, 5);
+        let _ = t.take_dirty_rows();
+        t.process_bytes(b"\x1b[?25l"); // hide the cursor
+        assert!(t.is_dirty(0));
+        let _ = t.take_dirty_rows();
+        t.process_bytes(b"\x1b[4 q"); // underline cursor shape
+        assert!(t.is_dirty(0));
+    }
+
+    #[test]
+    fn a_change_that_touches_no_cell_does_not_dirty_the_frame() {
+        let mut t = make_term(10, 5);
+        let _ = t.take_dirty_rows(); // consume the initial full repaint
+        t.process_bytes(b"\x1b[1m"); // SGR only changes the template for future cells
+        let mask = t
+            .take_dirty_rows()
+            .expect("a no-op must not force a full repaint");
+        assert!(mask.iter().all(|dirty| !dirty), "no row should be dirty: {mask:?}");
+    }
+
+    #[test]
+    fn mark_all_dirty_marks_every_row_of_the_visible_screen() {
+        let mut t = make_term(8, 4);
+        let _ = t.take_dirty_rows();
+        t.mark_all_dirty();
+        for row in 0..t.rows {
+            assert!(t.is_dirty(row), "row {row}");
+        }
+        assert!(
+            t.take_dirty_rows().is_none(),
+            "a full repaint is reported as None"
+        );
+    }
+
 }
