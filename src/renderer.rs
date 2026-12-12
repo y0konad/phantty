@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::font::{FontAtlas, FontStyle};
 use crate::term::cell::{resolve_color, CellFlags, Rgb};
 use crate::term::{CursorStyle, DecodedImage, ImagePlacement, Terminal, MAX_IMAGE_PIXELS};
-use crate::windows::BarRow;
+use crate::windows::{BarRow, SegmentRole};
 use unicode_width::UnicodeWidthChar;
 
 /// Fast integer alpha blend of `fg` over `bg` using 8-bit coverage `alpha` (0..=255).
@@ -321,6 +321,19 @@ pub fn draw_toast(
     }
 }
 
+/// Display columns of one character in the bar.
+///
+/// Every printable ASCII character is one column, so the common case skips the
+/// Unicode width tables; control characters keep their zero width and anything
+/// else asks `UnicodeWidthChar`.
+fn char_columns(c: char) -> usize {
+    if c.is_ascii() && !c.is_ascii_control() {
+        1
+    } else {
+        UnicodeWidthChar::width(c).unwrap_or(0)
+    }
+}
+
 /// Draw the tab bar on screen row 0 with phantty's own font (S1).
 ///
 /// Each `BarSegment` owns `width` columns; the active one is highlighted across
@@ -343,23 +356,28 @@ pub fn draw_bar(
     let ch = fonts.cell_height.max(1);
     let baseline = fonts.baseline;
 
+    let accent = config.palette[3];
+    let dim = config.palette[8];
+    let active_bg = config.palette[0];
+    let foreground = config.foreground;
     let mut slot_col = 0usize;
     let total_cols = bar.width();
     for segment in &bar.segments {
         let slot_x = pad_x + slot_col * cw;
         let slot_w = segment.width.min(total_cols.saturating_sub(slot_col)) * cw;
-        let (bg, fg) = if segment.active {
-            (config.selection_bg, config.selection_fg)
-        } else {
-            (config.background, config.foreground)
-        };
-        if segment.active {
-            fill_rect(buf, width, height, slot_x, pad_y, slot_w, ch, premul_argb(bg, 255));
+        let is_tab = segment.role == SegmentRole::Tab;
+        if is_tab && segment.active {
+            // Lifted block plus a 2 px accent rail on the left edge.
+            fill_rect(buf, width, height, slot_x, pad_y, slot_w, ch, premul_argb(active_bg, 255));
+            fill_rect(buf, width, height, slot_x, pad_y, 2.min(slot_w), ch, premul_argb(accent, 255));
+        }
+        if is_tab && segment.separator && slot_w > 0 {
+            fill_rect(buf, width, height, slot_x + slot_w - 1, pad_y, 1, ch, premul_argb(dim, 255));
         }
 
         let mut col = 0usize;
         for c in segment.text.chars() {
-            let cell_span = UnicodeWidthChar::width(c).unwrap_or(0);
+            let cell_span = char_columns(c);
             if cell_span == 0 {
                 continue;
             }
@@ -367,6 +385,13 @@ pub fn draw_bar(
                 break;
             }
             if c != ' ' {
+                let fg = if !is_tab || !segment.active {
+                    dim
+                } else if col >= 1 && col < 1 + segment.num_len {
+                    accent
+                } else {
+                    foreground
+                };
                 let glyph = fonts.get_glyph(c, FontStyle::Regular);
                 let gm = glyph.metrics;
                 if gm.width > 0 && gm.height > 0 {
@@ -404,7 +429,45 @@ pub fn draw_bar(
     }
 }
 
+/// What a frame needs to know about the presentation besides the terminal state.
+pub struct FrameDamage<'a> {
+    /// The bar row was rebuilt this frame, so its band must be repainted.
+    pub bar_rebuilt: bool,
+    /// Bands that changed in the previous frame but may not be in `buf` yet: a
+    /// presenter that alternates buffers writes each one every other frame, so
+    /// the rows of the frame before last are still missing from this one.
+    /// Index 0 is the bar band, `i + 1` is terminal row `i`, and the last index
+    /// is the padding below the grid. Updated in place to this frame's changes.
+    pub carry: &'a mut [bool],
+}
+
+/// Pixel range of one band: 0 is the bar and top padding, `1..=rows` are the
+/// terminal rows, and `rows + 1` is the padding below the grid.
+fn band_pixels(
+    band: usize,
+    rows: usize,
+    grid_top: usize,
+    ch: usize,
+    height: usize,
+) -> (usize, usize) {
+    let (y0, y1) = if band == 0 {
+        (0, grid_top)
+    } else if band <= rows {
+        (grid_top + (band - 1) * ch, grid_top + band * ch)
+    } else {
+        (grid_top + rows * ch, height)
+    };
+    (y0.min(height), y1.min(height))
+}
+
 /// Render the terminal viewport into the pixel slice (premultiplied ARGB8888).
+///
+/// Only the rows the terminal marks dirty are repainted. A dirty band is widened
+/// by one row on each side because glyph ink can overflow its cell row, and the
+/// cursor row is always repainted. The bar band follows
+/// [`FrameDamage::bar_rebuilt`]; the toast is redrawn whenever it is visible (its
+/// box is opaque, so that is idempotent). Anything that composites across rows
+/// (inline images, the scrollback indicator) falls back to a full repaint.
 #[allow(clippy::too_many_arguments)]
 pub fn render_terminal(
     buf: &mut [u32],
@@ -416,6 +479,7 @@ pub fn render_terminal(
     focused: bool,
     toast: Option<&str>,
     bar: &BarRow,
+    damage: FrameDamage<'_>,
 ) {
     if width == 0 || height == 0 || buf.len() < width * height {
         return;
@@ -423,9 +487,6 @@ pub fn render_terminal(
 
     let bg_alpha = (config.background_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     let bg_u32 = premul_argb(config.background, bg_alpha);
-    // Always fill background cleanly (a single memset of ~2MB takes ~0.15ms on modern CPUs
-    // and guarantees zero artifacts on resize, Wayland buffer swaps, or padding areas).
-    buf[..width * height].fill(bg_u32);
 
     let pad_x = config.window_padding_x as usize;
     let pad_y = config.window_padding_y as usize;
@@ -440,7 +501,91 @@ pub fn render_terminal(
     let cursor_col = term.cursor.col;
     let cursor_style = term.cursor.style;
 
-    for row_idx in 0..term.rows {
+    let rows = term.rows;
+    let bands = rows + 2;
+
+    // An inline image or the scrollback indicator composites across several cell
+    // rows: repainting part of it would blend it twice, so they take the full path.
+    let overlays = term.display_offset > 0
+        || term
+            .images()
+            .iter()
+            .any(|image| image.draws_on_current_screen(term.in_alt_screen));
+
+    let has_carry = damage.carry.len() >= bands;
+    let mut changed = vec![false; bands];
+    let invalidated = match term.take_dirty_rows() {
+        None => {
+            changed.fill(true);
+            true
+        }
+        Some(dirty) => {
+            changed[0] = damage.bar_rebuilt;
+            for (band, &flag) in dirty.iter().enumerate().take(rows) {
+                changed[band + 1] = flag;
+            }
+            false
+        }
+    };
+    if overlays {
+        changed.fill(true);
+    }
+    let full = invalidated || overlays || !has_carry;
+
+    // Bands to repaint: this frame's changes plus what the buffer may still lack
+    // from the previous frame, each widened by one band for glyph overflow.
+    let mut paint = vec![false; bands];
+    if full {
+        paint.fill(true);
+    } else {
+        for band in 0..bands {
+            if changed[band] || damage.carry[band] {
+                paint[band] = true;
+                if band > 0 {
+                    paint[band - 1] = true;
+                }
+                if band + 1 < bands {
+                    paint[band + 1] = true;
+                }
+            }
+        }
+        // The cursor row is always repainted, even when the mask misses it.
+        if cursor_visible && cursor_row < rows {
+            let band = cursor_row + 1;
+            paint[band] = true;
+            if band > 1 {
+                paint[band - 1] = true;
+            }
+            if band + 1 < bands {
+                paint[band + 1] = true;
+            }
+        }
+    }
+
+    // Clear every band that will be drawn before drawing any row, so a glyph
+    // overflowing from a neighbouring row lands on a clean band instead of
+    // blending over the previous frame's ink.
+    if full {
+        // Always fill background cleanly (a single memset of ~2MB takes ~0.15ms on
+        // modern CPUs and guarantees zero artifacts on resize, buffer swaps, or
+        // padding areas).
+        buf[..width * height].fill(bg_u32);
+    } else {
+        for (band, &dirty) in paint.iter().enumerate() {
+            if !dirty {
+                continue;
+            }
+            let (y0, y1) = band_pixels(band, rows, grid_top, ch, height);
+            if y0 < y1 {
+                buf[y0 * width..y1 * width].fill(bg_u32);
+            }
+        }
+    }
+
+    for row_idx in 0..rows {
+        if !paint[row_idx + 1] {
+            continue;
+        }
         let py = grid_top + row_idx * ch;
         if py >= height {
             break;
@@ -587,6 +732,22 @@ pub fn render_terminal(
         }
     }
 
+    // Partial frame: the rows above are the only terminal rows touched, so the
+    // bar is blitted only when its band is dirty and the toast is redrawn (its
+    // box is opaque) without touching anything under it.
+    if !full {
+        if paint[0] {
+            draw_bar(buf, width, height, bar, fonts, config);
+        }
+        if let Some(label) = toast {
+            draw_toast(buf, width, height, fonts, label);
+        }
+        if has_carry {
+            damage.carry[..bands].copy_from_slice(&changed);
+        }
+        return;
+    }
+
     // S5: inline images composite over the finished cell pass and under nothing, so text
     // drawn after the image (or by the next frame) cannot erase them within their span. The
     // anchor is an absolute line, so `image_view_top` resolves the scrollback and the scroll
@@ -639,8 +800,7 @@ pub fn render_terminal(
         );
     }
 
-    // The bar is cheap to blit and the buffer is fully repainted each frame, so it
-    // is redrawn with the frame; only window-state changes alter its content (S1).
+    // Full frame: the bar is part of the image, so it is always blitted here.
     draw_bar(buf, width, height, bar, fonts, config);
 
     // Universal top-right "COPIED" / "COPIED ALL" notification badge (above text, cursor, and inline images)
@@ -648,17 +808,16 @@ pub fn render_terminal(
         draw_toast(buf, width, height, fonts, label);
     }
 
-    // Clear dirty flags
-    for row in &mut term.grid {
-        row.dirty = false;
+    if has_carry {
+        damage.carry[..bands].copy_from_slice(&changed);
     }
-    term.full_redraw = false;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::term::{DecodedImage, ImagePlacement};
+    use crate::windows::Windows;
 
     fn decoded(
         width: usize,
@@ -794,6 +953,18 @@ mod tests {
     }
 
     #[test]
+    fn char_columns_agrees_with_unicode_width_for_printable_ascii() {
+        for byte in 0x20u8..=0x7E {
+            let c = char::from(byte);
+            assert_eq!(
+                char_columns(c),
+                UnicodeWidthChar::width(c).unwrap_or(0),
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
     fn premul_argb_and_blend_keep_foreground_opaque_over_translucent_bg() {
         let bg = premul_argb(Rgb::new(40, 44, 52), 194);
         assert_eq!((bg >> 24) & 0xFF, 194, "background alpha must be 76% (194/255)");
@@ -826,5 +997,489 @@ mod tests {
             // Pixel outside the badge remains untouched translucent background.
             assert_eq!(buf[0], 0xC228_2C34);
         }
+    }
+
+    /// A terminal with the default theme, sized to the given cell grid.
+    fn test_term(cols: usize, rows: usize) -> Terminal {
+        let config = Config::default();
+        Terminal::new(
+            cols,
+            rows,
+            100,
+            CursorStyle::Block,
+            config.foreground,
+            config.background,
+        )
+    }
+
+    /// Framebuffer size that fits the bar, every terminal row and the padding.
+    fn test_canvas(term: &Terminal, fonts: &FontAtlas, config: &Config) -> (usize, usize) {
+        let cw = fonts.cell_width.max(1);
+        let ch = fonts.cell_height.max(1);
+        (
+            config.window_padding_x as usize * 2 + term.cols * cw,
+            config.window_padding_y as usize * 2 + ch * (term.rows + 1),
+        )
+    }
+
+    #[test]
+    fn one_character_change_touches_only_its_row_band() {
+        let config = Config::default();
+        let mut fonts = FontAtlas::load("monospace", 14.0, 0).expect("system monospace font");
+        let mut term = test_term(20, 6);
+        let mut windows = Windows::new();
+        windows.push("bash", "/usr/bin/bash");
+        let bar = windows.bar_row(term.cols);
+        let (width, height) = test_canvas(&term, &fonts, &config);
+        let bands = term.rows + 2;
+        let mut carry = vec![false; bands];
+        let mut buf = vec![0u32; width * height];
+
+        // Reference frame: the full repaint of an empty terminal.
+        render_terminal(
+            &mut buf, width, height, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: true, carry: &mut carry },
+        );
+        let before = buf.clone();
+
+        // The buffer already holds the reference frame, so nothing is carried.
+        carry.fill(false);
+        term.process_bytes(b"x");
+        render_terminal(
+            &mut buf, width, height, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: false, carry: &mut carry },
+        );
+
+        let ch = fonts.cell_height.max(1);
+        let grid_top = config.window_padding_y as usize + ch;
+        let band_range = |band: usize| -> (usize, usize) {
+            let (y0, y1) = if band == 0 {
+                (0, grid_top)
+            } else if band <= term.rows {
+                (grid_top + (band - 1) * ch, grid_top + band * ch)
+            } else {
+                (grid_top + term.rows * ch, height)
+            };
+            (y0.min(height), y1.min(height))
+        };
+        for band in 0..bands {
+            let (y0, y1) = band_range(band);
+            let changed = (y0..y1).any(|y| {
+                (0..width).any(|x| buf[y * width + x] != before[y * width + x])
+            });
+            if band == 1 {
+                assert!(changed, "the row holding the written character and the cursor");
+            } else {
+                assert!(!changed, "band {band} must keep its pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bar_band_is_repainted_only_when_the_bar_rebuilt() {
+        let config = Config::default();
+        let mut fonts = FontAtlas::load("monospace", 14.0, 0).expect("system monospace font");
+        let mut term = test_term(20, 6);
+        // No cursor and no terminal changes: only the bar flag can dirty a band.
+        term.cursor.visible = false;
+        let mut windows = Windows::new();
+        windows.push("bash", "/usr/bin/bash");
+        let bar = windows.bar_row(term.cols);
+        let (width, height) = test_canvas(&term, &fonts, &config);
+        let bands = term.rows + 2;
+        let mut carry = vec![false; bands];
+        let mut buf = vec![0u32; width * height];
+
+        render_terminal(
+            &mut buf, width, height, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: true, carry: &mut carry },
+        );
+        carry.fill(false);
+
+        let ch = fonts.cell_height.max(1);
+        let grid_top = config.window_padding_y as usize + ch;
+        let bar_band = &mut buf[..grid_top * width];
+        let sentinel = 0xDEAD_BEEFu32;
+        bar_band.fill(sentinel);
+
+        render_terminal(
+            &mut buf, width, height, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: false, carry: &mut carry },
+        );
+        assert!(
+            buf[..grid_top * width].iter().all(|&px| px == sentinel),
+            "an unchanged bar leaves its band untouched"
+        );
+
+        render_terminal(
+            &mut buf, width, height, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: true, carry: &mut carry },
+        );
+        assert!(
+            buf[..grid_top * width].iter().any(|&px| px != sentinel),
+            "a rebuilt bar repaints its band"
+        );
+    }
+
+    #[test]
+    fn a_disappearing_toast_repaints_the_corner_it_covered() {
+        let config = Config::default();
+        let mut fonts = FontAtlas::load("monospace", 14.0, 0).expect("system monospace font");
+        let mut term = test_term(20, 6);
+        term.cursor.visible = false;
+        // An empty bar keeps the corner background plain.
+        let bar = BarRow::default();
+        let (width, height) = test_canvas(&term, &fonts, &config);
+        let bands = term.rows + 2;
+        let mut carry = vec![false; bands];
+        let mut buf = vec![0u32; width * height];
+
+        render_terminal(
+            &mut buf, width, height, &mut term, &mut fonts, &config, true, Some("COPIED"), &bar,
+            FrameDamage { bar_rebuilt: false, carry: &mut carry },
+        );
+        let cw = fonts.cell_width.max(1);
+        let box_w = "COPIED".chars().count() * cw + 24 + 2;
+        let x0 = width - (box_w + 12);
+        let corner = 14 * width + x0 + 2;
+        assert_eq!(buf[corner], 0xFF00_0000, "the toast interior is opaque black");
+
+        // As `App::redraw` does when the toast label changes.
+        term.mark_all_dirty();
+        render_terminal(
+            &mut buf, width, height, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: false, carry: &mut carry },
+        );
+        let bg_alpha = (config.background_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        assert_eq!(
+            buf[corner],
+            premul_argb(config.background, bg_alpha),
+            "the corner returns to the background once the toast is gone"
+        );
+    }
+
+    #[test]
+    fn a_carried_row_reaches_the_alternate_buffer() {
+        let config = Config::default();
+        let mut fonts = FontAtlas::load("monospace", 14.0, 0).expect("system monospace font");
+        let mut term = test_term(20, 6);
+        term.cursor.visible = false;
+        let bar = BarRow::default();
+        let (width, height) = test_canvas(&term, &fonts, &config);
+        let bands = term.rows + 2;
+        let mut carry = vec![false; bands];
+        let (mut first, mut second) = (vec![0u32; width * height], vec![0u32; width * height]);
+
+        // Frame 1 paints `first` whole.
+        render_terminal(
+            &mut first, width, height, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: true, carry: &mut carry },
+        );
+        // Frame 2 changes row 0 and paints `second`.
+        term.process_bytes(b"x");
+        render_terminal(
+            &mut second, width, height, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: false, carry: &mut carry },
+        );
+        // Frame 3 changes nothing: `first` must still receive frame 2's row.
+        render_terminal(
+            &mut first, width, height, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: false, carry: &mut carry },
+        );
+
+        // A full repaint of the same state is the reference both buffers must match.
+        term.mark_all_dirty();
+        let mut reference = vec![0u32; width * height];
+        render_terminal(
+            &mut reference, width, height, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: true, carry: &mut carry },
+        );
+        assert_eq!(first, reference, "the older buffer receives the carried row");
+        assert_eq!(second, reference, "the newer buffer is already current");
+    }
+}
+
+/// Measurement-only probe: times one full 1920x1080 frame and prints the numbers.
+/// It asserts nothing about the timings (thresholds are flaky); it exists to answer
+/// "which part of a frame dominates" with observed values.
+#[cfg(test)]
+mod perf_probe {
+    use super::*;
+    use crate::term::Terminal;
+    use crate::windows::Windows;
+    use std::time::{Duration, Instant};
+
+    /// The real window this probe measures.
+    const WIDTH: usize = 1920;
+    const HEIGHT: usize = 1080;
+    /// Frames per timed loop.
+    const ITERS: usize = 100;
+
+    /// Realistic screen content: prose, code, CJK wide characters, coloured
+    /// backgrounds, styled text. One line per row, never long enough to wrap.
+    fn realistic_script(term_rows: usize) -> String {
+        let lines = (term_rows * 3 / 4).max(8);
+        let mut script = String::with_capacity(lines * 96);
+        for i in 0..lines {
+            match i % 7 {
+                0 => script.push_str(
+                    "fn main() { let cells = grid.len(); println!(\"{cells} cells at {row},{col}\"); }\r\n",
+                ),
+                1 => script.push_str(
+                    "    日本語のテキスト  mixed CJK and ASCII  漢字テスト  ワイド文字\r\n",
+                ),
+                2 => script.push_str(
+                    "\x1b[44m blue background \x1b[0m plain text \x1b[41m red background \x1b[0m normal\r\n",
+                ),
+                3 => script.push_str(
+                    "$ cargo test --release perf_probe_frame_cost -- --nocapture\r\n",
+                ),
+                4 => script.push_str(
+                    "warning: unused variable: `width` --> src/renderer.rs:123:9\r\n",
+                ),
+                5 => script.push_str(
+                    "\x1b[1mbold\x1b[0m \x1b[4munderline\x1b[0m \x1b[3mitalic\x1b[0m  tabs\tand\tspaces   trailing\r\n",
+                ),
+                _ => script.push_str(
+                    "  let frame = render_terminal(buf, width, height, term, fonts, config);\r\n",
+                ),
+            }
+        }
+        script
+    }
+
+    /// (mean, min, max) microseconds of a sample.
+    fn stats(times: &[Duration]) -> (f64, f64, f64) {
+        let us = |d: Duration| d.as_secs_f64() * 1e6;
+        let mean = times.iter().map(|d| us(*d)).sum::<f64>() / times.len() as f64;
+        let min = times.iter().map(|d| us(*d)).fold(f64::INFINITY, f64::min);
+        let max = times.iter().map(|d| us(*d)).fold(0.0, f64::max);
+        (mean, min, max)
+    }
+
+    /// The terminal, font and bar every probe measures, built exactly as the app
+    /// builds them for the user's window settings.
+    struct ProbeSetup {
+        config: Config,
+        fonts: FontAtlas,
+        font_used: String,
+        term: Terminal,
+        windows: Windows,
+    }
+
+    fn probe_setup() -> ProbeSetup {
+        let config = Config {
+            font_family: String::from("OpenMono Nerd"),
+            font_size: 11.25,
+            window_padding_x: 8,
+            window_padding_y: 5,
+            ..Config::default()
+        };
+
+        // The user's font, falling back to monospace only when it is missing.
+        let (fonts, font_used) = match FontAtlas::load(
+            &config.font_family,
+            config.font_size,
+            config.line_trim as usize,
+        ) {
+            Ok(f) => (f, config.font_family.clone()),
+            Err(e) => {
+                println!(
+                    "font '{}' unavailable ({}); falling back to monospace",
+                    config.font_family, e
+                );
+                (
+                    FontAtlas::load("monospace", config.font_size, 0)
+                        .expect("system monospace font"),
+                    String::from("monospace"),
+                )
+            }
+        };
+
+        let cw = fonts.cell_width.max(1);
+        let ch = fonts.cell_height.max(1);
+        let pad_x = config.window_padding_x as usize;
+        let pad_y = config.window_padding_y as usize;
+        let cols = (WIDTH - 2 * pad_x) / cw;
+        let screen_rows = (HEIGHT - 2 * pad_y) / ch;
+        // The bar owns screen row 0, exactly as in `App::new`.
+        let term_rows = screen_rows.saturating_sub(1).max(1);
+
+        let mut term = Terminal::new(
+            cols,
+            term_rows,
+            config.scrollback_limit,
+            config.cursor_style,
+            config.foreground,
+            config.background,
+        );
+        term.process_bytes(realistic_script(term_rows).as_bytes());
+
+        let mut windows = Windows::new();
+        windows.push("bash", "/usr/bin/bash");
+        windows.push("nvim src/renderer.rs", "nvim");
+        windows.push("cargo test", "cargo");
+        ProbeSetup { config, fonts, font_used, term, windows }
+    }
+
+    #[test]
+    fn perf_probe_frame_cost() {
+        let ProbeSetup { config, mut fonts, font_used, mut term, windows } = probe_setup();
+        let cw = fonts.cell_width.max(1);
+        let ch = fonts.cell_height.max(1);
+        let baseline = fonts.baseline;
+        let pad_x = config.window_padding_x as usize;
+        let pad_y = config.window_padding_y as usize;
+        let cols = term.cols;
+        let screen_rows = term.rows + 1;
+        let bar = windows.bar_row(term.cols);
+
+        // One buffer, reused by every frame, as the app does.
+        let mut buf = vec![0u32; WIDTH * HEIGHT];
+        let bands = term.rows + 2;
+        let mut carry = vec![false; bands];
+
+        // Every iteration is forced to a full repaint: a warm frame would only
+        // touch the dirty rows and stop measuring a full frame. Warm start would
+        // also hide the glyph rasterization, so the cold frame stays separate and
+        // is reported explicitly.
+        let mut render_times = Vec::with_capacity(ITERS);
+        for _ in 0..ITERS {
+            term.mark_all_dirty();
+            let t = Instant::now();
+            render_terminal(
+                &mut buf, WIDTH, HEIGHT, &mut term, &mut fonts, &config, true, None, &bar,
+                FrameDamage { bar_rebuilt: true, carry: &mut carry },
+            );
+            render_times.push(t.elapsed());
+        }
+
+        let mut bar_times = Vec::with_capacity(ITERS);
+        for _ in 0..ITERS {
+            let t = Instant::now();
+            draw_bar(&mut buf, WIDTH, HEIGHT, &bar, &mut fonts, &config);
+            bar_times.push(t.elapsed());
+        }
+
+        // The bar model build (layout + allocations), for reference.
+        let mut model_times = Vec::with_capacity(ITERS);
+        let mut model_width = 0usize;
+        for _ in 0..ITERS {
+            let t = Instant::now();
+            let row = std::hint::black_box(windows.bar_row(term.cols));
+            model_width = model_width.wrapping_add(row.width());
+            model_times.push(t.elapsed());
+        }
+        std::hint::black_box(model_width);
+
+        // Keep the painted buffer observable so the loops cannot be optimized away.
+        let checksum = buf.iter().fold(0u64, |acc, px| acc.wrapping_add(*px as u64));
+        std::hint::black_box(checksum);
+
+        let (r_mean, r_min, r_max) = stats(&render_times);
+        let (b_mean, b_min, b_max) = stats(&bar_times);
+        let (m_mean, m_min, m_max) = stats(&model_times);
+        let cells = term.cols * term.rows;
+        let first = render_times[0].as_secs_f64() * 1e6;
+        let warm = render_times[1..].iter().map(|d| d.as_secs_f64() * 1e6).sum::<f64>()
+            / (ITERS - 1) as f64;
+
+        println!("---- phantty frame cost probe ({} iterations) ----", ITERS);
+        println!(
+            "font: {} {:.2}  (cell {}x{}, baseline {})",
+            font_used, fonts.font_size, cw, ch, baseline
+        );
+        println!(
+            "window: {}x{}, padding {}x{} -> screen {} cols x {} rows, terminal grid {}x{}",
+            WIDTH, HEIGHT, pad_x, pad_y, cols, screen_rows, term.cols, term.rows
+        );
+        println!(
+            "buffer: {:.2} MB ({} pixels x 4 bytes)",
+            (WIDTH * HEIGHT * 4) as f64 / 1e6,
+            WIDTH * HEIGHT
+        );
+        println!("bar row: {} segments, {} columns", bar.segments.len(), bar.width());
+        println!(
+            "render_terminal: {:>9.1} us/iter  (min {:>9.1}, max {:>9.1}; cold first {:>9.1}, warm {:>9.1})",
+            r_mean, r_min, r_max, first, warm
+        );
+        println!(
+            "draw_bar:        {:>9.1} us/iter  (min {:>9.1}, max {:>9.1})",
+            b_mean, b_min, b_max
+        );
+        println!(
+            "bar model build: {:>9.1} us/iter  (min {:>9.1}, max {:>9.1})",
+            m_mean, m_min, m_max
+        );
+        println!(
+            "cells painted per frame: {}  ->  {:.1} ns/cell",
+            cells,
+            r_mean * 1000.0 / cells as f64
+        );
+        println!(
+            "per-frame share: render {:.1}%, bar blit {:.1}%, model {:.1}%",
+            100.0 * r_mean / (r_mean + b_mean + m_mean),
+            100.0 * b_mean / (r_mean + b_mean + m_mean),
+            100.0 * m_mean / (r_mean + b_mean + m_mean)
+        );
+        println!("---- end probe (no timing assertions) ----");
+    }
+
+    /// Full repaint against a frame where exactly one row is dirty, in the same
+    /// window. The cursor is hidden so the always-repainted cursor row does not
+    /// turn the one-row frame into two.
+    #[test]
+    fn perf_probe_dirty_row_cost() {
+        let ProbeSetup { config, mut fonts, mut term, windows, .. } = probe_setup();
+        let bar = windows.bar_row(term.cols);
+        let bands = term.rows + 2;
+        let mut carry = vec![false; bands];
+        let mut buf = vec![0u32; WIDTH * HEIGHT];
+        term.cursor.visible = false;
+
+        let mut full_times = Vec::with_capacity(ITERS);
+        for _ in 0..ITERS {
+            term.mark_all_dirty();
+            let t = Instant::now();
+            render_terminal(
+                &mut buf, WIDTH, HEIGHT, &mut term, &mut fonts, &config, true, None, &bar,
+                FrameDamage { bar_rebuilt: true, carry: &mut carry },
+            );
+            full_times.push(t.elapsed());
+        }
+
+        // Exactly one dirty row per iteration, in the middle of the grid. The
+        // first partial frame starts with no carried bands; every later one
+        // carries the previous frame's single row, as the app does.
+        let row = term.rows / 2;
+        carry.fill(false);
+        let mut one_times = Vec::with_capacity(ITERS);
+        for _ in 0..ITERS {
+            term.grid[row].dirty = true;
+            let t = Instant::now();
+            render_terminal(
+                &mut buf, WIDTH, HEIGHT, &mut term, &mut fonts, &config, true, None, &bar,
+                FrameDamage { bar_rebuilt: false, carry: &mut carry },
+            );
+            one_times.push(t.elapsed());
+        }
+
+        // Keep the painted buffer observable so the loops cannot be optimized away.
+        let checksum = buf.iter().fold(0u64, |acc, px| acc.wrapping_add(*px as u64));
+        std::hint::black_box(checksum);
+
+        let (f_mean, f_min, f_max) = stats(&full_times);
+        let (o_mean, o_min, o_max) = stats(&one_times);
+        println!("---- phantty dirty-row probe ({} iterations) ----", ITERS);
+        println!(
+            "full repaint:  {:>9.1} us/iter  (min {:>9.1}, max {:>9.1})",
+            f_mean, f_min, f_max
+        );
+        println!(
+            "one dirty row: {:>9.1} us/iter  (min {:>9.1}, max {:>9.1})",
+            o_mean, o_min, o_max
+        );
+        println!("speedup: {:.1}x", f_mean / o_mean.max(f64::MIN_POSITIVE));
+        println!("---- end probe (no timing assertions) ----");
     }
 }

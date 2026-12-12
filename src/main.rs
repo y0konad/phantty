@@ -28,7 +28,7 @@ use font::FontAtlas;
 use pty::Pty;
 use surface::PresentSurface;
 use term::{GridPoint, MouseMode, Selection, Terminal};
-use windows::Windows;
+use windows::{BarCache, Windows};
 
 #[derive(Debug)]
 enum UserEvent {
@@ -164,7 +164,7 @@ fn parse_cli() -> Option<CliArgs> {
                      SHORTCUTS:\n  \
                      Ctrl+Shift+C / V      Copy / Paste\n  \
                      Ctrl+Shift+A          Copy all terminal text\n  \
-                     Ctrl+Shift+T / W      New / close window\n  \
+                     Ctrl+Shift+T / Q      New / close window\n  \
                      Ctrl+Shift+Left/Right Previous / next window\n  \
                      Ctrl+Shift+1..9       Jump to window N\n  \
                      Ctrl+= / - / 0        Zoom font in / out / reset\n  \
@@ -211,6 +211,15 @@ struct App {
     /// Alias to the active tab's terminal, kept in step with `windows`/`tabs`.
     term: Arc<Mutex<Terminal>>,
     windows: Windows,
+    /// Last bar row, keyed on `(Windows::revision, cols)` so an unchanged bar
+    /// costs no layout or allocation per frame.
+    bar_cache: BarCache,
+    /// Bands (bar, terminal rows, bottom padding) changed by the previous frame
+    /// but not necessarily present in the buffer the next frame writes, because
+    /// the presenter alternates two buffers. See `renderer::FrameDamage`.
+    carry: Vec<bool>,
+    /// Toast label drawn in the previous frame, to detect show/change/disappear.
+    last_toast: Option<&'static str>,
     tabs: Vec<Tab>,
     next_tab_id: u64,
     /// Total screen rows (bar + visible window), from the last resize.
@@ -271,6 +280,9 @@ impl App {
             fonts,
             term,
             windows: Windows::new(),
+            bar_cache: BarCache::new(),
+            carry: Vec::new(),
+            last_toast: None,
             tabs: Vec::new(),
             next_tab_id: 0,
             screen_rows: init_rows,
@@ -419,6 +431,8 @@ impl App {
     fn activate(&mut self, index: usize) {
         if let Some(tab) = self.tabs.get(index) {
             self.term = Arc::clone(&tab.term);
+            // The presented buffer still holds the previous window's pixels.
+            self.term.lock().unwrap().mark_all_dirty();
         }
     }
 
@@ -490,12 +504,22 @@ impl App {
     fn sync_window_titles(&mut self) {
         for (index, tab) in self.tabs.iter().enumerate() {
             let mut term = tab.term.lock().unwrap();
-            if term.title_dirty {
-                term.title_dirty = false;
-                let title = term.title.clone();
-                drop(term);
-                self.windows.set_title(index, title);
+            if !term.title_dirty {
+                continue;
             }
+            term.title_dirty = false;
+            // Compare before cloning: an unchanged title must not allocate, or
+            // `set_title` would be called (and the bar cache invalidated) every frame.
+            let unchanged = self
+                .windows
+                .get(index)
+                .is_some_and(|entry| entry.title() == term.title);
+            if unchanged {
+                continue;
+            }
+            let title = term.title.clone();
+            drop(term);
+            self.windows.set_title(index, title);
         }
     }
 
@@ -546,6 +570,9 @@ impl App {
         for tab in &mut self.tabs {
             let mut t = tab.term.lock().unwrap();
             t.resize(cols, window_rows);
+            // The pixel size (and so the presented buffers) changed even when the
+            // cell grid did not: the whole frame must be repainted.
+            t.mark_all_dirty();
             // S2: publish the geometry the renderer draws with, so `CSI 16 t` / `CSI 14 t`
             // report the real numbers instead of the 9x18 fallback.
             t.set_pixel_metrics(
@@ -696,17 +723,45 @@ impl App {
             }
             None => None,
         };
+        // The toast covers what is under it: any change (show, label change,
+        // disappear) repaints the whole frame so nothing stale stays behind.
+        if toast != self.last_toast {
+            self.last_toast = toast;
+            self.term.lock().unwrap().mark_all_dirty();
+        }
 
         let Some(ref mut surface) = self.surface else {
             return;
         };
         let mut t = self.term.lock().unwrap();
-        let bar = self.windows.bar_row(t.cols);
+        let (bar, bar_rebuilt) = self.bar_cache.row(&self.windows, t.cols);
+        let bands = t.rows + 2;
+        if self.carry.len() != bands {
+            self.carry = vec![true; bands];
+        }
+        // Remember the bar change even if this frame never reaches the buffer.
+        if bar_rebuilt {
+            if let Some(first) = self.carry.first_mut() {
+                *first = true;
+            }
+        }
+        let carry = &mut self.carry;
         let fonts = &mut self.fonts;
         let config = &self.config;
         let focused = self.focused;
         surface.present_with(sz.width as usize, sz.height as usize, |buffer, w, h| {
-            renderer::render_terminal(buffer, w, h, &mut t, fonts, config, focused, toast, &bar);
+            renderer::render_terminal(
+                buffer,
+                w,
+                h,
+                &mut t,
+                fonts,
+                config,
+                focused,
+                toast,
+                bar,
+                renderer::FrameDamage { bar_rebuilt, carry: &mut carry[..] },
+            );
         });
     }
 }
@@ -799,6 +854,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                // The cursor changes shape with focus, so the frame is repainted whole.
+                self.term.lock().unwrap().mark_all_dirty();
                 let send_focus = {
                     let t = self.term.lock().unwrap();
                     t.modes.focus_events
@@ -837,7 +894,7 @@ impl ApplicationHandler<UserEvent> for App {
                             self.request_redraw();
                             return;
                         }
-                        Key::Character(s) if s.eq_ignore_ascii_case("w") => {
+                        Key::Character(s) if s.eq_ignore_ascii_case("q") => {
                             if let Some(index) = self.windows.active_index() {
                                 self.close_window(event_loop, index);
                             }

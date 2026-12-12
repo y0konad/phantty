@@ -36,6 +36,8 @@ impl WindowEntry {
 pub struct Windows {
     entries: Vec<WindowEntry>,
     active: usize,
+    /// Bumped by every mutation that can change the bar; the bar cache keys on it.
+    revision: u64,
 }
 
 impl Windows {
@@ -49,6 +51,16 @@ impl Windows {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Counter bumped by every change the bar could show, so a cached bar row
+    /// only has to be rebuilt when this or the width changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Index of the active window, `None` when there is none.
@@ -66,7 +78,6 @@ impl Windows {
     }
 
     /// The window at `index`, `None` when out of range.
-    #[allow(dead_code)] // public model accessor; the binary only needs `active()`
     pub fn get(&self, index: usize) -> Option<&WindowEntry> {
         self.entries.get(index)
     }
@@ -79,14 +90,21 @@ impl Windows {
             program: program.into(),
         });
         self.active = self.entries.len() - 1;
+        self.touch();
         self.active
     }
 
     /// Update the OSC title of the window at `index` (no-op when out of range).
     pub fn set_title(&mut self, index: usize, title: impl Into<String>) {
-        if let Some(entry) = self.entries.get_mut(index) {
-            entry.title = title.into();
+        let title = title.into();
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        if entry.title == title {
+            return;
         }
+        entry.title = title;
+        self.touch();
     }
 
     /// Close the window at `index` and apply S4's focus rule.
@@ -104,6 +122,7 @@ impl Windows {
             return self.active_index();
         }
         self.entries.remove(index);
+        self.touch();
         if self.entries.is_empty() {
             self.active = 0;
             return None;
@@ -122,6 +141,7 @@ impl Windows {
             return None;
         }
         self.active = (self.active + 1) % self.entries.len();
+        self.touch();
         Some(self.active)
     }
 
@@ -131,6 +151,7 @@ impl Windows {
             return None;
         }
         self.active = (self.active + self.entries.len() - 1) % self.entries.len();
+        self.touch();
         Some(self.active)
     }
 
@@ -139,6 +160,7 @@ impl Windows {
     pub fn jump(&mut self, number: usize) -> Option<usize> {
         if number >= 1 && number <= self.entries.len() {
             self.active = number - 1;
+            self.touch();
         }
         self.active_index()
     }
@@ -163,39 +185,128 @@ impl Windows {
 
     /// Lay the bar out for a terminal `cols` columns wide (row 0).
     ///
-    /// Every tab gets an equal slot of `max(1, cols / len)` columns, so when at
-    /// least one column per tab exists all tabs are drawn. When there are fewer
-    /// columns than tabs the rule is **clip by scrolling**: each tab keeps a
-    /// single column and the visible range is shifted so the active tab is
-    /// always on screen (the tabs are not shrunk away, and nothing is hidden
-    /// behind the active one).
+    /// Each tab is ` N title ` (title capped at [`MAX_TITLE_COLS`] columns), so it
+    /// owns `len(N) + title + 3` columns. A right-aligned ` N/T ` counter closes
+    /// the row when there is more than one window. When the tabs do not fit, every
+    /// inactive tab collapses to its number (` N `) and the active tab keeps its
+    /// title; if that still overflows, tabs far from the active one are dropped
+    /// (scrolling), and as a last resort the active tab itself is clipped.
     pub fn bar_row(&self, cols: usize) -> BarRow {
         let n = self.entries.len();
         if n == 0 || cols == 0 {
             return BarRow::default();
         }
-        let slot = (cols / n).max(1);
-        let (start, count) = if slot == 1 && n > cols {
-            let start = if self.active >= cols {
-                self.active + 1 - cols
-            } else {
-                0
-            };
-            (start, cols)
+        let counter = if n > 1 {
+            format!(" {}/{} ", self.active + 1, n)
         } else {
-            (0, n)
+            String::new()
         };
-        let mut segments = Vec::with_capacity(count);
-        for index in start..start + count {
-            let title = self.resolved_title(index).unwrap_or_default();
+        let counter_w = display_width(&counter);
+        // A counter that leaves no room for the active tab is not worth showing.
+        let (counter, budget) = if counter_w + 4 <= cols {
+            (counter, cols - counter_w)
+        } else {
+            (String::new(), cols)
+        };
+
+        let numbers: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+        let titles: Vec<String> = (0..n)
+            .map(|i| {
+                let t = self.resolved_title(i).unwrap_or_default();
+                truncate_to_width(&t, MAX_TITLE_COLS)
+            })
+            .collect();
+        let full: Vec<usize> = (0..n)
+            .map(|i| 3 + numbers[i].len() + display_width(&titles[i]))
+            .collect();
+        let collapsed = |i: usize| numbers[i].len() + 2;
+
+        let fits = full.iter().sum::<usize>() <= budget;
+        let mut widths: Vec<usize> = (0..n)
+            .map(|i| if fits || i == self.active { full[i] } else { collapsed(i) })
+            .collect();
+
+        // Scroll: drop far tabs (left first, then right) until the rest fits.
+        let (mut start, mut end) = (0, n);
+        while widths[start..end].iter().sum::<usize>() > budget && start < self.active {
+            start += 1;
+        }
+        while widths[start..end].iter().sum::<usize>() > budget && end - 1 > self.active {
+            end -= 1;
+        }
+        // Last resort: clip the active tab to what is left.
+        let others: usize = (start..end).filter(|&i| i != self.active).map(|i| widths[i]).sum();
+        widths[self.active] = widths[self.active].min(budget.saturating_sub(others).max(1));
+
+        let mut segments = Vec::with_capacity(end - start + 2);
+        let mut used = 0;
+        for i in start..end {
+            let active = i == self.active;
+            let text = if active || fits {
+                format!(" {} {} ", numbers[i], titles[i])
+            } else {
+                format!(" {} ", numbers[i])
+            };
+            used += widths[i];
             segments.push(BarSegment {
-                text: truncate_to_width(&title, slot),
-                width: slot,
-                active: index == self.active,
+                text: truncate_to_width(&text, widths[i]),
+                width: widths[i],
+                active,
+                role: SegmentRole::Tab,
+                num_len: numbers[i].len(),
+                separator: i + 1 < end,
             });
+        }
+        let filler = cols.saturating_sub(used + display_width(&counter));
+        if filler > 0 {
+            segments.push(BarSegment::plain(SegmentRole::Filler, String::new(), filler));
+        }
+        if !counter.is_empty() {
+            let w = display_width(&counter);
+            segments.push(BarSegment::plain(SegmentRole::Counter, counter, w));
         }
         BarRow { segments }
     }
+}
+
+/// Longest title (in columns) a tab shows before it is cut with `…`.
+const MAX_TITLE_COLS: usize = 24;
+
+/// Caches the bar row for the last `(revision, cols)` key.
+///
+/// The per-frame path asks for the row at the same width with no model change
+/// almost every frame, so the layout (and its allocations) only runs on a real
+/// change. `Windows::bar_row` stays the single builder.
+#[derive(Debug, Default)]
+pub struct BarCache {
+    key: Option<(u64, usize)>,
+    row: BarRow,
+}
+
+impl BarCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The bar row for `windows` at `cols`, plus whether this call rebuilt it so
+    /// the renderer repaints the bar band only when its content changed.
+    pub fn row(&mut self, windows: &Windows, cols: usize) -> (&BarRow, bool) {
+        let key = (windows.revision(), cols);
+        let rebuilt = self.key != Some(key);
+        if rebuilt {
+            self.row = windows.bar_row(cols);
+            self.key = Some(key);
+        }
+        (&self.row, rebuilt)
+    }
+}
+
+/// What a bar segment is: a window tab, the empty stretch, or the `N/T` counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentRole {
+    Tab,
+    Filler,
+    Counter,
 }
 
 /// One tab's contribution to the bar row: the text to blit, the columns the tab
@@ -205,6 +316,17 @@ pub struct BarSegment {
     pub text: String,
     pub width: usize,
     pub active: bool,
+    pub role: SegmentRole,
+    /// Digits of the window number (they start at column 1 of a tab).
+    pub num_len: usize,
+    /// Draw a 1 px divider on this tab's right edge.
+    pub separator: bool,
+}
+
+impl BarSegment {
+    fn plain(role: SegmentRole, text: String, width: usize) -> Self {
+        Self { text, width, active: false, role, num_len: 0, separator: false }
+    }
 }
 
 /// The bar row as data: segments left to right. The renderer only blits them.
@@ -423,18 +545,96 @@ mod tests {
         assert_eq!(truncate_to_width("ab", 0), "");
     }
 
+    fn line(row: &BarRow) -> String {
+        row.segments
+            .iter()
+            .map(|s| format!("{:<w$}", s.text, w = s.width))
+            .collect()
+    }
+
+    fn named(titles: &[&str]) -> Windows {
+        let mut w = Windows::new();
+        for t in titles {
+            w.push(*t, "");
+        }
+        w
+    }
+
     #[test]
-    fn bar_row_marks_only_the_active_tab() {
-        let mut w = three();
-        w.jump(2);
-        let row = w.bar_row(30);
-        assert_eq!(row.segments.len(), 3);
-        assert_eq!(row.width(), 30);
+    fn bar_row_matches_design_at_60_cols() {
+        let mut w = named(&["y0konad@y0koarch", "htb", "nvim ribon"]);
+        w.jump(1);
+        let row = w.bar_row(60);
         assert_eq!(
-            row.segments.iter().map(|s| s.active).collect::<Vec<_>>(),
-            vec![false, true, false]
+            line(&row),
+            " 1 y0konad@y0koarch  2 htb  3 nvim ribon                1/3 "
         );
-        assert!(row.segments.iter().all(|s| s.width == 10));
+        assert_eq!(row.width(), 60);
+        let tabs: Vec<_> = row.segments.iter().filter(|s| s.role == SegmentRole::Tab).collect();
+        assert_eq!(tabs.iter().map(|s| s.active).collect::<Vec<_>>(), vec![true, false, false]);
+        assert_eq!(tabs.iter().map(|s| s.separator).collect::<Vec<_>>(), vec![true, true, false]);
+        assert!(tabs.iter().all(|s| s.num_len == 1));
+    }
+
+    #[test]
+    fn single_window_hides_the_counter() {
+        let w = named(&["y0konad@y0koarch"]);
+        let row = w.bar_row(60);
+        assert_eq!(line(&row), format!("{:<60}", " 1 y0konad@y0koarch "));
+        assert!(row.segments.iter().all(|s| s.role != SegmentRole::Counter));
+    }
+
+    #[test]
+    fn long_title_is_cut_at_24_columns() {
+        let w = named(&["cargo test --release --workspace -- --nocapture", "htb", "nvim ribon"]);
+        let mut w = w;
+        w.jump(1);
+        assert_eq!(
+            line(&w.bar_row(60)),
+            " 1 cargo test --release --…  2 htb  3 nvim ribon        1/3 "
+        );
+    }
+
+    #[test]
+    fn ten_windows_collapse_inactive_tabs_to_numbers() {
+        let mut w = named(&["a", "b", "nvim ribon", "d", "e", "f", "g", "h", "i", "j"]);
+        w.jump(3);
+        let row = w.bar_row(60);
+        assert_eq!(
+            line(&row),
+            " 1  2  3 nvim ribon  4  5  6  7  8  9  10              3/10 "
+        );
+        assert_eq!(row.width(), 60);
+        let ten = row.segments.iter().find(|s| s.text == " 10 ").unwrap();
+        assert_eq!(ten.num_len, 2);
+    }
+
+    #[test]
+    fn japanese_title_counts_two_columns_per_char() {
+        let mut w = named(&["y0konad@y0koarch", "htb", "日本語ノート"]);
+        w.jump(3);
+        let row = w.bar_row(60);
+        assert_eq!(row.width(), 60);
+        assert!(line(&row).contains(" 3 日本語ノート "));
+    }
+
+    #[test]
+    fn untitled_window_shows_its_program() {
+        let mut w = Windows::new();
+        w.push("", "zsh");
+        w.push("x", "");
+        assert!(line(&w.bar_row(40)).starts_with(" 1 zsh  2 x "));
+    }
+
+    #[test]
+    fn narrow_bar_keeps_the_active_tab_visible() {
+        let mut w = named(&["a", "b", "c", "d", "e"]);
+        w.jump(5);
+        for cols in 1..12 {
+            let row = w.bar_row(cols);
+            assert!(row.width() <= cols, "cols={cols}");
+            assert!(row.segments.iter().any(|s| s.active), "cols={cols}");
+        }
     }
 
     #[test]
@@ -446,20 +646,98 @@ mod tests {
         assert_eq!(w.bar_row(0), BarRow::default());
     }
 
+    fn assert_bumps(w: &mut Windows, change: impl FnOnce(&mut Windows)) {
+        let before = w.revision();
+        change(w);
+        assert!(w.revision() > before, "revision did not bump");
+    }
+
     #[test]
-    fn bar_row_scrolls_to_keep_active_visible_when_narrow() {
+    fn revision_bumps_on_every_bar_visible_change() {
         let mut w = Windows::new();
-        for _ in 0..5 {
-            w.push("", "");
+        for title in ["a", "b", "c"] {
+            assert_bumps(&mut w, |w| {
+                w.push(title, "sh");
+            });
         }
-        w.jump(5);
-        let row = w.bar_row(3);
-        assert_eq!(row.segments.len(), 3);
-        assert_eq!(row.width(), 3);
-        // Tabs 3,4,5 are visible; the active (5th) is the last segment.
-        assert_eq!(row.segments[2].text, "5");
-        assert!(row.segments[2].active);
-        assert!(!row.segments[0].active);
+        assert_bumps(&mut w, |w| {
+            w.next();
+        });
+        assert_bumps(&mut w, |w| {
+            w.previous();
+        });
+        assert_bumps(&mut w, |w| {
+            w.jump(1);
+        });
+        assert_bumps(&mut w, |w| {
+            w.set_title(0, "renamed");
+        });
+        assert_bumps(&mut w, |w| {
+            w.close(2);
+        });
+    }
+
+    #[test]
+    fn set_title_with_the_same_text_does_not_bump_the_revision() {
+        let mut w = named(&["a", "b"]);
+        let before = w.revision();
+        w.set_title(0, "a");
+        assert_eq!(w.revision(), before, "an identical title is a no-op");
+    }
+
+    #[test]
+    fn bar_cache_rebuilds_only_when_the_key_changes() {
+        let mut w = named(&["a", "b"]);
+        let mut cache = BarCache::new();
+        let at_40 = cache.row(&w, 40).0.clone();
+        assert_eq!(cache.row(&w, 40).0, &at_40, "same key reuses the row");
+        assert!(!cache.row(&w, 40).1, "and reports no rebuild");
+        assert_eq!(cache.row(&w, 40).0.width(), 40);
+
+        // Changing the model without bumping the revision must not rebuild:
+        // the cache is keyed on (revision, cols), not on the entries themselves.
+        w.entries[0].title = "sneaky".to_string();
+        assert_eq!(cache.row(&w, 40).0, &at_40, "no revision bump, no rebuild");
+        w.set_title(0, "renamed");
+        let (row, rebuilt) = cache.row(&w, 40);
+        assert_ne!(row, &at_40, "a revision bump rebuilds");
+        assert!(rebuilt, "and says so");
+
+        let rebuilt = cache.row(&w, 40).0.clone();
+        assert_eq!(cache.row(&w, 60).0.width(), 60, "a cols change rebuilds");
+        assert_eq!(cache.row(&w, 40).0, &rebuilt, "returning to the old key rebuilds it again");
+    }
+
+    #[test]
+    fn bar_cache_lets_a_title_change_reach_the_bar() {
+        let mut w = named(&["a", "b"]);
+        let mut cache = BarCache::new();
+        assert!(line(cache.row(&w, 40).0).contains(" 1 a "));
+        w.set_title(0, "zzz");
+        assert!(line(cache.row(&w, 40).0).contains(" 1 zzz "));
+    }
+
+    #[test]
+    fn bar_row_and_cache_cost_per_call() {
+        let mut w = named(&["y0konad@y0koarch", "htb", "nvim ribon"]);
+        w.jump(2);
+        const N: u32 = 10_000;
+
+        let start = std::time::Instant::now();
+        for _ in 0..N {
+            std::hint::black_box(w.bar_row(120));
+        }
+        let direct_us = start.elapsed().as_secs_f64() * 1e6 / f64::from(N);
+
+        let mut cache = BarCache::new();
+        std::hint::black_box(cache.row(&w, 120));
+        let start = std::time::Instant::now();
+        for _ in 0..N {
+            std::hint::black_box(cache.row(&w, 120));
+        }
+        let cached_us = start.elapsed().as_secs_f64() * 1e6 / f64::from(N);
+
+        println!("bar_cost: bar_row {direct_us:.3} us/call, cached {cached_us:.3} us/call");
     }
 
     #[test]
@@ -477,5 +755,42 @@ mod tests {
         }
         assert_eq!(window_row(1, 1), None, "a bar-only terminal has no window rows");
         assert_eq!(screen_row(0, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+
+    /// The bar must never claim more columns than the terminal has, must always
+    /// keep the active tab on it, and must never emit a zero-width segment or a
+    /// piece of text wider than its slot. Swept over every combination the guard
+    /// in `bar_row` has to survive.
+    #[test]
+    fn bar_row_never_exceeds_cols_and_keeps_the_active_tab() {
+        for n in 1..=20usize {
+            for cols in 1..=160usize {
+                for active in 0..n {
+                    let mut w = Windows::new();
+                    for i in 0..n {
+                        let title = match i % 4 {
+                            0 => String::new(),
+                            1 => "x".repeat(i * 3),
+                            2 => "日本語ノート".repeat(1 + i % 5),
+                            _ => format!("tab-{i}"),
+                        };
+                        w.push(title, if i % 3 == 0 { "sh" } else { "" });
+                    }
+                    w.jump(active + 1);
+                    let row = w.bar_row(cols);
+                    assert!(row.width() <= cols, "n={n} cols={cols} active={active}");
+                    assert!(row.segments.iter().any(|s| s.active));
+                    for s in &row.segments {
+                        assert!(s.width > 0);
+                        assert!(display_width(&s.text) <= s.width);
+                    }
+                }
+            }
+        }
     }
 }
