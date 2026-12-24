@@ -755,8 +755,8 @@ mod tests {
         assert_eq!(t.images()[0].line, 1);
         assert_eq!(t.images()[0].col, 2);
         // Trailing "OK" must have been parsed by VTE after the APC.
-        assert_eq!(t.grid[1].cells[2].c, 'O');
-        assert_eq!(t.grid[1].cells[3].c, 'K');
+        assert_eq!(t.grid[1].cells[2].c(), 'O');
+        assert_eq!(t.grid[1].cells[3].c(), 'K');
     }
 
     #[test]
@@ -909,7 +909,7 @@ mod tests {
         t.process_bytes(b"\x1b]0;hello\x1b_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\x1b\\X");
 
         assert_eq!(t.title, "hello", "the OSC is dispatched when the APC starts");
-        assert_eq!(t.grid[0].cells[0].c, 'X', "parsing resumes after the APC");
+        assert_eq!(t.grid[0].cells[0].c(), 'X', "parsing resumes after the APC");
     }
 }
 

@@ -65,7 +65,7 @@ impl Perform for Terminal {
             // DECALN: Screen Alignment Pattern (fill with 'E')
             ([b'#'], b'8') => {
                 let mut e_cell = super::cell::Cell::default();
-                e_cell.c = 'E';
+                e_cell.set_c('E');
                 for row in &mut self.grid {
                     row.clear(e_cell);
                 }
@@ -728,46 +728,46 @@ impl Terminal {
             let code = sub[0];
             match code {
                 0 => self.reset_sgr(),
-                1 => self.template.flags.insert(CellFlags::BOLD),
-                2 => self.template.flags.insert(CellFlags::DIM),
-                3 => self.template.flags.insert(CellFlags::ITALIC),
-                4 => self.template.flags.insert(CellFlags::UNDERLINE),
-                5 | 6 => self.template.flags.insert(CellFlags::BLINK),
-                7 => self.template.flags.insert(CellFlags::INVERSE),
-                8 => self.template.flags.insert(CellFlags::HIDDEN),
-                9 => self.template.flags.insert(CellFlags::STRIKETHROUGH),
+                1 => self.template.insert_flag(CellFlags::BOLD),
+                2 => self.template.insert_flag(CellFlags::DIM),
+                3 => self.template.insert_flag(CellFlags::ITALIC),
+                4 => self.template.insert_flag(CellFlags::UNDERLINE),
+                5 | 6 => self.template.insert_flag(CellFlags::BLINK),
+                7 => self.template.insert_flag(CellFlags::INVERSE),
+                8 => self.template.insert_flag(CellFlags::HIDDEN),
+                9 => self.template.insert_flag(CellFlags::STRIKETHROUGH),
                 21 | 22 => {
-                    self.template.flags.remove(CellFlags::BOLD);
-                    self.template.flags.remove(CellFlags::DIM);
+                    self.template.remove_flag(CellFlags::BOLD);
+                    self.template.remove_flag(CellFlags::DIM);
                 }
-                23 => self.template.flags.remove(CellFlags::ITALIC),
-                24 => self.template.flags.remove(CellFlags::UNDERLINE),
-                25 => self.template.flags.remove(CellFlags::BLINK),
-                27 => self.template.flags.remove(CellFlags::INVERSE),
-                28 => self.template.flags.remove(CellFlags::HIDDEN),
-                29 => self.template.flags.remove(CellFlags::STRIKETHROUGH),
+                23 => self.template.remove_flag(CellFlags::ITALIC),
+                24 => self.template.remove_flag(CellFlags::UNDERLINE),
+                25 => self.template.remove_flag(CellFlags::BLINK),
+                27 => self.template.remove_flag(CellFlags::INVERSE),
+                28 => self.template.remove_flag(CellFlags::HIDDEN),
+                29 => self.template.remove_flag(CellFlags::STRIKETHROUGH),
                 // Standard foreground 30..=37
-                30..=37 => self.template.fg = Color::Indexed((code - 30) as u8),
+                30..=37 => self.template.set_fg(Color::Indexed((code - 30) as u8)),
                 // Extended foreground (256-color or 24-bit RGB, both ';' and ':' formats)
                 38 => {
                     if let Some(color) = Self::parse_extended_color(sub, &mut iter) {
-                        self.template.fg = color;
+                        self.template.set_fg(color);
                     }
                 }
-                39 => self.template.fg = Color::DefaultFg,
+                39 => self.template.set_fg(Color::DefaultFg),
                 // Standard background 40..=47
-                40..=47 => self.template.bg = Color::Indexed((code - 40) as u8),
+                40..=47 => self.template.set_bg(Color::Indexed((code - 40) as u8)),
                 // Extended background
                 48 => {
                     if let Some(color) = Self::parse_extended_color(sub, &mut iter) {
-                        self.template.bg = color;
+                        self.template.set_bg(color);
                     }
                 }
-                49 => self.template.bg = Color::DefaultBg,
+                49 => self.template.set_bg(Color::DefaultBg),
                 // Bright foreground 90..=97
-                90..=97 => self.template.fg = Color::Indexed((code - 90 + 8) as u8),
+                90..=97 => self.template.set_fg(Color::Indexed((code - 90 + 8) as u8)),
                 // Bright background 100..=107
-                100..=107 => self.template.bg = Color::Indexed((code - 100 + 8) as u8),
+                100..=107 => self.template.set_bg(Color::Indexed((code - 100 + 8) as u8)),
                 _ => {}
             }
         }

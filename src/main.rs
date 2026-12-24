@@ -1,5 +1,6 @@
 //! Phantty — Ultra-lightweight, zero-idle-CPU terminal emulator in Rust.
 
+mod foreground;
 mod config;
 mod font;
 mod input;
@@ -29,6 +30,13 @@ use pty::Pty;
 use surface::PresentSurface;
 use term::{GridPoint, MouseMode, Selection, Terminal};
 use windows::{BarCache, Windows};
+
+/// How often at most the tab names are re-read from `/proc`.
+const IDENTITY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+/// One present per 60 Hz frame: bursts of PTY output coalesce into a retry.
+const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(16);
+/// Delay before retrying a frame dropped because the compositor still owns the buffer.
+const PRESENT_RETRY: std::time::Duration = std::time::Duration::from_millis(4);
 
 #[derive(Debug)]
 enum UserEvent {
@@ -214,6 +222,14 @@ struct App {
     /// Last bar row, keyed on `(Windows::revision, cols)` so an unchanged bar
     /// costs no layout or allocation per frame.
     bar_cache: BarCache,
+    /// When the tab names were last read from `/proc`.
+    identity_probed: Option<Instant>,
+    /// Deadline of the read postponed by the throttle.
+    identity_due: Option<Instant>,
+    /// Deadline for a redraw postponed by the frame budget or a busy buffer.
+    retry_due: Option<Instant>,
+    /// When the last frame actually reached the compositor.
+    last_present: Instant,
     /// Bands (bar, terminal rows, bottom padding) changed by the previous frame
     /// but not necessarily present in the buffer the next frame writes, because
     /// the presenter alternates two buffers. See `renderer::FrameDamage`.
@@ -267,7 +283,10 @@ impl App {
             config.background,
         )));
 
-        let clipboard = arboard::Clipboard::new().ok();
+        // The clipboard connection is opened on first use: connecting to the
+        // Wayland data-control protocol costs startup time nobody needs until a
+        // copy or a paste actually happens.
+        let clipboard = None;
 
         Ok(Self {
             config_path: cli.config_path,
@@ -281,6 +300,10 @@ impl App {
             term,
             windows: Windows::new(),
             bar_cache: BarCache::new(),
+            identity_probed: None,
+            identity_due: None,
+            retry_due: None,
+            last_present: Instant::now() - Duration::from_secs(1),
             carry: Vec::new(),
             last_toast: None,
             tabs: Vec::new(),
@@ -368,41 +391,84 @@ impl App {
                         continue;
                     }
                     if pfd.revents & libc::POLLIN != 0 {
-                        let n = unsafe {
-                            libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                        };
-                        if n <= 0 {
-                            break;
-                        }
-                        let (responses, in_sync) = {
-                            let mut t = term.lock().unwrap();
-                            t.process_bytes(&buf[..n as usize]);
-                            (t.take_pty_responses(), t.modes.synchronized_output)
-                        };
-                        if !responses.is_empty() {
-                            let mut off = 0;
-                            while off < responses.len() {
-                                let w = unsafe {
-                                    libc::write(
-                                        fd,
-                                        responses[off..].as_ptr() as *const libc::c_void,
-                                        responses.len() - off,
-                                    )
-                                };
-                                if w <= 0 {
-                                    break;
+                        // Drain the burst: keep reading while the kernel still has
+                        // output queued, so an 8 MB flood costs one redraw event per
+                        // burst instead of one per 2 KB read.
+                        let mut eof = false;
+                        let mut in_sync = false;
+                        let mut drained_any = false;
+                        loop {
+                            let n = unsafe {
+                                libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                            };
+                            if n <= 0 {
+                                if n < 0 {
+                                    let err = std::io::Error::last_os_error();
+                                    if err.kind() == std::io::ErrorKind::Interrupted {
+                                        continue;
+                                    }
+                                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                                        break;
+                                    }
                                 }
-                                off += w as usize;
+                                eof = true;
+                                break;
+                            }
+                            drained_any = true;
+                            let (responses, sync_now) = {
+                                let mut t = term.lock().unwrap();
+                                t.process_bytes(&buf[..n as usize]);
+                                (t.take_pty_responses(), t.modes.synchronized_output)
+                            };
+                            in_sync = sync_now;
+                            if !responses.is_empty() {
+                                let mut off = 0;
+                                while off < responses.len() {
+                                    let w = unsafe {
+                                        libc::write(
+                                            fd,
+                                            responses[off..].as_ptr() as *const libc::c_void,
+                                            responses.len() - off,
+                                        )
+                                    };
+                                    if w <= 0 {
+                                        break;
+                                    }
+                                    off += w as usize;
+                                }
+                            }
+                            // Level-triggered probe: is more output already waiting?
+                            let mut probe = libc::pollfd {
+                                fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            let r = unsafe { libc::poll(&mut probe, 1, 0) };
+                            if r <= 0 {
+                                break;
+                            }
+                            if probe.revents & libc::POLLIN == 0 {
+                                if probe.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                                    != 0
+                                {
+                                    eof = true;
+                                }
+                                break;
                             }
                         }
-                        if in_sync {
-                            sync_deferred = true;
-                        } else {
-                            sync_deferred = false;
-                            // Coalesce bursts of PTY output into a single wakeup event
-                            if !redraw_pending.swap(true, Ordering::AcqRel) {
-                                let _ = proxy.send_event(UserEvent::PtyOutput);
+                        if drained_any {
+                            if in_sync {
+                                sync_deferred = true;
+                            } else {
+                                sync_deferred = false;
+                                // Coalesce bursts of PTY output into a single wakeup event
+                                if !redraw_pending.swap(true, Ordering::AcqRel) {
+                                    let _ = proxy.send_event(UserEvent::PtyOutput);
+                                }
                             }
+                        }
+                        if eof {
+                            break;
                         }
                     } else if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
                         break;
@@ -523,6 +589,29 @@ impl App {
         }
     }
 
+    /// Name every tab after what runs in its foreground (agent or folder).
+    ///
+    /// Reads `/proc`, so at most once per [`IDENTITY_INTERVAL`]; a skipped read
+    /// leaves a deadline behind so the last change is never missed.
+    fn sync_window_identities(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.identity_probed {
+            if now < last + IDENTITY_INTERVAL {
+                self.identity_due = Some(last + IDENTITY_INTERVAL);
+                return;
+            }
+        }
+        self.identity_probed = Some(now);
+        self.identity_due = None;
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if let Some((agent, folder)) =
+                foreground::probe(tab.pty.master_fd(), tab.pty.child_pid())
+            {
+                self.windows.set_identity(index, agent, &folder);
+            }
+        }
+    }
+
     fn grid_size_for_pixels(&self, width: u32, height: u32) -> (usize, usize) {
         grid_dimensions(
             width,
@@ -611,10 +700,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
-        }
-        if let Some(ref mut cb) = self.clipboard {
+        if let Some(cb) = self.clipboard() {
             if cb.set_text(text.to_string()).is_ok() {
                 self.copied_toast = Some((Instant::now() + Duration::from_millis(1400), toast_label));
                 self.request_redraw();
@@ -622,11 +708,16 @@ impl App {
         }
     }
 
+    /// The clipboard handle, created on first use (see `App::new`).
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        self.clipboard.as_mut()
+    }
+
     fn paste_clipboard(&mut self) {
-        let text = self
-            .clipboard
-            .as_mut()
-            .and_then(|cb| cb.get_text().ok());
+        let text = self.clipboard().and_then(|cb| cb.get_text().ok());
         if let Some(txt) = text {
             let bracketed = {
                 let mut t = self.term.lock().unwrap();
@@ -693,8 +784,18 @@ impl App {
             return;
         }
 
+        // S3: one present per 60 Hz frame budget. A burst of PTY output that
+        // arrives inside the budget schedules a retry instead of presenting again.
+        let frame_now = Instant::now();
+        let earliest = self.last_present + FRAME_BUDGET;
+        if frame_now < earliest {
+            self.retry_due = Some(earliest);
+            return;
+        }
+
         // Titles from every child feed the bar; the active one also names the OS window.
         self.sync_window_titles();
+        self.sync_window_identities();
         if self.windows.is_empty() {
             return;
         }
@@ -749,7 +850,7 @@ impl App {
         let fonts = &mut self.fonts;
         let config = &self.config;
         let focused = self.focused;
-        surface.present_with(sz.width as usize, sz.height as usize, |buffer, w, h| {
+        let presented = surface.present_with(sz.width as usize, sz.height as usize, |buffer, w, h| {
             renderer::render_terminal(
                 buffer,
                 w,
@@ -761,8 +862,14 @@ impl App {
                 toast,
                 bar,
                 renderer::FrameDamage { bar_rebuilt, carry: &mut carry[..] },
-            );
+            )
         });
+        if presented {
+            self.last_present = Instant::now();
+        } else {
+            // The compositor still owns the back buffer: retry shortly, never block.
+            self.retry_due = Some(Instant::now() + PRESENT_RETRY);
+        }
     }
 }
 
@@ -1115,11 +1222,11 @@ impl ApplicationHandler<UserEvent> for App {
                                         ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '.' || ch == '/'
                                     };
                                     let mut start_c = c_idx;
-                                    while start_c > 0 && is_word(cells[start_c - 1].c) {
+                                    while start_c > 0 && is_word(cells[start_c - 1].c()) {
                                         start_c -= 1;
                                     }
                                     let mut end_c = c_idx;
-                                    while end_c + 1 < cells.len() && is_word(cells[end_c + 1].c) {
+                                    while end_c + 1 < cells.len() && is_word(cells[end_c + 1].c()) {
                                         end_c += 1;
                                     }
                                     t.selection = Some(Selection {
@@ -1219,16 +1326,31 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some((until, _)) = self.copied_toast {
-            if Instant::now() >= until {
-                self.copied_toast = None;
-                self.request_redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(until));
-            }
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        let now = Instant::now();
+        if self.retry_due.is_some_and(|due| now >= due) {
+            // Cleared first so a postponed frame cannot spin the loop.
+            self.retry_due = None;
+            self.request_redraw();
+        }
+        if self.copied_toast.is_some_and(|(until, _)| now >= until) {
+            self.copied_toast = None;
+            self.request_redraw();
+        }
+        if self.identity_due.is_some_and(|due| now >= due) {
+            // Cleared here so a window that is not being drawn cannot spin.
+            self.identity_due = None;
+            self.identity_probed = None;
+            self.request_redraw();
+        }
+        let toast = self.copied_toast.map(|(until, _)| until);
+        match toast
+            .into_iter()
+            .chain(self.identity_due)
+            .chain(self.retry_due)
+            .min()
+        {
+            Some(until) => event_loop.set_control_flow(ControlFlow::WaitUntil(until)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }
@@ -1281,8 +1403,8 @@ mod tests {
     fn test_basic_text_and_autowrap() {
         let mut t = make_term(5, 3);
         t.process_bytes(b"HelloWorld");
-        let r0: String = t.grid[0].cells.iter().map(|c| c.c).collect();
-        let r1: String = t.grid[1].cells.iter().map(|c| c.c).collect();
+        let r0: String = t.grid[0].cells.iter().map(|c| c.c()).collect();
+        let r1: String = t.grid[1].cells.iter().map(|c| c.c()).collect();
         assert_eq!(r0, "Hello");
         assert_eq!(r1, "World");
         assert!(t.cursor.pending_wrap);
@@ -1295,18 +1417,18 @@ mod tests {
         let mut t = make_term(20, 5);
         t.process_bytes(b"\x1b[1;3;4;38;2;10;20;30;48;5;196mA\x1b[0mB");
         let a = t.grid[0].cells[0];
-        assert_eq!(a.c, 'A');
-        assert!(a.flags.contains(CellFlags::BOLD));
-        assert!(a.flags.contains(CellFlags::ITALIC));
-        assert!(a.flags.contains(CellFlags::UNDERLINE));
-        assert_eq!(a.fg, Color::Rgb(Rgb::new(10, 20, 30)));
-        assert_eq!(a.bg, Color::Indexed(196));
+        assert_eq!(a.c(), 'A');
+        assert!(a.flags().contains(CellFlags::BOLD));
+        assert!(a.flags().contains(CellFlags::ITALIC));
+        assert!(a.flags().contains(CellFlags::UNDERLINE));
+        assert_eq!(a.fg(), Color::Rgb(Rgb::new(10, 20, 30)));
+        assert_eq!(a.bg(), Color::Indexed(196));
 
         let b = t.grid[0].cells[1];
-        assert_eq!(b.c, 'B');
-        assert!(b.flags.is_empty());
-        assert_eq!(b.fg, Color::DefaultFg);
-        assert_eq!(b.bg, Color::DefaultBg);
+        assert_eq!(b.c(), 'B');
+        assert!(b.flags().is_empty());
+        assert_eq!(b.fg(), Color::DefaultFg);
+        assert_eq!(b.bg(), Color::DefaultBg);
     }
 
     #[test]
@@ -1315,12 +1437,12 @@ mod tests {
         t.process_bytes(b"Primary");
         t.process_bytes(b"\x1b[?1049hAltScreen");
         assert!(t.in_alt_screen);
-        let alt_row: String = t.grid[0].cells.iter().map(|c| c.c).collect();
+        let alt_row: String = t.grid[0].cells.iter().map(|c| c.c()).collect();
         assert_eq!(alt_row.trim_end(), "AltScreen");
 
         t.process_bytes(b"\x1b[?1049l");
         assert!(!t.in_alt_screen);
-        let prim_row: String = t.grid[0].cells.iter().map(|c| c.c).collect();
+        let prim_row: String = t.grid[0].cells.iter().map(|c| c.c()).collect();
         assert_eq!(prim_row.trim_end(), "Primary");
     }
 
@@ -1329,7 +1451,7 @@ mod tests {
         let mut t = make_term(10, 2);
         t.process_bytes(b"Line1\r\nLine2\r\nLine3");
         assert_eq!(t.scrollback.len(), 1);
-        let sb0: String = t.scrollback[0].iter().map(|c| c.c).collect();
+        let sb0: String = t.scrollback[0].iter().map(|c| c.c()).collect();
         assert_eq!(sb0.trim_end(), "Line1");
 
         // DSR cursor position query
@@ -1344,10 +1466,10 @@ mod tests {
         t.process_bytes(b"Header\r\nRow1\r\nRow2\r\nFooter");
         // Set scroll region to lines 2..3 (1-based)
         t.process_bytes(b"\x1b[2;3r\x1b[3;1H\nNewRow");
-        let r0: String = t.grid[0].cells.iter().map(|c| c.c).collect();
-        let r1: String = t.grid[1].cells.iter().map(|c| c.c).collect();
-        let r2: String = t.grid[2].cells.iter().map(|c| c.c).collect();
-        let r3: String = t.grid[3].cells.iter().map(|c| c.c).collect();
+        let r0: String = t.grid[0].cells.iter().map(|c| c.c()).collect();
+        let r1: String = t.grid[1].cells.iter().map(|c| c.c()).collect();
+        let r2: String = t.grid[2].cells.iter().map(|c| c.c()).collect();
+        let r3: String = t.grid[3].cells.iter().map(|c| c.c()).collect();
         assert_eq!(r0.trim_end(), "Header");
         assert_eq!(r1.trim_end(), "Row2");
         assert_eq!(r2.trim_end(), "NewRow");
@@ -1391,11 +1513,11 @@ mod tests {
     fn test_wide_chars_and_selection() {
         let mut t = make_term(10, 3);
         t.process_bytes("A中B".as_bytes());
-        assert_eq!(t.grid[0].cells[0].c, 'A');
-        assert_eq!(t.grid[0].cells[1].c, '中');
-        assert!(t.grid[0].cells[1].flags.contains(CellFlags::WIDE_CHAR));
-        assert!(t.grid[0].cells[2].flags.contains(CellFlags::WIDE_SPACER));
-        assert_eq!(t.grid[0].cells[3].c, 'B');
+        assert_eq!(t.grid[0].cells[0].c(), 'A');
+        assert_eq!(t.grid[0].cells[1].c(), '中');
+        assert!(t.grid[0].cells[1].flags().contains(CellFlags::WIDE_CHAR));
+        assert!(t.grid[0].cells[2].flags().contains(CellFlags::WIDE_SPACER));
+        assert_eq!(t.grid[0].cells[3].c(), 'B');
 
         t.selection = Some(super::term::Selection {
             start: super::term::GridPoint { line: 0, col: 0 },

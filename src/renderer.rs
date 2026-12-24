@@ -3,9 +3,9 @@
 
 use crate::config::Config;
 use crate::font::{FontAtlas, FontStyle};
-use crate::term::cell::{resolve_color, CellFlags, Rgb};
-use crate::term::{CursorStyle, DecodedImage, ImagePlacement, Terminal, MAX_IMAGE_PIXELS};
-use crate::windows::{BarRow, SegmentRole};
+use crate::term::cell::{resolve_color, CellFlags, Color, Rgb};
+use crate::term::{CursorStyle, DecodedImage, GridPoint, ImagePlacement, Terminal, MAX_IMAGE_PIXELS};
+use crate::windows::{BarRow, SegmentRole, Tint, SHELL_TINTS};
 use unicode_width::UnicodeWidthChar;
 
 /// Fast integer alpha blend of `fg` over `bg` using 8-bit coverage `alpha` (0..=255).
@@ -334,6 +334,22 @@ fn char_columns(c: char) -> usize {
     }
 }
 
+/// Claude's orange and pi's pink are not in the 16 color palette.
+const CLAUDE_ORANGE: Rgb = Rgb::new(0xD9, 0x77, 0x57);
+const PI_PINK: Rgb = Rgb::new(0xF4, 0x8F, 0xB1);
+
+/// The color of a tab's rail and number. Shell windows rotate through theme
+/// colors that cannot be mistaken for an agent's orange, pink or blue.
+fn tint_color(tint: Tint, config: &Config) -> Rgb {
+    const SHELL_PALETTE: [usize; SHELL_TINTS] = [3, 2, 6, 1];
+    match tint {
+        Tint::Claude => CLAUDE_ORANGE,
+        Tint::Pi => PI_PINK,
+        Tint::Agy => config.palette[12],
+        Tint::Shell(slot) => config.palette[SHELL_PALETTE[slot % SHELL_TINTS]],
+    }
+}
+
 /// Draw the tab bar on screen row 0 with phantty's own font (S1).
 ///
 /// Each `BarSegment` owns `width` columns; the active one is highlighted across
@@ -356,9 +372,8 @@ pub fn draw_bar(
     let ch = fonts.cell_height.max(1);
     let baseline = fonts.baseline;
 
-    let accent = config.palette[3];
     let dim = config.palette[8];
-    let active_bg = config.palette[0];
+    let active_bg = config.selection_bg;
     let foreground = config.foreground;
     let mut slot_col = 0usize;
     let total_cols = bar.width();
@@ -366,13 +381,13 @@ pub fn draw_bar(
         let slot_x = pad_x + slot_col * cw;
         let slot_w = segment.width.min(total_cols.saturating_sub(slot_col)) * cw;
         let is_tab = segment.role == SegmentRole::Tab;
-        if is_tab && segment.active {
-            // Lifted block plus a 2 px accent rail on the left edge.
-            fill_rect(buf, width, height, slot_x, pad_y, slot_w, ch, premul_argb(active_bg, 255));
-            fill_rect(buf, width, height, slot_x, pad_y, 2.min(slot_w), ch, premul_argb(accent, 255));
-        }
-        if is_tab && segment.separator && slot_w > 0 {
-            fill_rect(buf, width, height, slot_x + slot_w - 1, pad_y, 1, ch, premul_argb(dim, 255));
+        let tint = tint_color(segment.tint, config);
+        if is_tab {
+            // Every tab carries its color on a 2 px rail; the active one is also lifted.
+            if segment.active {
+                fill_rect(buf, width, height, slot_x, pad_y, slot_w, ch, premul_argb(active_bg, 255));
+            }
+            fill_rect(buf, width, height, slot_x, pad_y, 2.min(slot_w), ch, premul_argb(tint, 255));
         }
 
         let mut col = 0usize;
@@ -385,12 +400,12 @@ pub fn draw_bar(
                 break;
             }
             if c != ' ' {
-                let fg = if !is_tab || !segment.active {
-                    dim
-                } else if col >= 1 && col < 1 + segment.num_len {
-                    accent
-                } else {
+                let fg = if is_tab && col >= 1 && col < 1 + segment.num_len {
+                    tint
+                } else if is_tab && segment.active {
                     foreground
+                } else {
+                    dim
                 };
                 let glyph = fonts.get_glyph(c, FontStyle::Regular);
                 let gm = glyph.metrics;
@@ -441,6 +456,52 @@ pub struct FrameDamage<'a> {
     pub carry: &'a mut [bool],
 }
 
+/// Per-frame 256-entry indexed palette: `Indexed(i)` becomes one array read
+/// instead of the 6x6x6 cube / grayscale arithmetic of `resolve_color`.
+#[inline]
+fn indexed_palette(config: &Config) -> [Rgb; 256] {
+    let mut table = [config.foreground; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = resolve_color(
+            Color::Indexed(i as u8),
+            config.foreground,
+            config.background,
+            &config.palette,
+        );
+    }
+    table
+}
+
+/// `resolve_color` with the indexed palette already resolved. Byte-identical to
+/// `resolve_color` for every `Color` variant.
+#[inline(always)]
+fn resolve_fast(c: Color, fg: Rgb, bg: Rgb, indexed: &[Rgb; 256]) -> Rgb {
+    match c {
+        Color::DefaultFg => fg,
+        Color::DefaultBg => bg,
+        Color::Rgb(rgb) => rgb,
+        Color::Indexed(i) => indexed[i as usize],
+    }
+}
+
+/// Inclusive column range of `line` that the ordered selection covers, or `None`.
+/// Mirrors `Terminal::is_selected` (`pt >= start && pt <= end` on `(line, col)`).
+#[inline]
+fn selected_cols(selection: (GridPoint, GridPoint), line: usize, cols: usize) -> Option<(usize, usize)> {
+    let (start, end) = selection;
+    if cols == 0 || line < start.line || line > end.line {
+        return None;
+    }
+    let lo = if line == start.line { start.col } else { 0 };
+    let hi = if line == end.line { end.col } else { cols - 1 };
+    let hi = hi.min(cols - 1);
+    if lo > hi {
+        None
+    } else {
+        Some((lo, hi))
+    }
+}
+
 /// Pixel range of one band: 0 is the bar and top padding, `1..=rows` are the
 /// terminal rows, and `rows + 1` is the padding below the grid.
 fn band_pixels(
@@ -480,9 +541,9 @@ pub fn render_terminal(
     toast: Option<&str>,
     bar: &BarRow,
     damage: FrameDamage<'_>,
-) {
+) -> Vec<(i32, i32, i32, i32)> {
     if width == 0 || height == 0 || buf.len() < width * height {
-        return;
+        return Vec::new();
     }
 
     let bg_alpha = (config.background_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -504,13 +565,41 @@ pub fn render_terminal(
     let rows = term.rows;
     let bands = rows + 2;
 
-    // An inline image or the scrollback indicator composites across several cell
-    // rows: repainting part of it would blend it twice, so they take the full path.
-    let overlays = term.display_offset > 0
-        || term
-            .images()
-            .iter()
-            .any(|image| image.draws_on_current_screen(term.in_alt_screen));
+    // Resolved once per frame: the indexed palette and the ordered selection
+    // (the row loops then test a column range instead of a per-cell call).
+    let indexed = indexed_palette(config);
+    let selection = term.selection.map(|sel| sel.ordered());
+    let sb_len = if term.in_alt_screen {
+        0
+    } else {
+        term.scrollback.len()
+    };
+    let offset = if term.in_alt_screen {
+        0
+    } else {
+        term.display_offset.min(sb_len)
+    };
+    let line_base = sb_len - offset;
+
+    // An inline image composites across several cell rows: repainting part of it
+    // would blend it twice, so it takes the full path. The scrollback indicator is
+    // a tiny right-edge thumb that only marks its own bands as changed.
+    let image_overlay = term
+        .images()
+        .iter()
+        .any(|image| image.draws_on_current_screen(term.in_alt_screen));
+    let indicator_geometry = if !term.in_alt_screen
+        && term.display_offset > 0
+        && !term.scrollback.is_empty()
+    {
+        let total = term.scrollback.len() + term.rows;
+        let thumb_h = ((term.rows as f32 / total as f32) * height as f32).max(20.0) as usize;
+        let scroll_ratio = 1.0 - (term.display_offset as f32 / term.scrollback.len() as f32);
+        let thumb_y = ((height.saturating_sub(thumb_h)) as f32 * scroll_ratio) as usize;
+        Some((thumb_y, thumb_h))
+    } else {
+        None
+    };
 
     let has_carry = damage.carry.len() >= bands;
     let mut changed = vec![false; bands];
@@ -521,16 +610,31 @@ pub fn render_terminal(
         }
         Some(dirty) => {
             changed[0] = damage.bar_rebuilt;
-            for (band, &flag) in dirty.iter().enumerate().take(rows) {
-                changed[band + 1] = flag;
+            // While scrolled back the viewport shows anchored scrollback lines, not
+            // the live grid: grid-row dirtiness (new output at the bottom) must not
+            // repaint the user's current view. User scrolling and eviction clamping
+            // still set `full_redraw`, which takes the `None` path above.
+            if offset == 0 {
+                for (band, &flag) in dirty.iter().enumerate().take(rows) {
+                    changed[band + 1] = flag;
+                }
             }
             false
         }
     };
-    if overlays {
+    let current_span = indicator_geometry
+        .and_then(|(y0, h)| span_bands(y0, y0 + h, rows, grid_top, ch, height));
+    // Repaint both the previous indicator position (to erase the old thumb) and
+    // the new one, but only those bands instead of the whole screen.
+    for span in [term.indicator_span, current_span].into_iter().flatten() {
+        for flag in &mut changed[span.0..=span.1] {
+            *flag = true;
+        }
+    }
+    if image_overlay {
         changed.fill(true);
     }
-    let full = invalidated || overlays || !has_carry;
+    let full = invalidated || image_overlay || !has_carry;
 
     // Bands to repaint: this frame's changes plus what the buffer may still lack
     // from the previous frame, each widened by one band for glyph overflow.
@@ -582,6 +686,9 @@ pub fn render_terminal(
         }
     }
 
+    // Snapshot row cells count without holding immutable borrow during glyph lookup
+    let cols_to_draw = term.cols;
+
     for row_idx in 0..rows {
         if !paint[row_idx + 1] {
             continue;
@@ -591,49 +698,45 @@ pub fn render_terminal(
             break;
         }
 
-        // Snapshot row cells count without holding immutable borrow during glyph lookup
-        let cols_to_draw = term.cols;
+        // Hoisted out of both column loops: one slice per row, and the row's
+        // selection range computed once instead of one `is_selected` per cell.
+        let cells = term.visible_row(row_idx);
+        let sel_cols = selection.and_then(|sel| selected_cols(sel, line_base + row_idx, cols_to_draw));
 
+        // Pass 1: draw all cell backgrounds first so wide Nerd Font icons (and any
+        // glyph overflowing into a trailing space cell) are never sliced by the next
+        // cell's background fill.
         for col_idx in 0..cols_to_draw {
             let px = pad_x + col_idx * cw;
             if px >= width {
                 break;
             }
 
-            let cell = {
-                let row = term.visible_row(row_idx);
-                if col_idx < row.len() {
-                    row[col_idx]
-                } else {
-                    continue;
-                }
+            let Some(&cell) = cells.get(col_idx) else {
+                continue;
             };
+            let flags = cell.flags();
 
-            if cell.flags.contains(CellFlags::WIDE_SPACER) {
+            if flags.contains(CellFlags::WIDE_SPACER) {
                 continue;
             }
 
-            let cell_span = if cell.flags.contains(CellFlags::WIDE_CHAR) {
+            let cell_span = if flags.contains(CellFlags::WIDE_CHAR) {
                 2
             } else {
                 1
             };
             let draw_w = cw * cell_span;
 
-            let mut fg = resolve_color(cell.fg, config.foreground, config.background, &config.palette);
-            let mut bg = resolve_color(cell.bg, config.foreground, config.background, &config.palette);
+            let mut fg = resolve_fast(cell.fg(), config.foreground, config.background, &indexed);
+            let mut bg = resolve_fast(cell.bg(), config.foreground, config.background, &indexed);
 
-            if cell.flags.contains(CellFlags::DIM) {
-                fg = fg.dimmed();
-            }
-            if cell.flags.contains(CellFlags::INVERSE) {
+            if flags.contains(CellFlags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
 
-            let selected = term.is_selected(row_idx, col_idx);
-            if selected {
+            if sel_cols.is_some_and(|(lo, hi)| col_idx >= lo && col_idx <= hi) {
                 bg = config.selection_bg;
-                fg = config.selection_fg;
             }
 
             let is_cursor_cell = cursor_visible && row_idx == cursor_row && col_idx == cursor_col;
@@ -641,10 +744,8 @@ pub fn render_terminal(
                 is_cursor_cell && cursor_style == CursorStyle::Block && focused;
             if is_solid_cursor {
                 bg = config.cursor_color;
-                fg = config.background;
             }
 
-            // Draw cell background if different from window background
             if bg != config.background {
                 let cell_bg_alpha = if is_solid_cursor { 255 } else { bg_alpha };
                 fill_rect(
@@ -658,54 +759,108 @@ pub fn render_terminal(
                     premul_argb(bg, cell_bg_alpha),
                 );
             }
+        }
+
+        // Pass 2: draw glyphs, underlines, strikethroughs, and non-solid cursor overlays.
+        for col_idx in 0..cols_to_draw {
+            let px = pad_x + col_idx * cw;
+            if px >= width {
+                break;
+            }
+
+            let Some(&cell) = cells.get(col_idx) else {
+                continue;
+            };
+            let next_cell = cells.get(col_idx + 1).copied();
+            let flags = cell.flags();
+
+            if flags.contains(CellFlags::WIDE_SPACER) {
+                continue;
+            }
+
+            let cell_span = if flags.contains(CellFlags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            let draw_w = cw * cell_span;
+
+            let mut fg = resolve_fast(cell.fg(), config.foreground, config.background, &indexed);
+            let mut bg = resolve_fast(cell.bg(), config.foreground, config.background, &indexed);
+
+            if flags.contains(CellFlags::DIM) {
+                fg = fg.dimmed();
+            }
+            if flags.contains(CellFlags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+
+            if sel_cols.is_some_and(|(lo, hi)| col_idx >= lo && col_idx <= hi) {
+                fg = config.selection_fg;
+            }
+
+            let is_cursor_cell = cursor_visible && row_idx == cursor_row && col_idx == cursor_col;
+            let is_solid_cursor =
+                is_cursor_cell && cursor_style == CursorStyle::Block && focused;
+            if is_solid_cursor {
+                fg = config.background;
+            }
 
             // Draw glyph
-            if cell.c != ' ' && !cell.flags.contains(CellFlags::HIDDEN) {
-                let style = if cell.flags.contains(CellFlags::BOLD) {
+            if cell.c() != ' ' && !flags.contains(CellFlags::HIDDEN) {
+                let style = if flags.contains(CellFlags::BOLD) {
                     FontStyle::Bold
-                } else if cell.flags.contains(CellFlags::ITALIC) {
+                } else if flags.contains(CellFlags::ITALIC) {
                     FontStyle::Italic
                 } else {
                     FontStyle::Regular
                 };
 
-                let glyph = fonts.get_glyph(cell.c, style);
+                let wide_slot = cell_span == 2
+                    || next_cell.is_some_and(|next| {
+                        (next.c() == ' ' || next.c() == '\0')
+                            && !next.flags().contains(CellFlags::WIDE_SPACER)
+                            && next.bg() == cell.bg()
+                    });
+
+                let glyph = fonts.get_glyph_in_slot(cell.c(), style, wide_slot);
                 let gm = glyph.metrics;
                 if gm.width > 0 && gm.height > 0 {
                     let gx_start = px as i32 + gm.xmin;
                     let gy_start = py as i32 + baseline + gm.y_offset;
-
-                    for gy in 0..gm.height {
-                        let dst_y = gy_start + gy as i32;
-                        if dst_y < 0 || dst_y >= height as i32 {
-                            continue;
-                        }
-                        let row_off = dst_y as usize * width;
-                        let bmp_off = gy * gm.width;
-                        for gx in 0..gm.width {
-                            let cov = glyph.bitmap[bmp_off + gx];
-                            if cov == 0 {
-                                continue;
+                    // Clip the blit box once per glyph instead of per pixel.
+                    let x0 = gx_start.max(0);
+                    let y0 = gy_start.max(0);
+                    let x1 = (gx_start + gm.width as i32).min(width as i32);
+                    let y1 = (gy_start + gm.height as i32).min(height as i32);
+                    if x0 < x1 && y0 < y1 {
+                        let bitmap = &glyph.bitmap;
+                        let src_x = (x0 - gx_start) as usize;
+                        let span = (x1 - x0) as usize;
+                        for dst_y in y0..y1 {
+                            let gy = (dst_y - gy_start) as usize;
+                            let bmp_off = gy * gm.width + src_x;
+                            let row_off = dst_y as usize * width + x0 as usize;
+                            let dst_row = &mut buf[row_off..row_off + span];
+                            let src_row = &bitmap[bmp_off..bmp_off + span];
+                            for (dst, &cov) in dst_row.iter_mut().zip(src_row) {
+                                if cov != 0 {
+                                    *dst = blend_over_premul(*dst, fg, cov);
+                                }
                             }
-                            let dst_x = gx_start + gx as i32;
-                            if dst_x < 0 || dst_x >= width as i32 {
-                                continue;
-                            }
-                            let idx = row_off + dst_x as usize;
-                            buf[idx] = blend_over_premul(buf[idx], fg, cov);
                         }
                     }
                 }
             }
 
             // Underline
-            if cell.flags.contains(CellFlags::UNDERLINE) {
+            if flags.contains(CellFlags::UNDERLINE) {
                 let uy = (py + ch.saturating_sub(2)).min(height - 1);
                 fill_rect(buf, width, height, px, uy, draw_w, 1, premul_argb(fg, 255));
             }
 
             // Strikethrough
-            if cell.flags.contains(CellFlags::STRIKETHROUGH) {
+            if flags.contains(CellFlags::STRIKETHROUGH) {
                 let sy = (py + ch / 2).min(height - 1);
                 fill_rect(buf, width, height, px, sy, draw_w, 1, premul_argb(fg, 255));
             }
@@ -742,10 +897,12 @@ pub fn render_terminal(
         if let Some(label) = toast {
             draw_toast(buf, width, height, fonts, label);
         }
+        draw_scroll_indicator(buf, width, height, config, indicator_geometry);
         if has_carry {
             damage.carry[..bands].copy_from_slice(&changed);
         }
-        return;
+        term.indicator_span = current_span;
+        return damage_rects(&paint, false, rows, grid_top, ch, width, height);
     }
 
     // S5: inline images composite over the finished cell pass and under nothing, so text
@@ -780,25 +937,7 @@ pub fn render_terminal(
     }
 
     // Subtle scrollback indicator on right edge when scrolled up
-    if !term.in_alt_screen && term.display_offset > 0 && !term.scrollback.is_empty() {
-        let total = term.scrollback.len() + term.rows;
-        let thumb_h = ((term.rows as f32 / total as f32) * height as f32)
-            .max(20.0) as usize;
-        let scroll_ratio =
-            1.0 - (term.display_offset as f32 / term.scrollback.len() as f32);
-        let thumb_y = ((height.saturating_sub(thumb_h)) as f32 * scroll_ratio) as usize;
-        let bar_w = 4usize.min(width);
-        fill_rect(
-            buf,
-            width,
-            height,
-            width - bar_w,
-            thumb_y,
-            bar_w,
-            thumb_h,
-            premul_argb(config.selection_bg, 220),
-        );
-    }
+    draw_scroll_indicator(buf, width, height, config, indicator_geometry);
 
     // Full frame: the bar is part of the image, so it is always blitted here.
     draw_bar(buf, width, height, bar, fonts, config);
@@ -811,6 +950,97 @@ pub fn render_terminal(
     if has_carry {
         damage.carry[..bands].copy_from_slice(&changed);
     }
+    term.indicator_span = current_span;
+
+    damage_rects(&paint, full, rows, grid_top, ch, width, height)
+}
+
+/// Paints the scrollback thumb at its right-edge geometry, if visible.
+fn draw_scroll_indicator(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    config: &Config,
+    geometry: Option<(usize, usize)>,
+) {
+    let Some((thumb_y, thumb_h)) = geometry else {
+        return;
+    };
+    let bar_w = 4usize.min(width);
+    if bar_w == 0 || width < bar_w {
+        return;
+    }
+    fill_rect(
+        buf,
+        width,
+        height,
+        width - bar_w,
+        thumb_y,
+        bar_w,
+        thumb_h,
+        premul_argb(config.selection_bg, 220),
+    );
+}
+
+/// Bands touched by a pixel vertical span, for damage of the scroll indicator.
+fn span_bands(
+    y0: usize,
+    y1: usize,
+    rows: usize,
+    grid_top: usize,
+    ch: usize,
+    height: usize,
+) -> Option<(usize, usize)> {
+    if y1 <= y0 {
+        return None;
+    }
+    let bands = rows + 2;
+    let mut span: Option<(usize, usize)> = None;
+    for band in 0..bands {
+        let (by0, by1) = band_pixels(band, rows, grid_top, ch, height);
+        if by1 > by0 && by1 > y0 && by0 < y1 {
+            span = Some(match span {
+                Some((s, e)) => (s.min(band), e.max(band)),
+                None => (band, band),
+            });
+        }
+    }
+    span
+}
+
+/// Merges the painted bands into pixel rectangles for `wl_surface.damage_buffer`.
+fn damage_rects(
+    paint: &[bool],
+    full: bool,
+    rows: usize,
+    grid_top: usize,
+    ch: usize,
+    width: usize,
+    height: usize,
+) -> Vec<(i32, i32, i32, i32)> {
+    if full {
+        return vec![(0, 0, width as i32, height as i32)];
+    }
+    let mut rects = Vec::new();
+    let bands = paint.len();
+    let mut band = 0;
+    while band < bands {
+        if !paint[band] {
+            band += 1;
+            continue;
+        }
+        let start = band;
+        while band + 1 < bands && paint[band + 1] {
+            band += 1;
+        }
+        let (y0, _) = band_pixels(start, rows, grid_top, ch, height);
+        let (_, y1) = band_pixels(band, rows, grid_top, ch, height);
+        if y0 < y1 {
+            rects.push((0, y0 as i32, width as i32, (y1 - y0) as i32));
+        }
+        band += 1;
+    }
+    rects
 }
 
 #[cfg(test)]
@@ -889,6 +1119,114 @@ mod tests {
     }
 
     #[test]
+    fn wide_nerd_icon_overflow_survives_next_cell_colored_background() {
+        let Ok(mut fonts) = FontAtlas::load("OpenMono Nerd", 11.25, 0) else {
+            return;
+        };
+        let mut config = Config::default();
+        config.font_family = "OpenMono Nerd".to_string();
+        config.font_size = 11.25;
+        config.background_opacity = 1.0;
+        config.window_padding_x = 8;
+        config.window_padding_y = 5;
+
+        let cw = fonts.cell_width;
+        let ch = fonts.cell_height;
+        let cols = 72usize;
+        let rows = 3usize;
+        let width = cols * cw + config.window_padding_x as usize * 2;
+        let height = (rows + 1) * ch + config.window_padding_y as usize * 2;
+
+        let mut term = Terminal::new(
+            cols,
+            rows,
+            100,
+            config.cursor_style,
+            config.foreground,
+            config.background,
+        );
+        term.cursor.visible = true;
+        let prompt_bytes = if let Ok(p) = std::env::var("PHANTTY_PROMPT_BYTES_FILE") {
+            std::fs::read(p).expect("read prompt bytes")
+        } else {
+            // Exact Starship prompt matching starship.toml
+            concat!(
+                "\x1b[38;2;104;104;114m ╭─",
+                "\x1b[38;2;10;10;10;48;2;208;208;214m \u{F303} ",
+                "\x1b[38;2;208;208;214;49m\u{E0B0}",
+                "\x1b[38;2;208;208;214m \u{F07C} ",
+                "\x1b[1;38;2;208;208;214m~/demo ",
+                "\x1b[0;38;2;0;0;0;48;2;196;154;14m\u{E0B0}",
+                "\x1b[1;38;2;10;10;10;48;2;196;154;14m on \u{F1D3} \u{F418} master !1 ",
+                "\x1b[0;38;2;124;124;136m·················",
+                "\x1b[1;38;2;229;184;26;48;2;184;18;20m 1 × ",
+                "\x1b[0;38;2;208;208;214;48;2;184;18;20m\u{E0B2}",
+                "\x1b[1;38;2;10;10;10;48;2;208;208;214m at 19:53 \x1b[0m\r\n",
+                "\x1b[38;2;104;104;114m ╰─\x1b[0m "
+            )
+            .as_bytes()
+            .to_vec()
+        };
+        term.process_bytes(&prompt_bytes);
+        term.mark_all_dirty();
+
+        let windows = Windows::new();
+        let bar = windows.bar_row(term.cols);
+        let mut carry = vec![false; term.rows + 2];
+        let mut buf = vec![0u32; width * height];
+        render_terminal(
+            &mut buf,
+            width,
+            height,
+            &mut term,
+            &mut fonts,
+            &config,
+            true,
+            None,
+            &bar,
+            FrameDamage {
+                bar_rebuilt: true,
+                carry: &mut carry,
+            },
+        );
+
+        // Col 4 is U+F303 (Arch icon) on silver (#d0d0d6); col 5 is the trailing space
+        // on the same silver background. Because backgrounds are drawn before glyphs,
+        // dark ink pixels from U+F303 must be present inside col 5.
+        let grid_top = config.window_padding_y as usize + ch;
+        let col5_x0 = config.window_padding_x as usize + 5 * cw;
+        let silver = premul_argb(Rgb::new(0xD0, 0xD0, 0xD6), 255);
+        let mut ink_in_col5 = 0usize;
+        for y in grid_top..grid_top + ch {
+            for x in col5_x0..col5_x0 + cw {
+                if buf[y * width + x] != silver {
+                    ink_in_col5 += 1;
+                }
+            }
+        }
+        assert!(
+            ink_in_col5 > 0,
+            "wide Nerd Font icon ink in the trailing space cell must not be erased by cell background"
+        );
+
+        if let Ok(path) = std::env::var("PHANTTY_PREVIEW_PNG") {
+            let file = std::fs::File::create(&path).expect("create preview png");
+            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            let mut rgba = Vec::with_capacity(width * height * 4);
+            for px in &buf {
+                let r = ((px >> 16) & 0xFF) as u8;
+                let g = ((px >> 8) & 0xFF) as u8;
+                let b = (px & 0xFF) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            writer.write_image_data(&rgba).expect("png data");
+        }
+    }
+
+    #[test]
     fn image_origin_adds_the_padding_and_the_letterbox_offset() {
         let placement = ImagePlacement {
             cols: 2,
@@ -961,6 +1299,18 @@ mod tests {
                 UnicodeWidthChar::width(c).unwrap_or(0),
                 "{c:?}"
             );
+        }
+    }
+
+    #[test]
+    fn agent_tints_are_orange_pink_and_blue_and_no_shell_reuses_them() {
+        let config = Config::default();
+        let agents = [Tint::Claude, Tint::Pi, Tint::Agy].map(|t| tint_color(t, &config));
+        assert_eq!(agents[0], Rgb::new(0xD9, 0x77, 0x57));
+        assert_eq!(agents[1], Rgb::new(0xF4, 0x8F, 0xB1));
+        assert_eq!(agents[2], config.palette[12]);
+        for slot in 0..SHELL_TINTS {
+            assert!(!agents.contains(&tint_color(Tint::Shell(slot), &config)));
         }
     }
 
@@ -1481,5 +1831,228 @@ mod perf_probe {
         );
         println!("speedup: {:.1}x", f_mean / o_mean.max(f64::MIN_POSITIVE));
         println!("---- end probe (no timing assertions) ----");
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use crate::term::{GridPoint, Selection};
+    use crate::windows::Windows;
+
+    fn setup(cols: usize, rows: usize) -> (Config, FontAtlas, Terminal, Windows) {
+        let config = Config {
+            window_padding_x: 4,
+            window_padding_y: 4,
+            ..Config::default()
+        };
+        let fonts = FontAtlas::load("monospace", config.font_size, 0).expect("monospace font");
+        let term = Terminal::new(
+            cols,
+            rows,
+            100,
+            CursorStyle::Block,
+            config.foreground,
+            config.background,
+        );
+        (config, fonts, term, Windows::new())
+    }
+
+    fn canvas(term: &Terminal, fonts: &FontAtlas, config: &Config) -> (usize, usize) {
+        let cw = fonts.cell_width.max(1);
+        let ch = fonts.cell_height.max(1);
+        (
+            config.window_padding_x as usize * 2 + term.cols * cw,
+            config.window_padding_y as usize * 2 + ch * (term.rows + 1),
+        )
+    }
+
+    fn fixture(term: &mut Terminal) {
+        // Wide chars, coloured backgrounds, inverse, underline, dim, indexed and
+        // truecolor cells, a selection and a visible block cursor.
+        term.process_bytes(
+            b"\x1b[1;1Hplain \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e tail\r\n\
+              \x1b[2;1H\x1b[44m blue bg \x1b[0m\x1b[7minverse\x1b[0m \x1b[4munder\x1b[0m \x1b[2mdim\x1b[0m\r\n\
+              \x1b[3;1H\x1b[38;2;200;30;40m\x1b[48;2;10;20;30mtruecolor\x1b[0m \x1b[38;5;208mindexed\x1b[0m\r\n\
+              \x1b[4;1H\x1b[38;5;250mgray\x1b[0m trailing spaces\r\n",
+        );
+        term.selection = Some(Selection {
+            start: GridPoint { line: 0, col: 2 },
+            end: GridPoint { line: 1, col: 4 },
+        });
+        term.cursor.row = 2;
+        term.cursor.col = 3;
+        term.cursor.visible = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render(
+        buf: &mut [u32],
+        w: usize,
+        h: usize,
+        term: &mut Terminal,
+        fonts: &mut FontAtlas,
+        config: &Config,
+        bar: &crate::windows::BarRow,
+        carry: &mut [bool],
+        bar_rebuilt: bool,
+    ) {
+        render_terminal_damage(
+            buf, w, h, term, fonts, config, true, None, bar, bar_rebuilt, carry,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_terminal_damage(
+        buf: &mut [u32],
+        w: usize,
+        h: usize,
+        term: &mut Terminal,
+        fonts: &mut FontAtlas,
+        config: &Config,
+        focused: bool,
+        toast: Option<&str>,
+        bar: &crate::windows::BarRow,
+        bar_rebuilt: bool,
+        carry: &mut [bool],
+    ) {
+        render_terminal(
+            buf,
+            w,
+            h,
+            term,
+            fonts,
+            config,
+            focused,
+            toast,
+            bar,
+            FrameDamage { bar_rebuilt, carry },
+        );
+    }
+
+    #[test]
+    fn resolve_fast_matches_resolve_color_for_every_variant() {
+        let cfg = Config::default();
+        let table = indexed_palette(&cfg);
+        let fg = cfg.foreground;
+        let bg = cfg.background;
+        for i in 0..=255u8 {
+            assert_eq!(
+                resolve_fast(Color::Indexed(i), fg, bg, &table),
+                resolve_color(Color::Indexed(i), fg, bg, &cfg.palette),
+                "indexed color {i}"
+            );
+        }
+        assert_eq!(resolve_fast(Color::DefaultFg, fg, bg, &table), fg);
+        assert_eq!(resolve_fast(Color::DefaultBg, fg, bg, &table), bg);
+        let rgb = Rgb::new(1, 2, 3);
+        assert_eq!(resolve_fast(Color::Rgb(rgb), fg, bg, &table), rgb);
+    }
+
+    #[test]
+    fn selected_cols_matches_is_selected_for_every_cell_and_selection() {
+        let (_config, _fonts, mut term, _windows) = setup(6, 4);
+        term.process_bytes(b"aaaaaa\r\nbbbbbb\r\ncccccc\r\ndddddd");
+        let selections = [
+            (0usize, 0usize, 0usize, 0usize),
+            (0, 2, 0, 4),
+            (0, 4, 0, 2),
+            (0, 2, 2, 3),
+            (1, 0, 3, 5),
+            (3, 4, 3, 4),
+        ];
+        for (start_row, start_col, end_row, end_col) in selections {
+            term.selection = Some(Selection {
+                start: GridPoint { line: start_row, col: start_col },
+                end: GridPoint { line: end_row, col: end_col },
+            });
+            let ordered = term.selection.map(|s| s.ordered());
+            for row in 0..term.rows {
+                let cols = selected_cols(ordered.unwrap(), row, term.cols);
+                for col in 0..term.cols {
+                    let expected = term.is_selected(row, col);
+                    let got = cols.is_some_and(|(lo, hi)| col >= lo && col <= hi);
+                    assert_eq!(
+                        expected, got,
+                        "selection ({start_row},{start_col})..({end_row},{end_col}) row {row} col {col}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_and_partial_and_repeated_renders_are_byte_identical() {
+        let (config, mut fonts, mut term, windows) = setup(40, 8);
+        fixture(&mut term);
+        let (w, h) = canvas(&term, &fonts, &config);
+        let bar = windows.bar_row(term.cols);
+        let bands = term.rows + 2;
+
+        // Reference: fresh buffer, full repaint.
+        let mut reference = vec![0u32; w * h];
+        let mut carry = vec![false; bands];
+        term.mark_all_dirty();
+        render(&mut reference, w, h, &mut term, &mut fonts, &config, &bar, &mut carry, true);
+
+        // A second full repaint over a buffer full of garbage must match it.
+        let mut other = vec![0xDEAD_BEEFu32; w * h];
+        term.mark_all_dirty();
+        render(&mut other, w, h, &mut term, &mut fonts, &config, &bar, &mut carry, true);
+        assert_eq!(reference, other, "full repaint must not depend on the previous pixels");
+
+        // A partial repaint of one row, over a buffer whose rows in the painted
+        // bands were wiped, must restore exactly the full-repaint pixels.
+        let ch = fonts.cell_height;
+        let grid_top = config.window_padding_y as usize + ch;
+        for band in 2..=5usize {
+            let (y0, y1) = band_pixels(band, term.rows, grid_top, ch, h);
+            other[y0 * w..y1 * w].fill(0xDEAD_BEEF);
+        }
+        term.grid[3].dirty = true;
+        carry.fill(false);
+        render(&mut other, w, h, &mut term, &mut fonts, &config, &bar, &mut carry, false);
+        assert_eq!(reference, other, "one-row partial repaint must equal the full repaint");
+
+        // The carried-bands path (alternate buffer): a fully wiped buffer with
+        // every carry flag set must be restored by a partial repaint too.
+        let mut carried = vec![0xDEAD_BEEFu32; w * h];
+        carry.fill(true);
+        render(&mut carried, w, h, &mut term, &mut fonts, &config, &bar, &mut carry, false);
+        assert_eq!(reference, carried, "carried partial repaint must equal the full repaint");
+    }
+
+    #[test]
+    fn glyph_ink_is_clipped_at_the_viewport_edges_without_panicking() {
+        let (config, mut fonts, mut term, windows) = setup(8, 3);
+        term.process_bytes(b"\x1b[1;8H\xe6\x97\xa5\r\n\x1b[3;1H\x1b[4m_\x1b[0m");
+        let (w, h) = canvas(&term, &fonts, &config);
+        let bar = windows.bar_row(term.cols);
+        let bands = term.rows + 2;
+        let mut carry = vec![false; bands];
+        let mut buf = vec![0u32; w * h];
+        term.mark_all_dirty();
+        render(&mut buf, w, h, &mut term, &mut fonts, &config, &bar, &mut carry, true);
+        // A wide glyph placed in the last column overflows the right edge; the
+        // renderer must simply clip it.
+        assert!(buf.iter().any(|&px| px != 0));
+    }
+
+    #[test]
+    fn damage_rects_cover_only_painted_bands_and_clip_to_the_canvas() {
+        let full = damage_rects(&[true, true], true, 2, 10, 5, 20, 30);
+        assert_eq!(full, vec![(0, 0, 20, 30)]);
+        // rows=2, grid_top=10, ch=5, height=40: band1=[10,15), band2=[15,20).
+        let partial = damage_rects(&[false, true, true, false], false, 2, 10, 5, 20, 40);
+        assert_eq!(partial, vec![(0, 10, 20, 10)]);
+    }
+
+    #[test]
+    fn span_bands_maps_the_indicator_pixels_to_its_bands() {
+        // rows=2, grid_top=10, ch=5, height=40: band0=[0,10), band1=[10,15),
+        // band2=[15,20), band3=[20,40).
+        assert_eq!(span_bands(0, 4, 2, 10, 5, 40), Some((0, 0)));
+        assert_eq!(span_bands(12, 22, 2, 10, 5, 40), Some((1, 3)));
+        assert_eq!(span_bands(5, 5, 2, 10, 5, 40), None);
     }
 }

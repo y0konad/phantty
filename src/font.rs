@@ -3,7 +3,9 @@
 //! keeping RAM usage minimal (~10-15 MB total RSS even with huge Nerd Fonts).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::fs::File;
+use std::sync::Arc;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -31,28 +33,122 @@ pub struct GlyphMetrics {
 pub struct CachedGlyph {
     pub metrics: GlyphMetrics,
     pub bitmap: Vec<u8>,
+    /// Monotonic use counter so the bounded cache can evict the coldest glyphs
+    /// instead of clearing every entry at once.
+    pub last_used: u64,
 }
 
-/// Memory-mapped font file. Parsing a `FontRef` from the mmap slice is O(1) and zero-allocation.
-struct MappedFont {
-    _mmap: Mmap,
-}
+/// Tiny multiplicative hasher for the glyph cache key.
+///
+/// The key is a packed `u64` built from the code point, the style and the wide
+/// slot, so the default SipHash bought nothing but cost tens of nanoseconds per
+/// cell on the render hot path (tens of thousands of lookups per frame).
+#[derive(Default)]
+struct GlyphHasher(u64);
 
-impl MappedFont {
-    fn open(path: &PathBuf) -> Result<Self, String> {
-        let file = File::open(path)
-            .map_err(|e| format!("Failed to open font {}: {}", path.display(), e))?;
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|e| format!("Failed to mmap font {}: {}", path.display(), e))?;
-        // Validate header once
-        FontRef::try_from_slice(&mmap)
-            .map_err(|e| format!("Failed to parse font {}: {:?}", path.display(), e))?;
-        Ok(Self { _mmap: mmap })
+impl Hasher for GlyphHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
     }
 
     #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+fn glyph_key(c: char, style: FontStyle, wide: bool) -> u64 {
+    let style_bits = match style {
+        FontStyle::Regular => 0u64,
+        FontStyle::Bold => 1,
+        FontStyle::Italic => 2,
+    };
+    (c as u64) | (style_bits << 32) | ((wide as u64) << 34)
+}
+
+/// Memory-mapped font file. Parsing a `FontRef` from the mmap slice is O(1) and zero-allocation.
+/// Faces of the same file (a TTC collection, or a file matched by several queries)
+/// share one `Mmap`, so the pages are mapped and faulted once instead of per face.
+struct MappedFont {
+    mmap: Arc<Mmap>,
+    index: u32,
+}
+
+/// Map one font file and validate the requested face.
+fn open_face(path: &PathBuf, index: u32) -> Result<MappedFont, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("Failed to open font {}: {}", path.display(), e))?;
+    let mmap = unsafe { Mmap::map(&file) }
+        .map_err(|e| format!("Failed to mmap font {}: {}", path.display(), e))?;
+    // Validate header once (supports both standalone TTF/OTF and TTC collections)
+    FontRef::try_from_slice_and_index(&mmap, index)
+        .map_err(|e| format!("Failed to parse font {}[{}]: {:?}", path.display(), index, e))?;
+    Ok(MappedFont {
+        mmap: Arc::new(mmap),
+        index,
+    })
+}
+
+/// Open a face, reusing the mapping already opened for the same path in this load.
+fn open_shared(
+    path: &PathBuf,
+    index: u32,
+    maps: &mut Vec<(PathBuf, Arc<Mmap>)>,
+) -> Result<MappedFont, String> {
+    let mmap = match maps.iter().find(|(p, _)| p == path) {
+        Some((_, shared)) => Arc::clone(shared),
+        None => {
+            let file = File::open(path)
+                .map_err(|e| format!("Failed to open font {}: {}", path.display(), e))?;
+            let map = unsafe { Mmap::map(&file) }
+                .map_err(|e| format!("Failed to mmap font {}: {}", path.display(), e))?;
+            let shared = Arc::new(map);
+            maps.push((path.clone(), Arc::clone(&shared)));
+            shared
+        }
+    };
+    // Validate header once (supports both standalone TTF/OTF and TTC collections)
+    FontRef::try_from_slice_and_index(&mmap, index)
+        .map_err(|e| format!("Failed to parse font {}[{}]: {:?}", path.display(), index, e))?;
+    Ok(MappedFont { mmap, index })
+}
+
+/// A fallback face that is mapped and parsed on first use.
+///
+/// The CJK fallbacks are multi-megabyte collections whose parse faults megabytes
+/// of pages; a session that never draws a CJK glyph never pays for them, in RSS
+/// or in startup time. Resolution is identical to mapping them eagerly: the
+/// first glyph that needs one opens it, and later lookups reuse it.
+enum LazyFont {
+    Pending(PathBuf, u32),
+    Open(MappedFont),
+    Unavailable,
+}
+
+impl LazyFont {
+    fn materialize(&mut self) {
+        if let LazyFont::Pending(path, index) = self {
+            let (path, index) = (path.clone(), *index);
+            *self = match open_face(&path, index) {
+                Ok(mapped) => LazyFont::Open(mapped),
+                Err(_) => LazyFont::Unavailable,
+            };
+        }
+    }
+}
+
+impl MappedFont {
+    #[inline]
     fn as_ref(&self) -> FontRef<'_> {
-        FontRef::try_from_slice(&self._mmap).unwrap()
+        FontRef::try_from_slice_and_index(&self.mmap, self.index).unwrap()
     }
 }
 
@@ -60,7 +156,7 @@ pub struct FontAtlas {
     regular: MappedFont,
     bold: Option<MappedFont>,
     italic: Option<MappedFont>,
-    fallback: Option<MappedFont>,
+    fallbacks: Vec<LazyFont>,
     pub font_size: f32,
     /// The one `PxScale` every path uses (S4): the integer cell metrics, the glyph
     /// rasterization and the baseline are all derived from this single value, so a
@@ -74,28 +170,69 @@ pub struct FontAtlas {
     /// Pixels of the cell's leading removed from the top (S3). `0` reproduces the
     /// metrics this atlas computed before the key existed.
     pub line_trim: usize,
-    cache: HashMap<(char, FontStyle), CachedGlyph>,
+    cache: HashMap<u64, CachedGlyph, BuildHasherDefault<GlyphHasher>>,
+    /// Incremented on every glyph lookup to track recency for LRU eviction.
+    clock: u64,
 }
+
+/// Soft ceiling for the glyph cache; twice this many entries triggers LRU eviction.
+pub(crate) const GLYPH_CACHE_LIMIT: usize = 2048;
+/// Number of coldest glyphs dropped when the cache overflows.
+pub(crate) const GLYPH_CACHE_EVICT: usize = 512;
 
 impl FontAtlas {
     pub fn load(family: &str, font_size: f32, line_trim: usize) -> Result<Self, String> {
-        let regular_path = resolve_font_path(family, "regular")
-            .or_else(|| resolve_font_path("monospace", "regular"))
+        // Every fontconfig query runs at once: each `fc-match` is a fork+exec that
+        // costs ~10 ms, so resolving them in parallel pays one query instead of
+        // seven. Order is preserved, so the selection logic below is unchanged.
+        let queries = [
+            format!("{}:style=regular", family),
+            String::from("monospace:style=regular"),
+            format!("{}:style=bold", family),
+            format!("{}:style=italic", family),
+            String::from("DejaVu Sans Mono:style=regular"),
+            String::from("Noto Sans Mono CJK JP:style=regular"),
+            String::from(":lang=ja:monospace"),
+            String::from("Noto Sans CJK JP:style=regular"),
+        ];
+        let resolved: Vec<Option<(PathBuf, u32)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = queries
+                .iter()
+                .map(|q| scope.spawn(move || resolve_font_face(q)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+
+        let (regular_path, regular_idx) = resolved[0]
+            .clone()
+            .or_else(|| resolved[1].clone())
             .ok_or_else(|| format!("No monospace font found for family '{}'", family))?;
 
-        let regular = MappedFont::open(&regular_path)?;
+        let mut maps: Vec<(PathBuf, Arc<Mmap>)> = Vec::new();
+        let regular = open_shared(&regular_path, regular_idx, &mut maps)?;
 
-        let bold = resolve_font_path(family, "bold")
-            .filter(|p| p != &regular_path)
-            .and_then(|p| MappedFont::open(&p).ok());
+        let bold = resolved[2]
+            .clone()
+            .filter(|(p, i)| p != &regular_path || *i != regular_idx)
+            .and_then(|(p, i)| open_shared(&p, i, &mut maps).ok());
 
-        let italic = resolve_font_path(family, "italic")
-            .filter(|p| p != &regular_path)
-            .and_then(|p| MappedFont::open(&p).ok());
+        let italic = resolved[3]
+            .clone()
+            .filter(|(p, i)| p != &regular_path || *i != regular_idx)
+            .and_then(|(p, i)| open_shared(&p, i, &mut maps).ok());
 
-        let fallback = resolve_font_path("DejaVu Sans Mono", "regular")
-            .filter(|p| p != &regular_path)
-            .and_then(|p| MappedFont::open(&p).ok());
+        let mut seen = vec![(regular_path, regular_idx)];
+        let mut fallbacks = Vec::new();
+        for resolved in resolved.iter().skip(4).flatten() {
+            let (p, i) = resolved.clone();
+            if !seen.iter().any(|(sp, si)| sp == &p && *si == i) {
+                seen.push((p.clone(), i));
+                fallbacks.push(LazyFont::Pending(p, i));
+            }
+        }
 
         let scale = resolve_scale(&regular.as_ref(), font_size);
         let line_trim = line_trim.min(MAX_LINE_TRIM as usize);
@@ -106,14 +243,15 @@ impl FontAtlas {
             regular,
             bold,
             italic,
-            fallback,
+            fallbacks,
             font_size,
             scale,
             cell_width,
             cell_height,
             baseline,
             line_trim,
-            cache: HashMap::with_capacity(128),
+            cache: HashMap::with_capacity_and_hasher(512, BuildHasherDefault::default()),
+            clock: 0,
         })
     }
 
@@ -133,24 +271,119 @@ impl FontAtlas {
 
     /// Fetch or lazily rasterize a glyph (bounded cache so RAM stays flat).
     pub fn get_glyph(&mut self, c: char, style: FontStyle) -> &CachedGlyph {
-        if self.cache.len() > 2048 {
-            self.cache.clear();
-        }
-
-        let key = (c, style);
-        if !self.cache.contains_key(&key) {
-            let glyph = self.rasterize_glyph(c, style);
-            self.cache.insert(key, glyph);
-        }
-        self.cache.get(&key).unwrap()
+        self.get_glyph_in_slot(c, style, false)
     }
 
-    fn rasterize_glyph(&self, c: char, style: FontStyle) -> CachedGlyph {
-        let font = self.select_font(c, style);
-        // Same scale as the cell metrics (S4); see `FontAtlas::scale`.
-        let scale = self.scale;
-        let scaled = font.as_scaled(scale);
+    /// Fetch or lazily rasterize a glyph, allowing Nerd Font icons to expand cleanly
+    /// into a two-cell slot when `wide_slot` is true (e.g., followed by a blank cell).
+    pub fn get_glyph_in_slot(
+        &mut self,
+        c: char,
+        style: FontStyle,
+        wide_slot: bool,
+    ) -> &CachedGlyph {
+        if self.cache.len() > GLYPH_CACHE_LIMIT {
+            self.evict_coldest();
+        }
+
+        let wide = wide_slot && is_nerd_icon(c);
+        let key = glyph_key(c, style, wide);
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        if !self.cache.contains_key(&key) {
+            let mut glyph = self.rasterize_glyph(c, style, wide);
+            glyph.last_used = clock;
+            self.cache.insert(key, glyph);
+        }
+        let glyph = self.cache.get_mut(&key).unwrap();
+        if glyph.last_used != clock {
+            glyph.last_used = clock;
+        }
+        glyph
+    }
+
+    /// Drops the `GLYPH_CACHE_EVICT` least recently used glyphs instead of wiping
+    /// the whole cache: only the coldest rasterizations are redone afterwards.
+    fn evict_coldest(&mut self) {
+        if self.cache.len() <= GLYPH_CACHE_EVICT {
+            return;
+        }
+        let mut clocks: Vec<u64> = self.cache.values().map(|g| g.last_used).collect();
+        clocks.sort_unstable();
+        // Drop the GLYPH_CACHE_EVICT coldest entries; duplicates at the threshold
+        // are kept, so at least `len - GLYPH_CACHE_EVICT` entries survive.
+        let threshold = clocks[GLYPH_CACHE_EVICT];
+        self.cache.retain(|_, g| g.last_used >= threshold);
+    }
+
+    fn rasterize_glyph(&mut self, c: char, style: FontStyle, wide_icon: bool) -> CachedGlyph {
+        // Scalar metrics copied out before the font borrow: `select_font` borrows
+        // the atlas (it may materialize a fallback face), so the fields it needs
+        // afterwards cannot be read through `self` while the `FontRef` lives.
+        let font_size = self.font_size;
+        let atlas_scale = self.scale;
+        let cell_width = self.cell_width;
+        let cell_height = self.cell_height;
+        let (font, is_fallback) = self.select_font(c, style);
+        // Primary/bold/italic use the shared `self.scale` (S4); fallback faces (e.g. CJK)
+        // resolve their own `PxScale` from `self.font_size` so differing em metrics stay balanced.
+        let scale = if is_fallback {
+            resolve_scale(&font, font_size)
+        } else {
+            atlas_scale
+        };
         let glyph_id = font.glyph_id(c);
+
+        if wide_icon {
+            let nat_scaled = font.as_scaled(scale);
+            let nat_glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(0.0, 0.0));
+            if let Some(nat_outlined) = nat_scaled.outline_glyph(nat_glyph) {
+                let nb = nat_outlined.px_bounds();
+                let nat_w = nb.width();
+                let nat_h = nb.height();
+                if nat_w > 0.0 && nat_h > 0.0 {
+                    let slot_w = (cell_width * 2) as f32;
+                    let max_w = (slot_w - 2.0).max(cell_width as f32);
+                    let max_h = (cell_height as f32 * 0.80).max(1.0);
+                    let factor = (max_w / nat_w).min(max_h / nat_h).clamp(1.0, 1.75);
+                    let icon_scale = PxScale {
+                        x: scale.x * factor,
+                        y: scale.y * factor,
+                    };
+                    let icon_scaled = font.as_scaled(icon_scale);
+                    let icon_glyph =
+                        glyph_id.with_scale_and_position(icon_scale, ab_glyph::point(0.0, 0.0));
+                    if let Some(outlined) = icon_scaled.outline_glyph(icon_glyph) {
+                        let bounds = outlined.px_bounds();
+                        let width = bounds.width().ceil().max(0.0) as usize;
+                        let height = bounds.height().ceil().max(0.0) as usize;
+                        let mut bitmap = vec![0u8; width * height];
+                        outlined.draw(|x, y, v| {
+                            let ux = x as usize;
+                            let uy = y as usize;
+                            if ux < width && uy < height {
+                                bitmap[uy * width + ux] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            }
+                        });
+                        let xmin = (((cell_width * 2) as i32 - width as i32) / 2).max(0);
+                        let y_offset =
+                            ((cell_height as i32 - height as i32) / 2) - self.baseline;
+                        return CachedGlyph {
+                            metrics: GlyphMetrics {
+                                width,
+                                height,
+                                xmin,
+                                y_offset,
+                            },
+                            bitmap,
+                            last_used: 0,
+                        };
+                    }
+                }
+            }
+        }
+
+        let scaled = font.as_scaled(scale);
         let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(0.0, 0.0));
 
         if let Some(outlined) = scaled.outline_glyph(glyph) {
@@ -175,6 +408,7 @@ impl FontAtlas {
                     y_offset,
                 },
                 bitmap,
+                last_used: 0,
             }
         } else {
             CachedGlyph {
@@ -185,31 +419,55 @@ impl FontAtlas {
                     y_offset: 0,
                 },
                 bitmap: Vec::new(),
+                last_used: 0,
             }
         }
     }
 
-    fn select_font(&self, c: char, style: FontStyle) -> FontRef<'_> {
-        let primary = match style {
+    fn primary_for(&self, style: FontStyle) -> &MappedFont {
+        match style {
             FontStyle::Bold => self.bold.as_ref().unwrap_or(&self.regular),
             FontStyle::Italic => self.italic.as_ref().unwrap_or(&self.regular),
             FontStyle::Regular => &self.regular,
-        };
-        let p_ref = primary.as_ref();
-        if p_ref.glyph_id(c).0 != 0 {
-            return p_ref;
         }
-        let r_ref = self.regular.as_ref();
-        if r_ref.glyph_id(c).0 != 0 {
-            return r_ref;
+    }
+
+    fn select_font(&mut self, c: char, style: FontStyle) -> (FontRef<'_>, bool) {
+        if self.primary_for(style).as_ref().glyph_id(c).0 != 0 {
+            return (self.primary_for(style).as_ref(), false);
         }
-        if let Some(ref fb) = self.fallback {
-            let f_ref = fb.as_ref();
-            if f_ref.glyph_id(c).0 != 0 {
-                return f_ref;
+        if self.regular.as_ref().glyph_id(c).0 != 0 {
+            return (self.regular.as_ref(), false);
+        }
+        // Fallbacks are materialized on demand, one at a time, and only as far
+        // as the lookup needs: the first face with the glyph wins.
+        let mut found: Option<usize> = None;
+        for (i, slot) in self.fallbacks.iter_mut().enumerate() {
+            slot.materialize();
+            if let LazyFont::Open(fb) = slot {
+                if fb.as_ref().glyph_id(c).0 != 0 {
+                    found = Some(i);
+                    break;
+                }
             }
         }
-        p_ref
+        if let Some(i) = found {
+            if let LazyFont::Open(fb) = &self.fallbacks[i] {
+                return (fb.as_ref(), true);
+            }
+        }
+        (self.primary_for(style).as_ref(), false)
+    }
+}
+
+/// Private Use Area Nerd Font icons (excluding Powerline separators `U+E0B0..=U+E0DF`,
+/// which must stay flush to a single cell so adjacent prompt segments join seamlessly).
+#[inline]
+pub fn is_nerd_icon(c: char) -> bool {
+    match c as u32 {
+        0xE0B0..=0xE0DF => false,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD => true,
+        _ => false,
     }
 }
 
@@ -307,26 +565,35 @@ fn trimmed_cell_metrics(
     (cell_width, height, baseline)
 }
 
-fn resolve_font_path(family: &str, style: &str) -> Option<PathBuf> {
-    let query = format!("{}:style={}", family, style);
+fn resolve_font_face(query: &str) -> Option<(PathBuf, u32)> {
     let out = Command::new("fc-match")
-        .args(["--format=%{file}", &query])
+        .args(["--format=%{file}\n%{index}", query])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let path_str = lines.next()?.trim();
     if path_str.is_empty() {
-        None
-    } else {
-        let p = PathBuf::from(path_str);
-        if p.exists() {
-            Some(p)
-        } else {
-            None
-        }
+        return None;
     }
+    let index = lines
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let p = PathBuf::from(path_str);
+    if p.exists() {
+        Some((p, index))
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+fn resolve_font_path(family: &str, style: &str) -> Option<PathBuf> {
+    resolve_font_face(&format!("{}:style={}", family, style)).map(|(p, _)| p)
 }
 
 #[cfg(test)]
@@ -606,6 +873,105 @@ mod tests {
             assert!((10..=12).contains(&w13), "13 pt cell width ~11 px, got {w13}");
             assert!((22..=25).contains(&h13), "13 pt cell height ~23 px, got {h13}");
             assert!((148..=156).contains(&cols13), "~152 columns, got {cols13}");
+        }
+    }
+
+    #[test]
+    fn nerd_icon_detection_excludes_powerline_separators_and_ascii() {
+        assert!(is_nerd_icon('\u{F303}')); // Arch logo
+        assert!(is_nerd_icon('\u{F07C}')); // Open folder
+        assert!(is_nerd_icon('\u{E702}')); // Git wordmark
+        assert!(is_nerd_icon('\u{F126}')); // Git branch
+        assert!(is_nerd_icon('\u{F024B}')); // Material Design supplementary PUA
+        assert!(!is_nerd_icon('\u{E0B0}')); // Powerline right triangle
+        assert!(!is_nerd_icon('\u{E0B2}')); // Powerline left triangle
+        assert!(!is_nerd_icon('A'));
+        assert!(!is_nerd_icon('╭'));
+    }
+
+    #[test]
+    fn wide_slot_scales_mono_nerd_icons_without_touching_powerline_or_text() {
+        let Ok(mut atlas) = FontAtlas::load("OpenMono Nerd", 11.25, 0) else {
+            return;
+        };
+        let cw = atlas.cell_width;
+        let ch = atlas.cell_height;
+        // Normal ASCII 'M' is identical in narrow and wide slots.
+        let m_narrow = atlas.get_glyph_in_slot('M', FontStyle::Regular, false).metrics;
+        let m_wide = atlas.get_glyph_in_slot('M', FontStyle::Regular, true).metrics;
+        assert_eq!((m_narrow.width, m_narrow.height), (m_wide.width, m_wide.height));
+
+        // Powerline separator U+E0B0 is untouched in wide slot.
+        let pl_narrow = atlas.get_glyph_in_slot('\u{E0B0}', FontStyle::Regular, false).metrics;
+        let pl_wide = atlas.get_glyph_in_slot('\u{E0B0}', FontStyle::Regular, true).metrics;
+        assert_eq!((pl_narrow.width, pl_narrow.height), (pl_wide.width, pl_wide.height));
+
+        // Nerd Font icons expand cleanly into the two-cell slot and stay inside the row height.
+        for icon in ['\u{F303}', '\u{F07C}', '\u{E702}', '\u{F126}'] {
+            let narrow = atlas.get_glyph_in_slot(icon, FontStyle::Regular, false).metrics;
+            let wide = atlas.get_glyph_in_slot(icon, FontStyle::Regular, true).metrics;
+            assert!(
+                wide.width > narrow.width && wide.height > narrow.height,
+                "icon U+{:04X} should grow in wide slot: narrow={}x{}, wide={}x{}",
+                icon as u32, narrow.width, narrow.height, wide.width, wide.height
+            );
+            assert!(wide.width <= cw * 2, "wide icon must fit inside 2 cells");
+            assert!(wide.height <= ch, "wide icon must fit inside row height");
+        }
+    }
+
+    #[test]
+    fn fallback_faces_open_only_when_a_glyph_needs_them() {
+        let Ok(mut atlas) = FontAtlas::load("OpenMono Nerd", 11.25, 0) else {
+            return;
+        };
+        // Nothing is mapped eagerly: every fallback starts pending, so the CJK
+        // collections cost neither startup time nor RSS on a session that never
+        // draws one of their glyphs.
+        assert!(
+            atlas.fallbacks.iter().all(|f| matches!(f, LazyFont::Pending(_, _))),
+            "no fallback face may be opened by FontAtlas::load"
+        );
+        // Asking for a glyph the primary face lacks resolves it through a
+        // fallback and materializes exactly the faces the lookup needed.
+        if atlas.fallbacks.is_empty() {
+            return;
+        }
+        let gm = atlas.get_glyph('日', FontStyle::Regular).metrics;
+        assert!(gm.width > 0 && gm.height > 0);
+        let open = atlas
+            .fallbacks
+            .iter()
+            .filter(|f| matches!(f, LazyFont::Open(_)))
+            .count();
+        assert!(open >= 1, "the face used for '日' must be open");
+        assert!(open < atlas.fallbacks.len(), "later fallbacks stay untouched");
+    }
+
+    #[test]
+    fn cjk_japanese_glyphs_resolve_via_fallback_face() {
+        let Ok(mut atlas) = FontAtlas::load("OpenMono Nerd", 11.25, 0) else {
+            return;
+        };
+        let cw = atlas.cell_width;
+        for ch in ['端', '末', '接', '続', '待', '機', '異', '常', 'ハ', 'レ'] {
+            let (font, is_fb) = atlas.select_font(ch, FontStyle::Regular);
+            assert!(
+                font.glyph_id(ch).0 != 0,
+                "CJK glyph '{}' (U+{:04X}) must not fall back to missing .notdef",
+                ch,
+                ch as u32
+            );
+            assert!(is_fb, "CJK glyph '{}' should resolve through fallback", ch);
+            let gm = atlas.get_glyph(ch, FontStyle::Regular).metrics;
+            assert!(
+                gm.width > 0 && gm.height > 0 && gm.width <= cw * 2 + 2,
+                "CJK glyph '{}' metrics invalid: {}x{} (2*cw={})",
+                ch,
+                gm.width,
+                gm.height,
+                cw * 2
+            );
         }
     }
 }

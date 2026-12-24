@@ -50,6 +50,14 @@ pub enum Color {
     Rgb(Rgb),
 }
 
+impl Color {
+    /// 24-bit truecolor from a packed `0xRRGGBB` word.
+    #[inline]
+    pub const fn from_u32(hex: u32) -> Self {
+        Color::Rgb(Rgb::from_u32(hex))
+    }
+}
+
 /// Bitflags for cell text attributes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CellFlags(u16);
@@ -94,35 +102,128 @@ impl CellFlags {
 }
 
 /// A single cell in the terminal grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Packed into 12 bytes: one word holds the code point (21 bits) and the
+/// attribute flags (11 bits), and one word each holds the foreground and
+/// background color (2-bit kind + 24-bit payload). `size_of::<Cell>() == 12`
+/// is asserted by the tests; the scrollback of a 1920x1080 window holds 10 000
+/// of these rows, so the packed layout is 25% of the memory of four plain
+/// fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Cell {
-    pub c: char,
-    pub fg: Color,
-    pub bg: Color,
-    pub flags: CellFlags,
+    text: u32,
+    fg: u32,
+    bg: u32,
 }
+
+impl std::fmt::Debug for Cell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cell")
+            .field("c", &self.c())
+            .field("fg", &self.fg())
+            .field("bg", &self.bg())
+            .field("flags", &self.flags())
+            .finish()
+    }
+}
+
+const CODE_MASK: u32 = 0x001F_FFFF;
+const FLAGS_SHIFT: u32 = 21;
 
 impl Default for Cell {
     #[inline]
     fn default() -> Self {
-        Self {
-            c: ' ',
-            fg: Color::DefaultFg,
-            bg: Color::DefaultBg,
-            flags: CellFlags::NONE,
-        }
+        Self::new(' ', Color::DefaultFg, Color::DefaultBg, CellFlags::NONE)
     }
 }
 
 impl Cell {
     #[inline]
-    pub fn blank_with_bg(bg: Color) -> Self {
+    pub fn new(c: char, fg: Color, bg: Color, flags: CellFlags) -> Self {
         Self {
-            c: ' ',
-            fg: Color::DefaultFg,
-            bg,
-            flags: CellFlags::NONE,
+            text: (c as u32 & CODE_MASK) | ((flags.0 as u32) << FLAGS_SHIFT),
+            fg: pack_color(fg),
+            bg: pack_color(bg),
         }
+    }
+
+    #[inline]
+    pub fn blank_with_bg(bg: Color) -> Self {
+        Self::new(' ', Color::DefaultFg, bg, CellFlags::NONE)
+    }
+
+    #[inline]
+    pub fn c(&self) -> char {
+        char::from_u32(self.text & CODE_MASK).unwrap_or(' ')
+    }
+
+    #[inline]
+    pub fn set_c(&mut self, c: char) {
+        self.text = (self.text & !CODE_MASK) | (c as u32 & CODE_MASK);
+    }
+
+    #[inline]
+    pub fn flags(&self) -> CellFlags {
+        CellFlags((self.text >> FLAGS_SHIFT) as u16)
+    }
+
+    #[inline]
+    pub fn set_flags(&mut self, flags: CellFlags) {
+        self.text = (self.text & CODE_MASK) | ((flags.0 as u32) << FLAGS_SHIFT);
+    }
+
+    #[inline]
+    pub fn insert_flag(&mut self, flag: CellFlags) {
+        let mut flags = self.flags();
+        flags.insert(flag);
+        self.set_flags(flags);
+    }
+
+    #[inline]
+    pub fn remove_flag(&mut self, flag: CellFlags) {
+        let mut flags = self.flags();
+        flags.remove(flag);
+        self.set_flags(flags);
+    }
+
+    #[inline]
+    pub fn fg(&self) -> Color {
+        unpack_color(self.fg)
+    }
+
+    #[inline]
+    pub fn set_fg(&mut self, color: Color) {
+        self.fg = pack_color(color);
+    }
+
+    #[inline]
+    pub fn bg(&self) -> Color {
+        unpack_color(self.bg)
+    }
+
+    #[inline]
+    pub fn set_bg(&mut self, color: Color) {
+        self.bg = pack_color(color);
+    }
+}
+
+#[inline]
+fn pack_color(color: Color) -> u32 {
+    match color {
+        Color::DefaultFg => 0,
+        Color::DefaultBg => 1 << 30,
+        Color::Indexed(i) => (2 << 30) | i as u32,
+        Color::Rgb(rgb) => (3 << 30) | rgb.to_u32(),
+    }
+}
+
+#[inline]
+fn unpack_color(raw: u32) -> Color {
+    match raw >> 30 {
+        0 => Color::DefaultFg,
+        1 => Color::DefaultBg,
+        2 => Color::Indexed((raw & 0xFF) as u8),
+        _ => Color::from_u32(raw & 0x00FF_FFFF),
     }
 }
 
@@ -149,5 +250,90 @@ pub fn resolve_color(color: Color, default_fg: Rgb, default_bg: Rgb, palette: &[
                 Rgb::new(v, v, v)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_is_twelve_bytes() {
+        assert_eq!(std::mem::size_of::<Cell>(), 12);
+        assert_eq!(std::mem::align_of::<Cell>(), 4);
+        assert_eq!(std::mem::size_of::<Color>(), 4);
+        assert_eq!(std::mem::size_of::<CellFlags>(), 2);
+    }
+
+    #[test]
+    fn packing_round_trips_every_field() {
+        let colors = [
+            Color::DefaultFg,
+            Color::DefaultBg,
+            Color::Indexed(0),
+            Color::Indexed(255),
+            Color::Rgb(Rgb::new(0, 0, 0)),
+            Color::Rgb(Rgb::new(200, 30, 40)),
+            Color::Rgb(Rgb::new(255, 255, 255)),
+        ];
+        for fg in colors {
+            for bg in colors {
+                let mut cell = Cell::new('X', fg, bg, CellFlags::BOLD);
+                assert_eq!(cell.c(), 'X');
+                assert_eq!(cell.fg(), fg);
+                assert_eq!(cell.bg(), bg);
+                assert_eq!(cell.flags(), CellFlags::BOLD);
+                cell.set_c('\u{10FFFF}');
+                assert_eq!(cell.c(), '\u{10FFFF}');
+                assert_eq!(cell.fg(), fg);
+                assert_eq!(cell.flags(), CellFlags::BOLD);
+            }
+        }
+    }
+
+    #[test]
+    fn flags_never_leak_into_the_code_point_and_vice_way() {
+        let mut cell = Cell::default();
+        for c in [' ', 'A', '\u{7F}', '\u{80}', '\u{4E00}', '\u{1F600}', '\u{10FFFF}'] {
+            cell.set_c(c);
+            assert_eq!(cell.c(), c);
+        }
+        let all = [
+            CellFlags::BOLD,
+            CellFlags::DIM,
+            CellFlags::ITALIC,
+            CellFlags::UNDERLINE,
+            CellFlags::BLINK,
+            CellFlags::INVERSE,
+            CellFlags::HIDDEN,
+            CellFlags::STRIKETHROUGH,
+            CellFlags::WIDE_CHAR,
+            CellFlags::WIDE_SPACER,
+            CellFlags::WRAPLINE,
+        ];
+        cell.set_c('A');
+        for flag in all {
+            cell.insert_flag(flag);
+            assert!(cell.flags().contains(flag));
+            assert_eq!(cell.c(), 'A');
+        }
+        for flag in all {
+            cell.remove_flag(flag);
+            assert!(!cell.flags().contains(flag));
+            assert_eq!(cell.c(), 'A');
+        }
+        assert!(cell.flags().is_empty());
+        cell.set_flags(CellFlags::WRAPLINE);
+        assert_eq!(cell.flags(), CellFlags::WRAPLINE);
+        assert_eq!(cell.c(), 'A');
+    }
+
+    #[test]
+    fn blank_with_bg_keeps_the_background_only() {
+        let cell = Cell::blank_with_bg(Color::Indexed(44));
+        assert_eq!(cell.c(), ' ');
+        assert_eq!(cell.fg(), Color::DefaultFg);
+        assert_eq!(cell.bg(), Color::Indexed(44));
+        assert!(cell.flags().is_empty());
     }
 }

@@ -53,3 +53,5 @@ scrollback-limit = 10000
 - `Shift + RePág` / `Shift + AvPág`: Navegar por el historial (scrollback)
 - `Ctrl + Shift + R`: Recargar configuración en caliente
 - Doble clic / Triple clic: Seleccionar palabra / línea
+
+Cada pestaña muestra lo que corre en ella: `claude` (naranja), `pi` (rosa), `agy` (azul) o, para cualquier otra cosa, el nombre de la carpeta actual (`~` para el home), con un color propio por ventana.

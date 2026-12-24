@@ -8,12 +8,25 @@
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// A coding agent that gets its own name and color in the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Agent {
+    Claude,
+    Pi,
+    Agy,
+}
+
 /// One window (tab): the title its child published (OSC 0/2, may be empty) and the
 /// program name it was started with (may be empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowEntry {
     title: String,
     program: String,
+    agent: Option<Agent>,
+    /// Folder of the foreground process, empty until probed.
+    folder: String,
+    /// Color slot of a window that runs no agent.
+    slot: usize,
 }
 
 impl WindowEntry {
@@ -85,9 +98,16 @@ impl Windows {
     /// Append a window and focus it (browser behaviour: a new tab becomes the
     /// visible one). Returns its index.
     pub fn push(&mut self, title: impl Into<String>, program: impl Into<String>) -> usize {
+        // The least used color, so neighbours differ and closed colors come back.
+        let slot = (0..SHELL_TINTS)
+            .min_by_key(|&slot| self.entries.iter().filter(|e| e.slot == slot).count())
+            .unwrap_or(0);
         self.entries.push(WindowEntry {
             title: title.into(),
             program: program.into(),
+            agent: None,
+            folder: String::new(),
+            slot,
         });
         self.active = self.entries.len() - 1;
         self.touch();
@@ -165,21 +185,37 @@ impl Windows {
         self.active_index()
     }
 
-    /// Resolve a window's display title (S3): the OSC title when the child
-    /// published one, else the program name, else the 1-based index.
-    ///
-    /// I chose neither an `N:` prefix nor an `N:` suffix: the bar already shows
-    /// the order and the active highlight, and S3 says the title *is* what the
-    /// child published. The index only appears as the last-resort fallback, as
-    /// the bare 1-based number.
+    /// Record what runs in the window at `index` (no-op when out of range).
+    pub fn set_identity(&mut self, index: usize, agent: Option<Agent>, folder: &str) {
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        if entry.agent == agent && entry.folder == folder {
+            return;
+        }
+        entry.agent = agent;
+        entry.folder = folder.to_string();
+        self.touch();
+    }
+
+    /// Resolve the name a window shows: the agent it runs, else its folder, else
+    /// (when neither could be probed) the OSC title, the program name, or the
+    /// 1-based index.
     pub fn resolved_title(&self, index: usize) -> Option<String> {
         let entry = self.entries.get(index)?;
-        if !entry.title().is_empty() {
-            Some(entry.title().to_string())
-        } else if !entry.program().is_empty() {
-            Some(entry.program().to_string())
-        } else {
+        let name = match entry.agent {
+            Some(Agent::Claude) => "claude",
+            Some(Agent::Pi) => "pi",
+            Some(Agent::Agy) => "agy",
+            None => [entry.folder.as_str(), entry.title(), entry.program()]
+                .into_iter()
+                .find(|name| !name.is_empty())
+                .unwrap_or_default(),
+        };
+        if name.is_empty() {
             Some((index + 1).to_string())
+        } else {
+            Some(name.to_string())
         }
     }
 
@@ -254,7 +290,12 @@ impl Windows {
                 active,
                 role: SegmentRole::Tab,
                 num_len: numbers[i].len(),
-                separator: i + 1 < end,
+                tint: match self.entries[i].agent {
+                    Some(Agent::Claude) => Tint::Claude,
+                    Some(Agent::Pi) => Tint::Pi,
+                    Some(Agent::Agy) => Tint::Agy,
+                    None => Tint::Shell(self.entries[i].slot),
+                },
             });
         }
         let filler = cols.saturating_sub(used + display_width(&counter));
@@ -268,6 +309,9 @@ impl Windows {
         BarRow { segments }
     }
 }
+
+/// Colors the windows that run no agent rotate through.
+pub const SHELL_TINTS: usize = 4;
 
 /// Longest title (in columns) a tab shows before it is cut with `…`.
 const MAX_TITLE_COLS: usize = 24;
@@ -301,6 +345,15 @@ impl BarCache {
     }
 }
 
+/// The color that identifies a tab: fixed per agent, else a per-window slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tint {
+    Claude,
+    Pi,
+    Agy,
+    Shell(usize),
+}
+
 /// What a bar segment is: a window tab, the empty stretch, or the `N/T` counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentRole {
@@ -319,13 +372,12 @@ pub struct BarSegment {
     pub role: SegmentRole,
     /// Digits of the window number (they start at column 1 of a tab).
     pub num_len: usize,
-    /// Draw a 1 px divider on this tab's right edge.
-    pub separator: bool,
+    pub tint: Tint,
 }
 
 impl BarSegment {
     fn plain(role: SegmentRole, text: String, width: usize) -> Self {
-        Self { text, width, active: false, role, num_len: 0, separator: false }
+        Self { text, width, active: false, role, num_len: 0, tint: Tint::Shell(0) }
     }
 }
 
@@ -572,7 +624,6 @@ mod tests {
         assert_eq!(row.width(), 60);
         let tabs: Vec<_> = row.segments.iter().filter(|s| s.role == SegmentRole::Tab).collect();
         assert_eq!(tabs.iter().map(|s| s.active).collect::<Vec<_>>(), vec![true, false, false]);
-        assert_eq!(tabs.iter().map(|s| s.separator).collect::<Vec<_>>(), vec![true, true, false]);
         assert!(tabs.iter().all(|s| s.num_len == 1));
     }
 
@@ -738,6 +789,48 @@ mod tests {
         let cached_us = start.elapsed().as_secs_f64() * 1e6 / f64::from(N);
 
         println!("bar_cost: bar_row {direct_us:.3} us/call, cached {cached_us:.3} us/call");
+    }
+
+    #[test]
+    fn identity_replaces_the_published_title_with_folder_or_agent() {
+        let mut w = named(&["y0konad@y0koarch:~", "✳ Diseño de la barra"]);
+        w.set_identity(0, None, "phantty");
+        w.set_identity(1, Some(Agent::Claude), "phantty");
+        assert!(line(&w.bar_row(60)).starts_with(" 1 phantty  2 claude "));
+    }
+
+    #[test]
+    fn identity_only_bumps_the_revision_when_it_changes() {
+        let mut w = named(&["a"]);
+        w.set_identity(0, None, "dev");
+        let before = w.revision();
+        w.set_identity(0, None, "dev");
+        assert_eq!(w.revision(), before);
+        w.set_identity(0, Some(Agent::Agy), "dev");
+        assert_ne!(w.revision(), before);
+    }
+
+    #[test]
+    fn agents_have_fixed_tints_and_shells_get_distinct_ones() {
+        let mut w = named(&["a", "b", "c", "d"]);
+        w.set_identity(1, Some(Agent::Claude), "x");
+        w.set_identity(2, Some(Agent::Pi), "x");
+        let tints = |w: &Windows| -> Vec<Tint> {
+            w.bar_row(80)
+                .segments
+                .iter()
+                .filter(|s| s.role == SegmentRole::Tab)
+                .map(|s| s.tint)
+                .collect()
+        };
+        assert_eq!(
+            tints(&w),
+            vec![Tint::Shell(0), Tint::Claude, Tint::Pi, Tint::Shell(3)]
+        );
+        // A closed window frees its color for the next one.
+        w.close(0);
+        w.push("e", "");
+        assert_eq!(tints(&w).last(), Some(&Tint::Shell(0)));
     }
 
     #[test]

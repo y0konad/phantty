@@ -227,6 +227,12 @@ impl Pty {
         self.master_fd
     }
 
+    /// Pid of the process the pty was spawned with.
+    #[inline]
+    pub fn child_pid(&self) -> libc::pid_t {
+        self.child_pid
+    }
+
     #[inline]
     pub fn alive_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.alive)

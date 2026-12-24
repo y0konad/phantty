@@ -146,7 +146,7 @@ fn fit_cells(cells: &mut Vec<Cell>, cols: usize) {
 fn row_is_wrapped(cells: &[Cell]) -> bool {
     cells
         .last()
-        .is_some_and(|cell| cell.flags.contains(CellFlags::WRAPLINE))
+        .is_some_and(|cell| cell.flags().contains(CellFlags::WRAPLINE))
 }
 
 /// Mark (or unmark) a row as continuing into the next one (soft wrap).
@@ -155,9 +155,9 @@ fn set_row_wrapped(cells: &mut [Cell], wrapped: bool) {
         return;
     };
     if wrapped {
-        last.flags.insert(CellFlags::WRAPLINE);
+        last.insert_flag(CellFlags::WRAPLINE);
     } else {
-        last.flags.remove(CellFlags::WRAPLINE);
+        last.remove_flag(CellFlags::WRAPLINE);
     }
 }
 
@@ -175,10 +175,10 @@ fn repair_wide_boundary(cells: &mut [Cell]) {
     let Some(last) = cells.len().checked_sub(1) else {
         return;
     };
-    if cells[last].flags.contains(CellFlags::WIDE_CHAR) {
+    if cells[last].flags().contains(CellFlags::WIDE_CHAR) {
         cells[last] = Cell::default();
-    } else if cells[last].flags.contains(CellFlags::WIDE_SPACER) {
-        let has_lead = last > 0 && cells[last - 1].flags.contains(CellFlags::WIDE_CHAR);
+    } else if cells[last].flags().contains(CellFlags::WIDE_SPACER) {
+        let has_lead = last > 0 && cells[last - 1].flags().contains(CellFlags::WIDE_CHAR);
         if !has_lead {
             cells[last] = Cell::default();
         }
@@ -682,6 +682,9 @@ pub struct Terminal {
 
     pub modes: TermModes,
     pub display_offset: usize,
+    /// Bands (start..=end) occupied by the scrollback indicator in the last frame,
+    /// so moving or hiding it repaints only those bands instead of the full screen.
+    pub indicator_span: Option<(usize, usize)>,
     pub selection: Option<Selection>,
 
     pub title: String,
@@ -731,6 +734,12 @@ pub struct Terminal {
     lines_scrolled: i64,
     cmd_start: Option<(i64, usize)>,
     cmd_end: Option<(i64, usize)>,
+    /// OSC 133 prompt printing: from `A` (prompt starts) to `B` (input starts) the
+    /// shell is drawing its prompt. The start row (absolute, scrollback + grid) is
+    /// kept so a resize in the middle of that print leaves the prompt rows whole,
+    /// even when the cursor rests in pending wrap on the full-width box row.
+    prompt_start: Option<usize>,
+    prompt_printing: bool,
 
     apc_scanner: kitty::ApcScanner,
     kitty_store: kitty::KittyStore,
@@ -773,6 +782,7 @@ impl Terminal {
             tab_stops,
             modes: TermModes::default(),
             display_offset: 0,
+            indicator_span: None,
             selection: None,
             title: String::from("Phantty"),
             title_dirty: false,
@@ -793,6 +803,8 @@ impl Terminal {
             lines_scrolled: 0,
             cmd_start: None,
             cmd_end: None,
+            prompt_start: None,
+            prompt_printing: false,
             apc_scanner: kitty::ApcScanner::new(),
             kitty_store: kitty::KittyStore::new(),
             vte_parser: vte::Parser::new(),
@@ -959,31 +971,33 @@ impl Terminal {
 
     /// Drop the oldest scrollback line and keep primary-screen image anchors aligned
     /// with the shifted absolute line indices.
-    fn evict_oldest_scrollback_line(&mut self) {
-        if self.scrollback.pop_front().is_none() {
-            return;
+    /// Drop the oldest scrollback line, keeping the image anchors in step.
+    /// Returns the evicted cell vector so the caller can recycle its allocation
+    /// instead of allocating a fresh row for every scrolled line.
+    fn evict_oldest_scrollback_line(&mut self) -> Option<Vec<Cell>> {
+        let popped = self.scrollback.pop_front()?;
+        // A scrolled-up viewport keeps the same absolute lines when the offset is
+        // incremented by the caller, so eviction does not force a full repaint:
+        // only the scrollback indicator moves.
+        if !self.images.is_empty() {
+            let mut new_bytes = 0usize;
+            self.images.retain_mut(|img| {
+                let keep = if img.alt_screen {
+                    true
+                } else if img.line > 0 {
+                    img.line -= 1;
+                    true
+                } else {
+                    false
+                };
+                if keep {
+                    new_bytes += img.memory_bytes();
+                }
+                keep
+            });
+            self.image_memory_bytes = new_bytes;
         }
-        // The visible window over scrollback shifted: a scrolled-up viewport can no
-        // longer be described row by row.
-        if self.display_offset > 0 {
-            self.full_redraw = true;
-        }
-        let mut new_bytes = 0usize;
-        self.images.retain_mut(|img| {
-            let keep = if img.alt_screen {
-                true
-            } else if img.line > 0 {
-                img.line -= 1;
-                true
-            } else {
-                false
-            };
-            if keep {
-                new_bytes += img.memory_bytes();
-            }
-            keep
-        });
-        self.image_memory_bytes = new_bytes;
+        Some(popped)
     }
 
     fn retain_images<F>(&mut self, mut keep: F)
@@ -1224,7 +1238,9 @@ impl Terminal {
         }
     }
 
+
     /// Check if a viewport `(view_row, col)` is currently selected.
+    #[allow(dead_code)]
     pub fn is_selected(&self, view_row: usize, col: usize) -> bool {
         let Some(sel) = self.selection else {
             return false;
@@ -1269,8 +1285,8 @@ impl Terminal {
 
             let mut line_str = String::new();
             for cell in &cells[c_start..c_end] {
-                if !cell.flags.contains(CellFlags::WIDE_SPACER) {
-                    line_str.push(cell.c);
+                if !cell.flags().contains(CellFlags::WIDE_SPACER) {
+                    line_str.push(cell.c());
                 }
             }
             let trimmed = line_str.trim_end_matches(' ');
@@ -1309,12 +1325,12 @@ impl Terminal {
             };
             let wrapped = cells
                 .last()
-                .map(|c| c.flags.contains(CellFlags::WRAPLINE))
+                .map(|c| c.flags().contains(CellFlags::WRAPLINE))
                 .unwrap_or(false);
             let mut line_str = String::with_capacity(cells.len());
             for cell in cells {
-                if !cell.flags.contains(CellFlags::WIDE_SPACER) {
-                    line_str.push(cell.c);
+                if !cell.flags().contains(CellFlags::WIDE_SPACER) {
+                    line_str.push(cell.c());
                 }
             }
             lines.push((line_str, wrapped));
@@ -1364,30 +1380,43 @@ impl Terminal {
         // stays on the truncate/fill path below. S5: a vertical-only change moves whole
         // lines between the grid and scrollback so text survives shrink-then-grow.
         if cols_changed {
+            let prompt_range = if self.prompt_printing {
+                self.prompt_start.map(|s| (s, self.scrollback.len() + self.cursor.row))
+            } else {
+                None
+            };
+            let mapped_prompt;
             if self.in_alt_screen {
                 // The primary grid is reflowed exactly once, here; the vertical
                 // push/pull accounting is part of that pass, never run on top of it.
-                Self::reflow_screen(
+                mapped_prompt = Self::reflow_screen(
                     &mut self.scrollback,
                     self.scrollback_limit,
                     &mut self.alt_grid,
                     &mut self.main_cursor_backup,
+                    self.cols,
                     new_cols,
                     new_rows,
                     &mut self.images,
                     &mut self.image_memory_bytes,
+                    prompt_range,
                 );
             } else {
-                Self::reflow_screen(
+                mapped_prompt = Self::reflow_screen(
                     &mut self.scrollback,
                     self.scrollback_limit,
                     &mut self.grid,
                     &mut self.cursor,
+                    self.cols,
                     new_cols,
                     new_rows,
                     &mut self.images,
                     &mut self.image_memory_bytes,
+                    prompt_range,
                 );
+            }
+            if prompt_range.is_some() {
+                self.prompt_start = mapped_prompt;
             }
         } else if new_rows < old_rows {
             let removed = old_rows - new_rows;
@@ -1405,7 +1434,7 @@ impl Terminal {
                 for mut cells in pushed {
                     fit_cells(&mut cells, new_cols);
                     if self.scrollback.len() >= self.scrollback_limit {
-                        self.evict_oldest_scrollback_line();
+                        let _ = self.evict_oldest_scrollback_line();
                     }
                     self.scrollback.push_back(cells);
                 }
@@ -1561,7 +1590,6 @@ impl Terminal {
     pub fn is_dirty(&self, row: usize) -> bool {
         if self.full_redraw
             || self.selection != self.observed_selection
-            || self.display_offset != self.observed_display_offset
         {
             return true;
         }
@@ -1584,9 +1612,7 @@ impl Terminal {
     /// what the last consumer saw instead of being marked at every write site.
     #[allow(dead_code)] // consumed by the renderer in a follow-up change
     fn reconcile_external_changes(&mut self) {
-        if self.selection != self.observed_selection
-            || self.display_offset != self.observed_display_offset
-        {
+        if self.selection != self.observed_selection {
             self.full_redraw = true;
         }
         let (prev, cur) = (self.observed_cursor, self.cursor);
@@ -1626,11 +1652,13 @@ impl Terminal {
         scrollback_limit: usize,
         grid: &mut Vec<Row>,
         cursor: &mut Cursor,
+        old_cols: usize,
         new_cols: usize,
         new_rows: usize,
         images: &mut VecDeque<StoredImage>,
         image_memory_bytes: &mut usize,
-    ) {
+        prompt_range: Option<(usize, usize)>,
+    ) -> Option<usize> {
         let new_cols = new_cols.max(1);
         let new_rows = new_rows.max(1);
         let scrollback_len = scrollback.len();
@@ -1645,19 +1673,35 @@ impl Terminal {
         let mut cursor_offset = 0usize;
         let mut current: Vec<Cell> = Vec::new();
         let mut rows_in_current_line = 0usize;
+        // A logical line is re-split at the new width only when it is a soft-wrapped
+        // line (joined from several rows), or a row whose cursor rests on its last
+        // cell in the pending-wrap state. A hard newline row that merely filled the
+        // old width (a shell prompt box, a status bar, a padded dashboard line) keeps
+        // its single row and is truncated instead: splitting it would add rows the
+        // application does not know about, and its cursor-up/erase on SIGWINCH would
+        // then leave the split head behind as a ghost copy of the prompt.
+        let mut line_splitable: Vec<bool> = Vec::with_capacity(scrollback_len + grid.len());
+        let mut cursor_pending_row = false;
+        let mut prompt_protected = false;
         {
             let rows = scrollback
                 .iter()
                 .map(|cells| cells.as_slice())
                 .chain(grid.iter().map(|row| row.cells.as_slice()));
             for (idx, cells) in rows.enumerate() {
+                // Every row the shell printed between OSC 133 A and B belongs to the
+                // prompt being drawn; while that print is in flight none of those
+                // rows may be split by a resize that lands mid-prompt.
+                prompt_protected = prompt_protected
+                    || prompt_range.is_some_and(|(s, e)| idx >= s && idx <= e);
                 let offset_in_line = current.len();
                 old_rows.push((lines.len(), rows_in_current_line));
                 rows_in_current_line += 1;
+                cursor_pending_row = idx == cursor_row_abs && cursor.col + 1 == old_cols;
                 // The marker is re-derived per produced row, so drop it while copying.
                 current.extend(cells.iter().map(|cell| {
                     let mut cell = *cell;
-                    cell.flags.remove(CellFlags::WRAPLINE);
+                    cell.remove_flag(CellFlags::WRAPLINE);
                     cell
                 }));
                 if idx == cursor_row_abs {
@@ -1666,14 +1710,36 @@ impl Terminal {
                 }
                 if !row_is_wrapped(cells) {
                     trim_line_tail(&mut current);
+                    // A width-filling row normally stops one cell short of the old
+                    // right edge (shells leave the last column free to avoid an
+                    // autowrap), so "full width" means old_cols - 1 or more.
+                    let indented_hard = rows_in_current_line == 1
+                        && !cursor_pending_row
+                        && current.first().is_some_and(|cell| *cell == Cell::default())
+                        && current.len() > new_cols;
+                    let full_width_hard = rows_in_current_line == 1
+                        && !cursor_pending_row
+                        && current.len() >= old_cols.saturating_sub(1);
+                    let full_width_hard = full_width_hard || indented_hard;
                     lines.push(std::mem::take(&mut current));
+                    line_splitable.push(!(full_width_hard || prompt_protected));
+                    prompt_protected = false;
                     rows_in_current_line = 0;
                 }
             }
         }
         if !current.is_empty() {
             trim_line_tail(&mut current);
+            let indented_hard = rows_in_current_line == 1
+                && !cursor_pending_row
+                && current.first().is_some_and(|cell| *cell == Cell::default())
+                && current.len() > new_cols;
+            let full_width_hard = rows_in_current_line == 1
+                && !cursor_pending_row
+                && current.len() >= old_cols.saturating_sub(1);
+            let full_width_hard = full_width_hard || indented_hard;
             lines.push(current);
+            line_splitable.push(!(full_width_hard || prompt_protected));
         }
 
         // 2. Re-split every logical line at the new width.
@@ -1685,23 +1751,30 @@ impl Terminal {
         for (line_idx, line) in lines.iter().enumerate() {
             let base = visual.len();
             line_base.push(base);
-            let mut start = 0usize;
-            loop {
-                let mut end = (start + new_cols).min(line.len());
-                // Never split a wide pair: both halves go to the next row instead.
-                if end < line.len()
-                    && end - start >= 2
-                    && line[end - 1].flags.contains(CellFlags::WIDE_CHAR)
-                {
-                    end -= 1;
+            if line_splitable[line_idx] {
+                let mut start = 0usize;
+                loop {
+                    let mut end = (start + new_cols).min(line.len());
+                    // Never split a wide pair: both halves go to the next row instead.
+                    if end < line.len()
+                        && end - start >= 2
+                        && line[end - 1].flags().contains(CellFlags::WIDE_CHAR)
+                    {
+                        end -= 1;
+                    }
+                    let mut cells: Vec<Cell> = line[start..end].to_vec();
+                    fit_cells(&mut cells, new_cols);
+                    visual.push(cells);
+                    start = end;
+                    if start >= line.len() {
+                        break;
+                    }
                 }
-                let mut cells: Vec<Cell> = line[start..end].to_vec();
+            } else {
+                // Hard row: keep one row and cut at the new right edge.
+                let mut cells: Vec<Cell> = line.iter().take(new_cols).copied().collect();
                 fit_cells(&mut cells, new_cols);
                 visual.push(cells);
-                start = end;
-                if start >= line.len() {
-                    break;
-                }
             }
             let rows_in_line = visual.len() - base;
             line_rows.push(rows_in_line);
@@ -1722,7 +1795,12 @@ impl Terminal {
         let rows_in_line = cursor_rows.max(1);
         let cursor_visual: usize;
         let cursor_col: usize;
-        if line_len == 0 {
+        if prompt_range.is_some_and(|(s, e)| cursor_row_abs >= s && cursor_row_abs <= e) {
+            // The resize landed while the shell was still printing the prompt. Its
+            // rows were kept as single truncated rows, so the cursor stays on its row.
+            cursor_visual = cursor_base;
+            cursor_col = cursor_offset.min(new_cols - 1);
+        } else if line_len == 0 {
             // S4: an empty line has no text to sit after, so the cursor keeps its
             // column on that same (blank) row. Asking whether a following row exists
             // would answer yes on a fresh grid -- every row below is blank -- and park
@@ -1850,22 +1928,44 @@ impl Terminal {
         });
         *image_memory_bytes = images.iter().map(|image| image.memory_bytes()).sum();
 
+        let mapped_prompt = prompt_range.map(|(old, _)| {
+            if old_rows.is_empty() {
+                return old.min(document_rows.saturating_sub(1));
+            }
+            let old = old.min(old_rows.len() - 1);
+            let (line_idx, row_offset) = old_rows[old];
+            let base = line_base[line_idx];
+            let rows_in_line = line_rows[line_idx].max(1);
+            let visual_row =
+                (base + row_offset.min(rows_in_line - 1)).min(total.saturating_sub(1));
+            let index = if visual_row >= tail_start {
+                let p = visual_row - tail_start;
+                if p < dropped { None } else { Some(p - dropped) }
+            } else if visual_row < start {
+                let p = tail_len + visual_row;
+                if p < dropped { None } else { Some(p - dropped) }
+            } else {
+                Some(new_scrollback_len + (visual_row - start))
+            };
+            index.unwrap_or(0).min(document_rows.saturating_sub(1))
+        });
         *scrollback = new_scrollback;
         *grid = new_grid;
         cursor.row = cursor_visual.saturating_sub(start).min(new_rows - 1);
         cursor.col = cursor_col.min(new_cols - 1);
+        mapped_prompt
     }
 
     // === Internal grid manipulation helpers used by parser.rs ===
 
     #[inline]
     pub(crate) fn blank_cell(&self) -> Cell {
-        Cell::blank_with_bg(self.template.bg)
+        Cell::blank_with_bg(self.template.bg())
     }
 
     /// Clean up wide-char half when overwriting a single cell.
     fn clear_wide_overlap(&mut self, row: usize, col: usize) {
-        let flags = self.grid[row].cells[col].flags;
+        let flags = self.grid[row].cells[col].flags();
         if flags.contains(CellFlags::WIDE_CHAR) && col + 1 < self.cols {
             self.grid[row].cells[col + 1] = self.blank_cell();
         } else if flags.contains(CellFlags::WIDE_SPACER) && col > 0 {
@@ -1912,20 +2012,20 @@ impl Terminal {
 
         self.clear_wide_overlap(row, col);
         let mut cell = self.template;
-        cell.c = c;
-        cell.flags.remove(CellFlags::WIDE_CHAR);
-        cell.flags.remove(CellFlags::WIDE_SPACER);
+        cell.set_c(c);
+        cell.remove_flag(CellFlags::WIDE_CHAR);
+        cell.remove_flag(CellFlags::WIDE_SPACER);
         if width == 2 {
-            cell.flags.insert(CellFlags::WIDE_CHAR);
+            cell.insert_flag(CellFlags::WIDE_CHAR);
         }
         self.grid[row].cells[col] = cell;
 
         if width == 2 && col + 1 < self.cols {
             self.clear_wide_overlap(row, col + 1);
             let mut spacer = self.template;
-            spacer.c = ' ';
-            spacer.flags.remove(CellFlags::WIDE_CHAR);
-            spacer.flags.insert(CellFlags::WIDE_SPACER);
+            spacer.set_c(' ');
+            spacer.remove_flag(CellFlags::WIDE_CHAR);
+            spacer.insert_flag(CellFlags::WIDE_SPACER);
             self.grid[row].cells[col + 1] = spacer;
         }
         self.grid[row].dirty = true;
@@ -1953,14 +2053,23 @@ impl Terminal {
             b'A' => {
                 self.cmd_start = None;
                 self.cmd_end = None;
+                self.prompt_start = Some(self.scrollback.len() + self.cursor.row);
+                self.prompt_printing = true;
             }
-            b'B' => self.cmd_start = Some(here),
+            b'B' => {
+                self.cmd_start = Some(here);
+                self.prompt_printing = false;
+            }
             b'C' => {
+                self.prompt_printing = false;
+                self.prompt_start = None;
                 if self.cmd_start.is_some() {
                     self.cmd_end = Some(here);
                 }
             }
             b'D' => {
+                self.prompt_printing = false;
+                self.prompt_start = None;
                 if let (Some(start), Some(end)) = (self.cmd_start.take(), self.cmd_end.take()) {
                     let color = Color::Indexed(if code.unwrap_or(0) == 0 { 2 } else { 1 });
                     self.tint_span(start, end, color);
@@ -1996,8 +2105,8 @@ impl Terminal {
                 }
             };
             if let Some(cell) = cells.get_mut(col) {
-                if cell.c != ' ' {
-                    cell.fg = color;
+                if cell.c() != ' ' {
+                    cell.set_fg(color);
                 }
             }
         }
@@ -2065,19 +2174,28 @@ impl Terminal {
             self.lines_scrolled += n as i64;
         }
 
+        let cols = self.cols;
         for _ in 0..n {
             let mut removed = self.grid.remove(top);
             if save_to_scrollback {
-                if self.scrollback.len() >= self.scrollback_limit {
-                    self.evict_oldest_scrollback_line();
-                }
+                let recycled = if self.scrollback.len() >= self.scrollback_limit {
+                    self.evict_oldest_scrollback_line()
+                } else {
+                    None
+                };
                 self.scrollback.push_back(removed.cells);
                 if self.display_offset > 0 && self.display_offset < self.scrollback.len() {
                     self.display_offset += 1;
                 }
-                let mut fresh = Row::new(self.cols);
-                fresh.clear(blank);
-                self.grid.insert(bottom, fresh);
+                // The evicted line's allocation becomes the new blank row: one fill
+                // per scrolled line and no allocator traffic once the scrollback is
+                // full. Before the limit is reached there is nothing to recycle.
+                let mut cells = recycled.unwrap_or_default();
+                cells.clear();
+                cells.resize(cols, blank);
+                removed.cells = cells;
+                removed.dirty = true;
+                self.grid.insert(bottom, removed);
             } else {
                 // Reuse allocation!
                 removed.clear(blank);
@@ -2411,9 +2529,9 @@ impl Terminal {
     }
 
     pub(crate) fn reset_sgr(&mut self) {
-        self.template.fg = Color::DefaultFg;
-        self.template.bg = Color::DefaultBg;
-        self.template.flags = CellFlags::NONE;
+        self.template.set_fg(Color::DefaultFg);
+        self.template.set_bg(Color::DefaultBg);
+        self.template.set_flags(CellFlags::NONE);
     }
 }
 
@@ -2437,11 +2555,11 @@ mod tests {
     }
 
     fn grid_line(t: &Terminal, row: usize) -> String {
-        t.grid[row].cells.iter().map(|c| c.c).collect()
+        t.grid[row].cells.iter().map(|c| c.c()).collect()
     }
 
     fn scrollback_line(t: &Terminal, row: usize) -> String {
-        t.scrollback[row].iter().map(|c| c.c).collect()
+        t.scrollback[row].iter().map(|c| c.c()).collect()
     }
 
     fn row_wrapped(t: &Terminal, row: usize) -> bool {
@@ -2454,7 +2572,7 @@ mod tests {
 
     fn spacer_cell() -> Cell {
         let mut cell = Cell::default();
-        cell.flags.insert(CellFlags::WIDE_SPACER);
+        cell.insert_flag(CellFlags::WIDE_SPACER);
         cell
     }
 
@@ -2521,6 +2639,82 @@ mod tests {
         assert!(row_wrapped(&t, 0), "row 0 is a soft-wrapped continuation");
         assert!(!row_wrapped(&t, 1));
         assert_eq!((t.cursor.row, t.cursor.col), (1, 3));
+    }
+
+    #[test]
+    fn a_resize_mid_prompt_print_keeps_the_box_row_whole() {
+        // The shell prints its prompt between OSC 133 A and B. The box row fills the
+        // old width exactly, so its last character leaves the cursor in pending wrap
+        // on that very row. A resize landing before the following CRLF must keep the
+        // row whole: splitting it would desync the shell's row count and drift one
+        // blank row lower on every later resize.
+        let mut t = make_term(20, 8);
+        t.process_bytes(b"\x1b]133;A\x07");
+        t.process_bytes(b"===================="); // 20 cells: pending wrap on row 0
+        assert!(t.cursor.pending_wrap);
+        assert_eq!((t.cursor.row, t.cursor.col), (0, 19));
+
+        t.resize(10, 8);
+        assert_eq!(grid_line(&t, 0).trim_end(), "==========");
+        assert_eq!(grid_line(&t, 1).trim_end(), "");
+        assert_eq!((t.cursor.row, t.cursor.col), (0, 9));
+        assert!(!row_wrapped(&t, 0));
+
+        // The rest of the prompt lands on the next row and later redraws stay put.
+        t.process_bytes(b"\r\n\x1b]133;B\x07\r\n\x1b]133;A\x07");
+        assert_eq!(t.cursor.row, 2);
+        t.resize(20, 8);
+        t.resize(10, 8);
+        assert_eq!(grid_line(&t, 0).trim_end(), "==========");
+        assert_eq!(grid_line(&t, 1).trim_end(), "");
+        assert_eq!(t.cursor.row, 2);
+    }
+
+    #[test]
+    fn narrow_keeps_a_full_width_hard_row_whole_instead_of_splitting_it() {
+        // The shell's prompt box: a hard-newline row that filled the old width exactly.
+        // bash/ble count prompt rows and, on SIGWINCH, move up 2 rows and erase; if the
+        // box row had been split into several rows, the head stays behind as a ghost copy.
+        // Starship fills to width - 1 (the last column stays free to avoid autowrap).
+        let mut t = make_term(12, 6);
+        t.process_bytes(b"===========\r\n> ");
+        assert_eq!(grid_line(&t, 0).trim_end(), "===========");
+        assert_eq!(grid_line(&t, 1).trim_end(), ">");
+
+        t.resize(6, 6);
+        assert_eq!(grid_line(&t, 0).trim_end(), "======");
+        assert_eq!(grid_line(&t, 1).trim_end(), ">");
+        assert!(!row_wrapped(&t, 0), "a truncated hard row is not a soft wrap");
+        let copies = (0..t.rows)
+            .filter(|r| grid_line(&t, *r).trim_end() == "======")
+            .count();
+        assert_eq!(copies, 1, "no duplicated prompt row after narrowing");
+    }
+
+    #[test]
+    fn narrow_truncates_a_width_locked_status_row_instead_of_wrapping_it() {
+        // A hard row that filled the old width exactly (a status bar) is cut at the new
+        // right edge and keeps one row, so nothing jumps to the left margin as a stray
+        // fragment.
+        let mut t = make_term(20, 5);
+        t.process_bytes(b"cpu i5-7Y54 ready>x9\r\n> ");
+        t.resize(10, 5);
+        assert_eq!(grid_line(&t, 0).trim_end(), "cpu i5-7Y5");
+        assert_eq!(grid_line(&t, 1).trim_end(), ">");
+        assert!(!row_wrapped(&t, 0));
+    }
+
+    #[test]
+    fn narrow_truncates_an_indented_hard_row_instead_of_wrapping_its_tail() {
+        // A columnar line placed with leading blanks (a dashboard at a padding column)
+        // longer than the new width is cut at the right edge; its tail must not jump to
+        // the left margin as a stray fragment.
+        let mut t = make_term(20, 5);
+        t.process_bytes(b"\x1b[10Ccpu 123\r\n> ");
+        t.resize(14, 5);
+        assert_eq!(grid_line(&t, 0).trim_end(), "          cpu");
+        assert_eq!(grid_line(&t, 1).trim_end(), ">");
+        assert!(!row_wrapped(&t, 0));
     }
 
     #[test]
@@ -2613,7 +2807,7 @@ mod tests {
         let mut document: Vec<String> = t
             .scrollback
             .iter()
-            .map(|cells| cells.iter().map(|cell| cell.c).collect())
+            .map(|cells| cells.iter().map(|cell| cell.c()).collect())
             .collect();
         document.extend((0..4).map(|row| grid_line(&t, row)));
         for i in 1..=8 {
@@ -2654,30 +2848,30 @@ mod tests {
         t.process_bytes("ABC中".as_bytes());
         t.resize(4, 2);
         assert_eq!(t.grid[0].cells.len(), 4);
-        assert_eq!(t.grid[0].cells[3].c, ' ', "no orphaned lead left behind");
-        assert!(!t.grid[0].cells[3].flags.contains(CellFlags::WIDE_CHAR));
-        assert_eq!(t.grid[1].cells[0].c, '中');
-        assert!(t.grid[1].cells[0].flags.contains(CellFlags::WIDE_CHAR));
-        assert!(t.grid[1].cells[1].flags.contains(CellFlags::WIDE_SPACER));
+        assert_eq!(t.grid[0].cells[3].c(), ' ', "no orphaned lead left behind");
+        assert!(!t.grid[0].cells[3].flags().contains(CellFlags::WIDE_CHAR));
+        assert_eq!(t.grid[1].cells[0].c(), '中');
+        assert!(t.grid[1].cells[0].flags().contains(CellFlags::WIDE_CHAR));
+        assert!(t.grid[1].cells[1].flags().contains(CellFlags::WIDE_SPACER));
 
         // A pair that exactly fills the last two new columns stays where it is.
         let mut u = make_term(6, 2);
         u.process_bytes("AB中".as_bytes());
         u.resize(4, 2);
-        assert_eq!(u.grid[0].cells[2].c, '中');
-        assert!(u.grid[0].cells[2].flags.contains(CellFlags::WIDE_CHAR));
-        assert!(u.grid[0].cells[3].flags.contains(CellFlags::WIDE_SPACER));
+        assert_eq!(u.grid[0].cells[2].c(), '中');
+        assert!(u.grid[0].cells[2].flags().contains(CellFlags::WIDE_CHAR));
+        assert!(u.grid[0].cells[3].flags().contains(CellFlags::WIDE_SPACER));
 
         // Every produced row still obeys the S3 right-edge rule.
         for row in 0..t.rows {
             let cells = &t.grid[row].cells;
             let last = cells.len() - 1;
             assert!(
-                !cells[last].flags.contains(CellFlags::WIDE_CHAR),
+                !cells[last].flags().contains(CellFlags::WIDE_CHAR),
                 "row {row} ends with an orphaned wide lead"
             );
-            if cells[last].flags.contains(CellFlags::WIDE_SPACER) {
-                assert!(cells[last - 1].flags.contains(CellFlags::WIDE_CHAR));
+            if cells[last].flags().contains(CellFlags::WIDE_SPACER) {
+                assert!(cells[last - 1].flags().contains(CellFlags::WIDE_CHAR));
             }
         }
     }
@@ -2700,7 +2894,7 @@ mod tests {
             cut.process_bytes(content);
             cut.grid
                 .iter_mut()
-                .map(|row| row.cells.iter().take(10).map(|c| c.c).collect::<String>())
+                .map(|row| row.cells.iter().take(10).map(|c| c.c()).collect::<String>())
                 .collect()
         };
         assert_ne!(expected, truncated, "the reference must differ from a truncation");
@@ -2785,23 +2979,23 @@ mod tests {
     fn resize_blanks_wide_char_split_at_right_edge() {
         let mut t = make_term(4, 2);
         t.process_bytes("A中".as_bytes());
-        assert!(t.grid[0].cells[1].flags.contains(CellFlags::WIDE_CHAR));
-        assert!(t.grid[0].cells[2].flags.contains(CellFlags::WIDE_SPACER));
+        assert!(t.grid[0].cells[1].flags().contains(CellFlags::WIDE_CHAR));
+        assert!(t.grid[0].cells[2].flags().contains(CellFlags::WIDE_SPACER));
 
         // New width 2 would split the wide pair, so reflow (S8) keeps it whole on the
         // next row and this row ends blank.
         t.resize(2, 2);
         assert_eq!(t.grid[0].cells.len(), 2);
         assert_eq!(grid_line(&t, 0), "A ");
-        assert_eq!(t.grid[0].cells[1].c, ' ');
-        assert!(!t.grid[0].cells[1].flags.contains(CellFlags::WIDE_CHAR));
-        assert!(!t.grid[0].cells[1].flags.contains(CellFlags::WIDE_SPACER));
+        assert_eq!(t.grid[0].cells[1].c(), ' ');
+        assert!(!t.grid[0].cells[1].flags().contains(CellFlags::WIDE_CHAR));
+        assert!(!t.grid[0].cells[1].flags().contains(CellFlags::WIDE_SPACER));
         // The row is a soft-wrapped continuation, so its last cell carries the S8 wrap
         // marker rather than being a pristine default cell.
         assert!(row_wrapped(&t, 0));
-        assert_eq!(t.grid[1].cells[0].c, '中');
-        assert!(t.grid[1].cells[0].flags.contains(CellFlags::WIDE_CHAR));
-        assert!(t.grid[1].cells[1].flags.contains(CellFlags::WIDE_SPACER));
+        assert_eq!(t.grid[1].cells[0].c(), '中');
+        assert!(t.grid[1].cells[0].flags().contains(CellFlags::WIDE_CHAR));
+        assert!(t.grid[1].cells[1].flags().contains(CellFlags::WIDE_SPACER));
     }
 
     #[test]
@@ -2811,7 +3005,7 @@ mod tests {
         t.resize(3, 1);
         assert_eq!(t.grid[0].cells.len(), 3);
         assert_eq!(t.grid[0].cells[2], Cell::default());
-        assert!(!t.grid[0].cells[2].flags.contains(CellFlags::WIDE_SPACER));
+        assert!(!t.grid[0].cells[2].flags().contains(CellFlags::WIDE_SPACER));
     }
 
     #[test]
@@ -2820,9 +3014,9 @@ mod tests {
         t.process_bytes("中A".as_bytes());
         t.resize(4, 1);
         assert_eq!(t.grid[0].cells.len(), 4);
-        assert!(t.grid[0].cells[0].flags.contains(CellFlags::WIDE_CHAR));
-        assert!(t.grid[0].cells[1].flags.contains(CellFlags::WIDE_SPACER));
-        assert_eq!(t.grid[0].cells[2].c, 'A');
+        assert!(t.grid[0].cells[0].flags().contains(CellFlags::WIDE_CHAR));
+        assert!(t.grid[0].cells[1].flags().contains(CellFlags::WIDE_SPACER));
+        assert_eq!(t.grid[0].cells[2].c(), 'A');
     }
 
     // --- S4: cursor and saved cursors stay inside the grid ---
@@ -2850,7 +3044,7 @@ mod tests {
         t.resize(4, 2);
         assert_eq!((t.cursor.row, t.cursor.col), (1, 3));
         t.process_bytes("X".as_bytes());
-        assert_eq!(t.grid[1].cells[3].c, 'X');
+        assert_eq!(t.grid[1].cells[3].c(), 'X');
     }
 
     // --- S5: a vertical shrink preserves text through scrollback ---
@@ -4060,10 +4254,10 @@ mod tests {
     fn osc_133_tints_command_by_exit_status() {
         let mut t = Terminal::new(20, 4, 100, CursorStyle::Block, Rgb::from_u32(0xFFFFFF), Rgb::from_u32(0));
         t.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
-        assert_eq!(t.grid[0].cells[2].fg, Color::Indexed(2));
-        assert_eq!(t.grid[0].cells[0].fg, Color::DefaultFg);
+        assert_eq!(t.grid[0].cells[2].fg(), Color::Indexed(2));
+        assert_eq!(t.grid[0].cells[0].fg(), Color::DefaultFg);
         t.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07zz\r\n\x1b]133;C\x07\x1b]133;D;127\x07");
-        assert_eq!(t.grid[1].cells[2].fg, Color::Indexed(1));
+        assert_eq!(t.grid[1].cells[2].fg(), Color::Indexed(1));
     }
 
     // --- Dirty-row tracking: the mask must cover everything that can change on screen ---

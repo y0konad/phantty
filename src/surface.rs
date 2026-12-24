@@ -82,12 +82,19 @@ fn create_memfd() -> Result<File, String> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Pool bytes needed for a `width` x `height` ARGB buffer, rounded up to a page.
+///
+/// A `wl_shm_pool` only has to be large enough for the buffer created from it, so
+/// the pool is sized exactly instead of rounding up to a power of two: at
+/// 1920x1080 that is 8,294,400 bytes instead of 16 MiB, per buffer.
 fn pool_size_for(width: i32, height: i32) -> i32 {
+    const PAGE: u64 = 4096;
     let bytes = (width as u64)
         .saturating_mul(height as u64)
         .saturating_mul(4)
-        .max(4096);
-    bytes.next_power_of_two().min(i32::MAX as u64) as i32
+        .max(PAGE);
+    let aligned = bytes.div_ceil(PAGE).saturating_mul(PAGE);
+    aligned.min(i32::MAX as u64) as i32
 }
 
 struct ArgbBuffer {
@@ -248,14 +255,17 @@ impl WaylandArgbSurface {
         self.height = height.min(i32::MAX as u32) as i32;
     }
 
-    fn present_with<F>(&mut self, draw: F)
+    /// Draws one frame into the back buffer and commits it. Returns `false` when
+    /// the compositor has not released the back buffer yet: the caller must retry
+    /// later instead of blocking the event loop on a synchronous roundtrip.
+    fn present_with<F>(&mut self, draw: F) -> bool
     where
-        F: FnOnce(&mut [u32], usize, usize),
+        F: FnOnce(&mut [u32], usize, usize) -> Vec<(i32, i32, i32, i32)>,
     {
         let w = self.width;
         let h = self.height;
         if w <= 0 || h <= 0 {
-            return;
+            return true;
         }
         let _ = self.event_queue.dispatch_pending(&mut WlState);
 
@@ -266,29 +276,40 @@ impl WaylandArgbSurface {
             ) {
                 self.buffers = Some((b1, b2));
             } else {
-                return;
+                return true;
             }
         }
 
         let Some((front, back)) = &mut self.buffers else {
-            return;
+            return true;
         };
-        // If compositor hasn't released the back buffer yet, roundtrip once so we never tear.
+        // Non-blocking pacing: if the compositor has not released the back buffer,
+        // drop this frame and let the caller schedule a retry. A synchronous
+        // roundtrip here would stall the UI thread under output floods.
         if !back.released.load(Ordering::Acquire) {
-            let _ = self.event_queue.roundtrip(&mut WlState);
+            let _ = self.event_queue.dispatch_pending(&mut WlState);
+            if !back.released.load(Ordering::Acquire) {
+                return false;
+            }
         }
         if back.resize(w, h).is_err() {
-            return;
+            return true;
         }
-        draw(back.pixels_mut(), w as usize, h as usize);
+        let rects = draw(back.pixels_mut(), w as usize, h as usize);
+        if rects.is_empty() {
+            return true;
+        }
 
         std::mem::swap(front, back);
         front.released.store(false, Ordering::Release);
         if let Some(ref surface) = self.wl_surface {
-            surface.set_opaque_region(None);
+            // The opaque region is set once at creation (the whole window is
+            // translucent); re-sending it every frame was a redundant request.
             surface.attach(Some(&front.buffer), 0, 0);
             if surface.version() >= 4 {
-                surface.damage_buffer(0, 0, w, h);
+                for (x, y, rw, rh) in &rects {
+                    surface.damage_buffer(*x, *y, *rw, *rh);
+                }
             } else {
                 surface.damage(0, 0, i32::MAX, i32::MAX);
             }
@@ -297,6 +318,7 @@ impl WaylandArgbSurface {
         if let Some(ref conn) = self.conn {
             let _ = conn.flush();
         }
+        true
     }
 }
 
@@ -346,18 +368,41 @@ impl PresentSurface {
         }
     }
 
-    pub fn present_with<F>(&mut self, width: usize, height: usize, draw: F)
+    pub fn present_with<F>(&mut self, width: usize, height: usize, draw: F) -> bool
     where
-        F: FnOnce(&mut [u32], usize, usize),
+        F: FnOnce(&mut [u32], usize, usize) -> Vec<(i32, i32, i32, i32)>,
     {
         match self {
             Self::WaylandArgb(wl) => wl.present_with(draw),
             Self::Soft { surface, .. } => {
                 if let Ok(mut buffer) = surface.buffer_mut() {
-                    draw(&mut buffer, width, height);
+                    let _ = draw(&mut buffer, width, height);
                     let _ = buffer.present();
                 }
+                true
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pool_size_for;
+
+    #[test]
+    fn pool_is_sized_exactly_to_the_page_instead_of_a_power_of_two() {
+        // 1920x1080 ARGB is already a whole number of pages: the old
+        // next_power_of_two rounded it up to 16 MiB.
+        assert_eq!(pool_size_for(1920, 1080), 8_294_400);
+        assert_eq!(pool_size_for(960, 600), 2_306_048);
+        assert_eq!(pool_size_for(100, 100), 40_960);
+        // Never below one page, and always a whole number of pages.
+        assert_eq!(pool_size_for(1, 1), 4096);
+        assert_eq!(pool_size_for(0, 0), 4096);
+        for (w, h) in [(1, 1), (3, 7), (960, 600), (1280, 720), (1920, 1080), (3440, 1440)] {
+            let p = pool_size_for(w, h) as u64;
+            assert_eq!(p % 4096, 0);
+            assert!(p >= (w as u64) * (h as u64) * 4);
         }
     }
 }
