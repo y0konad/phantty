@@ -5,8 +5,15 @@
 
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::windows::Agent;
+
+fn cached_home() -> Option<&'static Path> {
+    static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    HOME.get_or_init(|| std::env::var_os("HOME").map(PathBuf::from))
+        .as_deref()
+}
 
 /// Programs that only run a script, so the script is what names them.
 const INTERPRETERS: [&str; 6] = ["node", "bun", "sh", "bash", "python", "python3"];
@@ -62,13 +69,16 @@ pub fn probe(master_fd: RawFd, child: libc::pid_t) -> Option<(Option<Agent>, Str
     let pid = if group > 0 { group } else { child };
 
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let cmdline = String::from_utf8_lossy(&cmdline);
-    let argv: Vec<&str> = cmdline.split('\0').filter(|a| !a.is_empty()).collect();
+    let comm_trimmed = comm.trim();
+    let agent = agent_named(comm_trimmed).or_else(|| {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        let argv: Vec<&str> = cmdline.split('\0').filter(|a| !a.is_empty()).collect();
+        agent_of(comm_trimmed, &argv)
+    });
 
     let cwd = cwd_of(pid).or_else(|| cwd_of(child))?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    Some((agent_of(comm.trim(), &argv), folder_label(&cwd, home.as_deref())))
+    Some((agent, folder_label(&cwd, cached_home())))
 }
 
 #[cfg(test)]

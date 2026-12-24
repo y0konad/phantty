@@ -97,6 +97,10 @@ fn pool_size_for(width: i32, height: i32) -> i32 {
     aligned.min(i32::MAX as u64) as i32
 }
 
+/// Reclaim a `wl_shm_pool` when a window shrinks by at least this much, so
+/// maximizing and tiling back down returns megabytes of shm RAM to the OS.
+const SHRINK_RECLAIM_BYTES: i32 = 1024 * 1024;
+
 struct ArgbBuffer {
     qh: QueueHandle<WlState>,
     file: File,
@@ -107,6 +111,9 @@ struct ArgbBuffer {
     width: i32,
     height: i32,
     released: Arc<AtomicBool>,
+    /// True after creation or a dimension change until a full frame has been
+    /// drawn into this specific buffer, preventing partial-damage stride artifacts.
+    needs_full_repaint: bool,
 }
 
 impl ArgbBuffer {
@@ -143,15 +150,23 @@ impl ArgbBuffer {
             width,
             height,
             released,
+            needs_full_repaint: true,
         })
     }
 
-    fn resize(&mut self, width: i32, height: i32) -> Result<(), String> {
+    fn resize(&mut self, shm: &wl_shm::WlShm, width: i32, height: i32) -> Result<(), String> {
         if self.width == width && self.height == height {
             return Ok(());
         }
-        self.buffer.destroy();
         let needed = pool_size_for(width, height);
+        // `wl_shm_pool.resize` can only grow; when the window shrank significantly,
+        // rebuild the memfd + pool so freed RAM actually returns to the OS.
+        if self.pool_size.saturating_sub(needed) >= SHRINK_RECLAIM_BYTES {
+            let fresh = Self::new(shm, width, height, &self.qh)?;
+            *self = fresh;
+            return Ok(());
+        }
+        self.buffer.destroy();
         if needed > self.pool_size {
             self.file
                 .set_len(needed as u64)
@@ -172,6 +187,7 @@ impl ArgbBuffer {
         );
         self.width = width;
         self.height = height;
+        self.needs_full_repaint = true;
         Ok(())
     }
 
@@ -255,19 +271,40 @@ impl WaylandArgbSurface {
         self.height = height.min(i32::MAX as u32) as i32;
     }
 
+    /// Drain already-queued Wayland events and perform a strictly non-blocking
+    /// socket read when bytes are waiting, so `wl_buffer.release` is picked up
+    /// immediately even if `winit` has not polled the Wayland fd yet.
+    fn pump_wayland_nonblocking(&mut self) {
+        let _ = self.event_queue.dispatch_pending(&mut WlState);
+        if let Some(guard) = self.event_queue.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let readable = unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && (pfd.revents & libc::POLLIN) != 0;
+            if readable {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+            let _ = self.event_queue.dispatch_pending(&mut WlState);
+        }
+    }
+
     /// Draws one frame into the back buffer and commits it. Returns `false` when
     /// the compositor has not released the back buffer yet: the caller must retry
     /// later instead of blocking the event loop on a synchronous roundtrip.
     fn present_with<F>(&mut self, draw: F) -> bool
     where
-        F: FnOnce(&mut [u32], usize, usize) -> Vec<(i32, i32, i32, i32)>,
+        F: FnOnce(&mut [u32], usize, usize, bool) -> Vec<(i32, i32, i32, i32)>,
     {
         let w = self.width;
         let h = self.height;
         if w <= 0 || h <= 0 {
             return true;
         }
-        let _ = self.event_queue.dispatch_pending(&mut WlState);
+        self.pump_wayland_nonblocking();
 
         if self.buffers.is_none() {
             if let (Ok(b1), Ok(b2)) = (
@@ -280,25 +317,36 @@ impl WaylandArgbSurface {
             }
         }
 
-        let Some((front, back)) = &mut self.buffers else {
-            return true;
-        };
         // Non-blocking pacing: if the compositor has not released the back buffer,
         // drop this frame and let the caller schedule a retry. A synchronous
         // roundtrip here would stall the UI thread under output floods.
-        if !back.released.load(Ordering::Acquire) {
-            let _ = self.event_queue.dispatch_pending(&mut WlState);
-            if !back.released.load(Ordering::Acquire) {
+        let back_ready = self
+            .buffers
+            .as_ref()
+            .is_some_and(|(_, back)| back.released.load(Ordering::Acquire));
+        if !back_ready {
+            self.pump_wayland_nonblocking();
+            let still_busy = self
+                .buffers
+                .as_ref()
+                .is_some_and(|(_, back)| !back.released.load(Ordering::Acquire));
+            if still_busy {
                 return false;
             }
         }
-        if back.resize(w, h).is_err() {
+
+        let Some((front, back)) = &mut self.buffers else {
+            return true;
+        };
+        if back.resize(&self.shm, w, h).is_err() {
             return true;
         }
-        let rects = draw(back.pixels_mut(), w as usize, h as usize);
+        let back_invalidated = back.needs_full_repaint;
+        let rects = draw(back.pixels_mut(), w as usize, h as usize, back_invalidated);
         if rects.is_empty() {
             return true;
         }
+        back.needs_full_repaint = false;
 
         std::mem::swap(front, back);
         front.released.store(false, Ordering::Release);
@@ -370,14 +418,16 @@ impl PresentSurface {
 
     pub fn present_with<F>(&mut self, width: usize, height: usize, draw: F) -> bool
     where
-        F: FnOnce(&mut [u32], usize, usize) -> Vec<(i32, i32, i32, i32)>,
+        F: FnOnce(&mut [u32], usize, usize, bool) -> Vec<(i32, i32, i32, i32)>,
     {
         match self {
             Self::WaylandArgb(wl) => wl.present_with(draw),
             Self::Soft { surface, .. } => {
                 if let Ok(mut buffer) = surface.buffer_mut() {
-                    let _ = draw(&mut buffer, width, height);
-                    let _ = buffer.present();
+                    let rects = draw(&mut buffer, width, height, false);
+                    if !rects.is_empty() {
+                        let _ = buffer.present();
+                    }
                 }
                 true
             }

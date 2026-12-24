@@ -228,6 +228,7 @@ fn unpack_color(raw: u32) -> Color {
 }
 
 /// Convert a 256-color index (0..=255) into RGB using the theme's 16-color palette.
+#[cfg(test)]
 pub fn resolve_color(color: Color, default_fg: Rgb, default_bg: Rgb, palette: &[Rgb; 16]) -> Rgb {
     match color {
         Color::DefaultFg => default_fg,

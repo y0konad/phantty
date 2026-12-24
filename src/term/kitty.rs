@@ -92,44 +92,46 @@ impl ApcScanner {
                 ApcState::Ground => {
                     let start = i;
                     while i < len {
-                        if bytes[i] == 0x1b {
-                            match bytes.get(i + 1) {
-                                Some(&b'_') => {
-                                    if i > start {
-                                        osc.filter(&bytes[start..i], |kept| {
-                                            on_event(ApcEvent::Normal(kept))
-                                        });
-                                    }
-                                    // The introducer stays in the stream: vte's own state
-                                    // machine needs the ESC to leave an OSC/DCS, and the
-                                    // '_' to enter its APC state (closed by the ST below).
-                                    osc.filter(&bytes[i..i + 2], |kept| {
+                        // `.position()` auto-vectorizes to SIMD `memchr` on x86_64/aarch64.
+                        let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) else {
+                            i = len;
+                            break;
+                        };
+                        i += rel;
+                        match bytes.get(i + 1) {
+                            Some(&b'_') => {
+                                if i > start {
+                                    osc.filter(&bytes[start..i], |kept| {
                                         on_event(ApcEvent::Normal(kept))
                                     });
-                                    self.buf.clear();
-                                    self.overflow = false;
-                                    self.state = ApcState::InApc;
-                                    i += 2;
-                                    break;
                                 }
-                                Some(_) => {
-                                    // ESC followed by something other than '_': normal VT data.
-                                    i += 1;
-                                }
-                                None => {
-                                    // Trailing ESC at end of chunk: hold until next chunk.
-                                    if i > start {
-                                        osc.filter(&bytes[start..i], |kept| {
-                                            on_event(ApcEvent::Normal(kept))
-                                        });
-                                    }
-                                    self.state = ApcState::AfterEsc;
-                                    i += 1;
-                                    break;
-                                }
+                                // The introducer stays in the stream: vte's own state
+                                // machine needs the ESC to leave an OSC/DCS, and the
+                                // '_' to enter its APC state (closed by the ST below).
+                                osc.filter(&bytes[i..i + 2], |kept| {
+                                    on_event(ApcEvent::Normal(kept))
+                                });
+                                self.buf.clear();
+                                self.overflow = false;
+                                self.state = ApcState::InApc;
+                                i += 2;
+                                break;
                             }
-                        } else {
-                            i += 1;
+                            Some(_) => {
+                                // ESC followed by something other than '_': normal VT data.
+                                i += 1;
+                            }
+                            None => {
+                                // Trailing ESC at end of chunk: hold until next chunk.
+                                if i > start {
+                                    osc.filter(&bytes[start..i], |kept| {
+                                        on_event(ApcEvent::Normal(kept))
+                                    });
+                                }
+                                self.state = ApcState::AfterEsc;
+                                i += 1;
+                                break;
+                            }
                         }
                     }
                     if self.state == ApcState::Ground && i > start {

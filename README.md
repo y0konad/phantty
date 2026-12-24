@@ -1,57 +1,64 @@
 # Phantty
 
-Terminal emulator ultraligero en Rust, diseñado para consumir **0.0% de CPU en reposo** y **mínima RAM** (~10-20 MB RSS).
+Emulador de terminal ultraligero en Rust para Linux (Wayland / X11), pensado para **0.0% de CPU en reposo**, **mínima RAM** y alta fluidez sin dependencias de GPU.
 
-## Por qué consume tan pocos recursos
-- **0% CPU en reposo**: `winit` con `ControlFlow::Wait` + hilo lector de PTY bloqueado en `libc::poll` del kernel (sin timers ni bucles activos).
-- **Sin overhead de drivers GPU**: renderizado nativo por framebuffer `softbuffer` (Wayland `wl_shm` / X11 MIT-SHM), evitando los 60-150 MB extra de Mesa/OpenGL/Vulkan.
-- **Parser VT100 sin asignaciones**: usa `vte`, un parser de máquina de estados diferencial que no asigna memoria por byte procesado.
-- **Celdas compactas y caché de glifos acotada**: `ab_glyph` + `memmap2` rasterizan solo los glifos usados con `fc-match` y escala estándar 96 DPI.
-- **Sincronización sin parpadeo (DEC Mode 2026 + DECRQM)**: agrupa actualizaciones atómicas de apps TUI modernas (Neovim, Helix, Zellij) con timeout de seguridad.
-- **Binario release optimizado**: `opt-level = 3`, `lto = "fat"`, `strip = true`.
+## Qué trae
 
-## Uso
+- **Pestañas inteligentes**: barra integrada en la primera fila; muestra automáticamente el agente en primer plano (`claude`, `pi`, `agy`) o la carpeta actual (`~` para home) con color por ventana.
+- **Imágenes inline**: protocolos **Kitty Graphics** (`a=T/t/p/d/q`, recortes y caché por ID) e **iTerm2** (`OSC 1337`) con renderizado parcial para no penalizar el teclado.
+- **Transparencia real en Wayland**: superficie nativa `wl_shm` ARGB8888 con fondo translúcido y texto/imágenes 100% opacos.
+- **Animaciones sin parpadeo**: soporte completo de **DEC Mode 2026** (salida sincronizada), coalescing de frames TUI, TrueColor 24-bit, `OSC 10/11`, `OSC 52` (portapapeles), `OSC 133` (tinte de comando por código de salida) y `CSI REP`.
+- **Reflow seguro**: preserva el historial y el prompt intacto al redimensionar la ventana.
+- **Copiado inmediato**: seleccionar con mouse copia automáticamente (con aviso `COPIED` arriba a la derecha).
+
+## Por qué consume tan poco
+
+- **0% CPU en reposo**: `winit` duerme en el kernel (`ControlFlow::Wait`) y cada PTY usa un hilo bloqueado en `poll(-1)` sin timers activos; los frames sin cambios y las pestañas ocultas hacen `0` commits.
+- **Sin drivers GPU**: renderizado directo por CPU a `wl_shm` / `softbuffer`, evitando los ~60–150 MB extra de Mesa/OpenGL/Vulkan.
+- **Renderizado incremental + SWAR**: solo repinta las bandas modificadas (~50 µs por fila a 1080p), mezcla ARGB en paralelo sin divisiones y usa caché ASCII directa `O(1)` más fuentes mmap bajo demanda (`ab_glyph` + `memmap2`).
+- **Memoria compacta y acotada**: celdas empaquetadas en 12 bytes, scrollback recortado sin espacios vacíos al final, buffers SHM que devuelven RAM al reducir la ventana y limpieza inmediata de hilos/procesos al cerrar pestañas.
+
+## Compilar e instalar
 
 ```bash
-# Abrir terminal
-phantty
-
-# Listar temas incluidos
-phantty +list-themes
-
-# Ver configuración efectiva
-phantty +show-config
-
-# Ejecutar un comando directamente
-phantty -e htop
+cargo build --release
+install -Dm755 target/release/phantty ~/.local/bin/phantty
 ```
 
-## Configuración (`~/.config/phantty/config`)
+Comandos útiles: `phantty +list-themes` · `phantty +show-config` · `phantty --config <ruta>` · `phantty -e <cmd>`
 
-Sintaxis propia `key = value` de Phantty:
+## Configúralo a tu modo (`~/.config/phantty/config`)
+
+Archivo plano `clave = valor` (recarga en vivo con `Ctrl+Shift+R`):
 
 ```ini
 font-family = "JetBrainsMono Nerd Font Mono"
 font-size = 14
-theme = phantty-default
-background-opacity = 0.75
-# Otros temas: catppuccin-mocha, tokyo-night, gruvbox-dark, dracula, nord
-cursor-style = block
+line-trim = 0              # recorta 0..8 px del margen superior de la celda
+
+theme = phantty-default    # catppuccin-mocha, tokyo-night, gruvbox-dark, dracula, nord
+background = #000000
+background-opacity = 0.75  # 0.0..1.0 o porcentaje (ej. 85%)
+foreground = #ffffff
+cursor-color = #ffffff
+cursor-style = block       # block | bar | underline
+# palette = 0=#1d1f21      # personaliza colores 0..15
+
+window-width = 960
+window-height = 600
 window-padding-x = 8
 window-padding-y = 8
 scrollback-limit = 10000
+shell = /bin/bash
 ```
 
-## Atajos de teclado
-- `Ctrl + Shift + T`: Abrir una ventana nueva (pestaña) con su propia shell
-- `Ctrl + Shift + Q`: Cerrar la ventana activa; el foco pasa a la vecina
-- `Ctrl + Shift + →` / `Ctrl + Shift + ←`: Ventana siguiente / anterior
-- `Ctrl + Shift + 1..9`: Saltar a la ventana N
-- Seleccionar con el mouse (arrastrar / doble clic / triple clic): Copia automáticamente y muestra `Copied` arriba a la derecha (también ante copias OSC 52 desde `pi`, `opencode`, `nvim`)
-- `Ctrl + Shift + C` / `Ctrl + Shift + V`: Copiar / Pegar
-- `Ctrl + =` / `Ctrl + -` / `Ctrl + 0`: Aumentar / Reducir / Restablecer tamaño de fuente
-- `Shift + RePág` / `Shift + AvPág`: Navegar por el historial (scrollback)
-- `Ctrl + Shift + R`: Recargar configuración en caliente
-- Doble clic / Triple clic: Seleccionar palabra / línea
+## Atajos
 
-Cada pestaña muestra lo que corre en ella: `claude` (naranja), `pi` (rosa), `agy` (azul) o, para cualquier otra cosa, el nombre de la carpeta actual (`~` para el home), con un color propio por ventana.
+| Atajo | Acción |
+|---|---|
+| `Ctrl+Shift+T` / `Q` | Nueva pestaña / cerrar pestaña |
+| `Ctrl+Shift+←` / `→` / `1..9` | Cambiar o saltar de pestaña |
+| `Ctrl+Shift+C` / `V` / `A` | Copiar selección / pegar / copiar todo |
+| `Ctrl+=` / `-` / `0` | Zoom de fuente (+ / - / restablecer) |
+| `Shift+RePág` / `AvPág` | Navegar el scrollback |
+| `Ctrl+Shift+R` | Recargar configuración en vivo |

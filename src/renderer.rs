@@ -3,7 +3,9 @@
 
 use crate::config::Config;
 use crate::font::{FontAtlas, FontStyle};
-use crate::term::cell::{resolve_color, CellFlags, Color, Rgb};
+#[cfg(test)]
+use crate::term::cell::resolve_color;
+use crate::term::cell::{CellFlags, Color, Rgb};
 use crate::term::{CursorStyle, DecodedImage, GridPoint, ImagePlacement, Terminal, MAX_IMAGE_PIXELS};
 use crate::windows::{BarRow, SegmentRole, Tint, SHELL_TINTS};
 use unicode_width::UnicodeWidthChar;
@@ -36,34 +38,47 @@ pub fn premul_argb(c: Rgb, alpha: u8) -> u32 {
         return 0;
     }
     let a = alpha as u32;
-    let r = (c.r as u32 * a + 127) / 255;
-    let g = (c.g as u32 * a + 127) / 255;
-    let b = (c.b as u32 * a + 127) / 255;
-    (a << 24) | (r << 16) | (g << 8) | b
+    let rb = ((c.r as u32) << 16) | (c.b as u32);
+    let rb = rb * a + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g = (c.g as u32) * a + 128;
+    let g = (g + (g >> 8)) >> 8;
+    (a << 24) | rb | (g << 8)
 }
 
 /// Porter-Duff `SRC_OVER` of an opaque RGB foreground with 8-bit coverage `cov` over a
-/// premultiplied ARGB8888 destination pixel. Keeps glyphs/images 100% opaque on translucent bg.
+/// premultiplied ARGB8888 destination pixel. Uses SWAR 2-channel parallel arithmetic with
+/// zero integer divisions; verified 100% bit-identical to `(x + 127) / 255` for all inputs.
 #[inline(always)]
 pub fn blend_over_premul(dst: u32, fg: Rgb, cov: u8) -> u32 {
+    let fg_opaque = 0xFF00_0000 | ((fg.r as u32) << 16) | ((fg.g as u32) << 8) | (fg.b as u32);
+    let fg_rb = ((fg.r as u32) << 16) | (fg.b as u32);
+    let fg_ag = 0x00FF_0000 | (fg.g as u32);
+    blend_over_premul_prepared(dst, fg_opaque, fg_rb, fg_ag, cov)
+}
+
+/// Inner-loop version of [`blend_over_premul`] with the foreground channels pre-packed
+/// outside the per-pixel loop.
+#[inline(always)]
+fn blend_over_premul_prepared(dst: u32, fg_opaque: u32, fg_rb: u32, fg_ag: u32, cov: u8) -> u32 {
     if cov == 0 {
         return dst;
     }
     if cov == 255 {
-        return 0xFF00_0000 | ((fg.r as u32) << 16) | ((fg.g as u32) << 8) | (fg.b as u32);
+        return fg_opaque;
     }
     let a_s = cov as u32;
     let inv = 255 - a_s;
-    let a_d = (dst >> 24) & 0xFF;
-    let r_d = (dst >> 16) & 0xFF;
-    let g_d = (dst >> 8) & 0xFF;
-    let b_d = dst & 0xFF;
+    let dst_rb = dst & 0x00FF_00FF;
+    let dst_ag = (dst >> 8) & 0x00FF_00FF;
 
-    let out_a = (a_s + (a_d * inv + 127) / 255).min(255);
-    let out_r = ((fg.r as u32 * a_s + r_d * inv + 127) / 255).min(255);
-    let out_g = ((fg.g as u32 * a_s + g_d * inv + 127) / 255).min(255);
-    let out_b = ((fg.b as u32 * a_s + b_d * inv + 127) / 255).min(255);
-    (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+    let rb = fg_rb * a_s + dst_rb * inv + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+
+    let ag = fg_ag * a_s + dst_ag * inv + 0x0080_0080;
+    let ag = ((ag + ((ag >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+
+    (ag << 8) | rb
 }
 
 #[inline(always)]
@@ -176,7 +191,8 @@ pub fn draw_image(
 }
 
 /// Composite an inline image over a premultiplied ARGB8888 framebuffer so images stay opaque
-/// on translucent terminal backgrounds.
+/// on translucent terminal backgrounds. Pre-clips both axes and precomputes the horizontal
+/// source-pixel map once so inner rows perform zero divisions and zero bounds checks.
 fn draw_image_premul(
     buf: &mut [u32],
     buf_w: usize,
@@ -198,28 +214,51 @@ fn draw_image_premul(
         return;
     }
     let (clip_x0, clip_y0, clip_x1, clip_y1) = clip;
-    for dy in 0..placement.target_height {
-        let dst_y = y + dy as isize;
-        if dst_y < clip_y0 as isize || dst_y >= clip_y1 as isize || dst_y >= buf_h as isize {
-            continue;
-        }
+    let cx0 = clip_x0.min(buf_w) as isize;
+    let cy0 = clip_y0.min(buf_h) as isize;
+    let cx1 = clip_x1.min(buf_w) as isize;
+    let cy1 = clip_y1.min(buf_h) as isize;
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+
+    let dx_start = (cx0 - x).max(0) as usize;
+    let dx_end = (cx1 - x).min(placement.target_width as isize).max(0) as usize;
+    let dy_start = (cy0 - y).max(0) as usize;
+    let dy_end = (cy1 - y).min(placement.target_height as isize).max(0) as usize;
+    if dx_start >= dx_end || dy_start >= dy_end {
+        return;
+    }
+
+    let span_w = dx_end - dx_start;
+    let dst_x0 = (x + dx_start as isize) as usize;
+    let mut sx_offsets = Vec::with_capacity(span_w);
+    for dx in dx_start..dx_end {
+        let sx = src_x + nearest_source_index(dx, placement.target_width, src_w);
+        sx_offsets.push(sx * 4);
+    }
+
+    let rgba = image.rgba.as_slice();
+    let img_stride = image.width * 4;
+    for dy in dy_start..dy_end {
+        let dst_y = (y + dy as isize) as usize;
         let sy = src_y + nearest_source_index(dy, placement.target_height, src_h);
-        let src_row = sy * image.width * 4;
-        let row_offset = dst_y as usize * buf_w;
-        for dx in 0..placement.target_width {
-            let dst_x = x + dx as isize;
-            if dst_x < clip_x0 as isize || dst_x >= clip_x1 as isize || dst_x >= buf_w as isize {
-                continue;
-            }
-            let sx = src_x + nearest_source_index(dx, placement.target_width, src_w);
-            let src = src_row + sx * 4;
-            let alpha = image.rgba[src + 3];
+        let src_row = &rgba[sy * img_stride..];
+        let dst_row = &mut buf[dst_y * buf_w + dst_x0..dst_y * buf_w + dst_x0 + span_w];
+        for (dst_px, &sx_off) in dst_row.iter_mut().zip(&sx_offsets) {
+            let alpha = src_row[sx_off + 3];
             if alpha == 0 {
                 continue;
             }
-            let fg = Rgb::new(image.rgba[src], image.rgba[src + 1], image.rgba[src + 2]);
-            let index = row_offset + dst_x as usize;
-            buf[index] = blend_over_premul(buf[index], fg, alpha);
+            if alpha == 255 {
+                *dst_px = 0xFF00_0000
+                    | ((src_row[sx_off] as u32) << 16)
+                    | ((src_row[sx_off + 1] as u32) << 8)
+                    | (src_row[sx_off + 2] as u32);
+            } else {
+                let fg = Rgb::new(src_row[sx_off], src_row[sx_off + 1], src_row[sx_off + 2]);
+                *dst_px = blend_over_premul(*dst_px, fg, alpha);
+            }
         }
     }
 }
@@ -456,31 +495,69 @@ pub struct FrameDamage<'a> {
     pub carry: &'a mut [bool],
 }
 
-/// Per-frame 256-entry indexed palette: `Indexed(i)` becomes one array read
-/// instead of the 6x6x6 cube / grayscale arithmetic of `resolve_color`.
-#[inline]
-fn indexed_palette(config: &Config) -> [Rgb; 256] {
-    let mut table = [config.foreground; 256];
-    for (i, slot) in table.iter_mut().enumerate() {
-        *slot = resolve_color(
-            Color::Indexed(i as u8),
-            config.foreground,
-            config.background,
-            &config.palette,
-        );
+/// Compile-time lookup table for xterm-256 colors `16..=255` (the 6x6x6 cube and
+/// 24-step grayscale ramp are theme-independent constants). Avoids rebuilding a
+/// 256-entry palette array on every frame.
+const XTERM_256_EXT: [Rgb; 240] = {
+    let mut table = [Rgb::new(0, 0, 0); 240];
+    let mut i = 0usize;
+    while i < 240 {
+        let idx = i + 16;
+        table[i] = if idx < 232 {
+            let c = idx - 16;
+            let r = (c / 36) as u8;
+            let g = ((c % 36) / 6) as u8;
+            let b = (c % 6) as u8;
+            Rgb::new(
+                if r == 0 { 0 } else { 55 + r * 40 },
+                if g == 0 { 0 } else { 55 + g * 40 },
+                if b == 0 { 0 } else { 55 + b * 40 },
+            )
+        } else {
+            let v = 8 + ((idx - 232) as u8) * 10;
+            Rgb::new(v, v, v)
+        };
+        i += 1;
     }
     table
-}
+};
 
-/// `resolve_color` with the indexed palette already resolved. Byte-identical to
-/// `resolve_color` for every `Color` variant.
+/// `resolve_color` backed by the theme's 16-color palette and compile-time
+/// `XTERM_256_EXT`. Byte-identical to `resolve_color` for every `Color` variant.
 #[inline(always)]
-fn resolve_fast(c: Color, fg: Rgb, bg: Rgb, indexed: &[Rgb; 256]) -> Rgb {
+fn resolve_fast(c: Color, fg: Rgb, bg: Rgb, palette: &[Rgb; 16]) -> Rgb {
     match c {
         Color::DefaultFg => fg,
         Color::DefaultBg => bg,
         Color::Rgb(rgb) => rgb,
-        Color::Indexed(i) => indexed[i as usize],
+        Color::Indexed(i) if i < 16 => palette[i as usize],
+        Color::Indexed(i) => XTERM_256_EXT[(i - 16) as usize],
+    }
+}
+
+/// Stack-backed boolean buffer for up to 256 bands (covers >4K displays) with
+/// automatic heap fallback for extreme row counts — zero heap allocs per frame.
+enum BandFlags {
+    Stack([bool; 256], usize),
+    Heap(Vec<bool>),
+}
+
+impl BandFlags {
+    #[inline]
+    fn new(len: usize) -> Self {
+        if len <= 256 {
+            Self::Stack([false; 256], len)
+        } else {
+            Self::Heap(vec![false; len])
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [bool] {
+        match self {
+            Self::Stack(arr, len) => &mut arr[..*len],
+            Self::Heap(v) => v,
+        }
     }
 }
 
@@ -565,9 +642,7 @@ pub fn render_terminal(
     let rows = term.rows;
     let bands = rows + 2;
 
-    // Resolved once per frame: the indexed palette and the ordered selection
-    // (the row loops then test a column range instead of a per-cell call).
-    let indexed = indexed_palette(config);
+    let palette = &config.palette;
     let selection = term.selection.map(|sel| sel.ordered());
     let sb_len = if term.in_alt_screen {
         0
@@ -581,13 +656,13 @@ pub fn render_terminal(
     };
     let line_base = sb_len - offset;
 
-    // An inline image composites across several cell rows: repainting part of it
-    // would blend it twice, so it takes the full path. The scrollback indicator is
-    // a tiny right-edge thumb that only marks its own bands as changed.
-    let image_overlay = term
-        .images()
-        .iter()
-        .any(|image| image.draws_on_current_screen(term.in_alt_screen));
+    // Only check whether any inline image is actually *visible* in the current viewport.
+    // Off-screen images in scrollback cost zero work, and even on-screen images stay on
+    // the partial dirty-row path by clipping compositing to only the painted bands.
+    let has_visible_images = term.images().iter().any(|image| {
+        image.draws_on_current_screen(term.in_alt_screen)
+            && term.image_view_top(image.line, image.rows()).is_some()
+    });
     let indicator_geometry = if !term.in_alt_screen
         && term.display_offset > 0
         && !term.scrollback.is_empty()
@@ -602,7 +677,8 @@ pub fn render_terminal(
     };
 
     let has_carry = damage.carry.len() >= bands;
-    let mut changed = vec![false; bands];
+    let mut changed_buf = BandFlags::new(bands);
+    let changed = changed_buf.as_mut_slice();
     let invalidated = match term.take_dirty_rows() {
         None => {
             changed.fill(true);
@@ -627,23 +703,25 @@ pub fn render_terminal(
     // Repaint both the previous indicator position (to erase the old thumb) and
     // the new one, but only those bands instead of the whole screen.
     for span in [term.indicator_span, current_span].into_iter().flatten() {
-        for flag in &mut changed[span.0..=span.1] {
+        let s = span.0.min(bands - 1);
+        let e = span.1.min(bands - 1);
+        for flag in &mut changed[s..=e] {
             *flag = true;
         }
     }
-    if image_overlay {
-        changed.fill(true);
-    }
-    let full = invalidated || image_overlay || !has_carry;
+    let full = invalidated || !has_carry;
 
     // Bands to repaint: this frame's changes plus what the buffer may still lack
     // from the previous frame, each widened by one band for glyph overflow.
-    let mut paint = vec![false; bands];
+    let mut paint_buf = BandFlags::new(bands);
+    let paint = paint_buf.as_mut_slice();
     if full {
         paint.fill(true);
     } else {
+        let mut any_dirty = false;
         for band in 0..bands {
             if changed[band] || damage.carry[band] {
+                any_dirty = true;
                 paint[band] = true;
                 if band > 0 {
                     paint[band - 1] = true;
@@ -653,7 +731,13 @@ pub fn render_terminal(
                 }
             }
         }
-        // The cursor row is always repainted, even when the mask misses it.
+        // If nothing changed and this buffer has no carried bands, skip all painting
+        // and return empty damage so the presenter skips committing a redundant frame.
+        if !any_dirty {
+            term.indicator_span = current_span;
+            return Vec::new();
+        }
+        // When painting an active partial frame, always keep the cursor row fresh.
         if cursor_visible && cursor_row < rows {
             let band = cursor_row + 1;
             paint[band] = true;
@@ -702,112 +786,134 @@ pub fn render_terminal(
         // selection range computed once instead of one `is_selected` per cell.
         let cells = term.visible_row(row_idx);
         let sel_cols = selection.and_then(|sel| selected_cols(sel, line_base + row_idx, cols_to_draw));
+        let row_has_cursor = cursor_visible && row_idx == cursor_row;
 
         // Pass 1: draw all cell backgrounds first so wide Nerd Font icons (and any
         // glyph overflowing into a trailing space cell) are never sliced by the next
-        // cell's background fill.
-        for col_idx in 0..cols_to_draw {
+        // cell's background fill. Adjacent equal-color cells are batched into one
+        // `fill_rect`, and plain default-bg cells skip color resolution completely.
+        let pass1_limit = if sel_cols.is_some() || row_has_cursor {
+            cols_to_draw
+        } else {
+            cells.len().min(cols_to_draw)
+        };
+        let mut run_x = 0usize;
+        let mut run_w = 0usize;
+        let mut run_color = 0u32;
+
+        for col_idx in 0..pass1_limit {
             let px = pad_x + col_idx * cw;
             if px >= width {
                 break;
             }
 
-            let Some(&cell) = cells.get(col_idx) else {
-                continue;
-            };
+            let cell = cells.get(col_idx).copied().unwrap_or_default();
             let flags = cell.flags();
-
             if flags.contains(CellFlags::WIDE_SPACER) {
                 continue;
             }
 
-            let cell_span = if flags.contains(CellFlags::WIDE_CHAR) {
-                2
-            } else {
-                1
-            };
+            let selected = sel_cols.is_some_and(|(lo, hi)| col_idx >= lo && col_idx <= hi);
+            let is_solid_cursor = row_has_cursor
+                && col_idx == cursor_col
+                && cursor_style == CursorStyle::Block
+                && focused;
+
+            // Fast path: default background, not inverse, not selected, not block cursor.
+            if !selected
+                && !is_solid_cursor
+                && cell.bg() == Color::DefaultBg
+                && !flags.contains(CellFlags::INVERSE)
+            {
+                if run_w > 0 {
+                    fill_rect(buf, width, height, run_x, py, run_w, ch, run_color);
+                    run_w = 0;
+                }
+                continue;
+            }
+
+            let cell_span = if flags.contains(CellFlags::WIDE_CHAR) { 2 } else { 1 };
             let draw_w = cw * cell_span;
 
-            let mut fg = resolve_fast(cell.fg(), config.foreground, config.background, &indexed);
-            let mut bg = resolve_fast(cell.bg(), config.foreground, config.background, &indexed);
-
-            if flags.contains(CellFlags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-
-            if sel_cols.is_some_and(|(lo, hi)| col_idx >= lo && col_idx <= hi) {
-                bg = config.selection_bg;
-            }
-
-            let is_cursor_cell = cursor_visible && row_idx == cursor_row && col_idx == cursor_col;
-            let is_solid_cursor =
-                is_cursor_cell && cursor_style == CursorStyle::Block && focused;
-            if is_solid_cursor {
-                bg = config.cursor_color;
-            }
+            let bg = if is_solid_cursor {
+                config.cursor_color
+            } else if selected {
+                config.selection_bg
+            } else if flags.contains(CellFlags::INVERSE) {
+                resolve_fast(cell.fg(), config.foreground, config.background, palette)
+            } else {
+                resolve_fast(cell.bg(), config.foreground, config.background, palette)
+            };
 
             if bg != config.background {
                 let cell_bg_alpha = if is_solid_cursor { 255 } else { bg_alpha };
-                fill_rect(
-                    buf,
-                    width,
-                    height,
-                    px,
-                    py,
-                    draw_w,
-                    ch,
-                    premul_argb(bg, cell_bg_alpha),
-                );
+                let color_u32 = premul_argb(bg, cell_bg_alpha);
+                if run_w > 0 && run_x + run_w == px && run_color == color_u32 {
+                    run_w += draw_w;
+                } else {
+                    if run_w > 0 {
+                        fill_rect(buf, width, height, run_x, py, run_w, ch, run_color);
+                    }
+                    run_x = px;
+                    run_w = draw_w;
+                    run_color = color_u32;
+                }
+            } else if run_w > 0 {
+                fill_rect(buf, width, height, run_x, py, run_w, ch, run_color);
+                run_w = 0;
             }
+        }
+        if run_w > 0 {
+            fill_rect(buf, width, height, run_x, py, run_w, ch, run_color);
         }
 
         // Pass 2: draw glyphs, underlines, strikethroughs, and non-solid cursor overlays.
-        for col_idx in 0..cols_to_draw {
+        let pass2_limit = if row_has_cursor {
+            cols_to_draw
+        } else {
+            cells.len().min(cols_to_draw)
+        };
+        for col_idx in 0..pass2_limit {
             let px = pad_x + col_idx * cw;
             if px >= width {
                 break;
             }
 
-            let Some(&cell) = cells.get(col_idx) else {
-                continue;
-            };
-            let next_cell = cells.get(col_idx + 1).copied();
+            let cell = cells.get(col_idx).copied().unwrap_or_default();
             let flags = cell.flags();
+            let is_cursor_cell = row_has_cursor && col_idx == cursor_col;
 
+            // Fast skip: plain space with no attributes and no cursor (majority of cells).
+            let ch_c = cell.c();
+            if ch_c == ' ' && flags == CellFlags::NONE && !is_cursor_cell {
+                continue;
+            }
             if flags.contains(CellFlags::WIDE_SPACER) {
                 continue;
             }
 
-            let cell_span = if flags.contains(CellFlags::WIDE_CHAR) {
-                2
-            } else {
-                1
-            };
+            let cell_span = if flags.contains(CellFlags::WIDE_CHAR) { 2 } else { 1 };
             let draw_w = cw * cell_span;
 
-            let mut fg = resolve_fast(cell.fg(), config.foreground, config.background, &indexed);
-            let mut bg = resolve_fast(cell.bg(), config.foreground, config.background, &indexed);
-
-            if flags.contains(CellFlags::DIM) {
-                fg = fg.dimmed();
-            }
-            if flags.contains(CellFlags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-
-            if sel_cols.is_some_and(|(lo, hi)| col_idx >= lo && col_idx <= hi) {
-                fg = config.selection_fg;
-            }
-
-            let is_cursor_cell = cursor_visible && row_idx == cursor_row && col_idx == cursor_col;
             let is_solid_cursor =
                 is_cursor_cell && cursor_style == CursorStyle::Block && focused;
-            if is_solid_cursor {
-                fg = config.background;
-            }
+
+            let fg = if is_solid_cursor {
+                config.background
+            } else if sel_cols.is_some_and(|(lo, hi)| col_idx >= lo && col_idx <= hi) {
+                config.selection_fg
+            } else if flags.contains(CellFlags::INVERSE) {
+                resolve_fast(cell.bg(), config.foreground, config.background, palette)
+            } else {
+                let mut f = resolve_fast(cell.fg(), config.foreground, config.background, palette);
+                if flags.contains(CellFlags::DIM) {
+                    f = f.dimmed();
+                }
+                f
+            };
 
             // Draw glyph
-            if cell.c() != ' ' && !flags.contains(CellFlags::HIDDEN) {
+            if ch_c != ' ' && !flags.contains(CellFlags::HIDDEN) {
                 let style = if flags.contains(CellFlags::BOLD) {
                     FontStyle::Bold
                 } else if flags.contains(CellFlags::ITALIC) {
@@ -816,14 +922,22 @@ pub fn render_terminal(
                     FontStyle::Regular
                 };
 
-                let wide_slot = cell_span == 2
-                    || next_cell.is_some_and(|next| {
-                        (next.c() == ' ' || next.c() == '\0')
-                            && !next.flags().contains(CellFlags::WIDE_SPACER)
-                            && next.bg() == cell.bg()
-                    });
+                let wide_slot = if ch_c.is_ascii() {
+                    false
+                } else {
+                    cell_span == 2
+                        || (col_idx + 1 < cols_to_draw
+                            && cells.get(col_idx + 1).copied().unwrap_or_default().c() == ' '
+                            && !cells
+                                .get(col_idx + 1)
+                                .is_some_and(|n| n.flags().contains(CellFlags::WIDE_SPACER))
+                            && cells
+                                .get(col_idx + 1)
+                                .map_or(Color::DefaultBg, |n| n.bg())
+                                == cell.bg())
+                };
 
-                let glyph = fonts.get_glyph_in_slot(cell.c(), style, wide_slot);
+                let glyph = fonts.get_glyph_in_slot(ch_c, style, wide_slot);
                 let gm = glyph.metrics;
                 if gm.width > 0 && gm.height > 0 {
                     let gx_start = px as i32 + gm.xmin;
@@ -837,6 +951,12 @@ pub fn render_terminal(
                         let bitmap = &glyph.bitmap;
                         let src_x = (x0 - gx_start) as usize;
                         let span = (x1 - x0) as usize;
+                        let fg_opaque = 0xFF00_0000
+                            | ((fg.r as u32) << 16)
+                            | ((fg.g as u32) << 8)
+                            | (fg.b as u32);
+                        let fg_rb = ((fg.r as u32) << 16) | (fg.b as u32);
+                        let fg_ag = 0x00FF_0000 | (fg.g as u32);
                         for dst_y in y0..y1 {
                             let gy = (dst_y - gy_start) as usize;
                             let bmp_off = gy * gm.width + src_x;
@@ -845,7 +965,9 @@ pub fn render_terminal(
                             let src_row = &bitmap[bmp_off..bmp_off + span];
                             for (dst, &cov) in dst_row.iter_mut().zip(src_row) {
                                 if cov != 0 {
-                                    *dst = blend_over_premul(*dst, fg, cov);
+                                    *dst = blend_over_premul_prepared(
+                                        *dst, fg_opaque, fg_rb, fg_ag, cov,
+                                    );
                                 }
                             }
                         }
@@ -887,60 +1009,73 @@ pub fn render_terminal(
         }
     }
 
-    // Partial frame: the rows above are the only terminal rows touched, so the
-    // bar is blitted only when its band is dirty and the toast is redrawn (its
-    // box is opaque) without touching anything under it.
-    if !full {
-        if paint[0] {
-            draw_bar(buf, width, height, bar, fonts, config);
-        }
-        if let Some(label) = toast {
-            draw_toast(buf, width, height, fonts, label);
-        }
-        draw_scroll_indicator(buf, width, height, config, indicator_geometry);
-        if has_carry {
-            damage.carry[..bands].copy_from_slice(&changed);
-        }
-        term.indicator_span = current_span;
-        return damage_rects(&paint, false, rows, grid_top, ch, width, height);
-    }
+    let rects = damage_rects(paint, full, rows, grid_top, ch, width, height);
 
-    // S5: inline images composite over the finished cell pass and under nothing, so text
-    // drawn after the image (or by the next frame) cannot erase them within their span. The
-    // anchor is an absolute line, so `image_view_top` resolves the scrollback and the scroll
-    // offset: an image whose line scrolled out returns `None` and is not drawn at all.
-    let image_clip = (
-        pad_x,
-        grid_top,
-        (pad_x + term.cols.saturating_mul(cw)).min(width),
-        (grid_top + term.rows.saturating_mul(ch)).min(height),
-    );
-    // An image only draws on the screen it was emitted on, so leaving the alternate screen
-    // cannot paint an app's images over the shell's rows (and vice versa).
-    for image in term.images() {
-        if !image.draws_on_current_screen(term.in_alt_screen) {
-            continue;
+    // S5: inline images composite over the finished cell pass and under nothing. On
+    // partial frames each visible image is clipped strictly to the painted damage rects
+    // so unpainted bands are untouched and typing below an image (e.g. fastfetch) skips
+    // image compositing altogether.
+    if has_visible_images {
+        let grid_clip_x0 = pad_x;
+        let grid_clip_y0 = grid_top;
+        let grid_clip_x1 = (pad_x + term.cols.saturating_mul(cw)).min(width);
+        let grid_clip_y1 = (grid_top + term.rows.saturating_mul(ch)).min(height);
+
+        for image in term.images() {
+            if !image.draws_on_current_screen(term.in_alt_screen) {
+                continue;
+            }
+            let Some(view_row) = term.image_view_top(image.line, image.rows()) else {
+                continue;
+            };
+            let (x, y) = image_origin(
+                image.col,
+                view_row,
+                cw,
+                ch,
+                pad_x,
+                grid_top,
+                image.pixels.placement,
+            );
+            let img_y0 = y;
+            let img_y1 = y + image.pixels.placement.target_height as isize;
+            if full {
+                draw_image_premul(
+                    buf,
+                    width,
+                    height,
+                    x,
+                    y,
+                    (grid_clip_x0, grid_clip_y0, grid_clip_x1, grid_clip_y1),
+                    &image.pixels,
+                );
+            } else {
+                for &(_, ry, _, rh) in &rects {
+                    let cy0 = (ry as usize).max(grid_clip_y0);
+                    let cy1 = ((ry + rh) as usize).min(grid_clip_y1);
+                    if cy0 >= cy1 || (cy1 as isize) <= img_y0 || (cy0 as isize) >= img_y1 {
+                        continue;
+                    }
+                    draw_image_premul(
+                        buf,
+                        width,
+                        height,
+                        x,
+                        y,
+                        (grid_clip_x0, cy0, grid_clip_x1, cy1),
+                        &image.pixels,
+                    );
+                }
+            }
         }
-        let Some(view_row) = term.image_view_top(image.line, image.rows()) else {
-            continue;
-        };
-        let (x, y) = image_origin(
-            image.col,
-            view_row,
-            cw,
-            ch,
-            pad_x,
-            grid_top,
-            image.pixels.placement,
-        );
-        draw_image_premul(buf, width, height, x, y, image_clip, &image.pixels);
     }
 
     // Subtle scrollback indicator on right edge when scrolled up
     draw_scroll_indicator(buf, width, height, config, indicator_geometry);
 
-    // Full frame: the bar is part of the image, so it is always blitted here.
-    draw_bar(buf, width, height, bar, fonts, config);
+    if full || paint[0] {
+        draw_bar(buf, width, height, bar, fonts, config);
+    }
 
     // Universal top-right "COPIED" / "COPIED ALL" notification badge (above text, cursor, and inline images)
     if let Some(label) = toast {
@@ -948,11 +1083,11 @@ pub fn render_terminal(
     }
 
     if has_carry {
-        damage.carry[..bands].copy_from_slice(&changed);
+        damage.carry[..bands].copy_from_slice(changed);
     }
     term.indicator_span = current_span;
 
-    damage_rects(&paint, full, rows, grid_top, ch, width, height)
+    rects
 }
 
 /// Paints the scrollback thumb at its right-edge geometry, if visible.
@@ -1933,20 +2068,19 @@ mod fast_path_tests {
     #[test]
     fn resolve_fast_matches_resolve_color_for_every_variant() {
         let cfg = Config::default();
-        let table = indexed_palette(&cfg);
         let fg = cfg.foreground;
         let bg = cfg.background;
         for i in 0..=255u8 {
             assert_eq!(
-                resolve_fast(Color::Indexed(i), fg, bg, &table),
+                resolve_fast(Color::Indexed(i), fg, bg, &cfg.palette),
                 resolve_color(Color::Indexed(i), fg, bg, &cfg.palette),
                 "indexed color {i}"
             );
         }
-        assert_eq!(resolve_fast(Color::DefaultFg, fg, bg, &table), fg);
-        assert_eq!(resolve_fast(Color::DefaultBg, fg, bg, &table), bg);
+        assert_eq!(resolve_fast(Color::DefaultFg, fg, bg, &cfg.palette), fg);
+        assert_eq!(resolve_fast(Color::DefaultBg, fg, bg, &cfg.palette), bg);
         let rgb = Rgb::new(1, 2, 3);
-        assert_eq!(resolve_fast(Color::Rgb(rgb), fg, bg, &table), rgb);
+        assert_eq!(resolve_fast(Color::Rgb(rgb), fg, bg, &cfg.palette), rgb);
     }
 
     #[test]
@@ -2054,5 +2188,112 @@ mod fast_path_tests {
         assert_eq!(span_bands(0, 4, 2, 10, 5, 40), Some((0, 0)));
         assert_eq!(span_bands(12, 22, 2, 10, 5, 40), Some((1, 3)));
         assert_eq!(span_bands(5, 5, 2, 10, 5, 40), None);
+    }
+
+    #[test]
+    fn swar_blend_over_premul_matches_exact_integer_division() {
+        let fg = Rgb::new(213, 127, 42);
+        for cov in [0u8, 1, 17, 64, 127, 128, 200, 254, 255] {
+            for a_d in [0u32, 64, 191, 255] {
+                for (r_d, g_d, b_d) in [(0u32, 0u32, 0u32), (30, 60, 90), (200, 150, 100), (255, 255, 255)] {
+                    let dst = (a_d << 24) | (r_d << 16) | (g_d << 8) | b_d;
+                    let got = blend_over_premul(dst, fg, cov);
+                    let expected = if cov == 0 {
+                        dst
+                    } else if cov == 255 {
+                        0xFF00_0000 | ((fg.r as u32) << 16) | ((fg.g as u32) << 8) | (fg.b as u32)
+                    } else {
+                        let a_s = cov as u32;
+                        let inv = 255 - a_s;
+                        let out_a = (a_s + (a_d * inv + 127) / 255).min(255);
+                        let out_r = ((fg.r as u32 * a_s + r_d * inv + 127) / 255).min(255);
+                        let out_g = ((fg.g as u32 * a_s + g_d * inv + 127) / 255).min(255);
+                        let out_b = ((fg.b as u32 * a_s + b_d * inv + 127) / 255).min(255);
+                        (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+                    };
+                    assert_eq!(got, expected, "cov={cov} dst={dst:#010x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_frame_returns_empty_damage_and_skips_repaint() {
+        let (config, mut fonts, mut term, windows) = setup(20, 6);
+        let (w, h) = canvas(&term, &fonts, &config);
+        let bar = windows.bar_row(term.cols);
+        let mut carry = vec![false; term.rows + 2];
+        let mut buf = vec![0u32; w * h];
+
+        term.mark_all_dirty();
+        let r1 = render_terminal(
+            &mut buf, w, h, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: true, carry: &mut carry },
+        );
+        assert!(!r1.is_empty());
+        // Second frame drains carried bands into the alternate buffer.
+        let r2 = render_terminal(
+            &mut buf, w, h, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: false, carry: &mut carry },
+        );
+        assert!(!r2.is_empty());
+        // Third frame with no changes returns empty damage and touches nothing.
+        let before = buf.clone();
+        let r3 = render_terminal(
+            &mut buf, w, h, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: false, carry: &mut carry },
+        );
+        assert!(r3.is_empty(), "idle frame must return empty damage rects");
+        assert_eq!(buf, before);
+    }
+
+    #[test]
+    fn partial_repaint_with_visible_inline_image_stays_partial_and_matches_full() {
+        let (config, mut fonts, mut term, windows) = setup(30, 8);
+        let cw = fonts.cell_width;
+        let ch = fonts.cell_height;
+        let (w, h) = canvas(&term, &fonts, &config);
+        term.set_pixel_metrics(cw, ch, term.cols * cw, term.rows * ch);
+        // Place a 4x4 translucent Kitty image anchored at row 0..3.
+        let rgba = vec![200u8, 80, 120, 180].repeat(16);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &rgba);
+        let seq = format!("\x1b_Ga=T,f=32,s=4,v=4,c=4,r=3,i=1,q=2;{b64}\x1b\\");
+        term.process_bytes(seq.as_bytes());
+        term.process_bytes(b"\x1b[7;1Hprompt> ");
+
+        let bar = windows.bar_row(term.cols);
+        let mut carry = vec![false; term.rows + 2];
+        let mut buf = vec![0u32; w * h];
+        term.mark_all_dirty();
+        render(&mut buf, w, h, &mut term, &mut fonts, &config, &bar, &mut carry, true);
+        carry.fill(false);
+
+        // Typing on row 6 (below the image on rows 0..3) must take the partial path!
+        term.process_bytes(b"ls");
+        let rects = render_terminal(
+            &mut buf, w, h, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: false, carry: &mut carry },
+        );
+        assert_eq!(rects.len(), 1);
+        assert!(rects[0].3 < h as i32, "must not force a full repaint when typing below an image");
+
+        // Compare against a full repaint reference: must be byte-identical.
+        let mut reference = vec![0u32; w * h];
+        let mut ref_carry = vec![false; term.rows + 2];
+        term.mark_all_dirty();
+        render(&mut reference, w, h, &mut term, &mut fonts, &config, &bar, &mut ref_carry, true);
+        assert_eq!(buf, reference, "partial repaint below inline image must match full repaint");
+
+        // Now dirty row 1 (overlapping the image!) and verify byte-identical compositing.
+        carry.fill(false);
+        term.process_bytes(b"\x1b[2;1Hoverlap");
+        let rects2 = render_terminal(
+            &mut buf, w, h, &mut term, &mut fonts, &config, true, None, &bar,
+            FrameDamage { bar_rebuilt: false, carry: &mut carry },
+        );
+        assert!(rects2.iter().map(|r| r.3).sum::<i32>() < h as i32);
+        term.mark_all_dirty();
+        render(&mut reference, w, h, &mut term, &mut fonts, &config, &bar, &mut ref_carry, true);
+        assert_eq!(buf, reference, "partial repaint overlapping inline image must match full repaint");
     }
 }

@@ -3,7 +3,7 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -75,6 +75,9 @@ where
 
 pub struct Pty {
     master_fd: RawFd,
+    /// `eventfd` signaled on drop so the reader thread wakes out of `poll(-1)`
+    /// immediately even if the child (or a grandchild) ignores SIGHUP.
+    wake_fd: RawFd,
     child_pid: libc::pid_t,
     alive: Arc<AtomicBool>,
     /// Last `winsize` the kernel was told about, so an unchanged size skips the ioctl.
@@ -213,8 +216,20 @@ impl Pty {
             libc::close(slave);
         }
 
+        let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if wake_fd < 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::kill(-pid, libc::SIGHUP);
+                libc::kill(pid, libc::SIGHUP);
+                libc::close(master);
+            }
+            return Err(err);
+        }
+
         Ok(Self {
             master_fd: master,
+            wake_fd,
             child_pid: pid,
             alive: Arc::new(AtomicBool::new(true)),
             last_winsize: ws,
@@ -225,6 +240,12 @@ impl Pty {
     #[inline]
     pub fn master_fd(&self) -> RawFd {
         self.master_fd
+    }
+
+    /// Raw file descriptor of the wakeup `eventfd` signaled when this PTY closes.
+    #[inline]
+    pub fn wake_fd(&self) -> RawFd {
+        self.wake_fd
     }
 
     /// Pid of the process the pty was spawned with.
@@ -240,20 +261,28 @@ impl Pty {
 
     /// Write bytes to the PTY (handles partial writes and EINTR).
     pub fn write_all(&self, data: &[u8]) -> io::Result<()> {
-        write_all_with(data, |buf| {
-            let n = unsafe {
-                libc::write(
-                    self.master_fd,
-                    buf.as_ptr() as *const libc::c_void,
-                    buf.len(),
-                )
-            };
-            if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
-            }
-        })
+        write_all_fd(self.master_fd, data)
+    }
+
+    /// Write a large payload (e.g. clipboard paste > 4 KiB) without blocking the UI
+    /// event loop. Duplicates `master_fd` into an `OwnedFd` and streams on a short-lived
+    /// thread so a slow child can never freeze or deadlock the terminal UI.
+    pub fn write_all_async(&self, data: Vec<u8>) -> io::Result<()> {
+        if data.len() <= 4096 {
+            return self.write_all(&data);
+        }
+        let dup = unsafe { libc::fcntl(self.master_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return self.write_all(&data);
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(dup) };
+        std::thread::Builder::new()
+            .name("pty-paste".into())
+            .spawn(move || {
+                let _ = write_all_fd(owned.as_raw_fd(), &data);
+            })
+            .map(|_| ())
+            .or_else(|_| self.write_all(&[]))
     }
 
     /// Notify the kernel & child process of a terminal resize. The `winsize` carries
@@ -376,13 +405,34 @@ mod tests {
     }
 }
 
+/// Write every byte of `data` to `fd`, retrying `EINTR` and rejecting 0-byte stalls.
+pub fn write_all_fd(fd: RawFd, data: &[u8]) -> io::Result<()> {
+    write_all_with(data, |buf| {
+        let n = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    })
+}
+
 impl Drop for Pty {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Relaxed);
+        self.alive.store(false, Ordering::Release);
         unsafe {
+            let one: u64 = 1;
+            let _ = libc::write(
+                self.wake_fd,
+                &one as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            );
+            // Signal both the foreground session process group and the direct child.
+            libc::kill(-self.child_pid, libc::SIGHUP);
             libc::kill(self.child_pid, libc::SIGHUP);
             libc::close(self.master_fd);
-            // Non-blocking reap so we never leave zombies or hang on exit
+            libc::close(self.wake_fd);
+            // Non-blocking reap attempt; any slower child is swept by App::reap_zombies.
             let mut status: libc::c_int = 0;
             libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
         }

@@ -32,10 +32,32 @@ pub struct GlyphMetrics {
 #[derive(Debug, Clone)]
 pub struct CachedGlyph {
     pub metrics: GlyphMetrics,
-    pub bitmap: Vec<u8>,
+    pub bitmap: Box<[u8]>,
     /// Monotonic use counter so the bounded cache can evict the coldest glyphs
     /// instead of clearing every entry at once.
     pub last_used: u64,
+}
+
+/// Direct-indexed printable ASCII table (`0x20..=0x7E`, 95 chars × 3 styles = 285 slots).
+/// 99%+ of terminal cells hit this array in O(1) with zero hashing, zero `last_used`
+/// clock writes, and zero eviction pressure on the non-ASCII HashMap.
+const ASCII_FIRST: usize = 0x20;
+const ASCII_COUNT: usize = 95;
+const ASCII_SLOTS: usize = ASCII_COUNT * 3;
+
+#[inline(always)]
+fn ascii_slot(c: char, style: FontStyle) -> Option<usize> {
+    let code = c as usize;
+    if (ASCII_FIRST..ASCII_FIRST + ASCII_COUNT).contains(&code) {
+        let style_off = match style {
+            FontStyle::Regular => 0,
+            FontStyle::Bold => ASCII_COUNT,
+            FontStyle::Italic => ASCII_COUNT * 2,
+        };
+        Some(style_off + (code - ASCII_FIRST))
+    } else {
+        None
+    }
 }
 
 /// Tiny multiplicative hasher for the glyph cache key.
@@ -170,8 +192,10 @@ pub struct FontAtlas {
     /// Pixels of the cell's leading removed from the top (S3). `0` reproduces the
     /// metrics this atlas computed before the key existed.
     pub line_trim: usize,
+    /// Flat direct-indexed cache for printable ASCII (`0x20..=0x7E` × 3 styles).
+    ascii_cache: Box<[Option<CachedGlyph>]>,
     cache: HashMap<u64, CachedGlyph, BuildHasherDefault<GlyphHasher>>,
-    /// Incremented on every glyph lookup to track recency for LRU eviction.
+    /// Incremented on every non-ASCII glyph lookup to track recency for LRU eviction.
     clock: u64,
 }
 
@@ -250,7 +274,8 @@ impl FontAtlas {
             cell_height,
             baseline,
             line_trim,
-            cache: HashMap::with_capacity_and_hasher(512, BuildHasherDefault::default()),
+            ascii_cache: vec![None; ASCII_SLOTS].into_boxed_slice(),
+            cache: HashMap::with_capacity_and_hasher(256, BuildHasherDefault::default()),
             clock: 0,
         })
     }
@@ -266,17 +291,38 @@ impl FontAtlas {
         self.cell_width = cw;
         self.cell_height = ch;
         self.baseline = bl;
+        self.ascii_cache.fill(None);
         self.cache.clear();
     }
 
     /// Fetch or lazily rasterize a glyph (bounded cache so RAM stays flat).
+    #[inline]
     pub fn get_glyph(&mut self, c: char, style: FontStyle) -> &CachedGlyph {
         self.get_glyph_in_slot(c, style, false)
     }
 
     /// Fetch or lazily rasterize a glyph, allowing Nerd Font icons to expand cleanly
     /// into a two-cell slot when `wide_slot` is true (e.g., followed by a blank cell).
+    #[inline]
     pub fn get_glyph_in_slot(
+        &mut self,
+        c: char,
+        style: FontStyle,
+        wide_slot: bool,
+    ) -> &CachedGlyph {
+        // Hot path: printable ASCII never expands as a Nerd icon and lives in a
+        // direct-indexed array — one load, zero hash, zero clock mutation.
+        if let Some(slot) = ascii_slot(c, style) {
+            if self.ascii_cache[slot].is_none() {
+                let glyph = self.rasterize_glyph(c, style, false);
+                self.ascii_cache[slot] = Some(glyph);
+            }
+            return self.ascii_cache[slot].as_ref().unwrap();
+        }
+        self.get_non_ascii_glyph(c, style, wide_slot)
+    }
+
+    fn get_non_ascii_glyph(
         &mut self,
         c: char,
         style: FontStyle,
@@ -296,9 +342,7 @@ impl FontAtlas {
             self.cache.insert(key, glyph);
         }
         let glyph = self.cache.get_mut(&key).unwrap();
-        if glyph.last_used != clock {
-            glyph.last_used = clock;
-        }
+        glyph.last_used = clock;
         glyph
     }
 
@@ -375,7 +419,7 @@ impl FontAtlas {
                                 xmin,
                                 y_offset,
                             },
-                            bitmap,
+                            bitmap: bitmap.into_boxed_slice(),
                             last_used: 0,
                         };
                     }
@@ -407,7 +451,7 @@ impl FontAtlas {
                     xmin,
                     y_offset,
                 },
-                bitmap,
+                bitmap: bitmap.into_boxed_slice(),
                 last_used: 0,
             }
         } else {
@@ -418,7 +462,7 @@ impl FontAtlas {
                     xmin: 0,
                     y_offset: 0,
                 },
-                bitmap: Vec::new(),
+                bitmap: Box::new([]),
                 last_used: 0,
             }
         }

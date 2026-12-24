@@ -114,6 +114,7 @@ impl Perform for Terminal {
             // CUU: Cursor Up
             ([], 'A') => {
                 self.cursor.pending_wrap = false;
+                self.redraw_in_flight = true;
                 let n = first(1);
                 let limit = if self.cursor.row >= self.scroll_top {
                     self.scroll_top
@@ -152,6 +153,7 @@ impl Perform for Terminal {
             // CPL: Cursor Previous Line
             ([], 'F') => {
                 self.cursor.pending_wrap = false;
+                self.redraw_in_flight = true;
                 self.cursor.row = self.cursor.row.saturating_sub(first(1));
                 self.cursor.col = 0;
             }
@@ -164,14 +166,21 @@ impl Perform for Terminal {
             ([], 'H') | ([], 'f') => {
                 let row = nth(0, 1);
                 let col = nth(1, 1);
+                self.redraw_in_flight = true;
                 self.set_cursor_pos(row, col);
             }
             // CHT: Cursor Forward Tabulation
             ([], 'I') => self.tab_forward(first(1)),
             // ED: Erase in Display
-            ([], 'J') => self.erase_in_display(first_raw(0)),
+            ([], 'J') => {
+                self.redraw_in_flight = true;
+                self.erase_in_display(first_raw(0));
+            }
             // EL: Erase in Line
-            ([], 'K') => self.erase_in_line(first_raw(0)),
+            ([], 'K') => {
+                self.redraw_in_flight = true;
+                self.erase_in_line(first_raw(0));
+            }
             // IL: Insert Lines
             ([], 'L') => self.insert_lines(first(1)),
             // DL: Delete Lines
@@ -319,7 +328,15 @@ impl Perform for Terminal {
             ([], 's') => self.save_cursor(),
             // SCORC: Restore Cursor Position
             ([], 'u') => self.restore_cursor(),
-            // REP: Repeat preceding graphic character (optional, safe ignore)
+            // REP: Repeat preceding graphic character (advertised by xterm-256color)
+            ([], 'b') => {
+                if let Some(ch) = self.last_printed {
+                    let count = first(1).min(self.cols.saturating_mul(self.rows));
+                    for _ in 0..count {
+                        self.put_char(ch);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -456,16 +473,20 @@ impl OscLimiter {
             match self.state {
                 OscState::Ground => {
                     let start = i;
-                    while i < bytes.len() && bytes[i] != 0x1b {
-                        i += 1;
-                    }
-                    if i > start {
-                        out(&bytes[start..i]);
-                    }
-                    if i < bytes.len() {
-                        out(&bytes[i..=i]);
-                        self.state = OscState::Esc;
-                        i += 1;
+                    match bytes[i..].iter().position(|&b| b == 0x1b) {
+                        Some(rel) => {
+                            i += rel;
+                            if i > start {
+                                out(&bytes[start..i]);
+                            }
+                            out(&bytes[i..=i]);
+                            self.state = OscState::Esc;
+                            i += 1;
+                        }
+                        None => {
+                            out(&bytes[start..]);
+                            i = bytes.len();
+                        }
                     }
                 }
                 OscState::Esc => {
@@ -642,6 +663,8 @@ impl Terminal {
             // DECTCEM: Text Cursor Enable Mode
             25 => {
                 self.cursor.visible = enable;
+                // Hiding the cursor typically starts a TUI redraw; showing it finishes one.
+                self.redraw_in_flight = !enable;
                 self.grid[self.cursor.row].dirty = true;
             }
             // Alternate screen buffer variants
@@ -691,7 +714,15 @@ impl Terminal {
             1004 => self.modes.focus_events = enable,
             1006 => self.modes.sgr_mouse = enable,
             2004 => self.modes.bracketed_paste = enable,
-            2026 => self.modes.synchronized_output = enable,
+            2026 => {
+                if enable && !self.modes.synchronized_output {
+                    self.sync_started_at = Some(std::time::Instant::now());
+                } else if !enable {
+                    self.sync_started_at = None;
+                    self.redraw_in_flight = false;
+                }
+                self.modes.synchronized_output = enable;
+            }
             _ => {}
         }
     }

@@ -33,25 +33,37 @@ use windows::{BarCache, Windows};
 
 /// How often at most the tab names are re-read from `/proc`.
 const IDENTITY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
-/// One present per 60 Hz frame: bursts of PTY output coalesce into a retry.
-const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(16);
+/// Minimum interval between presents (~125 Hz cap): smooth on 120/144 Hz panels
+/// while coalescing output floods into a single frame.
+const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 /// Delay before retrying a frame dropped because the compositor still owns the buffer.
 const PRESENT_RETRY: std::time::Duration = std::time::Duration::from_millis(4);
+/// Maximum bytes drained per reader burst before yielding a redraw wakeup so
+/// sustained output floods (e.g. `yes`, huge logs) keep live FPS and instant Ctrl+C.
+const MAX_BURST_BYTES: usize = 256 * 1024;
+/// Maximum wall time spent inside one reader burst drain before waking the UI thread.
+const MAX_BURST_TIME: std::time::Duration = std::time::Duration::from_millis(4);
+/// Brief coalesce window (in ms) when a chunk looks like the first half of a split
+/// TUI animation redraw (cursor hidden / jumped up / erased), eliminating torn frames
+/// and flashing block cursors without adding latency to normal keystroke echo.
+const TUI_COALESCE_MS: i32 = 2;
 
 #[derive(Debug)]
 enum UserEvent {
-    PtyOutput,
+    /// Output arrived on the tab with this id.
+    PtyOutput(u64),
     /// The reader thread of the window with this id reached EOF/HUP.
     PtyExited(u64),
 }
 
 /// Runtime state of one window: its own terminal, pty and child.
-/// The `id` lets a `PtyExited` event be matched back to this window even after
-/// the user closed or reordered the others.
+/// The `id` lets a `PtyExited` / `PtyOutput` event be matched back to this window
+/// even after the user closed or reordered the others.
 struct Tab {
     id: u64,
     term: Arc<Mutex<Terminal>>,
     pty: Pty,
+    redraw_pending: Arc<AtomicBool>,
 }
 
 struct CliArgs {
@@ -237,11 +249,13 @@ struct App {
     /// Toast label drawn in the previous frame, to detect show/change/disappear.
     last_toast: Option<&'static str>,
     tabs: Vec<Tab>,
+    /// Closed tab child PIDs awaiting non-blocking `waitpid(WNOHANG)` so closed tabs
+    /// never leave zombie `<defunct>` processes behind.
+    pending_reap: Vec<libc::pid_t>,
     next_tab_id: u64,
     /// Total screen rows (bar + visible window), from the last resize.
     screen_rows: usize,
     os_title: String,
-    redraw_pending: Arc<AtomicBool>,
 
     modifiers: ModifiersState,
     scale_factor: f32,
@@ -265,19 +279,17 @@ impl App {
             config.line_trim as usize,
         )?;
 
-        let init_cols = ((config.window_width.saturating_sub(config.window_padding_x * 2)) as usize
-            / fonts.cell_width)
-            .max(10);
         let init_rows = ((config.window_height.saturating_sub(config.window_padding_y * 2))
             as usize
             / fonts.cell_height)
             .max(4);
 
-        // The bar owns screen row 0, so the initial grid starts one row short.
+        // Minimal 1x1 placeholder until `resumed()` spawns Tab 0 at the real size,
+        // avoiding a wasted full-grid + alt-grid allocation at startup.
         let term = Arc::new(Mutex::new(Terminal::new(
-            init_cols,
-            init_rows.saturating_sub(1).max(1),
-            config.scrollback_limit,
+            1,
+            1,
+            0,
             config.cursor_style,
             config.foreground,
             config.background,
@@ -307,10 +319,10 @@ impl App {
             carry: Vec::new(),
             last_toast: None,
             tabs: Vec::new(),
+            pending_reap: Vec::new(),
             next_tab_id: 0,
             screen_rows: init_rows,
             os_title: "Phantty".to_string(),
-            redraw_pending: Arc::new(AtomicBool::new(false)),
             modifiers: ModifiersState::empty(),
             scale_factor: 1.0,
             focused: true,
@@ -329,6 +341,7 @@ impl App {
         &mut self,
         term: Arc<Mutex<Terminal>>,
         id: u64,
+        redraw_pending: Arc<AtomicBool>,
         cols: usize,
         rows: usize,
     ) -> Result<Pty, String> {
@@ -342,20 +355,30 @@ impl App {
         )
         .map_err(|e| format!("Failed to spawn PTY: {}", e))?;
 
-        // The reader gets its own descriptor: closing a window drops the Pty (and
-        // its master fd) while the reader may still be blocked in poll, and a raw
-        // fd number could be reused by the next window's pty before it wakes.
-        let dup = unsafe { libc::dup(pty.master_fd()) };
-        if dup < 0 {
+        // The reader gets its own duplicated master and wakeup descriptors with CLOEXEC:
+        // closing a tab signals `wake_fd` so the reader exits poll(-1) immediately,
+        // closes its master fd, and releases `Arc<Mutex<Terminal>>` even if the child
+        // ignores SIGHUP.
+        let dup_master = unsafe { libc::fcntl(pty.master_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_master < 0 {
             return Err(format!(
                 "Failed to duplicate PTY fd: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        let reader_fd = unsafe { OwnedFd::from_raw_fd(dup) };
+        let reader_fd = unsafe { OwnedFd::from_raw_fd(dup_master) };
+        let dup_wake = unsafe { libc::fcntl(pty.wake_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_wake < 0 {
+            return Err(format!(
+                "Failed to duplicate wakeup fd: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let wake_fd = unsafe { OwnedFd::from_raw_fd(dup_wake) };
+
         let fd = reader_fd.as_raw_fd();
+        let wfd = wake_fd.as_raw_fd();
         let alive = pty.alive_flag();
-        let redraw_pending = Arc::clone(&self.redraw_pending);
         let proxy = self.proxy.clone();
 
         // Dedicated kernel-blocking reader thread: 0% CPU when idle!
@@ -363,18 +386,25 @@ impl App {
             .name("pty-reader".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 65536];
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
+                let mut pfds = [
+                    libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
 
                 let mut sync_deferred = false;
-                while alive.load(Ordering::Relaxed) {
-                    // Block infinitely (-1) when idle for 0.0% CPU; use 200ms safety timeout
+                while alive.load(Ordering::Acquire) {
+                    // Block infinitely (-1) when idle for 0.0% CPU; use 100ms safety timeout
                     // only while an app is inside DEC Mode 2026 synchronized output.
-                    let timeout_ms = if sync_deferred { 200 } else { -1 };
-                    let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                    let timeout_ms = if sync_deferred { 100 } else { -1 };
+                    let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
                     if ready < 0 {
                         let err = std::io::Error::last_os_error();
                         if err.kind() == std::io::ErrorKind::Interrupted {
@@ -386,17 +416,24 @@ impl App {
                         // Safety timeout expired during synchronized output: flush frame
                         sync_deferred = false;
                         if !redraw_pending.swap(true, Ordering::AcqRel) {
-                            let _ = proxy.send_event(UserEvent::PtyOutput);
+                            let _ = proxy.send_event(UserEvent::PtyOutput(id));
                         }
                         continue;
                     }
-                    if pfd.revents & libc::POLLIN != 0 {
-                        // Drain the burst: keep reading while the kernel still has
-                        // output queued, so an 8 MB flood costs one redraw event per
-                        // burst instead of one per 2 KB read.
+                    if pfds[1].revents != 0 || !alive.load(Ordering::Acquire) {
+                        // Tab closed: exit immediately so `reader_fd` and `Terminal` drop.
+                        break;
+                    }
+                    if pfds[0].revents & libc::POLLIN != 0 {
+                        // Drain a bounded burst: keeps huge throughput while yielding every
+                        // 256 KiB / 4 ms so continuous floods render smoothly and Ctrl+C
+                        // never starves on the terminal mutex.
                         let mut eof = false;
                         let mut in_sync = false;
+                        let mut coalesced_once = false;
                         let mut drained_any = false;
+                        let mut burst_bytes = 0usize;
+                        let burst_start = Instant::now();
                         loop {
                             let n = unsafe {
                                 libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
@@ -415,27 +452,25 @@ impl App {
                                 break;
                             }
                             drained_any = true;
-                            let (responses, sync_now) = {
+                            burst_bytes += n as usize;
+                            let (responses, sync_now, redraw_in_flight) = {
                                 let mut t = term.lock().unwrap();
                                 t.process_bytes(&buf[..n as usize]);
-                                (t.take_pty_responses(), t.modes.synchronized_output)
+                                (
+                                    t.take_pty_responses(),
+                                    t.modes.synchronized_output,
+                                    t.redraw_in_flight(),
+                                )
                             };
                             in_sync = sync_now;
                             if !responses.is_empty() {
-                                let mut off = 0;
-                                while off < responses.len() {
-                                    let w = unsafe {
-                                        libc::write(
-                                            fd,
-                                            responses[off..].as_ptr() as *const libc::c_void,
-                                            responses.len() - off,
-                                        )
-                                    };
-                                    if w <= 0 {
-                                        break;
-                                    }
-                                    off += w as usize;
-                                }
+                                let _ = pty::write_all_fd(fd, &responses);
+                            }
+                            if !alive.load(Ordering::Acquire)
+                                || burst_bytes >= MAX_BURST_BYTES
+                                || burst_start.elapsed() >= MAX_BURST_TIME
+                            {
+                                break;
                             }
                             // Level-triggered probe: is more output already waiting?
                             let mut probe = libc::pollfd {
@@ -443,7 +478,19 @@ impl App {
                                 events: libc::POLLIN,
                                 revents: 0,
                             };
-                            let r = unsafe { libc::poll(&mut probe, 1, 0) };
+                            let mut r = unsafe { libc::poll(&mut probe, 1, 0) };
+                            if r == 0
+                                && !in_sync
+                                && redraw_in_flight
+                                && !coalesced_once
+                                && burst_start.elapsed() < Duration::from_millis(2)
+                            {
+                                // Brief coalesce for split TUI animation frames (e.g.
+                                // hide cursor + erase in write #1, text + show cursor
+                                // in write #2 ~0.2 ms later). Zero wait for normal typing.
+                                coalesced_once = true;
+                                r = unsafe { libc::poll(&mut probe, 1, TUI_COALESCE_MS) };
+                            }
                             if r <= 0 {
                                 break;
                             }
@@ -463,21 +510,24 @@ impl App {
                                 sync_deferred = false;
                                 // Coalesce bursts of PTY output into a single wakeup event
                                 if !redraw_pending.swap(true, Ordering::AcqRel) {
-                                    let _ = proxy.send_event(UserEvent::PtyOutput);
+                                    let _ = proxy.send_event(UserEvent::PtyOutput(id));
                                 }
                             }
                         }
                         if eof {
                             break;
                         }
-                    } else if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    } else if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                    {
                         break;
                     }
                 }
-                let _ = proxy.send_event(UserEvent::PtyExited(id));
-                // Closing the duplicated descriptor here (on drop) keeps it out of
-                // the fd table only after this reader is done with it.
+                // Drop descriptors before notifying UI so the kernel tears down the PTY now.
                 drop(reader_fd);
+                drop(wake_fd);
+                if alive.load(Ordering::Acquire) {
+                    let _ = proxy.send_event(UserEvent::PtyExited(id));
+                }
             })
             .map_err(|e| format!("Failed to spawn PTY reader thread: {}", e))?;
 
@@ -540,13 +590,34 @@ impl App {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        let redraw_pending = Arc::new(AtomicBool::new(false));
         // Spawn before publishing the entry: a failure leaves the model untouched.
-        let pty = self.spawn_pty_and_reader(Arc::clone(&term), id, cols, rows)?;
+        let pty = self.spawn_pty_and_reader(
+            Arc::clone(&term),
+            id,
+            Arc::clone(&redraw_pending),
+            cols,
+            rows,
+        )?;
         let program = self.program_name();
         let index = self.windows.push("", program);
-        self.tabs.push(Tab { id, term, pty });
+        self.tabs.push(Tab {
+            id,
+            term,
+            pty,
+            redraw_pending,
+        });
         self.activate(index);
         Ok(())
+    }
+
+    /// Reap any closed tab child processes that had not exited yet when their tab dropped.
+    fn reap_zombies(&mut self) {
+        self.pending_reap.retain(|&pid| {
+            let mut status: libc::c_int = 0;
+            let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            r == 0
+        });
     }
 
     /// Close the window at `index` (S4) and exit when it was the last one.
@@ -554,9 +625,13 @@ impl App {
         if index >= self.windows.len() {
             return;
         }
-        // Dropping the tab drops its pty, which hangs up the child (Pty::drop).
+        // Dropping the tab drops its pty, which wakes its reader and hangs up the child.
         let new_active = self.windows.close(index);
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        let pid = removed.pty.child_pid();
+        drop(removed);
+        self.pending_reap.push(pid);
+        self.reap_zombies();
         match new_active {
             Some(active) => {
                 self.activate(active);
@@ -727,11 +802,13 @@ impl App {
             if let Some(pty) = self.active_pty() {
                 let payload = paste_payload(&txt);
                 if bracketed {
-                    let _ = pty.write_all(b"\x1b[200~");
-                    let _ = pty.write_all(payload.as_bytes());
-                    let _ = pty.write_all(b"\x1b[201~");
+                    let mut framed = Vec::with_capacity(payload.len() + 12);
+                    framed.extend_from_slice(b"\x1b[200~");
+                    framed.extend_from_slice(payload.as_bytes());
+                    framed.extend_from_slice(b"\x1b[201~");
+                    let _ = pty.write_all_async(framed);
                 } else {
-                    let _ = pty.write_all(payload.as_bytes());
+                    let _ = pty.write_all_async(payload.into_bytes());
                 }
             }
         }
@@ -775,7 +852,12 @@ impl App {
     }
 
     fn redraw(&mut self) {
-        self.redraw_pending.store(false, Ordering::Release);
+        if let Some(idx) = self.windows.active_index() {
+            if let Some(tab) = self.tabs.get(idx) {
+                tab.redraw_pending.store(false, Ordering::Release);
+            }
+        }
+        self.reap_zombies();
         let Some(win) = self.window.as_ref().cloned() else {
             return;
         };
@@ -835,6 +917,15 @@ impl App {
             return;
         };
         let mut t = self.term.lock().unwrap();
+        // Never paint a half-updated atomic TUI frame (DEC Mode 2026), even when a
+        // retry timer, focus change, or mouse event triggers `redraw` mid-frame.
+        if let Some(deadline) = t.sync_output_deadline(Instant::now()) {
+            self.retry_due = Some(match self.retry_due {
+                Some(existing) => existing.min(deadline),
+                None => deadline,
+            });
+            return;
+        }
         let (bar, bar_rebuilt) = self.bar_cache.row(&self.windows, t.cols);
         let bands = t.rows + 2;
         if self.carry.len() != bands {
@@ -850,20 +941,30 @@ impl App {
         let fonts = &mut self.fonts;
         let config = &self.config;
         let focused = self.focused;
-        let presented = surface.present_with(sz.width as usize, sz.height as usize, |buffer, w, h| {
-            renderer::render_terminal(
-                buffer,
-                w,
-                h,
-                &mut t,
-                fonts,
-                config,
-                focused,
-                toast,
-                bar,
-                renderer::FrameDamage { bar_rebuilt, carry: &mut carry[..] },
-            )
-        });
+        let presented = surface.present_with(
+            sz.width as usize,
+            sz.height as usize,
+            |buffer, w, h, back_invalidated| {
+                if back_invalidated {
+                    t.mark_all_dirty();
+                }
+                renderer::render_terminal(
+                    buffer,
+                    w,
+                    h,
+                    &mut t,
+                    fonts,
+                    config,
+                    focused,
+                    toast,
+                    bar,
+                    renderer::FrameDamage {
+                        bar_rebuilt,
+                        carry: &mut carry[..],
+                    },
+                )
+            },
+        );
         if presented {
             self.last_present = Instant::now();
         } else {
@@ -928,8 +1029,24 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::PtyOutput => {
-                self.request_redraw();
+            UserEvent::PtyOutput(id) => {
+                let active_id = self
+                    .windows
+                    .active_index()
+                    .and_then(|i| self.tabs.get(i))
+                    .map(|tab| tab.id);
+                if active_id == Some(id) {
+                    self.request_redraw();
+                } else if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) {
+                    // Background tab: clear its coalescing flag and only wake a redraw if
+                    // its OSC title actually changed the tab bar.
+                    tab.redraw_pending.store(false, Ordering::Release);
+                    let rev_before = self.windows.revision();
+                    self.sync_window_titles();
+                    if self.windows.revision() != rev_before {
+                        self.request_redraw();
+                    }
+                }
             }
             UserEvent::PtyExited(id) => {
                 // A child died: close its window (S4). The last one exits phantty.
@@ -1112,16 +1229,29 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
 
-                let modes = {
-                    let mut t = self.term.lock().unwrap();
-                    t.reset_display_offset();
-                    t.selection = None;
-                    t.modes
-                };
+                let modes = self.term.lock().unwrap().modes;
 
+                // Only reset scrollback offset & selection when the key actually encodes
+                // terminal input; standalone modifiers (Ctrl/Shift/Super) must never wipe
+                // an active selection (breaking Ctrl+Shift+C) or snap out of scrollback.
                 if let Some(bytes) = input::encode_key(&event, self.modifiers, &modes) {
+                    let mut need_redraw = false;
+                    {
+                        let mut t = self.term.lock().unwrap();
+                        if t.display_offset != 0 {
+                            t.reset_display_offset();
+                            need_redraw = true;
+                        }
+                        if t.selection.take().is_some() {
+                            t.full_redraw = true;
+                            need_redraw = true;
+                        }
+                    }
                     if let Some(pty) = self.active_pty() {
                         let _ = pty.write_all(&bytes);
+                    }
+                    if need_redraw {
+                        self.request_redraw();
                     }
                 }
             }
@@ -1337,10 +1467,14 @@ impl ApplicationHandler<UserEvent> for App {
             self.request_redraw();
         }
         if self.identity_due.is_some_and(|due| now >= due) {
-            // Cleared here so a window that is not being drawn cannot spin.
+            // Probe directly and only trigger a redraw when a tab label actually changed.
             self.identity_due = None;
             self.identity_probed = None;
-            self.request_redraw();
+            let rev_before = self.windows.revision();
+            self.sync_window_identities();
+            if self.windows.revision() != rev_before {
+                self.request_redraw();
+            }
         }
         let toast = self.copied_toast.map(|(until, _)| until);
         match toast

@@ -6,8 +6,13 @@ pub mod parser;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cell::{Cell, CellFlags, Color, Rgb};
+
+/// Safety ceiling for DEC Mode 2026 synchronized output so a buggy or killed app
+/// that forgets to send `CSI ? 2026 l` can never freeze the display.
+pub const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorStyle {
@@ -372,11 +377,15 @@ impl<'a> Iterator for OscSegments<'a> {
         let mut end = self.bytes.len();
         let mut i = self.pos;
         while i < self.bytes.len() {
+            let Some(rel) = self.bytes[i..].iter().position(|&b| b == 0x07 || b == 0x1b) else {
+                break;
+            };
+            i += rel;
             if self.bytes[i] == 0x07 {
                 end = i + 1;
                 break;
             }
-            if self.bytes[i] == 0x1b && self.bytes.get(i + 1) == Some(&b'\\') {
+            if self.bytes.get(i + 1) == Some(&b'\\') {
                 end = i + 2;
                 break;
             }
@@ -734,16 +743,28 @@ pub struct Terminal {
     lines_scrolled: i64,
     cmd_start: Option<(i64, usize)>,
     cmd_end: Option<(i64, usize)>,
-    /// OSC 133 prompt printing: from `A` (prompt starts) to `B` (input starts) the
-    /// shell is drawing its prompt. The start row (absolute, scrollback + grid) is
-    /// kept so a resize in the middle of that print leaves the prompt rows whole,
-    /// even when the cursor rests in pending wrap on the full-width box row.
+    /// OSC 133 prompt span: from `A` (prompt starts) to `B` (input starts) the
+    /// shell is drawing its prompt. Both `prompt_start` and `prompt_end` (absolute,
+    /// scrollback + grid) are kept until `C`/`D` so a resize either mid-prompt or
+    /// while sitting idle at the prompt leaves the prompt header rows whole.
     prompt_start: Option<usize>,
+    prompt_end: Option<usize>,
     prompt_printing: bool,
+
+    /// Last graphic character printed, for `CSI Ps b` (`REP`, part of xterm-256color).
+    pub(crate) last_printed: Option<char>,
+    /// When `DEC Mode 2026` synchronized output was entered, for the safety deadline.
+    pub(crate) sync_started_at: Option<Instant>,
+    /// True when the latest `process_bytes` chunk looked like the start of a TUI
+    /// redraw (cursor hidden, erased, or jumped upward without restoring visibility
+    /// yet), letting `pty-reader` coalesce a split write for up to 2 ms.
+    pub(crate) redraw_in_flight: bool,
 
     apc_scanner: kitty::ApcScanner,
     kitty_store: kitty::KittyStore,
-    vte_parser: vte::Parser,
+    /// Stored in `Option` so `process_bytes` can `take()` it without re-initializing
+    /// a ~1.5 KiB `vte::Parser::new()` on the stack on every PTY read.
+    vte_parser: Option<vte::Parser>,
 }
 
 impl Terminal {
@@ -804,10 +825,14 @@ impl Terminal {
             cmd_start: None,
             cmd_end: None,
             prompt_start: None,
+            prompt_end: None,
             prompt_printing: false,
+            last_printed: None,
+            sync_started_at: None,
+            redraw_in_flight: false,
             apc_scanner: kitty::ApcScanner::new(),
             kitty_store: kitty::KittyStore::new(),
-            vte_parser: vte::Parser::new(),
+            vte_parser: Some(vte::Parser::new()),
         }
     }
 
@@ -825,9 +850,10 @@ impl Terminal {
     /// only once the whole chunk is parsed would position the rest of the frame over it.
     /// Cutting anywhere is safe: the vte parser keeps its state between `advance` calls.
     pub fn process_bytes(&mut self, bytes: &[u8]) {
+        self.redraw_in_flight = false;
         // Temporarily move scanner & parser out to satisfy borrow checker cleanly with zero overhead
         let mut scanner = std::mem::take(&mut self.apc_scanner);
-        let mut parser = std::mem::replace(&mut self.vte_parser, vte::Parser::new());
+        let mut parser = self.vte_parser.take().unwrap_or_else(vte::Parser::new);
 
         scanner.scan(bytes, |event| match event {
             kitty::ApcEvent::Normal(normal) => {
@@ -844,7 +870,7 @@ impl Terminal {
             }
         });
 
-        self.vte_parser = parser;
+        self.vte_parser = Some(parser);
         self.apc_scanner = scanner;
     }
 
@@ -976,6 +1002,23 @@ impl Terminal {
     /// instead of allocating a fresh row for every scrolled line.
     fn evict_oldest_scrollback_line(&mut self) -> Option<Vec<Cell>> {
         let popped = self.scrollback.pop_front()?;
+        if let Some(s) = &mut self.prompt_start {
+            *s = s.saturating_sub(1);
+        }
+        if let Some(e) = &mut self.prompt_end {
+            *e = e.saturating_sub(1);
+        }
+        // Keep active primary-screen selection anchored to its lines as line 0 evicts.
+        if !self.in_alt_screen {
+            if let Some(sel) = self.selection.as_mut() {
+                if sel.start.line == 0 || sel.end.line == 0 {
+                    self.selection = None;
+                } else {
+                    sel.start.line -= 1;
+                    sel.end.line -= 1;
+                }
+            }
+        }
         // A scrolled-up viewport keeps the same absolute lines when the offset is
         // incremented by the caller, so eviction does not force a full repaint:
         // only the scrollback indicator moves.
@@ -1013,6 +1056,30 @@ impl Terminal {
             kept
         });
         self.image_memory_bytes = new_bytes;
+    }
+
+    /// If DEC Mode 2026 synchronized output is active and has not hit its safety
+    /// timeout, returns the deadline at which the renderer should force a flush.
+    /// `App::redraw` uses this to refuse painting a half-updated TUI frame even when
+    /// a timer, mouse move, or focus event fires mid-update.
+    pub fn sync_output_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.modes.synchronized_output {
+            return None;
+        }
+        let started = self.sync_started_at.unwrap_or(now);
+        let deadline = started + SYNC_OUTPUT_TIMEOUT;
+        if now < deadline {
+            Some(deadline)
+        } else {
+            None
+        }
+    }
+
+    /// True if the last `process_bytes` chunk appears to be mid-redraw (cursor hidden
+    /// or screen repositioned/erased without completing yet).
+    #[inline]
+    pub fn redraw_in_flight(&self) -> bool {
+        self.redraw_in_flight || !self.cursor.visible
     }
 
     /// Drain any pending responses that should be written back to the PTY.
@@ -1381,7 +1448,14 @@ impl Terminal {
         // lines between the grid and scrollback so text survives shrink-then-grow.
         if cols_changed {
             let prompt_range = if self.prompt_printing {
-                self.prompt_start.map(|s| (s, self.scrollback.len() + self.cursor.row))
+                self.prompt_start
+                    .map(|s| (s, self.scrollback.len() + self.cursor.row))
+            } else if let (Some(s), Some(e)) = (self.prompt_start, self.prompt_end) {
+                if s < e {
+                    Some((s, e - 1))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1415,8 +1489,11 @@ impl Terminal {
                     prompt_range,
                 );
             }
-            if prompt_range.is_some() {
-                self.prompt_start = mapped_prompt;
+            if let Some((ms, me)) = mapped_prompt {
+                self.prompt_start = Some(ms);
+                if !self.prompt_printing && self.prompt_end.is_some() {
+                    self.prompt_end = Some(me + 1);
+                }
             }
         } else if new_rows < old_rows {
             let removed = old_rows - new_rows;
@@ -1433,6 +1510,8 @@ impl Terminal {
                 let pushed: Vec<Vec<Cell>> = self.grid.drain(0..push).map(|row| row.cells).collect();
                 for mut cells in pushed {
                     fit_cells(&mut cells, new_cols);
+                    trim_line_tail(&mut cells);
+                    cells.shrink_to_fit();
                     if self.scrollback.len() >= self.scrollback_limit {
                         let _ = self.evict_oldest_scrollback_line();
                     }
@@ -1658,7 +1737,7 @@ impl Terminal {
         images: &mut VecDeque<StoredImage>,
         image_memory_bytes: &mut usize,
         prompt_range: Option<(usize, usize)>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         let new_cols = new_cols.max(1);
         let new_rows = new_rows.max(1);
         let scrollback_len = scrollback.len();
@@ -1710,16 +1789,19 @@ impl Terminal {
                 }
                 if !row_is_wrapped(cells) {
                     trim_line_tail(&mut current);
-                    // A width-filling row normally stops one cell short of the old
-                    // right edge (shells leave the last column free to avoid an
-                    // autowrap), so "full width" means old_cols - 1 or more.
+                    // A width-filling prompt/status row normally stops 1-3 cells short
+                    // of the old right edge (shells leave trailing margin or spaces to
+                    // avoid autowrap, and `trim_line_tail` strips trailing spaces).
+                    let right_margin = if old_cols >= 20 { 3 } else { 1 };
                     let indented_hard = rows_in_current_line == 1
                         && !cursor_pending_row
-                        && current.first().is_some_and(|cell| *cell == Cell::default())
+                        && current
+                            .first()
+                            .is_some_and(|cell| cell.c() == ' ' && cell.bg() == Color::DefaultBg)
                         && current.len() > new_cols;
                     let full_width_hard = rows_in_current_line == 1
                         && !cursor_pending_row
-                        && current.len() >= old_cols.saturating_sub(1);
+                        && current.len() >= old_cols.saturating_sub(right_margin);
                     let full_width_hard = full_width_hard || indented_hard;
                     lines.push(std::mem::take(&mut current));
                     line_splitable.push(!(full_width_hard || prompt_protected));
@@ -1730,13 +1812,16 @@ impl Terminal {
         }
         if !current.is_empty() {
             trim_line_tail(&mut current);
+            let right_margin = if old_cols >= 20 { 3 } else { 1 };
             let indented_hard = rows_in_current_line == 1
                 && !cursor_pending_row
-                && current.first().is_some_and(|cell| *cell == Cell::default())
+                && current
+                    .first()
+                    .is_some_and(|cell| cell.c() == ' ' && cell.bg() == Color::DefaultBg)
                 && current.len() > new_cols;
             let full_width_hard = rows_in_current_line == 1
                 && !cursor_pending_row
-                && current.len() >= old_cols.saturating_sub(1);
+                && current.len() >= old_cols.saturating_sub(right_margin);
             let full_width_hard = full_width_hard || indented_hard;
             lines.push(current);
             line_splitable.push(!(full_width_hard || prompt_protected));
@@ -1857,7 +1942,7 @@ impl Terminal {
         let tail_start = (start + new_rows).min(total);
         let tail: Vec<Vec<Cell>> = visual.split_off(tail_start);
         let mut new_scrollback: VecDeque<Vec<Cell>> = VecDeque::new();
-        let push_bounded = |scrollback: &mut VecDeque<Vec<Cell>>, cells: Vec<Cell>| {
+        let push_bounded = |scrollback: &mut VecDeque<Vec<Cell>>, mut cells: Vec<Cell>| {
             if scrollback_limit == 0 {
                 // Scrollback disabled: the overflow is simply discarded.
                 return;
@@ -1865,6 +1950,8 @@ impl Terminal {
             if scrollback.len() >= scrollback_limit {
                 scrollback.pop_front();
             }
+            trim_line_tail(&mut cells);
+            cells.shrink_to_fit();
             scrollback.push_back(cells);
         };
         for cells in tail {
@@ -1928,7 +2015,7 @@ impl Terminal {
         });
         *image_memory_bytes = images.iter().map(|image| image.memory_bytes()).sum();
 
-        let mapped_prompt = prompt_range.map(|(old, _)| {
+        let map_old_row = |old: usize| -> usize {
             if old_rows.is_empty() {
                 return old.min(document_rows.saturating_sub(1));
             }
@@ -1948,7 +2035,8 @@ impl Terminal {
                 Some(new_scrollback_len + (visual_row - start))
             };
             index.unwrap_or(0).min(document_rows.saturating_sub(1))
-        });
+        };
+        let mapped_prompt = prompt_range.map(|(old_s, old_e)| (map_old_row(old_s), map_old_row(old_e)));
         *scrollback = new_scrollback;
         *grid = new_grid;
         cursor.row = cursor_visual.saturating_sub(start).min(new_rows - 1);
@@ -1974,7 +2062,13 @@ impl Terminal {
     }
 
     pub(crate) fn put_char(&mut self, c: char) {
-        let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        // Fast path: 99%+ of terminal output is printable ASCII (always 1 column).
+        let code = c as u32;
+        let width = if (0x20..0x7F).contains(&code) {
+            1
+        } else {
+            unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+        };
         if width == 0 {
             // Combining / zero-width characters: ignore gracefully for now
             return;
@@ -2013,6 +2107,7 @@ impl Terminal {
         self.clear_wide_overlap(row, col);
         let mut cell = self.template;
         cell.set_c(c);
+        self.last_printed = Some(c);
         cell.remove_flag(CellFlags::WIDE_CHAR);
         cell.remove_flag(CellFlags::WIDE_SPACER);
         if width == 2 {
@@ -2054,15 +2149,18 @@ impl Terminal {
                 self.cmd_start = None;
                 self.cmd_end = None;
                 self.prompt_start = Some(self.scrollback.len() + self.cursor.row);
+                self.prompt_end = None;
                 self.prompt_printing = true;
             }
             b'B' => {
                 self.cmd_start = Some(here);
                 self.prompt_printing = false;
+                self.prompt_end = Some(self.scrollback.len() + self.cursor.row);
             }
             b'C' => {
                 self.prompt_printing = false;
                 self.prompt_start = None;
+                self.prompt_end = None;
                 if self.cmd_start.is_some() {
                     self.cmd_end = Some(here);
                 }
@@ -2070,6 +2168,7 @@ impl Terminal {
             b'D' => {
                 self.prompt_printing = false;
                 self.prompt_start = None;
+                self.prompt_end = None;
                 if let (Some(start), Some(end)) = (self.cmd_start.take(), self.cmd_end.take()) {
                     let color = Color::Indexed(if code.unwrap_or(0) == 0 { 2 } else { 1 });
                     self.tint_span(start, end, color);
@@ -2174,33 +2273,54 @@ impl Terminal {
             self.lines_scrolled += n as i64;
         }
 
-        let cols = self.cols;
-        for _ in 0..n {
-            let mut removed = self.grid.remove(top);
-            if save_to_scrollback {
+        if save_to_scrollback {
+            for r in top..(top + n) {
                 let recycled = if self.scrollback.len() >= self.scrollback_limit {
                     self.evict_oldest_scrollback_line()
                 } else {
                     None
                 };
-                self.scrollback.push_back(removed.cells);
-                if self.display_offset > 0 && self.display_offset < self.scrollback.len() {
-                    self.display_offset += 1;
+                let evicted = recycled.is_some();
+                // Trim trailing default blank cells before storing in scrollback:
+                // cuts scrollback RAM by ~4-6x on wide terminals while keeping the
+                // full-width grid row allocation in-place (zero grid reallocations).
+                // Note: soft-wrapped rows carry `WRAPLINE` on their last cell, so
+                // `*cell == Cell::default()` is false and the marker is preserved.
+                let src = &self.grid[r].cells;
+                let mut trimmed_len = src.len();
+                while trimmed_len > 0 && src[trimmed_len - 1] == Cell::default() {
+                    trimmed_len -= 1;
                 }
-                // The evicted line's allocation becomes the new blank row: one fill
-                // per scrolled line and no allocator traffic once the scrollback is
-                // full. Before the limit is reached there is nothing to recycle.
-                let mut cells = recycled.unwrap_or_default();
-                cells.clear();
-                cells.resize(cols, blank);
-                removed.cells = cells;
-                removed.dirty = true;
-                self.grid.insert(bottom, removed);
-            } else {
-                // Reuse allocation!
-                removed.clear(blank);
-                self.grid.insert(bottom, removed);
+                let archived = if trimmed_len == 0 {
+                    Vec::new()
+                } else if let Some(mut buf) = recycled {
+                    buf.clear();
+                    if buf.capacity() > trimmed_len.saturating_mul(2).max(32) {
+                        buf = Vec::with_capacity(trimmed_len);
+                    }
+                    buf.extend_from_slice(&src[..trimmed_len]);
+                    buf
+                } else {
+                    src[..trimmed_len].to_vec()
+                };
+                self.scrollback.push_back(archived);
+                if self.display_offset > 0 {
+                    if self.display_offset < self.scrollback.len() {
+                        self.display_offset += 1;
+                    } else if evicted {
+                        // Pinned at the oldest scrollback line while it was evicted:
+                        // visible content shifted, so force a full repaint.
+                        self.full_redraw = true;
+                    }
+                }
+                self.grid[r].clear(blank);
             }
+            self.grid[top..=bottom].rotate_left(n);
+        } else {
+            for r in top..(top + n) {
+                self.grid[r].clear(blank);
+            }
+            self.grid[top..=bottom].rotate_left(n);
         }
 
         for r in top..=bottom {
@@ -2219,10 +2339,9 @@ impl Terminal {
         let n = n.min(region_len);
         let blank = self.blank_cell();
 
-        for _ in 0..n {
-            let mut removed = self.grid.remove(bottom);
-            removed.clear(blank);
-            self.grid.insert(top, removed);
+        self.grid[top..=bottom].rotate_right(n);
+        for r in top..(top + n) {
+            self.grid[r].clear(blank);
         }
 
         for r in top..=bottom {
@@ -2510,6 +2629,9 @@ impl Terminal {
         self.image_memory_bytes = 0;
         self.kitty_store.clear();
         self.apc_scanner.reset();
+        self.last_printed = None;
+        self.sync_started_at = None;
+        self.redraw_in_flight = false;
         for row in &mut self.grid {
             row.clear(Cell::default());
         }
@@ -2689,6 +2811,117 @@ mod tests {
             .filter(|r| grid_line(&t, *r).trim_end() == "======")
             .count();
         assert_eq!(copies, 1, "no duplicated prompt row after narrowing");
+    }
+
+    #[test]
+    fn narrow_while_idle_at_osc133_prompt_leaves_no_ghost_row_on_redraw() {
+        // Multi-line Starship-style prompt between OSC 133 A and B whose top box row
+        // stops a few cells short of the right edge (margin / trailing space). Once B
+        // has been received the shell is idle at the input row; narrowing must still
+        // keep the prompt header rows whole so ble.sh's cursor-up + erase on SIGWINCH
+        // erases the entire previous prompt without leaving a ghost copy behind.
+        let mut t = make_term(60, 10);
+        t.process_bytes(b"\x1b]133;A\x07\r\n");
+        let box_row = format!("+- > USER {} Wed 23 Dec 19:08 +", "-".repeat(25));
+        assert!(box_row.len() < 60 - 3, "box row stops well short of old_cols");
+        t.process_bytes(box_row.as_bytes());
+        t.process_bytes(b"\r\n+- > \x1b]133;B\x07");
+        assert_eq!(t.cursor.row, 2);
+
+        // Two consecutive narrowings while idle at the prompt.
+        t.resize(45, 10);
+        assert_eq!(t.cursor.row, 2, "box row must not split and push cursor down");
+        assert!(!row_wrapped(&t, 1));
+        t.resize(35, 10);
+        assert_eq!(t.cursor.row, 2, "repeated narrowing keeps prompt rows aligned");
+        assert!(!row_wrapped(&t, 1));
+
+        // Simulate ble.sh `redraw-prev` on SIGWINCH: move up 1 row to the box row,
+        // clear to end of screen, and redraw at the new width.
+        t.process_bytes(b"\x1b[1A\r\x1b[J+- > USER --- 19:08 +\r\n+- > ");
+        let prompt_rows = (0..t.rows)
+            .filter(|&r| grid_line(&t, r).starts_with("+- > USER"))
+            .count();
+        assert_eq!(prompt_rows, 1, "no ghost prompt header left behind");
+    }
+
+    #[test]
+    fn scrollback_trims_trailing_blanks_and_updates_selection_and_pinned_view_on_eviction() {
+        let mut t = make_term_with_limit(80, 3, 2);
+        // Push short lines into scrollback: trailing default blanks must be trimmed.
+        t.process_bytes(b"aa\r\nbb\r\ncc\r\ndd\r\n");
+        assert_eq!(t.scrollback.len(), 2);
+        assert_eq!(t.scrollback[0].len(), 2, "trailing default cells trimmed in scrollback");
+        assert_eq!(t.scrollback[1].len(), 2);
+
+        // Selection on scrollback line 1 shifts to line 0 when line 0 is evicted.
+        t.selection = Some(Selection {
+            start: GridPoint { line: 1, col: 0 },
+            end: GridPoint { line: 1, col: 1 },
+        });
+        // Pin viewport at the oldest scrollback line (offset == scrollback_limit).
+        t.display_offset = 2;
+        t.full_redraw = false;
+        t.process_bytes(b"ee\r\n");
+        assert_eq!(
+            t.selection,
+            Some(Selection {
+                start: GridPoint { line: 0, col: 0 },
+                end: GridPoint { line: 0, col: 1 },
+            })
+        );
+        assert!(
+            t.full_redraw,
+            "evicting the oldest line while pinned at top must force a redraw"
+        );
+    }
+
+    #[test]
+    fn dec_2026_deadline_and_redraw_in_flight_protect_atomic_tui_frames() {
+        let mut t = make_term(40, 6);
+        let now = Instant::now();
+        assert!(t.sync_output_deadline(now).is_none());
+        assert!(!t.redraw_in_flight());
+
+        // Entering DEC 2026 arms the deadline so App::redraw refuses half-drawn frames.
+        t.process_bytes(b"\x1b[?2026h\x1b[?25l\x1b[2Kframe");
+        let deadline = t
+            .sync_output_deadline(Instant::now())
+            .expect("DEC 2026 must hold rendering until closed or timed out");
+        assert!(t.sync_output_deadline(deadline).is_none(), "safety deadline expires");
+        assert!(t.redraw_in_flight());
+
+        // Closing DEC 2026 and restoring cursor clears both guards immediately.
+        t.process_bytes(b"\x1b[?25h\x1b[?2026l");
+        assert!(t.sync_output_deadline(Instant::now()).is_none());
+        assert!(!t.redraw_in_flight());
+
+        // Plain typing never arms redraw_in_flight (zero added keystroke latency).
+        t.process_bytes(b"a");
+        assert!(!t.redraw_in_flight());
+    }
+
+    #[test]
+    fn csi_rep_repeats_preceding_graphic_character() {
+        let mut t = make_term(20, 3);
+        t.process_bytes(b"A\x1b[4b!");
+        assert_eq!(grid_line(&t, 0).trim_end(), "AAAAA!");
+    }
+
+    #[test]
+    fn narrow_keeps_right_margined_prompt_box_whole_even_without_osc133() {
+        // Even without OSC 133 marks, a width-filling prompt box on a normal-width
+        // terminal that stops 2-3 columns short of the right edge (e.g. Starship's
+        // right margin or trimmed trailing space) truncates instead of splitting.
+        let mut t = make_term(80, 6);
+        let box_row = format!("+- > USER {} 19:08 +", "-".repeat(59));
+        assert_eq!(box_row.len(), 77); // old_cols - 3
+        t.process_bytes(box_row.as_bytes());
+        t.process_bytes(b"\r\n+- > ");
+
+        t.resize(50, 6);
+        assert_eq!(t.cursor.row, 1, "cursor stays on row 1 without splitting row 0");
+        assert!(!row_wrapped(&t, 0));
     }
 
     #[test]
