@@ -166,10 +166,54 @@ fn set_row_wrapped(cells: &mut [Cell], wrapped: bool) {
     }
 }
 
+/// Whether this row carries the fixed-width `NO_REFLOW` marker (prompt/HUD row).
+fn row_no_reflow(cells: &[Cell]) -> bool {
+    cells.first().is_some_and(Cell::no_reflow)
+}
+
+/// Mark (or unmark) a non-empty row as fixed-width (`NO_REFLOW`) so widening and
+/// later narrowing never splits a prompt header or HUD bar onto multiple rows.
+fn set_row_no_reflow(cells: &mut [Cell], value: bool) {
+    if let Some(first) = cells.first_mut() {
+        if !value || !first.is_default_blank() {
+            first.set_no_reflow(value);
+        }
+    }
+}
+
+/// True if a single hard-newline line looks like a horizontal prompt/HUD box row
+/// (e.g. Starship `┌─ > USER ─────── date ─┐`) with a fill run of >= 4 rule glyphs.
+fn is_box_rule_row(cells: &[Cell]) -> bool {
+    let is_box_edge = |c: char| {
+        matches!(
+            c,
+            '┌' | '╭' | '├' | '└' | '╰' | '┐' | '╮' | '┤' | '┘' | '╯' | '─' | '━' | '═'
+        )
+    };
+    let is_rule = |c: char| matches!(c, '─' | '━' | '═' | '┄' | '┈' | '╌' | '╍');
+    let first_edge = cells.first().is_some_and(|cell| is_box_edge(cell.c()));
+    let last_edge = cells.last().is_some_and(|cell| is_box_edge(cell.c()));
+    if !first_edge && !last_edge {
+        return false;
+    }
+    let mut run = 0usize;
+    for cell in cells {
+        if is_rule(cell.c()) {
+            run += 1;
+            if run >= 4 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
 /// Drop the trailing blank cells of a logical line: they carry no content and would
 /// otherwise inflate the row count when the line is re-split at a narrower width.
 fn trim_line_tail(cells: &mut Vec<Cell>) {
-    while cells.last().is_some_and(|cell| *cell == Cell::default()) {
+    while cells.last().is_some_and(Cell::is_default_blank) {
         cells.pop();
     }
 }
@@ -1762,6 +1806,7 @@ impl Terminal {
         let mut line_splitable: Vec<bool> = Vec::with_capacity(scrollback_len + grid.len());
         let mut cursor_pending_row = false;
         let mut prompt_protected = false;
+        let mut pinned_hard = false;
         {
             let rows = scrollback
                 .iter()
@@ -1769,10 +1814,13 @@ impl Terminal {
                 .chain(grid.iter().map(|row| row.cells.as_slice()));
             for (idx, cells) in rows.enumerate() {
                 // Every row the shell printed between OSC 133 A and B belongs to the
-                // prompt being drawn; while that print is in flight none of those
-                // rows may be split by a resize that lands mid-prompt.
+                // prompt being drawn; while that print is in flight or idle at the
+                // prompt none of those rows may be split by a resize.
                 prompt_protected = prompt_protected
                     || prompt_range.is_some_and(|(s, e)| idx >= s && idx <= e);
+                if rows_in_current_line == 0 {
+                    pinned_hard = row_no_reflow(cells);
+                }
                 let offset_in_line = current.len();
                 old_rows.push((lines.len(), rows_in_current_line));
                 rows_in_current_line += 1;
@@ -1781,6 +1829,7 @@ impl Terminal {
                 current.extend(cells.iter().map(|cell| {
                     let mut cell = *cell;
                     cell.remove_flag(CellFlags::WRAPLINE);
+                    cell.set_no_reflow(false);
                     cell
                 }));
                 if idx == cursor_row_abs {
@@ -1802,10 +1851,19 @@ impl Terminal {
                     let full_width_hard = rows_in_current_line == 1
                         && !cursor_pending_row
                         && current.len() >= old_cols.saturating_sub(right_margin);
-                    let full_width_hard = full_width_hard || indented_hard;
+                    let box_rule_hard = rows_in_current_line == 1
+                        && !cursor_pending_row
+                        && is_box_rule_row(&current);
+                    let pinned_single = rows_in_current_line == 1 && !cursor_pending_row && pinned_hard;
+                    let keep_whole = full_width_hard
+                        || indented_hard
+                        || box_rule_hard
+                        || pinned_single
+                        || prompt_protected;
                     lines.push(std::mem::take(&mut current));
-                    line_splitable.push(!(full_width_hard || prompt_protected));
+                    line_splitable.push(!keep_whole);
                     prompt_protected = false;
+                    pinned_hard = false;
                     rows_in_current_line = 0;
                 }
             }
@@ -1822,9 +1880,17 @@ impl Terminal {
             let full_width_hard = rows_in_current_line == 1
                 && !cursor_pending_row
                 && current.len() >= old_cols.saturating_sub(right_margin);
-            let full_width_hard = full_width_hard || indented_hard;
+            let box_rule_hard = rows_in_current_line == 1
+                && !cursor_pending_row
+                && is_box_rule_row(&current);
+            let pinned_single = rows_in_current_line == 1 && !cursor_pending_row && pinned_hard;
+            let keep_whole = full_width_hard
+                || indented_hard
+                || box_rule_hard
+                || pinned_single
+                || prompt_protected;
             lines.push(current);
-            line_splitable.push(!(full_width_hard || prompt_protected));
+            line_splitable.push(!keep_whole);
         }
 
         // 2. Re-split every logical line at the new width.
@@ -1856,9 +1922,13 @@ impl Terminal {
                     }
                 }
             } else {
-                // Hard row: keep one row and cut at the new right edge.
+                // Hard row: keep one row, cut at the new right edge, and retain the
+                // fixed-width marker so a later widen -> narrow still keeps it whole.
                 let mut cells: Vec<Cell> = line.iter().take(new_cols).copied().collect();
                 fit_cells(&mut cells, new_cols);
+                if !line.is_empty() {
+                    set_row_no_reflow(&mut cells, true);
+                }
                 visual.push(cells);
             }
             let rows_in_line = visual.len() - base;
@@ -1880,9 +1950,11 @@ impl Terminal {
         let rows_in_line = cursor_rows.max(1);
         let cursor_visual: usize;
         let cursor_col: usize;
-        if prompt_range.is_some_and(|(s, e)| cursor_row_abs >= s && cursor_row_abs <= e) {
-            // The resize landed while the shell was still printing the prompt. Its
-            // rows were kept as single truncated rows, so the cursor stays on its row.
+        if !line_splitable[cursor_line]
+            || prompt_range.is_some_and(|(s, e)| cursor_row_abs >= s && cursor_row_abs <= e)
+        {
+            // This row was kept as a single truncated row (mid-prompt or fixed-width),
+            // so the cursor must stay on its row instead of advancing to `cursor_base + 1`.
             cursor_visual = cursor_base;
             cursor_col = cursor_offset.min(new_cols - 1);
         } else if line_len == 0 {
@@ -2155,7 +2227,23 @@ impl Terminal {
             b'B' => {
                 self.cmd_start = Some(here);
                 self.prompt_printing = false;
-                self.prompt_end = Some(self.scrollback.len() + self.cursor.row);
+                let end = self.scrollback.len() + self.cursor.row;
+                self.prompt_end = Some(end);
+                // Permanently tag all prompt header rows (`prompt_start..end`) as
+                // fixed-width (`NO_REFLOW`) so historical prompts above prior commands
+                // never wrap onto two rows even after widen -> narrow resizes.
+                if let Some(start) = self.prompt_start {
+                    let sb_len = self.scrollback.len();
+                    for abs in start..end {
+                        if abs < sb_len {
+                            if let Some(row) = self.scrollback.get_mut(abs) {
+                                set_row_no_reflow(row, true);
+                            }
+                        } else if let Some(row) = self.grid.get_mut(abs - sb_len) {
+                            set_row_no_reflow(&mut row.cells, true);
+                        }
+                    }
+                }
             }
             b'C' => {
                 self.prompt_printing = false;
@@ -2288,7 +2376,7 @@ impl Terminal {
                 // `*cell == Cell::default()` is false and the marker is preserved.
                 let src = &self.grid[r].cells;
                 let mut trimmed_len = src.len();
-                while trimmed_len > 0 && src[trimmed_len - 1] == Cell::default() {
+                while trimmed_len > 0 && src[trimmed_len - 1].is_default_blank() {
                     trimmed_len -= 1;
                 }
                 let archived = if trimmed_len == 0 {
@@ -2906,6 +2994,61 @@ mod tests {
         let mut t = make_term(20, 3);
         t.process_bytes(b"A\x1b[4b!");
         assert_eq!(grid_line(&t, 0).trim_end(), "AAAAA!");
+    }
+
+    #[test]
+    fn historical_prompt_never_splits_after_widen_then_narrow() {
+        // Reproduces top_prompt.png: user ran `ls` at 120 cols (prompt 21:33),
+        // widened the terminal to 180 cols (so prompt 21:33 is now shorter than
+        // old_cols - 3), and then narrowed to 80 cols. Both OSC-133 tagged prompts
+        // and box-rule prompts must truncate on 1 row instead of wrapping onto 2.
+        let mut t = make_term(120, 20);
+        let top_120 = format!(
+            "┌─ > Y0KONAD  DIR ~  {}  Wed 23 Dec  21:33 ─┐",
+            "─".repeat(77)
+        );
+        assert_eq!(top_120.chars().count(), 120);
+        t.process_bytes(b"\x1b]133;A\x07\r\r\n");
+        t.process_bytes(top_120.as_bytes());
+        t.process_bytes(b"\r\r\n\xe2\x94\x94\xe2\x94\x80 > \x1b]133;B\x07ls\r\n\x1b]133;C\x07Applications/\r\nTotal: 1\r\n\x1b]133;D;0\x07");
+
+        // Second (active) prompt at 120 cols
+        t.process_bytes(b"\x1b]133;A\x07\r\r\n");
+        t.process_bytes(top_120.as_bytes());
+        t.process_bytes(b"\r\r\n\xe2\x94\x94\xe2\x94\x80 > \x1b]133;B\x07");
+        let cursor_row_before = t.cursor.row;
+
+        // Widen 120 -> 180, then animate narrow 180 -> 150 -> 120 -> 90 -> 80
+        // (simulating debounced niri resize where PTY SIGWINCH fires once at 80).
+        for cols in [180, 150, 120, 90, 80] {
+            t.resize(cols, 20);
+        }
+
+        // Historical prompt at row 1 stays on 1 row; row 2 is still `└─ > ls`, never a wrapped tail!
+        assert!(grid_line(&t, 1).starts_with("┌─ > Y0KONAD"));
+        assert!(!row_wrapped(&t, 1), "historical prompt row must never soft-wrap");
+        assert!(
+            grid_line(&t, 2).starts_with("└─ > ls"),
+            "row 2 must stay the command row, got: {:?}",
+            grid_line(&t, 2).trim_end()
+        );
+        assert_eq!(t.cursor.row, cursor_row_before, "no vertical drift across animated resize");
+
+        // Now simulate the single settled ble.sh SIGWINCH redraw at 80 cols!
+        let top_80 = format!(
+            "┌─ > Y0KONAD  DIR ~  {}  Wed 23 Dec  21:34 ─┐",
+            "─".repeat(35)
+        );
+        t.process_bytes(b"\x1b]133;D;0\x07\x1b[2A\r\r\x1b[J\x1b]133;A\x07\r\r\n");
+        t.process_bytes(top_80.as_bytes());
+        t.process_bytes(b"\r\r\n\xe2\x94\x94\xe2\x94\x80 > \x1b]133;B\x07");
+
+        // Zero ghost prompt rows and zero extra blank lines above the redrawn prompt!
+        assert_eq!(t.cursor.row, cursor_row_before);
+        let active_headers = (4..t.rows)
+            .filter(|&r| grid_line(&t, r).starts_with("┌─ > Y0KONAD"))
+            .count();
+        assert_eq!(active_headers, 1, "exactly one active prompt header, zero ghosts");
     }
 
     #[test]

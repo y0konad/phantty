@@ -47,6 +47,11 @@ const MAX_BURST_TIME: std::time::Duration = std::time::Duration::from_millis(4);
 /// TUI animation redraw (cursor hidden / jumped up / erased), eliminating torn frames
 /// and flashing block cursors without adding latency to normal keystroke echo.
 const TUI_COALESCE_MS: i32 = 2;
+/// Debounce window before sending `TIOCSWINSZ` (`SIGWINCH`) to shells during
+/// animated tiling/drag resizes (e.g. `niri`'s smooth column resize sends 15-30
+/// intermediate sizes over ~200 ms). Avoids stale wide prompts autowrapping into
+/// an already-narrowed grid and leaving ghost rows / blank-line drift behind.
+const PTY_RESIZE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(60);
 
 #[derive(Debug)]
 enum UserEvent {
@@ -240,6 +245,8 @@ struct App {
     identity_due: Option<Instant>,
     /// Deadline for a redraw postponed by the frame budget or a busy buffer.
     retry_due: Option<Instant>,
+    /// Deadline to flush debounced `TIOCSWINSZ` (`SIGWINCH`) after a resize settles.
+    pty_resize_due: Option<Instant>,
     /// When the last frame actually reached the compositor.
     last_present: Instant,
     /// Bands (bar, terminal rows, bottom padding) changed by the previous frame
@@ -315,6 +322,7 @@ impl App {
             identity_probed: None,
             identity_due: None,
             retry_due: None,
+            pty_resize_due: None,
             last_present: Instant::now() - Duration::from_secs(1),
             carry: Vec::new(),
             last_toast: None,
@@ -719,7 +727,7 @@ impl App {
         (windows::window_row(screen_row, rows).unwrap_or(0), col)
     }
 
-    fn handle_resize(&mut self, width: u32, height: u32) {
+    fn handle_resize(&mut self, width: u32, height: u32, immediate_pty: bool) {
         if width == 0 || height == 0 {
             return;
         }
@@ -745,9 +753,29 @@ impl App {
                 cols * cell_width,
                 window_rows * cell_height,
             );
-            // S9: the PTY geometry is the grid in cells plus the grid in pixels, from the
-            // same integer cell metrics the grid uses -- never the window size.
-            let _ = tab.pty.resize(cols, window_rows, cell_width, cell_height);
+            if immediate_pty {
+                // S9: the PTY geometry is the grid in cells plus the grid in pixels, from the
+                // same integer cell metrics the grid uses -- never the window size.
+                let _ = tab.pty.resize(cols, window_rows, cell_width, cell_height);
+            }
+        }
+        if immediate_pty {
+            self.pty_resize_due = None;
+        } else {
+            self.pty_resize_due = Some(Instant::now() + PTY_RESIZE_DEBOUNCE);
+        }
+    }
+
+    /// Deliver the settled grid size to every tab's PTY (`TIOCSWINSZ` / `SIGWINCH`).
+    fn flush_pty_resize(&mut self) {
+        self.pty_resize_due = None;
+        let (cell_width, cell_height) = (self.fonts.cell_width, self.fonts.cell_height);
+        for tab in &mut self.tabs {
+            let (cols, rows) = {
+                let t = tab.term.lock().unwrap();
+                (t.cols, t.rows)
+            };
+            let _ = tab.pty.resize(cols, rows, cell_width, cell_height);
         }
     }
 
@@ -832,7 +860,7 @@ impl App {
             t.mark_all_dirty();
         }
         if let Some(sz) = self.window.as_ref().map(|w| w.inner_size()) {
-            self.handle_resize(sz.width, sz.height);
+            self.handle_resize(sz.width, sz.height, true);
             self.request_redraw();
         }
     }
@@ -840,7 +868,7 @@ impl App {
     fn zoom_font(&mut self, new_size: f32) {
         self.fonts.set_size(new_size * self.scale_factor);
         if let Some(sz) = self.window.as_ref().map(|w| w.inner_size()) {
-            self.handle_resize(sz.width, sz.height);
+            self.handle_resize(sz.width, sz.height, true);
             self.request_redraw();
         }
     }
@@ -1063,7 +1091,7 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
-                self.handle_resize(size.width, size.height);
+                self.handle_resize(size.width, size.height, false);
                 self.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -1072,7 +1100,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.scale_factor = new_scale;
                 self.fonts.set_size(logical_size * new_scale);
                 if let Some(sz) = self.window.as_ref().map(|w| w.inner_size()) {
-                    self.handle_resize(sz.width, sz.height);
+                    self.handle_resize(sz.width, sz.height, false);
                     self.request_redraw();
                 }
             }
@@ -1457,6 +1485,9 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if self.pty_resize_due.is_some_and(|due| now >= due) {
+            self.flush_pty_resize();
+        }
         if self.retry_due.is_some_and(|due| now >= due) {
             // Cleared first so a postponed frame cannot spin the loop.
             self.retry_due = None;
@@ -1481,6 +1512,7 @@ impl ApplicationHandler<UserEvent> for App {
             .into_iter()
             .chain(self.identity_due)
             .chain(self.retry_due)
+            .chain(self.pty_resize_due)
             .min()
         {
             Some(until) => event_loop.set_control_flow(ControlFlow::WaitUntil(until)),

@@ -129,6 +129,10 @@ impl std::fmt::Debug for Cell {
 
 const CODE_MASK: u32 = 0x001F_FFFF;
 const FLAGS_SHIFT: u32 = 21;
+/// Unused bit 29 inside `Cell::bg` marks a fixed-width prompt/HUD row (`NO_REFLOW`)
+/// stored on cell 0 of the row. Survives scrollback trimming with zero extra bytes
+/// (`size_of::<Cell>() == 12`) and is masked out by `unpack_color`.
+const NO_REFLOW_BIT: u32 = 1 << 29;
 
 impl Default for Cell {
     #[inline]
@@ -203,7 +207,30 @@ impl Cell {
 
     #[inline]
     pub fn set_bg(&mut self, color: Color) {
-        self.bg = pack_color(color);
+        self.bg = (self.bg & NO_REFLOW_BIT) | pack_color(color);
+    }
+
+    #[inline]
+    pub fn no_reflow(&self) -> bool {
+        (self.bg & NO_REFLOW_BIT) != 0
+    }
+
+    #[inline]
+    pub fn set_no_reflow(&mut self, value: bool) {
+        if value {
+            self.bg |= NO_REFLOW_BIT;
+        } else {
+            self.bg &= !NO_REFLOW_BIT;
+        }
+    }
+
+    /// True if this cell is visually blank with default colors and no text attributes
+    /// (ignoring row-level metadata bits like `NO_REFLOW`).
+    #[inline]
+    pub fn is_default_blank(&self) -> bool {
+        self.text == Cell::default().text
+            && self.fg == Cell::default().fg
+            && (self.bg & !NO_REFLOW_BIT) == Cell::default().bg
     }
 }
 
@@ -336,5 +363,29 @@ mod tests {
         assert_eq!(cell.fg(), Color::DefaultFg);
         assert_eq!(cell.bg(), Color::Indexed(44));
         assert!(cell.flags().is_empty());
+    }
+
+    #[test]
+    fn no_reflow_bit_never_leaks_into_bg_color() {
+        for bg in [
+            Color::DefaultFg,
+            Color::DefaultBg,
+            Color::Indexed(7),
+            Color::Indexed(244),
+            Color::Rgb(Rgb::new(0x12, 0x34, 0x56)),
+            Color::Rgb(Rgb::new(0xFF, 0xFF, 0xFF)),
+        ] {
+            let mut cell = Cell::new('┌', Color::DefaultFg, bg, CellFlags::NONE);
+            assert!(!cell.no_reflow());
+            cell.set_no_reflow(true);
+            assert!(cell.no_reflow());
+            assert_eq!(cell.bg(), bg, "bg must unpack identically with NO_REFLOW set");
+            cell.set_bg(Color::Indexed(12));
+            assert!(cell.no_reflow(), "set_bg preserves NO_REFLOW");
+            assert_eq!(cell.bg(), Color::Indexed(12));
+            cell.set_no_reflow(false);
+            assert!(!cell.no_reflow());
+            assert_eq!(cell.bg(), Color::Indexed(12));
+        }
     }
 }
