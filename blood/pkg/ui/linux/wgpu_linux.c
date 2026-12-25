@@ -352,8 +352,6 @@ static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
     // app can render a translucent background (background-opacity) like the Rust build.
     if (g->panel_alpha_mode != WGPUCompositeAlphaMode_Auto) g->alpha_mode = g->panel_alpha_mode;
     if (g->headless) g->alpha_mode = WGPUCompositeAlphaMode_Premultiplied;
-    for (size_t i = 0; i < caps.alphaModeCount; i++) fprintf(stderr, " %d", (int)caps.alphaModes[i]);
-    fprintf(stderr, " -> chosen=%d panel=%d\n", (int)g->alpha_mode, (int)g->panel_alpha_mode);
     wgpuSurfaceCapabilitiesFreeMembers(caps);
 }
 

@@ -1190,7 +1190,7 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
     (void)t;
     LinuxShell *s = d;
     wl_callback_destroy(cb);
-    if (s->frame_cb == cb) s->frame_cb = NULL;
+    if (s->frame_cb == cb) { s->frame_cb = NULL; s->frame_cb_ns = 0; }
     if (!s->frame_skipped) return;
     s->frame_skipped = false;
     // The host counts a skipped frame as shown; only a resize makes it paint again.
@@ -1206,6 +1206,7 @@ UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
         if (reg && reg->surface) layer_size(s, reg, false);
     }
     s->frame_cb = wl_surface_frame(s->wl_surf);
+    s->frame_cb_ns = s->frame_cb ? mono_ns() : 0;
     if (s->frame_cb) wl_callback_add_listener(s->frame_cb, &frame_l, s);
 }
 
@@ -1214,12 +1215,19 @@ UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
 // present reuses it instead of allocating another.
 UI_LINUX_INTERNAL bool wayland_frame_ready_nowait(LinuxShell *s) {
     if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return false;
+    wayland_dispatch_pending(s);
+    if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return false;
+    if (s->frame_cb && s->frame_cb_ns != 0 && mono_ns() - s->frame_cb_ns >= WL_FRAME_WAIT_NS) {
+        s->frame_skipped = true;
+        return false;
+    }
     return true;
 }
 
 UI_LINUX_INTERNAL void wayland_drop_frame(LinuxShell *s) {
     if (s->frame_cb) wl_callback_destroy(s->frame_cb);
     s->frame_cb = NULL;
+    s->frame_cb_ns = 0;
     s->frame_skipped = false;
 }
 

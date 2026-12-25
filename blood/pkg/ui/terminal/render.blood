@@ -1872,6 +1872,13 @@ priv fn rn_run_is_all_placeholder(media: MediaSnapshot, row_idx: u64, start_col:
 
 /// Resolves `(base_fg, base_bg, eff_cursor, eff_cursor_text)` and `(line_sr, line_er)` shared
 /// between `view_pane` and `rn_collect_want_glyphs` so glyph texture keys always match.
+/// Effective pane background including OSC 11 dynamic background and CSI ? 5 h reverse video.
+pub fn PaneState.effective_bg(state: PaneState) -> Srgb {
+    let eff_fg: Srgb = rn_rgb_to_srgb(state.snap_palette.get(.Foreground))
+    let eff_bg: Srgb = rn_rgb_to_srgb(state.snap_palette.get(.Background))
+    if state.snap_reverse_video { eff_fg } else { eff_bg }
+}
+
 priv fn rn_pane_palette_and_lines(state: PaneState) -> (Srgb, Srgb, Srgb, Srgb, u64, u64) {
     let eff_fg: Srgb = rn_rgb_to_srgb(state.snap_palette.get(.Foreground))
     let eff_bg: Srgb = rn_rgb_to_srgb(state.snap_palette.get(.Background))

@@ -3,7 +3,7 @@ namespace phantty
 
 priv const EVENT_BUF_CAP: u64 = 32u64
 priv const RX_CAP: u64 = 65_536u64
-priv const IDLE_WAIT_MS: u64 = 16u64
+priv const IDLE_WAIT_MS: u64 = 500u64
 priv const PRESENT_GATE_NS: u64 = 0u64
 priv const DRAIN_ROUNDS: u64 = 8u64
 /// Posted by the host when the PTY master becomes readable (`Window.watch_fd`).
@@ -43,9 +43,6 @@ priv struct App {
     pad_x: f32,
     pad_y: f32,
     bg_alpha: f32,
-    bg_r: u8,
-    bg_g: u8,
-    bg_b: u8,
 }
 
 priv fn last_path_component(p: str) -> str {
@@ -112,7 +109,8 @@ priv fn window_grid(win_w: f32, win_h: f32, metrics: ui.terminal.CellMetrics, pa
 
 priv fn draw(app: App, mut v: ui.View<u8>) {
     let bg_a: f32 = app.bg_alpha
-    let black: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(app.bg_r, app.bg_g, app.bg_b, bg_a)) })
+    let ebg: ui.terminal.Srgb = app.panes[app.active].effective_bg()
+    let black: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(ebg.r, ebg.g, ebg.b, bg_a)) })
     let none: ui.StyleId = ui.StyleId.none()
     let active_bg: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(62u8, 68u8, 81u8, 1.0)) })
     let railst: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(240u8, 198u8, 116u8, 1.0)) })
@@ -360,14 +358,13 @@ priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slo
     }
 }
 
-priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64, kitty_limits: ui.terminal.KittyTransferLimits) -> u64
+priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64, kitty_limits: ui.terminal.KittyTransferLimits, mut chunk: std.bytes.Bytes) -> u64
     needs { ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Clock }
 {
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
     let got: u64 = 0u64
     let read_time: u64 = 0u64
     let reads: u64 = 0u64
-    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
     while reads < MAX_READS_PER_FRAME && got < MAX_BYTES_PER_FRAME {
         chunk.clear()
         let n: u64 = try {
@@ -564,12 +561,12 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let scene: ui.Scene<u8> = ui.Scene.open<u8>(512u64, win_w, win_h)
     scene.prefer(.Instant)
     let start_bg_alpha: f32 = if std.f32.is_finite(cfg.background_opacity) && cfg.background_opacity >= 0.0 && cfg.background_opacity <= 1.0 { cfg.background_opacity } else { 1.0 }
-    let wbg: ui.terminal.Srgb = window_bg(cfg, theme_kind_val)
-    let app: App = App { panes: move panes, active: 0u64, win_w, win_h, pad_x: cfg.pad_x, pad_y: cfg.pad_y, bg_alpha: start_bg_alpha, bg_r: wbg.r, bg_g: wbg.g, bg_b: wbg.b }
+    let app: App = App { panes: move panes, active: 0u64, win_w, win_h, pad_x: cfg.pad_x, pad_y: cfg.pad_y, bg_alpha: start_bg_alpha }
     let tracker: ui.terminal.InputTracker = ui.terminal.InputTracker.new()
     let open: bool = true
     let first_frame: bool = true
     let last_present_ns: u64 = 0u64
+    let rx_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
 
     while open {
         let now_ns: u64 = std.sys.Clock.now()
@@ -709,10 +706,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                         app.pad_y = reloaded.pad_y
                         let new_a: f32 = reloaded.background_opacity
                         app.bg_alpha = if std.f32.is_finite(new_a) && new_a >= 0.0 && new_a <= 1.0 { new_a } else { 1.0 }
-                        let nbg: ui.terminal.Srgb = window_bg(reloaded, nt_theme)
-                        app.bg_r = nbg.r
-                        app.bg_g = nbg.g
-                        app.bg_b = nbg.b
+
                         let q: u64 = 0u64
                         while q < app.panes.len() {
                             app.panes[q].set_faces(new_mono, new_bold, new_mono, new_mono)
@@ -760,7 +754,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             round_got = false
             let t_i: u64 = 0u64
             while t_i < app.panes.len() {
-                let rt: u64 = pump_tab(sh, mut app.panes[t_i], mut slots[t_i], pump_now, kitty_limits)
+                let rt: u64 = pump_tab(sh, mut app.panes[t_i], mut slots[t_i], pump_now, kitty_limits, mut rx_chunk)
                 if rt > 0u64 {
                     round_got = true
                     if first_byte_ns == 0u64 {

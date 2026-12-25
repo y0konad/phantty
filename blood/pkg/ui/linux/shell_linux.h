@@ -177,6 +177,7 @@ typedef struct LinuxShell {
     uint32_t                          ti_commit_pend_len;
 #endif
     struct wl_callback   *frame_cb;
+    uint64_t              frame_cb_ns;
     bool                  frame_skipped;
     bool                  configured;
     int32_t               pending_w, pending_h;
