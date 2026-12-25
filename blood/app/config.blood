@@ -3,10 +3,117 @@ namespace phantty
 
 pub const VERSION: str = "phantty 0.2.0-blood"
 
+priv fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    match std.enc.hex_nibble(hi) {
+        .Some(h) => match std.enc.hex_nibble(lo) {
+            .Some(l) => .Some(h * 16u8 + l),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Parses `#rgb`, `#rrggbb` or the same without `#`.
+pub fn parse_hex_color(raw: str) -> Option<ui.terminal.Srgb> {
+    let h: str = std.text.trim_matches(std.text.trim(raw), "#")
+    let b: Vec<u8> = std.bytes.of_str(h)
+    if b.len() == 6u64 {
+        let b0: u8 = b[0]
+        let b1: u8 = b[1]
+        let b2: u8 = b[2]
+        let b3: u8 = b[3]
+        let b4: u8 = b[4]
+        let b5: u8 = b[5]
+        if hex_byte(b0, b1) is .Some(r) && hex_byte(b2, b3) is .Some(g) && hex_byte(b4, b5) is .Some(bl) {
+            return .Some(ui.terminal.Srgb { r, g, b: bl })
+        }
+        return .None
+    }
+    if b.len() == 3u64 {
+        let b0: u8 = b[0]
+        let b1: u8 = b[1]
+        let b2: u8 = b[2]
+        if hex_byte(b0, b0) is .Some(r) && hex_byte(b1, b1) is .Some(g) && hex_byte(b2, b2) is .Some(bl) {
+            return .Some(ui.terminal.Srgb { r, g, b: bl })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Builds the effective `ui.terminal.Theme` from config overrides over `kind`.
+pub fn build_theme(cfg: Config, kind: ui.terminal.ThemeKind) -> ui.terminal.Theme {
+    let t: ui.terminal.Theme = ui.terminal.Theme.for_kind(kind)
+    match cfg.background {
+        .Some(c) => t.bg = c,
+        .None => {}
+    }
+    match cfg.foreground {
+        .Some(c) => t.fg = c,
+        .None => {}
+    }
+    match cfg.cursor_color {
+        .Some(c) => t.cursor = c,
+        .None => {}
+    }
+    match cfg.selection_bg {
+        .Some(c) => t.selection_bg = c,
+        .None => {}
+    }
+    let pi: u64 = 0u64
+    while pi < cfg.palette.len() {
+        let pair: (u8, ui.terminal.Srgb) = cfg.palette[pi]
+        let idx: u64 = pair.0.to_u64()
+        if idx < 16u64 {
+            t.ansi[idx] = pair.1
+        }
+        pi += 1u64
+    }
+    t
+}
+
+pub fn apply_theme(mut pane: ui.terminal.PaneState, cfg: Config, kind: ui.terminal.ThemeKind) {
+    let theme: ui.terminal.Theme = build_theme(cfg, kind)
+    pane.set_custom_theme(move theme, kind)
+}
+
+pub fn config_clone(c: Config) -> Config {
+    let out: Config = Config {
+        font_family: c.font_family.clone(),
+        font_size: c.font_size,
+        theme: c.theme.clone(),
+        background: c.background,
+        foreground: c.foreground,
+        cursor_color: c.cursor_color,
+        selection_bg: c.selection_bg,
+        selection_fg: c.selection_fg,
+        palette: [],
+        window_width: c.window_width,
+        window_height: c.window_height,
+        pad_x: c.pad_x,
+        pad_y: c.pad_y,
+        scrollback: c.scrollback,
+        shell: c.shell.clone(),
+        background_opacity: c.background_opacity,
+    }
+    let i: u64 = 0u64
+    while i < c.palette.len() {
+        out.palette.push(c.palette[i])
+        i += 1u64
+    }
+    out
+}
+
 pub struct Config {
     font_family: str = "OpenMono Nerd",
     font_size: f32 = 11.25,
     theme: str = "phantty-default",
+    background: Option<ui.terminal.Srgb> = .None,
+    foreground: Option<ui.terminal.Srgb> = .None,
+    cursor_color: Option<ui.terminal.Srgb> = .None,
+    selection_bg: Option<ui.terminal.Srgb> = .None,
+    selection_fg: Option<ui.terminal.Srgb> = .None,
+    palette: Vec<(u8, ui.terminal.Srgb)> = [],
     window_width: u32 = 960u32,
     window_height: u32 = 600u32,
     pad_x: f32 = 8.0,
@@ -77,6 +184,26 @@ pub fn parse_into(text: str, move base: Config) -> Config {
             cfg.shell = strip_quotes(val)
         } else if key == "command" {
             if cfg.shell.len() == 0u64 { cfg.shell = strip_quotes(val) }
+        } else if key == "background" {
+            cfg.background = parse_hex_color(val)
+        } else if key == "foreground" {
+            cfg.foreground = parse_hex_color(val)
+        } else if key == "cursor-color" {
+            cfg.cursor_color = parse_hex_color(val)
+        } else if key == "selection-background" {
+            cfg.selection_bg = parse_hex_color(val)
+        } else if key == "selection-foreground" {
+            cfg.selection_fg = parse_hex_color(val)
+        } else if key == "palette" {
+            let parts2: Vec<str> = std.text.splitn(val, "=", 2u64)
+            if parts2.len() == 2u64 {
+                let idx: u64 = parse_u64_or(std.text.trim(parts2[0]), 999u64)
+                if idx < 16u64 {
+                    if parse_hex_color(std.text.trim(parts2[1])) is .Some(c) {
+                        cfg.palette.push((idx.to_u8(), c))
+                    }
+                }
+            }
         } else if key == "background-opacity" {
             if std.text.contains(val, "%") {
                 let num: str = std.text.trim_matches(val, "%")
@@ -143,4 +270,25 @@ test "config theme maps light names and keeps quotes off" {
     let cfg = parse_into("theme = \"nord\"\nfont-family = 'Mono'\n", default_config())
     assert cfg.theme == "nord"
     assert cfg.font_family == "Mono"
+}
+
+test "hex colors parse #rrggbb, #rgb and reject garbage" {
+    let c = parse_hex_color("#ff00aa") ?? ui.terminal.Srgb { r: 0u8, g: 0u8, b: 0u8 }
+    assert c.r == 255u8
+    assert c.g == 0u8
+    assert c.b == 170u8
+    let s3 = parse_hex_color("#abc")
+    assert s3 is .Some(_)
+    assert parse_hex_color("#zzzzzz") is .None
+    assert parse_hex_color("") is .None
+}
+
+test "palette and color keys land in config" {
+    let text = "background = #101010\nforeground = #f0f0f0\ncursor-color = #ff0000\nselection-background = #334455\npalette = 1=#aabbcc\npalette = 9=#123\n"
+    let cfg = parse_into(text, default_config())
+    assert cfg.palette.len() == 2u64
+    let p0: (u8, ui.terminal.Srgb) = cfg.palette[0u64]
+    assert p0.0 == 1u8
+    assert p0.1.r == 170u8
+    assert cfg.background is .Some(_)
 }

@@ -357,6 +357,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let cur_font_size: f32 = cfg.font_size
     let cur_scrollback: u64 = cfg.scrollback
     let cur_theme: ui.terminal.ThemeKind = theme_kind_val
+    let cur_cfg: Config = config_clone(cfg)
     let trace_on: bool = match std.sys.Env.var("PHANTTY_TRACE_LATENCY") {
         .Some(v) => v == "1",
         .None => false,
@@ -371,7 +372,9 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let slots: Vec<Slot> = Vec.new<Slot>()
     slots.push(move s0)
     let panes: Vec<ui.terminal.PaneState> = Vec.new<ui.terminal.PaneState>()
-    panes.push(new_pane(metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform))
+    let p0: ui.terminal.PaneState = new_pane(metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform)
+    apply_theme(mut p0, cfg, theme_kind_val)
+    panes.push(move p0)
 
     let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
         EVENT_BUF_CAP,
@@ -435,7 +438,9 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                         match move nt {
                             .Some(ft) => {
                                 slots.push(move ft)
-                                app.panes.push(new_pane(cur_metrics, size, cur_font_size, cur_scrollback, cur_theme, platform))
+                                let np: ui.terminal.PaneState = new_pane(cur_metrics, size, cur_font_size, cur_scrollback, cur_theme, platform)
+                                apply_theme(mut np, cur_cfg, cur_theme)
+                                app.panes.push(move np)
                                 app.active = app.panes.len() - 1u64
                             }
                             .None => {}
@@ -490,6 +495,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                         while q < app.panes.len() {
                             app.panes[q].set_metrics(nm, reloaded.font_size)
                             app.panes[q].set_theme(nt_theme)
+                            apply_theme(mut app.panes[q], reloaded, nt_theme)
                             app.panes[q].dirty = true
                             q += 1u64
                         }
@@ -497,6 +503,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                         cur_font_size = reloaded.font_size
                         cur_scrollback = reloaded.scrollback
                         cur_theme = nt_theme
+                        cur_cfg = move reloaded
                         continue
                     }
                     if ev.a >= 49i32 && ev.a <= 57i32 {
