@@ -61,7 +61,7 @@ priv fn on(mut _app: App, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> 
 }
 
 priv fn help_text() -> str {
-    "phantty 0.2.0-blood\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n"
+    "phantty 0.2.0-blood\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
 }
 
 priv fn themes_text() -> str {
@@ -235,11 +235,12 @@ priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slo
     }
 }
 
-priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64, kitty_limits: ui.terminal.KittyTransferLimits)
-    needs { ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc }
+priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64, kitty_limits: ui.terminal.KittyTransferLimits) -> u64
+    needs { ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Clock }
 {
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
     let got: u64 = 0u64
+    let read_time: u64 = 0u64
     let reads: u64 = 0u64
     while reads < MAX_READS_PER_FRAME && got < MAX_BYTES_PER_FRAME {
         let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
@@ -255,6 +256,9 @@ priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot,
         if n == 0u64 {
             break
         }
+        if read_time == 0u64 {
+            read_time = std.sys.Clock.now()
+        }
         pane.feed_local(chunk.view_of(), now_ns, kitty_limits, mut actions)
         got += n
         reads += 1u64
@@ -264,6 +268,7 @@ priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot,
         pane.flush_snapshot()
     }
     dispatch_actions(sh, mut pane, mut slot, mut actions, now_ns)
+    read_time
 }
 
 priv fn open_tab(
@@ -306,7 +311,7 @@ priv fn new_pane(metrics: ui.terminal.CellMetrics, size: vt.GridSize, font_size:
     pane
 }
 
-priv fn run(cfg: Config, command: Option<str>) -> u8
+priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     needs {
         ui.WindowHost,
         pty.PtySys,
@@ -314,6 +319,7 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
         std.os.Libc,
         std.sys.Clock,
         std.sys.Env,
+        std.sys.Fs,
         std.sys.Process,
         std.sys.Stdio,
     }
@@ -347,6 +353,15 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
     }
     let program: str = if cfg.shell.len() > 0u64 { cfg.shell.clone() } else { env_shell }
     let kitty_limits: ui.terminal.KittyTransferLimits = ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))
+    let cur_metrics: ui.terminal.CellMetrics = metrics
+    let cur_font_size: f32 = cfg.font_size
+    let cur_scrollback: u64 = cfg.scrollback
+    let cur_theme: ui.terminal.ThemeKind = theme_kind_val
+    let trace_on: bool = match std.sys.Env.var("PHANTTY_TRACE_LATENCY") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    let first_byte_ns: u64 = 0u64
 
     let first_slot: Option<Slot> = open_tab(sh, metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform, program, command)
     let .Some(s0) = move first_slot else {
@@ -375,7 +390,10 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
         // tab's fresh prompt paints in this same turn.
         let t_i: u64 = 0u64
         while t_i < app.panes.len() {
-            pump_tab(sh, mut app.panes[t_i], mut slots[t_i], now_ns, kitty_limits)
+            let rt: u64 = pump_tab(sh, mut app.panes[t_i], mut slots[t_i], now_ns, kitty_limits)
+            if rt > 0u64 && first_byte_ns == 0u64 {
+                first_byte_ns = rt
+            }
             t_i += 1u64
         }
 
@@ -413,11 +431,11 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
                     }
                     if ev.a == 116i32 || ev.a == 84i32 {
                         let no_cmd: Option<str> = .None
-                        let nt: Option<Slot> = open_tab(sh, metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform, program, no_cmd)
+                        let nt: Option<Slot> = open_tab(sh, cur_metrics, size, cur_font_size, cur_scrollback, cur_theme, platform, program, no_cmd)
                         match move nt {
                             .Some(ft) => {
                                 slots.push(move ft)
-                                app.panes.push(new_pane(metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform))
+                                app.panes.push(new_pane(cur_metrics, size, cur_font_size, cur_scrollback, cur_theme, platform))
                                 app.active = app.panes.len() - 1u64
                             }
                             .None => {}
@@ -460,6 +478,25 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
                                 app.active = app.panes.len() - 1u64
                             }
                         }
+                        continue
+                    }
+                    if ev.a == 114i32 || ev.a == 82i32 {
+                        let reloaded: Config = load_config(config_path)
+                        let _ = sh.font(ui.FACE_MONO, reloaded.font_family, 0u8)
+                        let rm: ui.terminal.CellMetrics = measure_metrics(sh, defaults, reloaded.font_size)
+                        let nm: ui.terminal.CellMetrics = ui.terminal.CellMetrics { pad_x: reloaded.pad_x, pad_y: reloaded.pad_y, ..rm }
+                        let nt_theme: ui.terminal.ThemeKind = theme_kind(reloaded.theme)
+                        let q: u64 = 0u64
+                        while q < app.panes.len() {
+                            app.panes[q].set_metrics(nm, reloaded.font_size)
+                            app.panes[q].set_theme(nt_theme)
+                            app.panes[q].dirty = true
+                            q += 1u64
+                        }
+                        cur_metrics = nm
+                        cur_font_size = reloaded.font_size
+                        cur_scrollback = reloaded.scrollback
+                        cur_theme = nt_theme
                         continue
                     }
                     if ev.a >= 49i32 && ev.a <= 57i32 {
@@ -505,6 +542,13 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
             scene.invalidate()
             let kind: ui.engine.FrameKind = scene.step_host_with(app, mut sh, draw)
             let _ = sh.present(mut scene, kind, scene.wants_frame())
+            if first_byte_ns > 0u64 {
+                if trace_on {
+                    let lat: u64 = std.sys.Clock.now() - first_byte_ns
+                    write_err("latency_ns=${lat}\n")
+                }
+                first_byte_ns = 0u64
+            }
         }
     }
 
@@ -564,7 +608,7 @@ pub fn main() -> u8 {
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         std.sys.Process.ignore_sigpipe()
-        run(cfg, cli.command)
+        run(cfg, cli.config_path, cli.command)
     }
 }
 
