@@ -40,14 +40,58 @@ priv struct App {
     win_h: f32,
 }
 
+priv fn last_path_component(p: str) -> str {
+    let parts: Vec<str> = std.text.split(p, "/")
+    let i: u64 = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        let seg: str = parts[i].clone()
+        if seg.len() > 0u64 {
+            return seg
+        }
+    }
+    p.clone()
+}
+
+priv fn tab_short_title(cwd: str, title: str) -> str {
+    if cwd.len() > 0u64 {
+        let c: str = last_path_component(cwd)
+        if c.len() > 0u64 {
+            return c
+        }
+    }
+    if title.len() > 0u64 {
+        let parts: Vec<str> = std.text.split(title, ":")
+        let tail: str = std.text.trim(parts[parts.len() - 1u64].clone())
+        if tail.len() > 0u64 {
+            return last_path_component(tail)
+        }
+    }
+    "shell".clone()
+}
+
 priv fn draw(app: App, mut v: ui.View<u8>) {
-    v.col("phantty_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.row("tabbar", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+    let black: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+    let chip: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(62u8, 68u8, 81u8, 1.0)),
+        radius: 4.0,
+    })
+    let chip_text: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.srgb(216u8, 218u8, 220u8, 1.0)) })
+    let dim_text: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.srgb(141u8, 145u8, 153u8, 1.0)) })
+    v.col("phantty_root", ui.Box { w: .Fill, h: .Fill, style: black }) { mut v =>
+        v.row("tabbar", ui.Box { w: .Fill, gap: 4.0, style: black }) { mut v =>
             for i in 0..app.panes.len() {
-                let raw_title: str = app.panes[i].published_title()
-                let title: str = if raw_title.len() > 0u64 { raw_title.clone() } else { "shell".clone() }
-                let label: str = if i == app.active { "* ${title}" } else { "  ${title}" }
-                v.text("tab_${i}", label, ui.StyleId.none())
+                let short: str = tab_short_title(app.panes[i].published_cwd(), app.panes[i].published_title())
+                let label: str = "${i + 1u64} ${short}"
+                if i == app.active {
+                    v.row("tab_${i}", ui.Box { w: .Hug, style: chip, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0 } }) { mut v =>
+                        v.text("tablabel_${i}", label, chip_text)
+                    }
+                } else {
+                    v.row("tab_${i}", ui.Box { w: .Hug, style: black, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0 } }) { mut v =>
+                        v.text("tablabel_${i}", label, dim_text)
+                    }
+                }
             }
         }
         v.stack("pane_stack", ui.Box.fill()) { mut v =>
@@ -416,6 +460,15 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             }
             if ev.kind == EV_PTY_WAKE {
                 continue
+            }
+            if ev.kind == ui.engine.EV_RESIZE {
+                let nw: f32 = ev.a.to_f32() / 16.0
+                let nh: f32 = ev.b.to_f32() / 16.0
+                if nw > 0.0 && nh > 0.0 {
+                    app.win_w = nw
+                    app.win_h = nh
+                    scene.input_with(mut app, ui.Input.Resize { width: nw, height: nh }, draw, on)
+                }
             }
             if ev.kind == ui.engine.EV_KEY {
                 let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, platform)
