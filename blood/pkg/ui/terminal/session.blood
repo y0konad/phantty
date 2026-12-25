@@ -2242,6 +2242,11 @@ priv fn se_apply_resize(mut state: PaneState, next: vt.GridSize, mut actions: Ve
     state.reported_pixel_size = pixels
     // `Terminal.resize_with_pixels` queues the CSI 48 in-band resize reply when mode 2048 is set.
     se_drain_vt_events(mut state, mut actions)
+    if !grid_changed {
+        // Only pixel metrics changed (e.g. first report after spawn). Keep the
+        // terminal's pixel size in sync without signaling the shell.
+        return
+    }
     if grid_changed {
         state.selection_from_hold = false
         state.held_sel_row_ids = .None

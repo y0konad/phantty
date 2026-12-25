@@ -359,7 +359,7 @@ priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slo
 }
 
 priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64, kitty_limits: ui.terminal.KittyTransferLimits, mut chunk: std.bytes.Bytes) -> u64
-    needs { ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Clock }
+    needs { ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Clock, std.sys.Stdio }
 {
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
     let got: u64 = 0u64
@@ -447,6 +447,72 @@ priv fn new_pane(metrics: ui.terminal.CellMetrics, size: vt.GridSize, font_size:
     pane
 }
 
+priv fn size_cache_paths() -> Option<(str, str)> needs { std.sys.Env } {
+    let cache_root: Option<str> = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(d) => if d.len() > 0u64 { .Some(d.clone()) } else { .None },
+        .None => .None,
+    }
+    let root: Option<str> = match cache_root {
+        .Some(r) => .Some(r),
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => if h.len() > 0u64 { .Some(std.text.concat(h, "/.cache")) } else { .None },
+            .None => .None,
+        },
+    }
+    match root {
+        .Some(r0) => {
+            let dir: str = std.text.concat(r0, "/phantty")
+            let path: str = std.text.concat(dir, "/last-size")
+            .Some((dir, path))
+        }
+        .None => .None,
+    }
+}
+
+priv fn read_last_size() -> Option<(f32, f32)> needs { std.sys.Fs, std.sys.Env } {
+    let p: Option<(str, str)> = size_cache_paths()
+    let .Some(pair) = move p else { return .None }
+    let path: str = pair.1.clone()
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, 128u64)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(bytes) = move bytes_opt else { return .None }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        _ => return .None,
+    }
+    let parts: Vec<str> = std.text.split(std.text.trim(text), " ")
+    if parts.len() < 2u64 { return .None }
+    let w: f32 = try { std.num.parse_f32(std.text.trim(parts[0u64].clone()))? } catch { _ => return .None }
+    let h: f32 = try { std.num.parse_f32(std.text.trim(parts[1u64].clone()))? } catch { _ => return .None }
+    if w >= 100.0 && h >= 100.0 && w < 20000.0 && h < 20000.0 { .Some((w, h)) } else { .None }
+}
+
+priv fn write_last_size(w: f32, h: f32) needs { std.sys.Fs, std.sys.Env } {
+    let p: Option<(str, str)> = size_cache_paths()
+    let .Some(pair) = move p else { return }
+    let dir: str = pair.0.clone()
+    let path: str = pair.1.clone()
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        _ => false,
+    }
+    let _ = made
+    let content: str = "${w.to_u64()} ${h.to_u64()}\n"
+    let wrote: bool = try {
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
+        true
+    } catch {
+        _ => false,
+    }
+    let _ = wrote
+}
+
 priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     needs {
         ui.WindowHost,
@@ -463,8 +529,13 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let run_start_ns: u64 = std.sys.Clock.now()
     let platform: ui.terminal.HostPlatform = ui.terminal.HostPlatform.current()
     let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
-    let win_w: f32 = cfg.window_width.to_f32()
-    let win_h: f32 = cfg.window_height.to_f32()
+    let cached_size: Option<(f32, f32)> = read_last_size()
+    let (win_w0, win_h0): (f32, f32) = match cached_size {
+        .Some(sz) => sz,
+        .None => (cfg.window_width.to_f32(), cfg.window_height.to_f32()),
+    }
+    let win_w: f32 = win_w0
+    let win_h: f32 = win_h0
     let theme_kind_val: ui.terminal.ThemeKind = theme_kind(cfg.theme)
     let ui_theme: ui.tokens.Theme = match theme_kind_val {
         .Dark => ui.tokens.Theme.Dark,
@@ -613,6 +684,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                 if nw > 0.0 && nh > 0.0 {
                     app.win_w = nw
                     app.win_h = nh
+                    write_last_size(nw, nh)
                     let ch_now: f32 = if app.panes[app.active].metrics.cell_h > 0.0 { app.panes[app.active].metrics.cell_h } else { 20.0 }
                     let rw: f32 = nw - app.pad_x * 2.0
                     let rh: f32 = nh - app.pad_y * 2.0 - ch_now
@@ -767,11 +839,13 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                 drain_rounds += 1u64
             }
         }
+        let flush_start: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
         let f_i: u64 = 0u64
         while f_i < app.panes.len() {
             finish_tab(sh, mut app.panes[f_i], mut slots[f_i], pump_now)
             f_i += 1u64
         }
+        let trace_flush_ns: u64 = if trace_on { std.sys.Clock.now() - flush_start } else { 0u64 }
 
         // Re-arm one-shot PTY watches strictly after draining to Pending.
         let r_i: u64 = 0u64
@@ -785,9 +859,11 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         if first_frame {
             trace_mark(trace_on, run_start_ns, "first_pump")
         }
+        let media_start: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
         if app.panes[app.active].has_pending_media_sync() {
             app.panes[app.active].sync_gpu_media(mut sh)
         }
+        let trace_media_ns: u64 = if trace_on { std.sys.Clock.now() - media_start } else { 0u64 }
 
         let need_draw: bool = app.panes[app.active].dirty || first_frame
         let now_step_ns: u64 = std.sys.Clock.now()
@@ -832,7 +908,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             if first_byte_ns > 0u64 {
                 if trace_on {
                     let lat: u64 = std.sys.Clock.now() - first_byte_ns
-                    write_err("latency_ns=${lat} poll_ns=${trace_poll_ns} step_ns=${step_ns} present_ns=${present_ns}\n")
+                    write_err("latency_ns=${lat} t_ms=${(std.sys.Clock.now() - run_start_ns) / 1_000_000u64} poll_ns=${trace_poll_ns} flush_ns=${trace_flush_ns} media_ns=${trace_media_ns} step_ns=${step_ns} present_ns=${present_ns}\n")
                 }
                 first_byte_ns = 0u64
             }
@@ -853,6 +929,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         }
         let _ = sl.sess.kill_and_close()
     }
+    write_last_size(app.win_w, app.win_h)
     sh.close()
     0u8
 }
