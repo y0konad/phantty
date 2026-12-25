@@ -17,7 +17,7 @@ export PHANTTY_TRACE_LATENCY=1
 
 # Each line is written as its own PTY chunk with a short gap, mimicking a
 # prompt being emitted, so we get one latency sample per chunk.
-CMD="i=0; while [ \$i -lt $LINES ]; do printf 'prompt-line-%03d\\n' \$i; i=\$((i+1)); sleep 0.004; done; sleep 2"
+CMD="sleep 0.6; i=0; while [ \$i -lt $LINES ]; do printf 'prompt-line-%03d\\n' \$i; i=\$((i+1)); sleep 0.004; done; sleep 2"
 timeout 6 "$BIN" -e "$CMD" 2>"$LOG" >/dev/null || true
 
 python3 - "$LOG" <<'EOF'

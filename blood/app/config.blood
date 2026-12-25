@@ -44,11 +44,31 @@ pub fn parse_hex_color(raw: str) -> Option<ui.terminal.Srgb> {
 /// Builds the effective `ui.terminal.Theme` from config overrides over `kind`.
 pub fn build_theme(cfg: Config, kind: ui.terminal.ThemeKind) -> ui.terminal.Theme {
     let t: ui.terminal.Theme = ui.terminal.Theme.for_kind(kind)
-    // phantty-default is the classic pure-black background with white text.
+    // phantty-default matches the Rust build: pure black/white, white cursor,
+    // selection #3E4451 and the Tomorrow-like 16-color palette.
     if cfg.theme == "phantty-default" {
         t.bg = ui.terminal.Srgb { r: 0u8, g: 0u8, b: 0u8 }
         t.fg = ui.terminal.Srgb { r: 255u8, g: 255u8, b: 255u8 }
+        t.cursor = ui.terminal.Srgb { r: 255u8, g: 255u8, b: 255u8 }
         t.cursor_text = ui.terminal.Srgb { r: 0u8, g: 0u8, b: 0u8 }
+        t.selection_bg = ui.terminal.Srgb { r: 62u8, g: 68u8, b: 81u8 }
+        t.selection_alpha = 1.0
+        t.ansi[0u64] = ui.terminal.Srgb { r: 29u8, g: 31u8, b: 33u8 }
+        t.ansi[1u64] = ui.terminal.Srgb { r: 204u8, g: 102u8, b: 102u8 }
+        t.ansi[2u64] = ui.terminal.Srgb { r: 181u8, g: 189u8, b: 104u8 }
+        t.ansi[3u64] = ui.terminal.Srgb { r: 240u8, g: 198u8, b: 116u8 }
+        t.ansi[4u64] = ui.terminal.Srgb { r: 129u8, g: 162u8, b: 190u8 }
+        t.ansi[5u64] = ui.terminal.Srgb { r: 178u8, g: 148u8, b: 187u8 }
+        t.ansi[6u64] = ui.terminal.Srgb { r: 138u8, g: 190u8, b: 183u8 }
+        t.ansi[7u64] = ui.terminal.Srgb { r: 197u8, g: 200u8, b: 198u8 }
+        t.ansi[8u64] = ui.terminal.Srgb { r: 102u8, g: 102u8, b: 102u8 }
+        t.ansi[9u64] = ui.terminal.Srgb { r: 213u8, g: 78u8, b: 83u8 }
+        t.ansi[10u64] = ui.terminal.Srgb { r: 185u8, g: 202u8, b: 74u8 }
+        t.ansi[11u64] = ui.terminal.Srgb { r: 231u8, g: 197u8, b: 71u8 }
+        t.ansi[12u64] = ui.terminal.Srgb { r: 122u8, g: 166u8, b: 218u8 }
+        t.ansi[13u64] = ui.terminal.Srgb { r: 195u8, g: 151u8, b: 216u8 }
+        t.ansi[14u64] = ui.terminal.Srgb { r: 112u8, g: 192u8, b: 177u8 }
+        t.ansi[15u64] = ui.terminal.Srgb { r: 234u8, g: 234u8, b: 234u8 }
     }
     match cfg.background {
         .Some(c) => t.bg = c,
@@ -81,6 +101,13 @@ pub fn build_theme(cfg: Config, kind: ui.terminal.ThemeKind) -> ui.terminal.Them
 pub fn apply_theme(mut pane: ui.terminal.PaneState, cfg: Config, kind: ui.terminal.ThemeKind) {
     let theme: ui.terminal.Theme = build_theme(cfg, kind)
     pane.set_custom_theme(move theme, kind)
+    pane.bg_alpha = 0.0
+}
+
+/// Window background RGB chosen before the pane paints (root fills it translucent once).
+pub fn window_bg(cfg: Config, kind: ui.terminal.ThemeKind) -> ui.terminal.Srgb {
+    let theme: ui.terminal.Theme = build_theme(cfg, kind)
+    theme.bg
 }
 
 pub fn config_clone(c: Config) -> Config {

@@ -1200,12 +1200,21 @@ static const struct wl_callback_listener frame_l = { .done = frame_done };
 
 // Asks to be told when the compositor has shown the next commit.
 UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
+    if (s->frame_cb) return;
     if (s->is_panel && !s->xdg_top) {
         WaylandRegistry *reg = wayland_registry(s);
         if (reg && reg->surface) layer_size(s, reg, false);
     }
     s->frame_cb = wl_surface_frame(s->wl_surf);
     if (s->frame_cb) wl_callback_add_listener(s->frame_cb, &frame_l, s);
+}
+
+// Mailbox present mode: never block a submit on the previous frame callback. A
+// callback still outstanding is left armed for throttling accounting; the next
+// present reuses it instead of allocating another.
+UI_LINUX_INTERNAL bool wayland_frame_ready_nowait(LinuxShell *s) {
+    if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return false;
+    return true;
 }
 
 UI_LINUX_INTERNAL void wayland_drop_frame(LinuxShell *s) {

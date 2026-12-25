@@ -264,7 +264,7 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     for (uint32_t i = 0; i < FONT_CACHE; i++) {
         if (t->fonts[i].used && (t->fonts[i].key >> 16) == face) drop_font(&t->fonts[i]);
     }
-    t->atlas_full = true;
+    if (t->shelf_y > 1u || t->shelf_x > 1u) t->atlas_full = true;
     forget_shapes(t);
     t->faces[face] = found;
     return found.set;

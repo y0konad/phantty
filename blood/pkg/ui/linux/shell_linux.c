@@ -617,7 +617,7 @@ UI_LINUX_INTERNAL void compose_reset(LinuxShell *s) {
 // Feeds one pressed key to the Compose state; true when a sequence took it. A key that breaks a
 // sequence types nothing, as in Xlib.
 static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_repeat, uint64_t ts) {
-    if (!s->compose) return false;
+    if (!s->compose) { compose_open(s); if (!s->compose) return false; }
     if (is_repeat) return s->compose_held;
     // Shift, AltGr and the other modifiers are ignored here and leave the sequence open.
     if (xkb_compose_state_feed(s->compose, sym) == XKB_COMPOSE_FEED_IGNORED) return false;
@@ -848,7 +848,6 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         s->gpu = ui_gpu_create(NULL, s->w_pt, s->h_pt, s->scale);
         ok = s->gpu != NULL;
     } else {
-        if (!s->no_key) compose_open(s);
         const char *wl = getenv("WAYLAND_DISPLAY");
         const char *x = getenv("DISPLAY");
         ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
@@ -858,7 +857,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         destroy_shell(s, false);
         return 0uLL;
     }
-    if (s->is_panel && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
+    if (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap) {
         ui_gpu_enable_transparency(s->gpu);
     }
     uint64_t handle = ui_host_table_alloc(&g_shells, s);
@@ -1658,7 +1657,7 @@ static uint64_t present_scene(
     if (s->kind == UI_SURFACE_WAYLAND) {
         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
         uint32_t w = s->w_pt, h = s->h_pt;
-        if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
+        if (!wayland_frame_ready_nowait(s) || s->w_pt != w || s->h_pt != h) return 0;
         wayland_request_frame(s);
     }
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);

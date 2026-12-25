@@ -6,7 +6,7 @@ namespace ui.terminal
 priv const se_BLINK_PERIOD_NS: u64 = 530_000_000u64
 priv const se_BLINK_IDLE_STOP_NS: u64 = 60_000_000_000u64
 /// Maximum duration a DEC 2026 synchronized-output hold defers snapshot publication (1 s).
-pub const SYNC_HOLD_MAX_NS: u64 = 1_000_000_000u64
+pub const SYNC_HOLD_MAX_NS: u64 = 50_000_000u64
 priv const se_RESIZE_DEBOUNCE_NS: u64 = 50_000_000u64
 priv const se_FIND_DEBOUNCE_NS: u64 = 50_000_000u64
 priv const se_DEFAULT_SCROLLBACK_LINES: u64 = 10_000u64
@@ -467,6 +467,29 @@ pub fn PaneState.restore_metadata(mut state: PaneState, title: str, cwd: str) {
 }
 
 /// Updates measured cell metrics and marks the pane dirty.
+/// Binds the face slots used to rasterize terminal text (regular/bold/italic/bold-italic).
+pub fn PaneState.set_faces(mut state: PaneState, mono: u8, bold: u8, italic: u8, bold_italic: u8) {
+    state.mono_face = mono
+    state.bold_face = bold
+    state.italic_face = italic
+    state.bold_italic_face = bold_italic
+    state.dirty = true
+}
+
+/// Applies a resize immediately (bypassing the 50 ms input debounce) and emits the PTY action.
+pub fn PaneState.resize_now(mut state: PaneState, width_pt: f32, height_pt: f32, mut actions: Vec<PaneAction>) {
+    if std.f32.is_finite(height_pt) && height_pt > 0.0 {
+        state.view_h_pt = height_pt
+    } else {
+        state.view_h_pt = 0.0
+    }
+    let next: vt.GridSize = state.metrics.grid_for(width_pt, height_pt)
+    state.pending_resize = .None
+    state.pending_resize_at_ns = .None
+    se_apply_resize(mut state, next, mut actions)
+    state.dirty = true
+}
+
 pub fn PaneState.set_metrics(mut state: PaneState, metrics: CellMetrics, font_size_pt: f32) {
     state.metrics = metrics
     if std.f32.is_finite(font_size_pt) && font_size_pt > 0.0 {
