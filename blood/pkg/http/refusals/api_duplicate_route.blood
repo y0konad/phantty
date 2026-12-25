@@ -1,0 +1,11 @@
+/// @derive(http.Api) must refuse two operations with the same normalized route: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service DuplicateRoute {
+    @http.get(path: "/items/{a}")
+    fn one(a: u64) -> str
+
+    @http.get(path: "/items/{b}")
+    fn two(b: u64) -> str
+}

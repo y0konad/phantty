@@ -1,0 +1,200 @@
+/// A server ends when the task scope it runs in is cancelled: after the turn it is in, without its drain.
+namespace http
+
+/// `Net` without native descriptors, which keeps `serve_on` on `Poll` where `io_uring` would serve.
+priv layer ScPollNet: std.sys.Net needs { std.sys.Net } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+priv service ScTicks {
+    fn tick() -> TickAction
+    fn count() -> u64
+}
+
+/// The second tick cancels `tok`, the scope around the server: by then the server has read what the client
+/// sent. The sixth stops a server that goes on, so that its test ends.
+priv layer ScTicksOf(tok: std.tasks.CancelToken): ScTicks needs { std.tasks.Tasks } {
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn tick() -> TickAction {
+        let before = seen.fetch_add(1, std.sync.Ordering.AcqRel)
+        if before == 1 { std.tasks.CancelToken.cancel(tok) }
+        if before >= 5 { TickAction.Stop } else { TickAction.Continue }
+    }
+    fn count() -> u64 { seen.load(std.sync.Ordering.Acquire) }
+}
+
+priv layer ScTicker: Ticker needs { ScTicks } {
+    fn on_tick(_now_ms: u64) -> TickAction { ScTicks.tick() }
+}
+
+/// A connection to `port` with half a request in it, which a drain would wait for.
+priv fn sc_half_request(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET / HTTP/1.1\r\nHost:")?
+    fd
+}
+
+/// Whether the server closed the connection behind `fd` without an answer.
+priv fn sc_was_closed(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let into = std.bytes.Bytes.new()
+    let got = std.sys.Net.recv_upto(fd, mut into, 64) catch {
+        e => if fetch_is_errno(e, std.os.ECONNRESET) { 0 } else { fail e },
+    }
+    got == 0
+}
+
+/// `Signals` that has one more SIGHUP each time it is asked.
+priv layer ScHups: std.sys.Signals needs { std.sys.Signals } {
+    fn try_recv(_w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } { .Some(.Hup) }
+    ..
+}
+
+@derive(Copy, Eq)
+priv enum ScServer { App, AppOnPoll, AppOnSignals, Exchange }
+
+/// Runs one server until its second tick cancels it. Answers how many ticks ran, and whether the
+/// connection with half a request was closed.
+priv fn sc_serve(which: ScServer) -> (u64, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, App, Exchange }
+    fails { std.sys.IoError, RouteConflict } {
+    let options = ServeOptions { tick_ms: .Some(5), drain_ms: 60_000 }
+    let listener = listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = sc_half_request(std.sys.Net.local_port(listener)?)?
+    defer std.sys.Net.close_quiet(move client)
+    let ticks = scope {
+        provide { ScTicksOf(std.tasks.scope_token()), ScTicker, SseHub.None, WorkerLane.None, PipeLane.None } {
+            match which {
+                .App => serve_on(listener, options, |_ms: u64| -> TickAction { ScTicks.tick() })?,
+                .AppOnPoll => provide { ScPollNet } {
+                    serve_on(listener, options, |_ms: u64| -> TickAction { ScTicks.tick() })?
+                },
+                .AppOnSignals => {
+                    let signals = std.sys.Signals.open([std.sys.Signal.Term])?
+                    defer { std.sys.Signals.close(move signals) ?? () }
+                    serve_on_signals(listener, signals, options, |_ms: u64| -> TickAction { ScTicks.tick() })?
+                },
+                _ => serve_exchange_on(listener, options)?,
+            }
+            ScTicks.count()
+        }
+    }
+    (ticks, sc_was_closed(client)?)
+}
+
+/// The same for a [[BoundServer]], which binds a listener of its own.
+priv fn sc_serve_bound() -> (u64, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Exchange } fails { std.sys.IoError, RouteConflict } {
+    let (server, handle) = BoundServer.bind(ServerConfig { tick_ms: .Some(5), drain_ms: 60_000 })?
+    defer handle.release()
+    let client = match (try sc_half_request(handle.port())) {
+        .Ok(fd) => fd,
+        .Err(e) => { server.close(); fail e },
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let ticks = scope {
+        provide { ScTicksOf(std.tasks.scope_token()), ScTicker, SseHub.None, WorkerLane.None, PipeLane.None } {
+            server.run()?
+            ScTicks.count()
+        }
+    }
+    (ticks, sc_was_closed(client)?)
+}
+
+test "a cancel ends a server after the turn it is in, without its drain" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks, GreetLayer, MinimalServerEx,
+    } {
+        assert sc_serve(ScServer.App)? == (2, true)
+        assert sc_serve(ScServer.AppOnPoll)? == (2, true)
+        assert sc_serve(ScServer.AppOnSignals)? == (2, true)
+        assert sc_serve(ScServer.Exchange)? == (2, true)
+        assert sc_serve_bound()? == (2, true)
+    }
+}
+
+/// Lets the first tick pass and stops the server with the second.
+priv fn sc_stop(ticks: std.sync.Atomic<u64>) -> TickAction {
+    if ticks.fetch_add(1, std.sync.Ordering.AcqRel) == 0 { TickAction.Continue } else { TickAction.Stop }
+}
+
+/// Whether a time limit of `ms` ended a server with half a request open, and how many ticks had run.
+priv fn sc_times_out(on_poll: bool, options: ServeOptions, ms: i64) -> (bool, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, App } fails { std.sys.IoError, RouteConflict } {
+    let listener = listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = sc_half_request(std.sys.Net.local_port(listener)?)?
+    defer std.sys.Net.close_quiet(move client)
+    let ticks = std.sync.Atomic.new(0u64)
+    let late = try {
+        with_timeout(std.time.millis(ms)) {
+            if on_poll {
+                provide { ScPollNet } { serve_on(listener, options, |_ms: u64| -> TickAction { sc_stop(ticks) })? }
+            } else {
+                serve_on(listener, options, |_ms: u64| -> TickAction { sc_stop(ticks) })?
+            }
+        }
+        false
+    } catch {
+        std.tasks.Timeout {} => true,
+        e => fail e,
+    }
+    (late, ticks.load(std.sync.Ordering.Acquire))
+}
+
+test "a time limit ends a server that waits or drains" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, GreetLayer } {
+        for on_poll in [false, true] {
+            // No tick is due before the limit: the server only waits.
+            assert sc_times_out(on_poll, ServeOptions { tick_ms: .Some(60_000) }, 50)? == (true, 0)
+            // The second tick starts a drain that would take a minute. A limit that came before it is
+            // tried again with more time.
+            let ms: i64 = 50
+            loop {
+                let (late, ticks) = sc_times_out(on_poll, ServeOptions { tick_ms: .Some(5), drain_ms: 60_000 }, ms)?
+                assert late
+                if ticks >= 2 { break }
+                assert ms <= 3_200
+                ms *= 2
+            }
+        }
+    }
+}
+
+test "a server started in a cancelled scope returns at once" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks, MinimalServerEx, Ticker.None, SseHub.None, WorkerLane.None, PipeLane.None,
+    } {
+        let listener = listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let signals = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let handler = NoopShardHandler {}
+        scope {
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            serve_handler(listener, mut handler, Config {}, 8)?
+            serve_on_signals_handler_plain(listener, mut handler, signals, ServeOptions {})?
+        }
+        let (hup_server, hup_handle) = BoundServer.bind(ServerConfig {})?
+        defer hup_handle.release()
+        scope {
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            provide { ScHups } { hup_server.run_on_signals(signals)? }
+        }
+        let tls_server = sock_test_server(["http/1.1"], 91u8)?
+        let (server, handle) = try {
+            BoundServer.bind(ServerConfig {})?
+        } catch {
+            e => { tls_server.close(); fail e },
+        }
+        defer handle.release()
+        scope {
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            server.run_tls(move tls_server)?
+        }
+    }
+}

@@ -1,0 +1,8 @@
+/// @derive(http.Api) must refuse a string literal for encoding: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service EncodingStrApi {
+    @http.get(path: "/e/{id}", encoding: "Strict")
+    fn get(id: u64) -> str
+}

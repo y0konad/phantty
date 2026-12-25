@@ -1,0 +1,67 @@
+namespace http
+
+test "H2Conn.respond_preencoded_200 fails before emitting HEADERS when buffered body exceeds cap" {
+    let pre_fields: Vec<H2Field> = [
+        H2Field.new(":status", "200"),
+        H2Field.new("content-length", "8"),
+    ]
+    let pre: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    hpack_encode_stateless(pre_fields, mut pre)
+    let base_list: u64 = (32 + 7 + 3) + (32 + 14 + 1)
+
+    let cout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let cc = H2Conn.open(.Client, H2Config {}, mut cout)
+    let req_h: Vec<H2Field> = [
+        H2Field.new(":method", b"GET"), H2Field.new(":scheme", b"https"),
+        H2Field.new(":authority", b"t.test"), H2Field.new(":path", b"/1"),
+    ]
+    let s1 = cc.request(H2Message { headers: move req_h }, mut cout)?
+
+    let sout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let sc = H2Conn.open(.Server, H2Config { max_send_buffered: 4 }, mut sout)
+    let sat: u64 = 0
+    while (sc.receive(cout.view_of(), mut sat, mut sout)?) is .Some(_) {}
+
+    sc.send_window = 0
+    let out_before: u64 = sout.len()
+    let sent_before: bool = sc.sent_headers
+    let reset_before: bool = sc.peer_table_pending_reset
+    assert (try sc.respond_preencoded_200(s1, pre.view_of(), base_list, 2, b"", b"12345678", false, mut sout)) is .Err(H2Error { code: .EnhanceYourCalm, .. })
+    assert sout.len() == out_before
+    assert sc.sent_headers == sent_before
+    assert sc.peer_table_pending_reset == reset_before
+
+    // Restoring send_window allows the stream to be answered cleanly (still .AwaitReply).
+    sc.send_window = 65535
+    sc.respond_preencoded_200(s1, pre.view_of(), base_list, 2, b"", b"12345678", false, mut sout)?
+    assert sout.len() > out_before
+}
+
+test "H2Conn.send_data and send_trailers fail on Failed phase and finish_grpc_ok_into rejects huge data_frame_pos" {
+    let cout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let cc = H2Conn.open(.Client, H2Config {}, mut cout)
+    let req_h: Vec<H2Field> = [
+        H2Field.new(":method", b"POST"), H2Field.new(":scheme", b"https"),
+        H2Field.new(":authority", b"t.test"), H2Field.new(":path", b"/grpc"),
+    ]
+    let _s1 = cc.request(H2Message { headers: move req_h }, mut cout)?
+
+    let sout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let sc = H2Conn.open(.Server, H2Config { mode: .Streaming }, mut sout)
+    let sat: u64 = 0
+    while (sc.receive_stream(cout.view_of(), mut sat, mut sout)?) is .Some(_) {}
+
+    // Overflowing data_frame_pos must fail .Internal instead of trapping on data_frame_pos + 14.
+    assert (try sc.finish_grpc_ok_into(1u32, std.u64.MAX, mut sout)) is .Err(H2Error { code: .Internal, .. })
+    assert (try sc.finish_grpc_ok_into(1u32, std.u64.MAX - 13u64, mut sout)) is .Err(H2Error { code: .Internal, .. })
+
+    // Transition stream 1 to .Streaming/.Open, then mark connection .Failed.
+    sc.send_headers(1u32, [H2Field.new(":status", "200")], false, mut sout)?
+    sc.phase = .Failed
+    let out_before: u64 = sout.len()
+    let win_before: i64 = sc.send_window
+    assert (try sc.send_data(1u32, b"payload", false, mut sout)) is .Err(H2Error { code: .Protocol, .. })
+    assert sout.len() == out_before && sc.send_window == win_before
+    assert (try sc.send_trailers(1u32, [H2Field.new("x-done", "1")], mut sout)) is .Err(H2Error { code: .Protocol, .. })
+    assert sout.len() == out_before
+}

@@ -1,0 +1,357 @@
+/// Unit tests for `ThemeSpec`, presets, design scale constants, and WCAG 2.1 contrast helpers.
+namespace ui.tokens.spec_tests
+
+priv const ALL_TONES: [ui.tokens.Tone; 6] = [
+    ui.tokens.Tone.Inherit,
+    ui.tokens.Tone.Sunken,
+    ui.tokens.Tone.Base,
+    ui.tokens.Tone.Raised,
+    ui.tokens.Tone.Overlay,
+    ui.tokens.Tone.Selected,
+]
+
+priv const SURFACE_TONES: [ui.tokens.Tone; 5] = [
+    ui.tokens.Tone.Sunken,
+    ui.tokens.Tone.Base,
+    ui.tokens.Tone.Raised,
+    ui.tokens.Tone.Overlay,
+    ui.tokens.Tone.Selected,
+]
+
+priv const ALL_TOKS: [ui.tokens.Tok; 6] = [
+    ui.tokens.Tok.Plain,
+    ui.tokens.Tok.Keyword,
+    ui.tokens.Tok.Type,
+    ui.tokens.Tok.Literal,
+    ui.tokens.Tok.Str,
+    ui.tokens.Tok.Comment,
+]
+
+priv const BASE_INKS: [ui.tokens.Ink; 8] = [
+    ui.tokens.Ink.Text,
+    ui.tokens.Ink.Quiet,
+    ui.tokens.Ink.Faint,
+    ui.tokens.Ink.Accent,
+    ui.tokens.Ink.Link,
+    ui.tokens.Ink.Ok,
+    ui.tokens.Ink.Warn,
+    ui.tokens.Ink.Danger,
+]
+
+priv const AA_INKS: [ui.tokens.Ink; 7] = [
+    ui.tokens.Ink.Text,
+    ui.tokens.Ink.Quiet,
+    ui.tokens.Ink.Accent,
+    ui.tokens.Ink.Link,
+    ui.tokens.Ink.Ok,
+    ui.tokens.Ink.Warn,
+    ui.tokens.Ink.Danger,
+]
+
+priv fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn is_neutral_grey(rgb: u32) -> bool {
+    let r: u32 = (rgb >> 16u32) & 255u32
+    let g: u32 = (rgb >> 8u32) & 255u32
+    let b: u32 = rgb & 255u32
+    r == g && g == b
+}
+
+priv fn specs_equal(a: ui.tokens.ThemeSpec, b: ui.tokens.ThemeSpec) -> bool {
+    if a.is_dark != b.is_dark
+        || a.border_rgb != b.border_rgb
+        || a.border_alpha != b.border_alpha
+        || a.focus_rgb != b.focus_rgb
+    {
+        return false
+    }
+    for i in 0u64..5u64 {
+        if a.tones[i] != b.tones[i] { return false }
+    }
+    for i in 0u64..8u64 {
+        if a.inks[i] != b.inks[i] { return false }
+    }
+    true
+}
+
+priv fn assert_matches_theme(spec: ui.tokens.ThemeSpec, theme: ui.tokens.Theme, expect_dark: bool) {
+    assert spec.is_dark == expect_dark
+    for t in ALL_TONES {
+        assert spec.tone_rgb(t) == theme.tone(t).rgb
+    }
+    assert spec.tone_rgb(ui.tokens.Tone.Inherit) == spec.tone_rgb(ui.tokens.Tone.Base)
+    for ink in BASE_INKS {
+        assert spec.ink_rgb(ink) == theme.ink(ink).rgb
+    }
+    assert spec.ink_rgb(ui.tokens.Ink.Title) == theme.ink(ui.tokens.Ink.Title).rgb
+    assert spec.ink_rgb(ui.tokens.Ink.Title) == spec.ink_rgb(ui.tokens.Ink.Text)
+    for tok in ALL_TOKS {
+        let code_ink: ui.tokens.Ink = ui.tokens.Ink.Code { tok }
+        assert spec.ink_rgb(code_ink) == theme.ink(code_ink).rgb
+        assert spec.ink_rgb(code_ink) == spec.ink_rgb(tok.ink())
+    }
+    assert spec.focus_rgb == theme.ink(ui.tokens.Ink.Accent).rgb
+    assert spec.border_alpha > 0.0 && spec.border_alpha <= 1.0
+}
+
+test "dark and light ThemeSpec match existing DARK and LIGHT tables for every tone and ink" {
+    let dark: ui.tokens.ThemeSpec = ui.tokens.ThemeSpec.dark()
+    let light: ui.tokens.ThemeSpec = ui.tokens.ThemeSpec.light()
+    assert_matches_theme(dark, ui.tokens.Theme.Dark, true)
+    assert_matches_theme(light, ui.tokens.Theme.Light, false)
+    for i in 0u64..5u64 {
+        assert dark.tones[i] == ui.tokens.DARK_TONES[i].rgb
+        assert light.tones[i] == ui.tokens.LIGHT_TONES[i].rgb
+    }
+    for i in 0u64..8u64 {
+        assert dark.inks[i] == ui.tokens.DARK_INKS[i].rgb
+        assert light.inks[i] == ui.tokens.LIGHT_INKS[i].rgb
+    }
+    assert specs_equal(dark, ui.tokens.ThemeSpec.from_theme(ui.tokens.Theme.Dark))
+    assert specs_equal(light, ui.tokens.ThemeSpec.from_theme(ui.tokens.Theme.Light))
+    assert specs_equal(dark, ui.tokens.Theme.Dark.spec())
+    assert specs_equal(light, ui.tokens.Theme.Light.spec())
+}
+
+test "design scale constants hold expected values and ascend strictly" {
+    assert ui.tokens.SPACE_XS == 4.0
+    assert ui.tokens.SPACE_SM == 8.0
+    assert ui.tokens.SPACE_MD == 12.0
+    assert ui.tokens.SPACE_LG == 16.0
+    assert ui.tokens.SPACE_XL == 24.0
+    assert ui.tokens.SPACE_2XL == 32.0
+    assert ui.tokens.RADIUS_NONE == 0.0
+    assert ui.tokens.RADIUS_SM == 4.0
+    assert ui.tokens.RADIUS_MD == 6.0
+    assert ui.tokens.RADIUS_LG == 8.0
+    assert ui.tokens.RADIUS_XL == 12.0
+    assert ui.tokens.BORDER_HAIRLINE == 1.0
+    assert ui.tokens.BORDER_FOCUS == 2.0
+    assert ui.tokens.SPACE_XS < ui.tokens.SPACE_SM
+    assert ui.tokens.SPACE_SM < ui.tokens.SPACE_MD
+    assert ui.tokens.SPACE_MD < ui.tokens.SPACE_LG
+    assert ui.tokens.SPACE_LG < ui.tokens.SPACE_XL
+    assert ui.tokens.SPACE_XL < ui.tokens.SPACE_2XL
+    assert ui.tokens.RADIUS_NONE < ui.tokens.RADIUS_SM
+    assert ui.tokens.RADIUS_SM < ui.tokens.RADIUS_MD
+    assert ui.tokens.RADIUS_MD < ui.tokens.RADIUS_LG
+    assert ui.tokens.RADIUS_LG < ui.tokens.RADIUS_XL
+    assert ui.tokens.BORDER_HAIRLINE < ui.tokens.BORDER_FOCUS
+}
+
+test "relative_luminance and contrast_ratio match WCAG 2.1 identities and references" {
+    assert ui.tokens.relative_luminance(0x000000u32) == 0.0
+    assert ui.tokens.relative_luminance(0xffffffu32) == 1.0
+    assert near(ui.tokens.relative_luminance(0xff0000u32), 0.2126, 1.0e-5)
+    assert near(ui.tokens.relative_luminance(0x00ff00u32), 0.7152, 1.0e-5)
+    assert near(ui.tokens.relative_luminance(0x0000ffu32), 0.0722, 1.0e-5)
+    // Upper 8 bits above 0xRRGGBB are ignored.
+    assert ui.tokens.relative_luminance(0xab12_3456u32) == ui.tokens.relative_luminance(0x123456u32)
+    // Linear segment (10/255 <= 0.04045) and gamma segment (11/255 > 0.04045).
+    assert near(ui.tokens.relative_luminance(0x0a0a0au32), 0.00303527, 1.0e-6)
+    assert near(ui.tokens.relative_luminance(0x0b0b0bu32), 0.00334654, 1.0e-6)
+
+    assert near(ui.tokens.contrast_ratio(0xffffffu32, 0x000000u32), 21.0, 1.0e-5)
+    let samples: [u32; 5] = [0x000000u32, 0x0f1216u32, 0x767676u32, 0xe8605bu32, 0xffffffu32]
+    for a in samples {
+        assert ui.tokens.contrast_ratio(a, a) == 1.0
+        for b in samples {
+            assert ui.tokens.contrast_ratio(a, b) == ui.tokens.contrast_ratio(b, a)
+        }
+    }
+
+    assert near(ui.tokens.contrast_ratio(0x767676u32, 0xffffffu32), 4.542225, 1.0e-4)
+    assert ui.tokens.meets_aa(0x767676u32, 0xffffffu32)
+    assert ui.tokens.meets_aa_large(0x767676u32, 0xffffffu32)
+    assert !ui.tokens.meets_aaa(0x767676u32, 0xffffffu32)
+
+    assert near(ui.tokens.contrast_ratio(0x777777u32, 0xffffffu32), 4.478089, 1.0e-4)
+    assert !ui.tokens.meets_aa(0x777777u32, 0xffffffu32)
+    assert ui.tokens.meets_aa_large(0x777777u32, 0xffffffu32)
+
+    assert near(ui.tokens.contrast_ratio(0x595959u32, 0xffffffu32), 7.004729, 1.0e-4)
+    assert ui.tokens.meets_aaa(0x595959u32, 0xffffffu32)
+
+    assert near(ui.tokens.contrast_ratio(0x949494u32, 0xffffffu32), 3.033470, 1.0e-4)
+    assert ui.tokens.meets_aa_large(0x949494u32, 0xffffffu32)
+    assert !ui.tokens.meets_aa(0x949494u32, 0xffffffu32)
+
+    assert near(ui.tokens.contrast_ratio(0x959595u32, 0xffffffu32), 2.995346, 1.0e-4)
+    assert !ui.tokens.meets_aa_large(0x959595u32, 0xffffffu32)
+
+    assert near(ui.tokens.contrast_ratio(0x808080u32, 0x000000u32), 5.317210, 1.0e-4)
+}
+
+test "every built-in preset meets AA for primary inks and AA-large for faint" {
+    let presets: [ui.tokens.ThemeSpec; 4] = [
+        ui.tokens.ThemeSpec.dark(),
+        ui.tokens.ThemeSpec.light(),
+        ui.tokens.ThemeSpec.neutral_dark(),
+        ui.tokens.ThemeSpec.high_contrast_dark(),
+    ]
+    for p in presets {
+        let base: u32 = p.tone_rgb(ui.tokens.Tone.Base)
+        let raised: u32 = p.tone_rgb(ui.tokens.Tone.Raised)
+        for ink in AA_INKS {
+            let fg: u32 = p.ink_rgb(ink)
+            assert ui.tokens.meets_aa(fg, base)
+            assert ui.tokens.meets_aa(fg, raised)
+        }
+        let faint: u32 = p.ink_rgb(ui.tokens.Ink.Faint)
+        for t in SURFACE_TONES {
+            assert ui.tokens.meets_aa_large(faint, p.tone_rgb(t))
+        }
+    }
+    let dark_accent_cr: f32 = ui.tokens.contrast_ratio(
+        ui.tokens.DARK_INKS[3].rgb,
+        ui.tokens.DARK_TONES[1].rgb,
+    )
+    assert dark_accent_cr > 5.5 && dark_accent_cr < 5.7
+    let light_accent_cr: f32 = ui.tokens.contrast_ratio(
+        ui.tokens.LIGHT_INKS[3].rgb,
+        ui.tokens.LIGHT_TONES[1].rgb,
+    )
+    assert light_accent_cr > 5.1 && light_accent_cr < 5.3
+}
+
+test "neutral_dark is zero-chroma and strictly ascending across all five surfaces" {
+    let n: ui.tokens.ThemeSpec = ui.tokens.ThemeSpec.neutral_dark()
+    assert n.is_dark
+    for i in 0u64..5u64 {
+        assert is_neutral_grey(n.tones[i])
+    }
+    for i in 0u64..3u64 {
+        assert is_neutral_grey(n.inks[i])
+    }
+    for i in 0u64..4u64 {
+        assert ui.tokens.relative_luminance(n.tones[i]) < ui.tokens.relative_luminance(n.tones[i + 1u64])
+    }
+    assert n.focus_rgb == n.ink_rgb(ui.tokens.Ink.Accent)
+    assert n.tones[0] == 0x0c0c0cu32
+    assert n.tones[1] == 0x111111u32
+    assert n.tones[2] == 0x161616u32
+    assert n.tones[3] == 0x1d1d1du32
+    assert n.tones[4] == 0x262626u32
+}
+
+test "high_contrast_dark starts at true black and meets AAA on Base and Raised" {
+    let hc: ui.tokens.ThemeSpec = ui.tokens.ThemeSpec.high_contrast_dark()
+    assert hc.is_dark
+    assert hc.tones[0] == 0x000000u32
+    assert hc.tones[1] == 0x0a0a0au32
+    assert hc.tones[2] == 0x141414u32
+    assert hc.tones[3] == 0x1f1f1fu32
+    assert hc.tones[4] == 0x2b2b2bu32
+    assert hc.ink_rgb(ui.tokens.Ink.Text) == 0xffffffu32
+    assert hc.ink_rgb(ui.tokens.Ink.Quiet) == 0xd4d4d4u32
+    assert hc.ink_rgb(ui.tokens.Ink.Faint) == 0xa6a6a6u32
+    for i in 0u64..4u64 {
+        assert ui.tokens.relative_luminance(hc.tones[i]) < ui.tokens.relative_luminance(hc.tones[i + 1u64])
+    }
+    let base: u32 = hc.tone_rgb(ui.tokens.Tone.Base)
+    let raised: u32 = hc.tone_rgb(ui.tokens.Tone.Raised)
+    assert ui.tokens.meets_aaa(hc.ink_rgb(ui.tokens.Ink.Text), base)
+    assert ui.tokens.meets_aaa(hc.ink_rgb(ui.tokens.Ink.Quiet), base)
+    for ink in BASE_INKS {
+        let fg: u32 = hc.ink_rgb(ink)
+        assert ui.tokens.meets_aaa(fg, base)
+        assert ui.tokens.meets_aaa(fg, raised)
+        for t in SURFACE_TONES {
+            assert ui.tokens.meets_aa(fg, hc.tone_rgb(t))
+        }
+    }
+    assert hc.border_alpha >= 0.4 && hc.border_alpha <= 1.0
+    assert hc.focus_rgb == hc.ink_rgb(ui.tokens.Ink.Accent)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_builders() -> (ui.tokens.ThemeSpec, ui.tokens.ThemeSpec, f32) {
+    let orig: ui.tokens.ThemeSpec = ui.tokens.ThemeSpec.dark()
+    let updated: ui.tokens.ThemeSpec = orig
+        .with_accent(0x3366ffu32)
+        .with_tone(ui.tokens.Tone.Raised, 0x222222u32)
+        .with_ink(ui.tokens.Ink.Ok, 0x00cc66u32)
+        .with_focus(0xffaa00u32)
+        .with_border(0x888888u32, 0.25)
+    let cr: f32 = ui.tokens.contrast_ratio(
+        updated.ink_rgb(ui.tokens.Ink.Ok),
+        updated.tone_rgb(ui.tokens.Tone.Raised),
+    )
+    (orig, updated, cr)
+}
+
+test "builders are pure value updates and allocate zero heap memory" {
+    let (orig, updated, cr) = run_zero_alloc_builders()
+    assert specs_equal(orig, ui.tokens.ThemeSpec.dark())
+    assert updated.ink_rgb(ui.tokens.Ink.Accent) == 0x3366ffu32
+    assert updated.tone_rgb(ui.tokens.Tone.Raised) == 0x222222u32
+    assert updated.ink_rgb(ui.tokens.Ink.Ok) == 0x00cc66u32
+    assert updated.focus_rgb == 0xffaa00u32
+    assert updated.border_rgb == 0x888888u32
+    assert updated.border_alpha == 0.25
+    assert updated.is_dark == orig.is_dark
+    assert updated.tone_rgb(ui.tokens.Tone.Base) == orig.tone_rgb(ui.tokens.Tone.Base)
+    assert updated.ink_rgb(ui.tokens.Ink.Text) == orig.ink_rgb(ui.tokens.Ink.Text)
+    assert cr > 4.5
+
+    // with_accent updates both Accent and focus_rgb; with_ink leaves focus_rgb intact.
+    let acc: ui.tokens.ThemeSpec = orig.with_accent(0x11aaeeu32)
+    assert acc.ink_rgb(ui.tokens.Ink.Accent) == 0x11aaeeu32
+    assert acc.focus_rgb == 0x11aaeeu32
+    let ink_only: ui.tokens.ThemeSpec = orig.with_ink(ui.tokens.Ink.Accent, 0xee11aau32)
+    assert ink_only.ink_rgb(ui.tokens.Ink.Accent) == 0xee11aau32
+    assert ink_only.focus_rgb == orig.focus_rgb
+    let focus_only: ui.tokens.ThemeSpec = orig.with_focus(0x123456u32)
+    assert focus_only.focus_rgb == 0x123456u32
+    assert focus_only.ink_rgb(ui.tokens.Ink.Accent) == orig.ink_rgb(ui.tokens.Ink.Accent)
+
+    // Inherit resolves to Base; Title resolves to Text; Code resolves via Tok.ink.
+    let inh: ui.tokens.ThemeSpec = orig.with_tone(ui.tokens.Tone.Inherit, 0x101010u32)
+    assert inh.tone_rgb(ui.tokens.Tone.Base) == 0x101010u32
+    assert inh.tone_rgb(ui.tokens.Tone.Inherit) == 0x101010u32
+    let titled: ui.tokens.ThemeSpec = orig.with_ink(ui.tokens.Ink.Title, 0xfefefeu32)
+    assert titled.ink_rgb(ui.tokens.Ink.Text) == 0xfefefeu32
+    assert titled.ink_rgb(ui.tokens.Ink.Title) == 0xfefefeu32
+    let coded: ui.tokens.ThemeSpec = orig.with_ink(ui.tokens.Ink.Code { tok: ui.tokens.Tok.Keyword }, 0x44aaffu32)
+    assert coded.ink_rgb(ui.tokens.Ink.Link) == 0x44aaffu32
+    assert coded.ink_rgb(ui.tokens.Ink.Code { tok: ui.tokens.Tok.Type }) == 0x44aaffu32
+}
+
+test "WCAG predicates evaluate in f64 without f32-rounding false passes" {
+    // Pairs strictly below 3.0, 4.5, and 7.0 whose f64 ratio rounds up to the threshold in f32.
+    assert !ui.tokens.meets_aa_large(0x4f6830u32, 0x0f1216u32)
+    assert !ui.tokens.meets_aa_large(0x0f1216u32, 0x4f6830u32)
+    assert !ui.tokens.meets_aa_large(0xc40667u32, 0x15191eu32)
+    assert !ui.tokens.meets_aa_large(0x15191eu32, 0xc40667u32)
+    assert !ui.tokens.meets_aa(0x458301u32, 0x000000u32)
+    assert !ui.tokens.meets_aa(0x000000u32, 0x458301u32)
+    assert !ui.tokens.meets_aa(0x9a6c5au32, 0xffffffu32)
+    assert !ui.tokens.meets_aa(0xffffffu32, 0x9a6c5au32)
+    assert !ui.tokens.meets_aaa(0x80ab45u32, 0x0f1216u32)
+    assert !ui.tokens.meets_aaa(0x0f1216u32, 0x80ab45u32)
+    assert !ui.tokens.meets_aaa(0x07b19du32, 0x111111u32)
+    assert !ui.tokens.meets_aaa(0x111111u32, 0x07b19du32)
+}
+
+test "ThemeSpec builders mask upper RGB byte and clamp border_alpha NaN-safely" {
+    let base: ui.tokens.ThemeSpec = ui.tokens.ThemeSpec.dark()
+    assert base.with_tone(ui.tokens.Tone.Base, 0x0311_2233u32).tone_rgb(ui.tokens.Tone.Base) == 0x112233u32
+    assert base.with_ink(ui.tokens.Ink.Text, 0xff44_5566u32).ink_rgb(ui.tokens.Ink.Text) == 0x445566u32
+    let acc: ui.tokens.ThemeSpec = base.with_accent(0xab77_8899u32)
+    assert acc.ink_rgb(ui.tokens.Ink.Accent) == 0x778899u32 && acc.focus_rgb == 0x778899u32
+    assert base.with_focus(0xcd12_3456u32).focus_rgb == 0x123456u32
+    let b0: ui.tokens.ThemeSpec = base.with_border(0xefaa_bbccu32, 0.0)
+    assert b0.border_rgb == 0xaabbccu32 && b0.border_alpha == 0.0
+    assert base.with_border(0xffffffu32, 1.0).border_alpha == 1.0
+    assert base.with_border(0xffffffu32, -0.5).border_alpha == 0.0
+    assert base.with_border(0xffffffu32, 1.5).border_alpha == 1.0
+    let zero: f32 = 0.0
+    let nan_v: f32 = zero / zero
+    let pos_inf: f32 = 1.0 / zero
+    let neg_inf: f32 = -1.0 / zero
+    assert base.with_border(0xffffffu32, nan_v).border_alpha == 0.0
+    assert base.with_border(0xffffffu32, pos_inf).border_alpha == 1.0
+    assert base.with_border(0xffffffu32, neg_inf).border_alpha == 0.0
+}

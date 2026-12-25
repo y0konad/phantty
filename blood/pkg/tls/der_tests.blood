@@ -1,0 +1,836 @@
+namespace tls
+
+/// What a helper below answers when the value was refused at its own identifier octet, offset 0;
+/// a refusal that names any other offset answers `DER_NO + 1`, which no test expects.
+pub const DER_NO: u64 = 0xfffffffffffffff0
+
+pub fn der_no(at: u64) -> u64 { if at == 0 { DER_NO } else { DER_NO + 1 } }
+
+/// The offset at which reading every value of `src`, one after another, is refused, or `DER_NO`
+/// when all of them are read.
+pub fn der_refused_at(src: str) -> u64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            while !r.done() { let _item = r.next(d)? }
+            DER_NO
+        } catch { BadDer { at } => at }
+    }
+}
+
+/// The body length of the one value `header` begins once `n` bytes of contents follow it, or
+/// `DER_NO`.
+pub fn der_body_len(header: str, n: u64) -> u64 {
+    let v: Vec<u8> = hex(header)
+    for i in 0..n { v.push(0x61) }
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let item = r.next(d)?
+            r.finish()?
+            if item.whole.len.to_u64() == d.len && item.body.off.to_u64() + item.body.len.to_u64() == d.len { item.body.len.to_u64() } else { DER_NO + 2 }
+        } catch { BadDer { at } => der_no(at) }
+    }
+}
+
+/// How many values deep a reader gets by entering the first value of each range in turn.
+pub fn der_descend(src: [u8], r: DerReader, n: u64) -> u64 {
+    let cur: DerReader = r
+    try {
+        let item = cur.next(src)?
+        let inner = cur.enter(item)?
+        der_descend(src, inner, n + 1)
+    } catch { BadDer { .. } => n }
+}
+
+pub fn der_depth_of(src: str) -> u64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        der_descend(d, DerReader.new(d), 0)
+    }
+}
+
+/// 1 for true, 0 for false.
+pub fn der_bool_of(src: str) -> u64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let item = r.next(d)?
+            if der_bool(d, item)? { 1 } else { 0 }
+        } catch { BadDer { at } => der_no(at) }
+    }
+}
+
+/// The magnitude's range as offset * 1000 + length.
+pub fn der_uint_of(src: str) -> u64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let item = r.next(d)?
+            let m = der_uint(d, item)?
+            m.off.to_u64() * 1000 + m.len.to_u64()
+        } catch { BadDer { at } => der_no(at) }
+    }
+}
+
+pub fn der_u64_of(src: str) -> u64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let item = r.next(d)?
+            der_u64(d, item)?
+        } catch { BadDer { at } => der_no(at) }
+    }
+}
+
+/// The bit string's bytes and unused count as offset * 100000 + length * 10 + unused.
+pub fn der_bits_of(src: str) -> u64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let item = r.next(d)?
+            let b = der_bits(d, item)?
+            b.bytes.off.to_u64() * 100000 + b.bytes.len.to_u64() * 10 + b.unused.to_u64()
+        } catch { BadDer { at } => der_no(at) }
+    }
+}
+
+/// The OID's contents as offset * 1000 + length.
+pub fn der_oid_of(src: str) -> u64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let item = r.next(d)?
+            let o = der_oid(d, item)?
+            o.off.to_u64() * 1000 + o.len.to_u64()
+        } catch { BadDer { at } => der_no(at) }
+    }
+}
+
+pub fn der_null_ok(src: str) -> bool {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let item = r.next(d)?
+            der_null(d, item)?
+            true
+        } catch { BadDer { .. } => false }
+    }
+}
+
+/// What `der_time_of` answers for a time that was refused: no certificate is that old.
+pub const DER_NO_TIME: i64 = -99999999999
+
+pub fn der_time_of(src: str) -> i64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let item = r.next(d)?
+            der_time(d, item)?
+        } catch { BadDer { at } => if at == 0 { DER_NO_TIME } else { DER_NO_TIME + 1 } }
+    }
+}
+
+/// Unix seconds of `year`-`month`-`day` at midnight, written as a GeneralizedTime, or
+/// `DER_NO_TIME` when `der_time` refuses it.
+pub fn der_generalized_time(year: u64, month: u64, day: u64) -> i64 {
+    let v: Vec<u8> = [DER_GENERALIZED_TIME, 15]
+    let shifts: [u64; 4] = [1000, 100, 10, 1]
+    for shift in shifts { v.push((0x30 + (year / shift) % 10).to_u8()) }
+    for value in [month, day] {
+        v.push((0x30 + value / 10).to_u8())
+        v.push((0x30 + value % 10).to_u8())
+    }
+    for _i in 0..6 { v.push(0x30) }
+    v.push(0x5a)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let item = r.next(d)?
+            der_time(d, item)?
+        } catch { BadDer { at } => if at == 0 { DER_NO_TIME } else { DER_NO_TIME + 1 } }
+    }
+}
+
+/// The signed integer's range as offset * 1000 + length, its sign octet kept.
+pub fn der_int_of(src: str) -> u64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let item = r.next(d)?
+            let i = der_int(d, item)?
+            i.off.to_u64() * 1000 + i.len.to_u64()
+        } catch { BadDer { at } => der_no(at) }
+    }
+}
+
+test "DER reads a value's identifier and where it sits" {
+    let v: Vec<u8> = hex("05000403616263")
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        assert !r.done()
+        assert (r.peek(d) ?? 0) == DER_NULL
+        let null = r.next(d)?
+        assert null.tag == DER_NULL
+        assert null.whole.off == 0
+        assert null.whole.len == 2
+        assert null.body.off == 2
+        assert null.body.len == 0
+        assert (r.peek(d) ?? 0) == DER_OCTET_STRING
+        let text = r.expect(d, DER_OCTET_STRING)?
+        assert text.tag == DER_OCTET_STRING
+        assert text.whole.off == 2
+        assert text.whole.len == 5
+        assert text.body.off == 4
+        assert text.body.len == 3
+        assert is_hex(span_bytes(d, text.body), "616263")
+        assert r.done()
+        assert (r.peek(d) ?? 0xee) == 0xee
+        r.finish()?
+    }
+}
+
+test "DER takes each length in its shortest form only (X.690 §10.1)" {
+    // The short form up to 127, one length octet from 128, two from 256.
+    assert der_body_len("0400", 0) == 0
+    assert der_body_len("0401", 1) == 1
+    assert der_body_len("047f", 127) == 127
+    assert der_body_len("048180", 128) == 128
+    assert der_body_len("0481ff", 255) == 255
+    assert der_body_len("04820100", 256) == 256
+    assert der_body_len("0482ffff", 65535) == 65535
+    assert der_body_len("0483010000", 65536) == 65536
+    // The long form for a length the short form holds.
+    assert der_body_len("048100", 0) == DER_NO
+    assert der_body_len("048101", 1) == DER_NO
+    assert der_body_len("04817f", 127) == DER_NO
+    // A leading zero length octet.
+    assert der_body_len("04820080", 128) == DER_NO
+    assert der_body_len("048200ff", 255) == DER_NO
+    assert der_body_len("0483000100", 256) == DER_NO
+    assert der_body_len("048400010000", 65536) == DER_NO
+    // The indefinite form, and the reserved first octet 0xff.
+    assert der_body_len("0480", 0) == DER_NO
+    assert der_body_len("2480", 2) == DER_NO
+    assert der_body_len("04ff", 0) == DER_NO
+    // More than four length octets, however small the length they spell.
+    assert der_body_len("04850100000000", 16) == DER_NO
+    assert der_body_len("04880000000000000001", 1) == DER_NO
+}
+
+test "DER refuses a value that runs past its range" {
+    // No length octet, a length octet missing, contents missing, one byte of contents missing.
+    assert der_refused_at("04") == 0
+    assert der_refused_at("0482") == 0
+    assert der_refused_at("048201") == 0
+    assert der_refused_at("0403") == 0
+    assert der_refused_at("04036162") == 0
+    assert der_refused_at("048401000000") == 0
+    // The refusal names the identifier octet of the value at fault: here the second, then the third.
+    assert der_refused_at("05000403ab") == 2
+    assert der_refused_at("0500040161048100") == 5
+    // Whole values and nothing else.
+    assert der_refused_at("") == DER_NO
+    assert der_refused_at("0500") == DER_NO
+    assert der_refused_at("05000403616263") == DER_NO
+}
+
+test "DER refuses a high tag number (X.690 §8.1.2.4)" {
+    // The low five bits all set announce a tag number in the bytes that follow; X.509 has none.
+    assert der_refused_at("1f2000") == 0
+    assert der_refused_at("3f2000") == 0
+    assert der_refused_at("9f2000") == 0
+    assert der_refused_at("bf8f0100") == 0
+    assert der_refused_at("05001f2000") == 2
+    // Tag number 30 is the highest that fits one octet, in any class.
+    assert der_refused_at("1e00") == DER_NO
+    assert der_refused_at("be00") == DER_NO
+}
+
+test "DER refuses EOC and a universal form no value has (X.690 §8.1.2, §10.2)" {
+    // EOC (tag number 0) is BER's end marker; DER has no use for it.
+    assert der_refused_at("0000") == 0
+    assert der_refused_at("000100") == 0
+    assert der_refused_at("2000") == 0
+    assert der_refused_at("05000000") == 2
+    // Tag number 15 is reserved.
+    assert der_refused_at("0f00") == 0
+    assert der_refused_at("2f00") == 0
+    // SEQUENCE, SET, EXTERNAL, EMBEDDED PDV and CHARACTER STRING are constructed types.
+    assert der_refused_at("1000") == 0
+    assert der_refused_at("1100") == 0
+    assert der_refused_at("0800") == 0
+    assert der_refused_at("0b00") == 0
+    assert der_refused_at("1d00") == 0
+    // Every other universal type is primitive.
+    assert der_refused_at("2101ff") == 0
+    assert der_refused_at("220105") == 0
+    assert der_refused_at("230100") == 0
+    assert der_refused_at("2400") == 0
+    // The constructed identifiers those types do have read.
+    assert der_refused_at("2800") == DER_NO
+    assert der_refused_at("2b00") == DER_NO
+    assert der_refused_at("3d00") == DER_NO
+}
+
+test "a context-specific identifier is not judged as a universal form" {
+    // [0] EXPLICIT, [2] IMPLICIT INTEGER, [3] IMPLICIT BIT STRING, [6] IMPLICIT OID.
+    assert der_refused_at("8000") == DER_NO
+    assert der_refused_at("a003020105") == DER_NO
+    assert der_refused_at("820105") == DER_NO
+    assert der_refused_at("830200ff") == DER_NO
+    assert der_refused_at("86012a") == DER_NO
+    // The implicit contents decode as the type behind the tag.
+    let v: Vec<u8> = hex("820105830200ff86012a")
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        let n = r.next(d)?
+        assert der_u64(d, n)? == 5
+        let b = r.next(d)?
+        let bits = der_bits(d, b)?
+        assert bits.unused == 0
+        assert is_hex(span_bytes(d, bits.bytes), "ff")
+        let o = r.next(d)?
+        assert is_hex(span_bytes(d, der_oid(d, o)?), "2a")
+        r.finish()?
+    }
+}
+
+test "der_context spells the identifier of a context tag" {
+    assert der_context(0, true) == 0xa0
+    assert der_context(3, true) == 0xa3
+    assert der_context(0, false) == 0x80
+    assert der_context(2, false) == 0x82
+    assert der_context(7, false) == 0x87
+    assert der_context(30, true) == 0xbe
+}
+
+test "DER expects, enters and finishes a SEQUENCE" {
+    let v: Vec<u8> = hex("3005020105050004017a")
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        let seq = r.expect(d, DER_SEQUENCE)?
+        let inner = r.enter(seq)?
+        assert !inner.done()
+        let n = inner.expect(d, DER_INTEGER)?
+        assert der_u64(d, n)? == 5
+        let z = inner.expect(d, DER_NULL)?
+        der_null(d, z)?
+        // The inner cursor stops at the end of the SEQUENCE, though the buffer goes on.
+        assert inner.done()
+        assert (inner.peek(d) ?? 0xee) == 0xee
+        inner.finish()?
+        assert !r.done()
+        let tail = r.expect(d, DER_OCTET_STRING)?
+        assert tail.whole.off == 7
+        r.finish()?
+    }
+}
+
+/// Where `expect` of `tag` refuses the first value of `src`, or `DER_NO` when it is taken.
+pub fn der_expect_at(src: str, tag: u8) -> u64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let _skip = r.next(d)?
+            let _item = r.expect(d, tag)?
+            DER_NO
+        } catch { BadDer { at } => at }
+    }
+}
+
+/// Where `finish` refuses a SEQUENCE of `src` after `take` of its values were read, or `DER_NO`.
+pub fn der_finish_at(src: str, take: u64) -> u64 {
+    let v: Vec<u8> = hex(src)
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        try {
+            let seq = r.expect(d, DER_SEQUENCE)?
+            let inner = r.enter(seq)?
+            for i in 0..take { let _item = inner.next(d)? }
+            inner.finish()?
+            DER_NO
+        } catch { BadDer { at } => at }
+    }
+}
+
+test "DER names the byte where an expectation or a finish fails" {
+    // `expect` refuses at the identifier it did not want, and when nothing is left, at the end.
+    assert der_expect_at("05000201ff", DER_INTEGER) == DER_NO
+    assert der_expect_at("05000201ff", DER_OID) == 2
+    assert der_expect_at("05003000", DER_SET) == 2
+    assert der_expect_at("0500", DER_INTEGER) == 2
+    // `finish` refuses at the first byte not read: a SEQUENCE holds nothing its grammar does not name.
+    assert der_finish_at("30050201050500", 2) == DER_NO
+    assert der_finish_at("30050201050500", 1) == 5
+    assert der_finish_at("30050201050500", 0) == 2
+    assert der_finish_at("3000", 0) == DER_NO
+}
+
+test "DER bounds how deep constructed values nest" {
+    // A NULL inside five SEQUENCEs is entered five times; the NULL, being primitive, is not entered.
+    assert der_depth_of("300a30083006300430020500") == 5
+    assert der_depth_of("0500") == 0
+    // A cursor may sit `DER_MAX_DEPTH` values deep and no deeper, however deep the input goes.
+    assert DER_MAX_DEPTH == 12
+    assert der_depth_of("30183016301430123010300e300c300a30083006300430020500") == 12
+    assert der_depth_of("301a30183016301430123010300e300c300a30083006300430020500") == 12
+    assert der_depth_of("3050304e304c304a30483046304430423040303e303c303a30383036303430323030302e302c302a30283026302430223020301e301c301a30183016301430123010300e300c300a30083006300430020500") == 12
+    // A SET and an EXPLICIT context tag are constructed too.
+    assert der_depth_of("30073105a003020101") == 3
+}
+
+test "DER reads the DER an OCTET STRING wraps, one level deeper" {
+    // An extension's value and an RSA public key are DER inside a primitive string (RFC 5280 §4.1).
+    let v: Vec<u8> = hex("04053003020105")
+    {
+        let d: [u8] = v.view_of()
+        let r = DerReader.new(d)
+        let wrap = r.expect(d, DER_OCTET_STRING)?
+        let within = r.over(wrap.body)?
+        let seq = within.expect(d, DER_SEQUENCE)?
+        within.finish()?
+        let fields = within.enter(seq)?
+        let n = fields.expect(d, DER_INTEGER)?
+        assert der_u64(d, n)? == 5
+        fields.finish()?
+        // Entering the string itself is refused: it is primitive.
+        let refused: bool = try {
+            let _no = r.enter(wrap)?
+            false
+        } catch { BadDer { at } => at == 0 }
+        assert refused
+    }
+}
+
+test "a buffer shorter than the reader's range is refused, and the cursor keeps its place" {
+    let v: Vec<u8> = hex("05000403616263")
+    {
+        let d: [u8] = v.view_of()
+        // Two bytes hold the first value but not the range the cursor is over.
+        let short: [u8] = d[0..2]
+        let r = DerReader.new(d)
+        let first: u64 = try { let _ = r.next(short)?; DER_NO } catch { BadDer { at } => at }
+        assert first == 0
+        assert (r.peek(short) ?? 0xee) == 0xee
+        // The same cursor, given the buffer its spans belong to, starts where it stood.
+        let null = r.next(d)?
+        assert null.tag == DER_NULL
+        let second: u64 = try { let _ = r.next(short)?; DER_NO } catch { BadDer { at } => at }
+        assert second == 2
+        let text = r.expect(d, DER_OCTET_STRING)?
+        assert is_hex(span_bytes(d, text.body), "616263")
+        r.finish()?
+    }
+}
+
+test "der_bool takes 0xff and 0x00 alone (X.690 §11.1)" {
+    assert der_bool_of("0101ff") == 1
+    assert der_bool_of("010100") == 0
+    assert der_bool_of("010101") == DER_NO
+    assert der_bool_of("010180") == DER_NO
+    assert der_bool_of("0101fe") == DER_NO
+    assert der_bool_of("0100") == DER_NO
+    assert der_bool_of("0102ffff") == DER_NO
+    assert der_bool_of("01020000") == DER_NO
+}
+
+test "der_uint takes a minimal, non-negative INTEGER (X.690 §8.3)" {
+    // The answer is where the magnitude sits: offset * 1000 + length, the sign octet dropped.
+    assert der_uint_of("020100") == 2001
+    assert der_uint_of("020101") == 2001
+    assert der_uint_of("02017f") == 2001
+    assert der_uint_of("02020080") == 3001
+    assert der_uint_of("020200ff") == 3001
+    assert der_uint_of("02020100") == 2002
+    assert der_uint_of("0203008000") == 3002
+    assert der_uint_of("0203010001") == 2003
+    // Negative: the top bit of the first octet is set.
+    assert der_uint_of("020180") == DER_NO
+    assert der_uint_of("0201ff") == DER_NO
+    assert der_uint_of("0202ff7f") == DER_NO
+    // A leading 0x00 the value does not need.
+    assert der_uint_of("02020000") == DER_NO
+    assert der_uint_of("02020001") == DER_NO
+    assert der_uint_of("0202007f") == DER_NO
+    assert der_uint_of("020300007f") == DER_NO
+    // No contents at all.
+    assert der_uint_of("0200") == DER_NO
+}
+
+test "der_int takes a minimal two's-complement INTEGER (X.690 §8.3)" {
+    // The answer is the sign octet and magnitude: offset * 1000 + length.
+    assert der_int_of("020100") == 2001
+    assert der_int_of("02017f") == 2001
+    assert der_int_of("020180") == 2001 // -128
+    assert der_int_of("0201ff") == 2001 // -1
+    assert der_int_of("02020080") == 2002 // 128
+    assert der_int_of("0202ff7f") == 2002 // -129
+    assert der_int_of("02028000") == 2002 // -32768
+    assert der_int_of("02020100") == 2002 // 256
+    // A leading octet the sign already carries.
+    assert der_int_of("02020000") == DER_NO
+    assert der_int_of("0202007f") == DER_NO
+    assert der_int_of("0202ff80") == DER_NO
+    assert der_int_of("0202ffff") == DER_NO
+    assert der_int_of("020300007f") == DER_NO
+    assert der_int_of("0203ffff7f") == DER_NO
+    // No contents at all.
+    assert der_int_of("0200") == DER_NO
+}
+
+test "der_u64 takes what fits 64 bits" {
+    assert der_u64_of("020100") == 0
+    assert der_u64_of("02010a") == 10
+    assert der_u64_of("020200ff") == 255
+    assert der_u64_of("0203010001") == 65537
+    assert der_u64_of("02087fffffffffffffff") == 0x7fffffffffffffff
+    assert der_u64_of("020900ffffffffffffffef") == 0xffffffffffffffef
+    assert der_u64_of("020900ffffffffffffffffff") == 0xffffffffffffffff
+    assert der_u64_of("020900800000000000000000") == 0x8000000000000000
+    // 2^64 and above do not fit.
+    assert der_u64_of("0209010000000000000000") == DER_NO
+    assert der_u64_of("020a01000000000000000000") == DER_NO
+    // Everything `der_uint` refuses.
+    assert der_u64_of("0201ff") == DER_NO
+    assert der_u64_of("0202007f") == DER_NO
+    assert der_u64_of("0200") == DER_NO
+}
+
+test "der_bits takes a BIT STRING whose unused bits are zero (X.690 §11.2)" {
+    // The answer is offset * 100000 + length * 10 + unused bits.
+    assert der_bits_of("030100") == 300000
+    assert der_bits_of("030200ff") == 300010
+    assert der_bits_of("030300a0b0") == 300020
+    assert der_bits_of("030204f0") == 300014
+    assert der_bits_of("03020780") == 300017
+    assert der_bits_of("0303070180") == 300027
+    // Unused bits that are not zero.
+    assert der_bits_of("030204f8") == DER_NO
+    assert der_bits_of("030201ff") == DER_NO
+    assert der_bits_of("030207c0") == DER_NO
+    // A count over 7, a count with no bytes to apply to, and no contents.
+    assert der_bits_of("03020800") == DER_NO
+    assert der_bits_of("030101") == DER_NO
+    assert der_bits_of("0300") == DER_NO
+}
+
+test "der_oid takes minimal subidentifiers (X.690 §8.19)" {
+    // The answer is where the contents sit: offset * 1000 + length.
+    assert der_oid_of("06092a864886f70d01010b") == 2009 // 1.2.840.113549.1.1.11
+    assert der_oid_of("0603551d11") == 2003 // 2.5.29.17
+    assert der_oid_of("06012a") == 2001
+    // A subidentifier padded with 0x80, first or later.
+    assert der_oid_of("06028001") == DER_NO
+    assert der_oid_of("06032a8001") == DER_NO
+    assert der_oid_of("0604551d8011") == DER_NO
+    // A last octet that says another follows.
+    assert der_oid_of("06022a86") == DER_NO
+    assert der_oid_of("060181") == DER_NO
+    // No contents.
+    assert der_oid_of("0600") == DER_NO
+}
+
+test "der_null takes a NULL with no contents (X.690 §8.8)" {
+    assert der_null_ok("0500")
+    assert !der_null_ok("050100")
+    assert !der_null_ok("05020000")
+}
+
+test "der_time reads UTCTime and GeneralizedTime as Unix seconds" {
+    // UTCTime: YY of 50 and above is 19YY, below is 20YY (RFC 5280 §4.1.2.5.1).
+    assert der_time_of("170d3136303733303031323335395a") == 1469841839 // 2016-07-30 01:23:59
+    assert der_time_of("170d3236303733303031323335395a") == 1785374639 // 2026-07-30 01:23:59
+    assert der_time_of("170d3730303130313030303030305a") == 0 // the epoch
+    assert der_time_of("170d3530303130313030303030305a") == -631152000 // 1950-01-01, before the epoch
+    assert der_time_of("170d3439313233313233353935395a") == 2524607999 // 2049-12-31 23:59:59
+    assert der_time_of("170d3030303130313030303030305a") == 946684800 // 2000-01-01
+    // GeneralizedTime, which RFC 5280 uses from 2050 on.
+    assert der_time_of("180f32303530303130313030303030305a") == 2524608000 // 2050-01-01
+    assert der_time_of("180f39393939313233313233353935395a") == 253402300799 // 9999-12-31 23:59:59, the no-expiry date (§4.1.2.5)
+    assert der_time_of("180f32303338303131393033313430385a") == 2147483648 // 2038-01-19 03:14:08, past 2^31
+}
+
+test "der_time knows the calendar" {
+    // Leap years by the Gregorian rule: every fourth year, but a century only when 400 divides it.
+    assert der_time_of("170d3030303232393030303030305a") == 951782400 // 2000-02-29
+    assert der_time_of("170d3234303232393132303030305a") == 1709208000 // 2024-02-29
+    assert der_time_of("180f32343030303232393030303030305a") == 13574563200 // 2400-02-29
+    assert der_time_of("180f32313030303330313030303030305a") == 4107542400 // 2100-03-01: the day after 2100-02-28
+    assert der_time_of("170d3233303232393030303030305a") == DER_NO_TIME // 2023-02-29
+    assert der_time_of("180f32313030303232393030303030305a") == DER_NO_TIME // 2100-02-29
+    assert der_time_of("180f31393030303232393030303030305a") == DER_NO_TIME // 1900-02-29
+    // Month lengths.
+    assert der_time_of("170d3235303133313030303030305a") == 1738281600 // 2025-01-31
+    assert der_time_of("170d3235303433313030303030305a") == DER_NO_TIME // 2025-04-31
+    assert der_time_of("170d3235303633313030303030305a") == DER_NO_TIME // 2025-06-31
+    assert der_time_of("170d3235303133323030303030305a") == DER_NO_TIME // 2025-01-32
+}
+
+test "der_time refuses every form RFC 5280 does not write" {
+    // Fields out of range: month 0 and 13, day 0, hour 24, minute 60, second 60 (no leap second).
+    assert der_time_of("170d3235303030313030303030305a") == DER_NO_TIME
+    assert der_time_of("170d3235313330313030303030305a") == DER_NO_TIME
+    assert der_time_of("170d3235303130303030303030305a") == DER_NO_TIME
+    assert der_time_of("170d3235303130313234303030305a") == DER_NO_TIME
+    assert der_time_of("170d3235303130313030363030305a") == DER_NO_TIME
+    assert der_time_of("170d3235303130313030303036305a") == DER_NO_TIME
+    // Forms X.690 allows and RFC 5280 does not: no seconds, an offset, a fraction, no Z.
+    assert der_time_of("170b323530313031303030305a") == DER_NO_TIME
+    assert der_time_of("17113235303130313030303030302b30303030") == DER_NO_TIME
+    assert der_time_of("170c323530313031303030303030") == DER_NO_TIME
+    assert der_time_of("170d32353031303130303030303030") == DER_NO_TIME
+    assert der_time_of("181132303530303130313030303030302e355a") == DER_NO_TIME
+    assert der_time_of("181132303530303130313030303030302e305a") == DER_NO_TIME
+    assert der_time_of("180d3230353030313031303030305a") == DER_NO_TIME
+    assert der_time_of("181332303530303130313030303030302b30313030") == DER_NO_TIME
+    assert der_time_of("180f32303530303130313030303030307a") == DER_NO_TIME
+    // A byte that is not a digit, a space included.
+    assert der_time_of("170d3235303130313030303030615a") == DER_NO_TIME
+    assert der_time_of("170d2035303130313030303030305a") == DER_NO_TIME
+    assert der_time_of("170d323530312d313030303030305a") == DER_NO_TIME
+    // Each form under the other's identifier, and under neither.
+    assert der_time_of("170f32303530303130313030303030305a") == DER_NO_TIME
+    assert der_time_of("180d3235303130313030303030305a") == DER_NO_TIME
+    assert der_time_of("130d3235303130313030303030305a") == DER_NO_TIME
+    assert der_time_of("1700") == DER_NO_TIME
+}
+
+test "der_time covers year boundaries, pivots and bad-date offsets" {
+    // Proleptic Gregorian year 0000 is a leap year; 9999 is the end of the useful range.
+    assert der_generalized_time(0, 1, 1) == -62167219200
+    assert der_generalized_time(0, 2, 29) == -62162121600
+    assert der_generalized_time(0, 3, 1) == -62162035200
+    assert der_generalized_time(1, 1, 1) == -62135596800
+    assert der_generalized_time(9999, 1, 1) == 253370764800
+    assert der_generalized_time(9999, 2, 28) == 253375776000
+    // UTCTime pivots: 99 is 1999 and 00 is 2000.
+    assert der_time_of("170d3939303130313030303030305a") == 915148800
+    assert der_time_of("170d3030303130313030303030305a") == 946684800
+    // Century leap rules: 1900 and 2100 common, 2000 and 2400 leap.
+    assert der_generalized_time(1900, 2, 29) == DER_NO_TIME
+    assert der_generalized_time(2000, 2, 29) == 951782400
+    assert der_generalized_time(2100, 2, 29) == DER_NO_TIME
+    assert der_generalized_time(2400, 2, 29) == 13574563200
+    // Bad month/day are refused before mapping into refined Month/Day.
+    assert der_generalized_time(2025, 0, 1) == DER_NO_TIME
+    assert der_generalized_time(2025, 13, 1) == DER_NO_TIME
+    assert der_generalized_time(2025, 1, 0) == DER_NO_TIME
+    assert der_generalized_time(2025, 1, 32) == DER_NO_TIME
+    // A bad date after a previous value fails at the time item's identifier offset (2).
+    let raw: Vec<u8> = hex("0500170d3235303433313030303030305a")
+    {
+        let d: [u8] = raw.view_of()
+        let r = DerReader.new(d)
+        let _null = r.next(d)?
+        let item = r.next(d)?
+        assert (try der_time(d, item)) is .Err(BadDer { at: 2 })
+    }
+}
+
+test "der_time matches std.time across centuries" {
+    // Every date in representative years spanning all Gregorian cycle boundaries.
+    let years: [u64; 15] = [0, 1, 99, 100, 400, 1600, 1700, 1800, 1900, 2000, 2100, 2200, 2300, 2400, 9999]
+    for year in years {
+        for month in 1..=12 {
+            for day in 1..=31 {
+                let got = der_generalized_time(year, month, day)
+                let checked: Result<std.time.Date, std.Malformed> = try std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))
+                if checked is .Ok(date) {
+                    assert got == std.time.days_from_civil(date) * 86400
+                } else {
+                    assert got == DER_NO_TIME
+                }
+            }
+        }
+    }
+}
+
+test "DER walks a SubjectPublicKeyInfo (RFC 5280 §4.1.2.7)" {
+    // SEQUENCE { SEQUENCE { id-ecPublicKey, prime256v1 }, BIT STRING: the point }
+    let v: Vec<u8> = hex("3059301306072a8648ce3d020106082a8648ce3d03010703420004088bb9ff22ab291a74c86fc677ba897baadee370cc6129b82d170ba3fc26415c442da9a716067956d91eaa02b93ad409490e87cd5e758ea6a331a1deb75ba846")
+    {
+        let d: [u8] = v.view_of()
+        let top = DerReader.new(d)
+        let spki = top.expect(d, DER_SEQUENCE)?
+        top.finish()?
+        assert spki.whole.len == 91
+        let fields = top.enter(spki)?
+        let alg = fields.expect(d, DER_SEQUENCE)?
+        let ids = fields.enter(alg)?
+        let kind = ids.expect(d, DER_OID)?
+        assert is_hex(span_bytes(d, der_oid(d, kind)?), "2a8648ce3d0201")
+        let curve = ids.expect(d, DER_OID)?
+        assert is_hex(span_bytes(d, der_oid(d, curve)?), "2a8648ce3d030107")
+        ids.finish()?
+        let key = fields.expect(d, DER_BIT_STRING)?
+        fields.finish()?
+        let bits = der_bits(d, key)?
+        assert bits.unused == 0
+        assert bits.bytes.len == 65
+        assert is_hex(span_bytes(d, bits.bytes), "04088bb9ff22ab291a74c86fc677ba897baadee370cc6129b82d170ba3fc26415c442da9a716067956d91eaa02b93ad409490e87cd5e758ea6a331a1deb75ba846")
+    }
+}
+
+test "a reader over a slice counts from that slice" {
+    // A thin view holds one INTEGER; its offsets are in the view, not the outer buffer.
+    let v: Vec<u8> = hex("3003020105")
+    {
+        let d: [u8] = v.view_of()
+        let thin: [u8] = d[2..5]
+        let r = DerReader.new(thin)
+        let n = r.next(thin)?
+        assert n.whole.off == 0
+        assert n.body.off == 2
+        assert der_u64(thin, n)? == 5
+        r.finish()?
+    }
+}
+
+test "der_oid bounds encoded OID length at DER_MAX_OID_LEN without overflow" {
+    // 128-byte OID (exact cap) succeeds; 129-byte OID fails BadDer at offset 0.
+    let ok_oid: Vec<u8> = [0x06, 0x81, 0x80]
+    for _i: u64 in 0..128 { ok_oid.push(0x2a) }
+    let big_oid: Vec<u8> = [0x06, 0x81, 0x81]
+    for _i: u64 in 0..129 { big_oid.push(0x2a) }
+    // Huge single continuation-encoded subidentifier (200 bytes) fails closed cleanly.
+    let huge_arc: Vec<u8> = [0x06, 0x81, 0xc8]
+    for _i: u64 in 0..199 { huge_arc.push(0x81) }
+    huge_arc.push(0x01)
+    {
+        let d_ok: [u8] = ok_oid.view_of()
+        let r_ok = DerReader.new(d_ok)
+        let it_ok = r_ok.expect(d_ok, DER_OID)?
+        assert der_oid(d_ok, it_ok)?.len == 128
+        let d_big: [u8] = big_oid.view_of()
+        let r_big = DerReader.new(d_big)
+        let it_big = r_big.expect(d_big, DER_OID)?
+        assert try { let _ = der_oid(d_big, it_big)?; false } catch { BadDer { at } => at == 0 }
+        let d_arc: [u8] = huge_arc.view_of()
+        let r_arc = DerReader.new(d_arc)
+        let it_arc = r_arc.expect(d_arc, DER_OID)?
+        assert try { let _ = der_oid(d_arc, it_arc)?; false } catch { BadDer { at } => at == 0 }
+        // Adversarial u32.MAX and >4-octet ASN.1 lengths fail BadDer without arithmetic overflow.
+        let max_len: Vec<u8> = [0x30, 0x84, 0xff, 0xff, 0xff, 0xff, 0x00]
+        let r_max = DerReader.new(max_len.view_of())
+        assert try { let _ = r_max.next(max_len.view_of())?; false } catch { BadDer { at } => at == 0 }
+        let five_len: Vec<u8> = [0x30, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00]
+        let r_five = DerReader.new(five_len.view_of())
+        assert try { let _ = r_five.next(five_len.view_of())?; false } catch { BadDer { at } => at == 0 }
+    }
+}
+
+
+test "a primitive decoder refuses a span its buffer does not hold" {
+    for encoded in ["0101ff", "020101", "030100", "06012a", "0500", "170d3235303130313030303030305a"] {
+        let src = hex(encoded)
+        let bytes = src.view_of()
+        let r = DerReader.new(bytes)
+        let item = r.next(bytes)?
+        let short = bytes[0..bytes.len - 1]
+        if item.tag == DER_INTEGER {
+            assert (try der_int(short, item)) is .Err(BadDer { at: 0 })
+            assert (try der_uint(short, item)) is .Err(BadDer { at: 0 })
+        } else if item.tag == DER_BOOLEAN {
+            assert (try der_bool(short, item)) is .Err(BadDer { at: 0 })
+        } else if item.tag == DER_BIT_STRING {
+            assert (try der_bits(short, item)) is .Err(BadDer { at: 0 })
+        } else if item.tag == DER_OID {
+            assert (try der_oid(short, item)) is .Err(BadDer { at: 0 })
+        } else if item.tag == DER_NULL {
+            assert (try der_null(short, item)) is .Err(BadDer { at: 0 })
+        } else {
+            assert (try der_time(short, item)) is .Err(BadDer { at: 0 })
+        }
+    }
+}
+
+test "a DER sub-reader cannot enter a sibling or its own parent" {
+    let src = hex("3002050030020500")
+    let r = DerReader.new(src)
+    let left = r.next(src)?
+    let right = r.next(src)?
+    let child = r.enter(right)?
+    assert (try child.enter(left)) is .Err(BadDer { at: 0 })
+    assert (try child.over(left.body)) is .Err(BadDer { at: 2 })
+    assert (try child.enter(right)) is .Err(BadDer { at: 4 })
+    let n = child.expect(src, DER_NULL)?
+    der_null(src, n)?
+    child.finish()?
+}
+
+test "a span outside its value or buffer is refused, not followed" {
+    let v: Vec<u8> = hex("020101")
+    {
+        let d: [u8] = v.view_of()
+        // Contents past the whole value, and a whole value past the buffer.
+        let stretched = DerItem {
+            tag: DER_INTEGER,
+            whole: std.bytes.Span { off: 0, len: 3 },
+            body: std.bytes.Span { off: 3, len: 1 },
+        }
+        assert try { let _ = der_uint(d, stretched)?; false } catch { BadDer { at } => at == 0 }
+        let beyond = DerItem {
+            tag: DER_INTEGER,
+            whole: std.bytes.Span { off: 0, len: 5 },
+            body: std.bytes.Span { off: 3, len: 2 },
+        }
+        assert try { let _ = der_uint(d, beyond)?; false } catch { BadDer { at } => at == 0 }
+        let r = DerReader.new(d)
+        let _item = r.next(d)?
+        // A constructed item whose contents leave its own value is not a child range.
+        let stretched_seq = DerItem {
+            tag: DER_SEQUENCE,
+            whole: std.bytes.Span { off: 0, len: 3 },
+            body: std.bytes.Span { off: 3, len: 1 },
+        }
+        assert try { let _ = r.enter(stretched_seq)?; false } catch { BadDer { at } => at == 0 }
+        // A body outside the cursor's range is not entered.
+        let too_long = std.bytes.Span { off: 0, len: 4 }
+        assert try { let _ = r.over(too_long)?; false } catch { BadDer { at } => at == 0 }
+    }
+}
+
+test "DerReader.expect leaves cursor unchanged on tag mismatch" {
+    let raw: Vec<u8> = [0x02, 0x01, 0x07, 0x05, 0x00]
+    {
+        let d: [u8] = raw.view_of()
+        let r = DerReader.new(d)
+        let bad_at: u64 = try { let _ = r.expect(d, DER_OCTET_STRING)?; 99 } catch { BadDer { at } => at }
+        assert bad_at == 0
+        assert r.peek(d) == Option.Some(DER_INTEGER)
+        let num = r.expect(d, DER_INTEGER)?
+        assert der_u64(d, num)? == 7
+        let bad2: u64 = try { let _ = r.expect(d, DER_SEQUENCE)?; 99 } catch { BadDer { at } => at }
+        assert bad2 == 3
+        let _z = r.expect(d, DER_NULL)?
+        r.finish()?
+    }
+}

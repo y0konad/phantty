@@ -1,0 +1,9 @@
+/// @derive(http.Api) must refuse @http.last_wins on a Vec<T> query parameter: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service LastWinsVec {
+    @http.get(path: "/")
+    @http.last_wins(tags)
+    fn search(tags: Vec<str>) -> str
+}

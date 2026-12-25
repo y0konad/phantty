@@ -1,0 +1,9 @@
+Workspace {
+    members: ["app", "pkg/abi", "pkg/http", "pkg/image", "pkg/pty", "pkg/schedule", "pkg/tls", "pkg/tls/io", "pkg/ui", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/terminal", "pkg/ui/tokens", "pkg/vt"]
+    grants: [
+        Grant { via: ["ui.terminal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["ui.terminal", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["ui.terminal", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["ui.terminal", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

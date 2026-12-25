@@ -1,0 +1,367 @@
+namespace tls
+
+priv fn p256_is_inf(p: P256Pt) -> bool {
+    (p.x[0] | p.x[1] | p.x[2] | p.x[3]) == 0
+        && (p.z[0] | p.z[1] | p.z[2] | p.z[3]) == 0
+        && (p.y[0] | p.y[1] | p.y[2] | p.y[3]) != 0
+}
+
+priv fn p256_check_eq_point(c: EcCurve, got: EcAffine, expected: EcPoint) -> bool {
+    let want: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+    let wide: [u64; 7] = [0; 7]
+    ec_point_affine_scratch(c, expected, mut want, mut wide)
+    let ok: bool = ec_int_eq(got.x, want.x) && ec_int_eq(got.y, want.y)
+    ec_disarm_affine(move want)
+    ok
+}
+
+priv fn p256_pt_eq_generic(p: P256Pt, expected: EcPoint) -> bool {
+    let got: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+    p256_store_affine(p, mut got)
+    let ok: bool = p256_check_eq_point(EC_P256, got, expected)
+    ec_disarm_affine(move got)
+    ok
+}
+
+test "p256 fast field ops match generic Montgomery on edge values" {
+    let vals: [[u64; 6]; 5] = [
+        [0; 6],
+        [1, 0, 0, 0, 0, 0],
+        [2, 0, 0, 0, 0, 0],
+        [P256_P0 - 1, P256_P1, P256_P2, P256_P3, 0, 0],
+        [0xffffffffffffffff, 0, 0xffffffffffffffff, 0x8000000000000000, 0, 0],
+    ]
+    for i: u64 in 0..5 {
+        let am: [u64; 6] = ec_mod_enter(EC_P256.p, vals[i])
+        let af: [u64; 4] = [am[0], am[1], am[2], am[3]]
+        let inv_f: [u64; 4] = p256_fe_inv(af)
+        let inv_g: [u64; 6] = ec_mod_inv(EC_P256.p, am)
+        assert inv_f[0] == inv_g[0] && inv_f[1] == inv_g[1] && inv_f[2] == inv_g[2] && inv_f[3] == inv_g[3]
+        for j: u64 in 0..5 {
+            let bm: [u64; 6] = ec_mod_enter(EC_P256.p, vals[j])
+            let bf: [u64; 4] = [bm[0], bm[1], bm[2], bm[3]]
+            let mf: [u64; 4] = p256_fe_mul(af, bf)
+            let mg: [u64; 6] = ec_mod_mul(EC_P256.p, am, bm)
+            assert mf[0] == mg[0] && mf[1] == mg[1] && mf[2] == mg[2] && mf[3] == mg[3]
+            let adf: [u64; 4] = p256_fe_add(af, bf)
+            let adg: [u64; 6] = ec_mod_add(EC_P256.p, am, bm)
+            assert adf[0] == adg[0] && adf[1] == adg[1] && adf[2] == adg[2] && adf[3] == adg[3]
+            let sbf: [u64; 4] = p256_fe_sub(af, bf)
+            let sbg: [u64; 6] = ec_mod_sub(EC_P256.p, am, bm)
+            assert sbf[0] == sbg[0] && sbf[1] == sbg[1] && sbf[2] == sbg[2] && sbf[3] == sbg[3]
+        }
+    }
+}
+
+test "p256 complete add, madd, dbl, and all 60 comb points match generic arithmetic" {
+    let sc: P256Scratch = p256_scratch_new()
+    let inf: P256Pt = p256_pt_inf()
+    let g_aff: P256Aff = P256Aff { x: P256_GX, y: P256_GY }
+    let g_pt: P256Pt = P256Pt { x: P256_GX, y: P256_GY, z: P256_ONE }
+    let neg_gy: [u64; 4] = p256_fe_sub([0; 4], P256_GY)
+    let neg_g_aff: P256Aff = P256Aff { x: P256_GX, y: neg_gy }
+    let neg_g_pt: P256Pt = P256Pt { x: P256_GX, y: neg_gy, z: P256_ONE }
+    let out: P256Pt = p256_pt_inf()
+
+    // Algorithm 6 (dbl): O -> O
+    p256_pt_dbl_scratch(inf, mut out, mut sc)
+    assert p256_is_inf(out)
+    // Algorithm 4 (add): O + O = O, G + (-G) = O
+    p256_pt_add_vt(inf, inf, mut out)
+    assert p256_is_inf(out)
+    p256_pt_add_vt(g_pt, neg_g_pt, mut out)
+    assert p256_is_inf(out)
+    // Algorithm 5 (madd): G + (-G) = O (full X=0, Z=0, Y!=0 invariant)
+    p256_pt_madd_vt(g_pt, neg_g_aff, mut out)
+    assert p256_is_inf(out)
+
+    let ref_g: EcPoint = ec_curve_gen(EC_P256)
+    let ref_2g: EcPoint = ec_point_zero(EC_P256)
+    ec_point_mul(EC_P256, [2, 0, 0, 0, 0, 0], ref_g, mut ref_2g)
+    let ok: bool = true
+    // O + G via madd, O + G and G + O via add
+    p256_pt_madd_vt(inf, g_aff, mut out)
+    if !p256_pt_eq_generic(out, ref_g) { ok = false }
+    p256_pt_add_vt(inf, g_pt, mut out)
+    if !p256_pt_eq_generic(out, ref_g) { ok = false }
+    p256_pt_add_vt(g_pt, inf, mut out)
+    if !p256_pt_eq_generic(out, ref_g) { ok = false }
+    // G + G via dbl, madd, and add all match 2*G
+    p256_pt_dbl_scratch(g_pt, mut out, mut sc)
+    if !p256_pt_eq_generic(out, ref_2g) { ok = false }
+    p256_pt_madd_vt(g_pt, g_aff, mut out)
+    if !p256_pt_eq_generic(out, ref_2g) { ok = false }
+    p256_pt_add_vt(g_pt, g_pt, mut out)
+    if !p256_pt_eq_generic(out, ref_2g) { ok = false }
+
+    // Verify all 60 precomputed comb entries equal their exact tooth-sum multiples of G.
+    for c: u64 in 0..4 {
+        let shift: u64 = 16 * c
+        for d: u64 in 1..16 {
+            let k6: [u64; 6] = [
+                if (d & 1) != 0 { 1u64 << shift } else { 0u64 },
+                if (d & 2) != 0 { 1u64 << shift } else { 0u64 },
+                if (d & 4) != 0 { 1u64 << shift } else { 0u64 },
+                if (d & 8) != 0 { 1u64 << shift } else { 0u64 },
+                0u64,
+                0u64,
+            ]
+            let ref_c: EcPoint = ec_point_zero(EC_P256)
+            ec_point_mul(EC_P256, k6, ref_g, mut ref_c)
+            let e: P256Aff = P256_GEN_COMB[c][d - 1]
+            let e_pt: P256Pt = P256Pt { x: e.x, y: e.y, z: P256_ONE }
+            if !p256_pt_eq_generic(e_pt, ref_c) { ok = false }
+            ec_disarm_point(move ref_c)
+        }
+    }
+    ec_disarm_point(move ref_g)
+    ec_disarm_point(move ref_2g)
+    assert ok
+}
+
+test "p256 scalar-order arithmetic and signing match generic path" {
+    let vals: [[u64; 6]; 6] = [
+        [0; 6],
+        [1, 0, 0, 0, 0, 0],
+        [2, 0, 0, 0, 0, 0],
+        [P256_N0 - 1, P256_N1, P256_N2, P256_N3, 0, 0],
+        [0x7b8a622b120f6721, 0x4e50c3db36e89b12, 0x6b5c215767b1d693, 0xc9afa9d845ba7516, 0, 0],
+        [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000, 0, 0],
+    ]
+    for i: u64 in 0..6 {
+        let a4: [u64; 4] = [vals[i][0], vals[i][1], vals[i][2], vals[i][3]]
+        let am_f: [u64; 4] = p256_n_mul(a4, P256_N_RR)
+        let am_g: [u64; 6] = ec_mod_enter(EC_P256.n, vals[i])
+        assert am_f[0] == am_g[0] && am_f[1] == am_g[1] && am_f[2] == am_g[2] && am_f[3] == am_g[3]
+        let rt: [u64; 4] = p256_n_mul(am_f, [1, 0, 0, 0])
+        assert rt[0] == a4[0] && rt[1] == a4[1] && rt[2] == a4[2] && rt[3] == a4[3]
+        for j: u64 in 0..6 {
+            let b4: [u64; 4] = [vals[j][0], vals[j][1], vals[j][2], vals[j][3]]
+            let ad_f: [u64; 4] = p256_n_add(a4, b4)
+            let ad_g: [u64; 6] = ec_mod_add(EC_P256.n, vals[i], vals[j])
+            assert ad_f[0] == ad_g[0] && ad_f[1] == ad_g[1] && ad_f[2] == ad_g[2] && ad_f[3] == ad_g[3]
+            let bm_f: [u64; 4] = p256_n_mul(b4, P256_N_RR)
+            let bm_g: [u64; 6] = ec_mod_enter(EC_P256.n, vals[j])
+            let mf: [u64; 4] = p256_n_mul(am_f, bm_f)
+            let mg: [u64; 6] = ec_mod_mul(EC_P256.n, am_g, bm_g)
+            assert mf[0] == mg[0] && mf[1] == mg[1] && mf[2] == mg[2] && mf[3] == mg[3]
+        }
+    }
+    // Differential p256_scalar_sign over varied (e, r, d, k) including nontrivial k and boundary limbs.
+    let e_idx: [u64; 5] = [0, 1, 3, 4, 5]
+    let r_idx: [u64; 5] = [1, 2, 4, 3, 5]
+    let d_idx: [u64; 5] = [1, 4, 5, 2, 3]
+    let k_idx: [u64; 5] = [2, 4, 1, 5, 3]
+    let db: [u8; 32] = [0; 32]
+    let kb: [u8; 32] = [0; 32]
+    let s_got: [u64; 6] = [0; 6]
+    for t: u64 in 0..5 {
+        let ev: [u64; 6] = vals[e_idx[t]]
+        let rv: [u64; 6] = vals[r_idx[t]]
+        let dv: [u64; 6] = vals[d_idx[t]]
+        let kv: [u64; 6] = vals[k_idx[t]]
+        ec_int_store32(dv, mut db)
+        ec_int_store32(kv, mut kb)
+        p256_scalar_sign(ev, rv, db, kb, mut s_got)
+        let em: [u64; 6] = ec_mod_enter(EC_P256.n, ev)
+        let rm: [u64; 6] = ec_mod_enter(EC_P256.n, rv)
+        let dm: [u64; 6] = ec_mod_enter(EC_P256.n, dv)
+        let km: [u64; 6] = ec_mod_enter(EC_P256.n, kv)
+        let sm: [u64; 6] = ec_mod_mul(EC_P256.n, ec_mod_inv(EC_P256.n, km), ec_mod_add(EC_P256.n, em, ec_mod_mul(EC_P256.n, rm, dm)))
+        let s_want: [u64; 6] = ec_mod_leave(EC_P256.n, sm)
+        assert ec_int_eq(s_got, s_want)
+    }
+    // RFC 6979 §A.2.5 ("sample") known-answer vector and zero-numerator case (e + r*d == 0 mod n).
+    let d_rfc: [u8; 32] = hex32("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    let k_rfc: [u8; 32] = hex32("a6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60")
+    let e_rfc: [u64; 6] = ec_int_from_be(hex32("af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf"))
+    let r_rfc: [u64; 6] = ec_int_from_be(hex32("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"))
+    let s_rfc: [u64; 6] = ec_int_from_be(hex32("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"))
+    p256_scalar_sign(e_rfc, r_rfc, d_rfc, k_rfc, mut s_got)
+    assert ec_int_eq(s_got, s_rfc)
+    let rdm_z: [u64; 6] = ec_mod_leave(EC_P256.n, ec_mod_mul(EC_P256.n, ec_mod_enter(EC_P256.n, vals[4]), ec_mod_enter(EC_P256.n, vals[5])))
+    let neg_rd: [u64; 6] = ec_mod_sub(EC_P256.n, [0; 6], rdm_z)
+    ec_int_store32(vals[5], mut db)
+    p256_scalar_sign(neg_rd, vals[4], db, k_rfc, mut s_got)
+    assert ec_int_eq(s_got, [0; 6])
+}
+
+test "p256 fixed-base comb and variable-base window match generic ladder" {
+    let scalars: [[u8; 32]; 10] = [
+        hex32("0000000000000000000000000000000000000000000000000000000000000001"),
+        hex32("0000000000000000000000000000000000000000000000000000000000000002"),
+        hex32("000000000000000000000000000000000000000000000000000000000000000f"),
+        hex32("000000000000000000000000000000000000000000000000000000000000ffff"),
+        hex32("000000000000000000000000000000000000000000000000ffffffffffffffff"),
+        hex32("0000000000000000000000000000000000000000000000010000000000000000"),
+        hex32("0000000000000000000000000000000100000000000000000000000000000000"),
+        hex32("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"),
+        hex32("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"),
+        hex32("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"),
+    ]
+    let g: EcPoint = ec_curve_gen(EC_P256)
+    let three_k: [u64; 6] = [3, 0, 0, 0, 0, 0]
+    let three_g: EcPoint = ec_point_zero(EC_P256)
+    ec_point_mul(EC_P256, three_k, g, mut three_g)
+    let all_ok: bool = true
+    for i: u64 in 0..10 {
+        let kb: [u8; 32] = scalars[i]
+        let k6: [u64; 6] = [0; 6]
+        ec_int_load32(kb, mut k6)
+        let ref_pt: EcPoint = ec_point_zero(EC_P256)
+        ec_point_mul(EC_P256, k6, g, mut ref_pt)
+        let got_gen: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+        ec_p256_mul_gen(kb, mut got_gen)
+        if !p256_check_eq_point(EC_P256, got_gen, ref_pt) { all_ok = false }
+        ec_disarm_affine(move got_gen)
+        ec_disarm_point(move ref_pt)
+
+        let ref_v: EcPoint = ec_point_zero(EC_P256)
+        ec_point_mul(EC_P256, k6, three_g, mut ref_v)
+        let got_v: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+        ec_p256_mul(kb, three_g, mut got_v)
+        if !p256_check_eq_point(EC_P256, got_v, ref_v) { all_ok = false }
+        ec_disarm_affine(move got_v)
+        ec_disarm_point(move ref_v)
+    }
+    ec_disarm_point(move g)
+    ec_disarm_point(move three_g)
+    assert all_ok
+}
+
+test "ec_p256_verify handles x >= n lifts, rejects r = p - n for x = 0, and handles u1 = 0, infinity, and doubling" {
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let one = "0000000000000000000000000000000000000000000000000000000000000001"
+    // R = (n + 3, y) on P-256: r = 3, both with u1 = 0 (Z = 1) and u1 = u2 = 1 (nontrivial Z).
+    let r3 = "0000000000000000000000000000000000000000000000000000000000000003"
+    let r4 = "0000000000000000000000000000000000000000000000000000000000000004"
+    let hi_x = "04ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632554484f0c0fda434ef0a808458914f328715d7a545e198ac7eee31dffe861b5d23f"
+    let hi_x_mg = "044850d2963fe5d2f3c1b251a96ba095ebadeee7b736b34c6a731a8666fcca67bf999c111ef77bf8d58fd61dcecf607598f61d6651366c9902400b7dd93112b636"
+    assert ec_verifies_raw(Curve.P256, hi_x, zero, r3, r3)
+    assert ec_verifies_raw(Curve.P256, hi_x_mg, r3, r3, r3)
+    assert !ec_verifies_raw(Curve.P256, hi_x_mg, r3, r4, r3)
+
+    // Largest x < p on P-256: R = (p - 3, y), r = p - n - 3, with u1 = u2 = 1 (nontrivial Z).
+    let r_max = "000000000000000000000000000000004319055358e8617b0c46353d039cdaab"
+    let hi_max_mg = "049616ae21fd27fb4eba2bf33fb96130179f8cc45efd5c3c7c28a56598213000ab2805e1b24169f2c32d884f73a5aecccd3daeb849c7ccc4efa9a2748712b7ab78"
+    assert ec_verifies_raw(Curve.P256, hi_max_mg, r_max, r_max, r_max)
+
+    // R = (0, sqrt(b)) on P-256: r = p - n satisfies r + n == p (not < p) and must be rejected.
+    let r_pn = "000000000000000000000000000000004319055358e8617b0c46353d039cdaae"
+    let zero_x = "04000000000000000000000000000000000000000000000000000000000000000066485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4"
+    let zero_x_mg = "04fd92d626016b41a6cad9cd497a821cc06211691a4a6c250a993ae2a93a66db1f4dc1e96ddb4fb7f4cd7f08b7f2085bcb3baa0c70538a1a79a3669e9c26191d08"
+    assert !ec_verifies_raw(Curve.P256, zero_x, zero, r_pn, r_pn)
+    assert !ec_verifies_raw(Curve.P256, zero_x_mg, r_pn, r_pn, r_pn)
+
+    // u1 * G + u2 * Q = G + (-G) = O must be rejected.
+    let neg_g = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a"
+    assert !ec_verifies_raw(Curve.P256, neg_g, one, one, one)
+
+    // Doubling case: Q = G, u1 = u2 = 1 -> 2 * G.
+    let pub_g = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    let r_2g = "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"
+    let r_2g_bad = "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669979"
+    assert ec_verifies_raw(Curve.P256, pub_g, r_2g, r_2g, r_2g)
+    assert !ec_verifies_raw(Curve.P256, pub_g, r_2g, r_2g_bad, r_2g)
+}
+
+test "p256_fe_sq matches p256_fe_mul across field boundaries and chained squarings" {
+    let max: u64 = 0xffffffffffffffff
+    let cases: [[u64; 4]; 10] = [
+        [0, 0, 0, 0],
+        [1, 0, 0, 0],
+        [P256_P0 - 1, P256_P1, P256_P2, P256_P3],
+        [P256_P0 - 2, P256_P1, P256_P2, P256_P3],
+        [max, 0, 0, 0],
+        [0, max, 0, 0],
+        [0, 0, max, 0],
+        [max, P256_P1, 0, P256_P3 - 1],
+        [max, 0, max, 0],
+        [0, 0, 0, 0x8000000000000000],
+    ]
+    for i: u64 in 0..10 {
+        let a: [u64; 4] = cases[i]
+        let got: [u64; 4] = p256_fe_sq(a)
+        let want: [u64; 4] = p256_fe_mul(a, a)
+        for l: u64 in 0..4 { assert got[l] == want[l] }
+    }
+    let cur: [u64; 4] = [0x0123456789abcdef, 0xfedcba9876543210, 0x55aa55aa55aa55aa, 0x7fffffff00000000]
+    for _ in 0..64 {
+        let got: [u64; 4] = p256_fe_sq(cur)
+        let want: [u64; 4] = p256_fe_mul(cur, cur)
+        for l: u64 in 0..4 { assert got[l] == want[l] }
+        cur = got
+    }
+    // Check p256_red1 fits in 4 limbs without carry on all-ones input (B^4 - 1).
+    let r: [u64; 4] = p256_red1(max, max, max, max)
+    assert r[0] == 0xfffffffeffffffff && r[1] == 0xffffffff && r[2] == 0xffffffff && r[3] == 0xffffffff00000001
+}
+
+test "p256_n_inv_vt and p256_n_red4_add match reference across edge and pseudorandom scalars" {
+    assert p256_fe_eq4(p256_n_inv_vt([0u64; 4]), [0u64; 4])
+    assert p256_fe_eq4(p256_n_inv_vt([P256_N0, P256_N1, P256_N2, P256_N3]), [0u64; 4])
+    assert p256_fe_eq4(p256_n_inv_vt([P256_N0 + 1u64, P256_N1, P256_N2, P256_N3]), [0u64; 4])
+    let cases: [[u64; 4]; 10] = [
+        [1u64, 0, 0, 0],
+        [2u64, 0, 0, 0],
+        [3u64, 0, 0, 0],
+        [4u64, 0, 0, 0],
+        [0u64, 1, 0, 0],
+        [0u64, 0, 1, 0],
+        [0u64, 0, 0, 1],
+        [P256_N0 - 1u64, P256_N1, P256_N2, P256_N3],
+        [P256_N0 - 2u64, P256_N1, P256_N2, P256_N3],
+        [0x123456789abcdef1u64, 0xfedcba9876543210u64, 0x0f0e0d0c0b0a0908u64, 0x7fffffff00000001u64],
+    ]
+    for i in 0..10 {
+        let sc: [u64; 4] = cases[i]
+        let got: [u64; 4] = p256_n_inv_vt(sc)
+        let want: [u64; 4] = [0u64; 4]
+        p256_n_inv(p256_n_mul(sc, P256_N_RR), mut want)
+        assert p256_fe_eq4(got, want)
+        assert p256_fe_eq4(p256_n_mul(sc, got), [1u64, 0, 0, 0])
+        assert p256_fe_eq4(p256_n_red4_add(sc[0], sc[1], sc[2], sc[3], 0u64, 0u64, 0u64, 0u64), p256_n_mul(sc, [1u64, 0, 0, 0]))
+    }
+    let proof: verify.Proof<()> = verify.check(
+        name: "p256_n_inv_vt_matches_ref",
+        seed: 0x9e37_79b9_7f4a_7256u64,
+        trials: 16u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let w0: u64 = t.uint_span(0u64, std.u64.MAX)
+        let w1: u64 = t.uint_span(0u64, std.u64.MAX)
+        let w2: u64 = t.uint_span(0u64, std.u64.MAX)
+        let w3: u64 = t.uint_span(0u64, std.u64.MAX)
+        let sc: [u64; 4] = p256_sub_cond(w0, w1, w2, w3, 0u64, P256_N0, P256_N1, P256_N2, P256_N3)
+        if p256_fe_eq4(sc, [0u64; 4]) {
+            t.reject()
+            return false
+        }
+        let got: [u64; 4] = p256_n_inv_vt(sc)
+        let want: [u64; 4] = [0u64; 4]
+        p256_n_inv(p256_n_mul(sc, P256_N_RR), mut want)
+        if !p256_fe_eq4(got, want) {
+            t.show("stage", "inv_mismatch")
+            t.show("sc0", sc[0]); t.show("sc1", sc[1]); t.show("sc2", sc[2]); t.show("sc3", sc[3])
+            t.show("got0", got[0]); t.show("want0", want[0])
+            return false
+        }
+        let prod: [u64; 4] = p256_n_mul(sc, got)
+        if !p256_fe_eq4(prod, [1u64, 0, 0, 0]) {
+            t.show("stage", "mul_identity")
+            t.show("sc0", sc[0]); t.show("sc1", sc[1]); t.show("sc2", sc[2]); t.show("sc3", sc[3])
+            t.show("prod0", prod[0])
+            return false
+        }
+        let red: [u64; 4] = p256_n_red4_add(sc[0], sc[1], sc[2], sc[3], 0u64, 0u64, 0u64, 0u64)
+        let red_want: [u64; 4] = p256_n_mul(sc, [1u64, 0, 0, 0])
+        if !p256_fe_eq4(red, red_want) {
+            t.show("stage", "red4_add_mismatch")
+            t.show("sc0", sc[0]); t.show("sc1", sc[1]); t.show("sc2", sc[2]); t.show("sc3", sc[3])
+            t.show("red0", red[0]); t.show("want0", red_want[0])
+            return false
+        }
+        true
+    }
+    proof.assert_ok()
+}

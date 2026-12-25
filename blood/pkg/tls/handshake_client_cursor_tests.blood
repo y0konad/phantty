@@ -1,0 +1,522 @@
+/// Cursor-batching regression tests for client handshake buffering (`hs_await_hello` and
+/// `hs_await_flight` in `handshake_client.blood`).
+namespace tls;
+
+priv const HCC_B_APP_GNIP: str = "1703030016f220f600160a32dccf7e3a502f09f726e0e4dc72e804"
+priv const HCC_B_BAD_MAC_ALERT: str = "140303000101170303001360f431421d9bf207be44100abaaef27021cd4f"
+priv const HCC_PLAIN_UNEXPECTED_ALERT: str = "1503030002020a"
+
+priv fn hcc_client_b() -> TlsHandshake {
+    TlsHandshake.client(hs_plain_cfg([X509_ROOT_RSA]), hex32(HS_B_SEED), hs_now())
+}
+
+priv fn hcc_client_d() -> TlsHandshake {
+    TlsHandshake.client(hs_plain_cfg([X509_ROOT_ED]), hex32(HS_D_SEED), hs_now())
+}
+
+priv fn hcc_peer_b() -> PeerInfo {
+    PeerInfo {
+        suite: CipherSuite.ChaCha20Poly1305Sha256,
+        group: Group.X25519,
+        scheme: SigScheme.RsaPssRsaeSha256,
+        alpn: Option.None,
+        chain_len: 2u8,
+        not_after: 2051222400i64,
+    }
+}
+
+priv fn hcc_peer_d() -> PeerInfo {
+    PeerInfo {
+        suite: CipherSuite.ChaCha20Poly1305Sha256,
+        group: Group.Secp256r1,
+        scheme: SigScheme.Ed25519,
+        alpn: Option.None,
+        chain_len: 1u8,
+        not_after: 2051222400i64,
+    }
+}
+
+priv fn hcc_sentinel(len: u64, salt: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i: u64 in 0u64..len {
+        out.push_byte(((i * 131u64 + salt * 29u64 + 0x5Au64) & 0xFFu64).to_u8())
+    }
+    out
+}
+
+priv fn hcc_expect_need_more(move p: Progress) -> TlsHandshake fails { Error } {
+    match p {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+}
+
+priv fn hcc_expect_established(move p: Progress) -> (Session, PeerInfo) fails { Error } {
+    match p {
+        Progress.Established { session, peer } => (session, peer)
+        Progress.NeedMore { hs } => fail Error.Truncated { at: hs.abort() }
+    }
+}
+
+priv fn hcc_step_err(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Option<Error> {
+    try {
+        match hs.step(mut rx, mut tx)? {
+            Progress.NeedMore { hs: left } => {
+                let _ = left.abort()
+                Option<Error>.None
+            }
+            Progress.Established { session, .. } => {
+                session.abort()
+                Option<Error>.None
+            }
+        }
+    } catch {
+        err => Option.Some(err)
+    }
+}
+
+priv fn hcc_hs_b_keys() -> (CipherSuite, [u8; 48]) fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let fl: Flight = hs_flight_of(hs_keyed(mut rx, mut tx)?)?
+    let suite: CipherSuite = fl.suite
+    let secret: [u8; 48] = fl.server_secret
+    hs_end_flight(move fl)
+    (suite, secret)
+}
+
+/// Re-frames the recorded `HS_B_SERVER_HANDSHAKE` into `sh_chunk`-byte plaintext ServerHello
+/// records and `fl_chunk`-byte protected handshake records, keeping `ServerHello` and `Finished`
+/// ending on record boundaries (RFC 8446 §5.1).
+priv fn hcc_reframe_b(sh_chunk: u64, fl_chunk: u64, ccs_before: u64, ccs_after: u64) -> std.bytes.Bytes fails { Error, RuleBroken }
+    requires sh_chunk >= 1u64 && sh_chunk <= RECORD_MAX_PLAIN && fl_chunk >= 1u64 && fl_chunk <= RECORD_MAX_PLAIN {
+    let (suite, secret) = hcc_hs_b_keys()?
+    let raw: std.bytes.Bytes = hex_bytes(HS_B_SERVER_HANDSHAKE)
+    let rv: [u8] = raw.view_of()
+    let sh_body = std.bytes.Bytes.new()
+    let fl_plain = std.bytes.Bytes.new()
+    let opener: HalfConn = hs_peer(suite, secret, 0u64)
+    try {
+        let pos: u64 = 0u64
+        while pos < rv.len {
+            match record_frame(rv[pos..rv.len])? {
+                Frame.Partial => fail RuleBroken { rule: Rule.BadRecord }
+                Frame.Whole { kind, len } => {
+                    let total: u64 = RECORD_HEADER_LEN + len
+                    if kind is RecordKind.Handshake {
+                        sh_body.push_bytes(rv[(pos + RECORD_HEADER_LEN)..(pos + total)])
+                    } else if kind is RecordKind.ApplicationData {
+                        let _ = opener.open(rv[pos..(pos + total)], mut fl_plain)?
+                    }
+                    pos += total
+                }
+            }
+        }
+    } catch {
+        err => {
+            opener.wipe()
+            fail err
+        }
+    }
+    opener.wipe()
+    let out = std.bytes.Bytes.new()
+    for _: u64 in 0u64..ccs_before { push_dummy_ccs(mut out) }
+    let sv: [u8] = sh_body.view_of()
+    let soff: u64 = 0u64
+    while soff < sv.len {
+        let take: u64 = std.num.min<u64>(sh_chunk, sv.len - soff)
+        push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, sv[soff..(soff + take)], mut out)
+        soff += take
+    }
+    for _: u64 in 0u64..ccs_after { push_dummy_ccs(mut out) }
+    let fv: [u8] = fl_plain.view_of()
+    let sealer: HalfConn = hs_peer(suite, secret, 0u64)
+    let foff: u64 = 0u64
+    while foff < fv.len {
+        let take: u64 = std.num.min<u64>(fl_chunk, fv.len - foff)
+        sealer.seal(RecordKind.Handshake, fv[foff..(foff + take)], mut out)
+        foff += take
+    }
+    sealer.wipe()
+    out
+}
+
+priv fn hcc_record_end(wire: [u8], count: u64) -> u64 fails { RuleBroken } {
+    let pos: u64 = 0u64
+    let seen: u64 = 0u64
+    while seen < count && pos < wire.len {
+        match record_frame(wire[pos..wire.len])? {
+            Frame.Partial => fail RuleBroken { rule: Rule.BadRecord }
+            Frame.Whole { len, .. } => {
+                pos += RECORD_HEADER_LEN + len
+                seen += 1u64
+            }
+        }
+    }
+    pos
+}
+
+priv fn hcc_last_record_start(wire: [u8]) -> u64 fails { RuleBroken } {
+    let pos: u64 = 0u64
+    let last: u64 = 0u64
+    while pos < wire.len {
+        match record_frame(wire[pos..wire.len])? {
+            Frame.Partial => fail RuleBroken { rule: Rule.BadRecord }
+            Frame.Whole { len, .. } => {
+                last = pos
+                pos += RECORD_HEADER_LEN + len
+            }
+        }
+    }
+    last
+}
+
+test "cursor: fragmented ServerHello and protected flight establish with exact parity" {
+    // 1-byte ServerHello records (122) + 5 CCS + 17-byte protected records (93) in one step.
+    let wire1: std.bytes.Bytes = hcc_reframe_b(1u64, 17u64, 3u64, 2u64)?
+    let rx1 = std.bytes.Bytes.new()
+    let tx1 = std.bytes.Bytes.new()
+    let hs1: TlsHandshake = hcc_expect_need_more(hcc_client_b().step(mut rx1, mut tx1)?)?
+    let ok_ch: bool = rx1.len() == 0u64 && holds_hex(tx1, HS_B_CLIENT_HELLO)
+    rx1.push_bytes(wire1.view_of())
+    let (s1, p1) = hcc_expect_established(hs1.step(mut rx1, mut tx1)?)?
+    s1.abort()
+    assert ok_ch
+    assert p1 == hcc_peer_b()
+    assert rx1.len() == 0u64
+    assert holds_hex(tx1, HS_B_CLIENT_HANDSHAKE)
+
+    // Non-divisible fragment sizes, zero CCS, and pre-buffered flight starting from `Start`.
+    let wire2: std.bytes.Bytes = hcc_reframe_b(7u64, 19u64, 0u64, 0u64)?
+    let rx2 = std.bytes.Bytes.new()
+    let tx2 = std.bytes.Bytes.new()
+    rx2.push_bytes(wire2.view_of())
+    let (s2, p2) = hcc_expect_established(hcc_client_b().step(mut rx2, mut tx2)?)?
+    s2.abort()
+    assert p2 == hcc_peer_b()
+    assert rx2.len() == 0u64
+    assert holds_hex(tx2, HS_B_CLIENT_HANDSHAKE)
+
+    // Parity with the unfragmented recording across multiple transport chunk sizes.
+    let raw: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
+    let chunks: [u64; 6] = [1u64, 3u64, 5u64, 13u64, 127u64, 100000u64]
+    for chunk in chunks {
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let (s, p) = hcc_expect_established(hs_drive(hcc_client_b(), raw.view_of(), chunk, mut rx, mut tx)?)?
+        s.abort()
+        assert p == hcc_peer_b()
+        assert rx.len() == 0u64
+        assert holds_hex(tx, HS_B_CLIENT_HANDSHAKE)
+    }
+}
+
+test "cursor: trailing tickets, application data, and sentinel stay verbatim after Finished" {
+    let sentinel: std.bytes.Bytes = hcc_sentinel(4096u64, 1u64)
+    let tail = std.bytes.Bytes.new()
+    let tickets: Vec<u8> = hex(HS_B_SERVER_TICKETS)
+    let app: Vec<u8> = hex(HCC_B_APP_GNIP)
+    tail.push_bytes(tickets.view_of())
+    tail.push_bytes(app.view_of())
+    tail.push_bytes(sentinel.view_of())
+
+    // Single-step transition across `hs_await_hello` -> `hs_await_flight` -> `Established`.
+    let wire: std.bytes.Bytes = hcc_reframe_b(11u64, 29u64, 1u64, 1u64)?
+    let rx1 = std.bytes.Bytes.new()
+    let tx1 = std.bytes.Bytes.new()
+    let plain1 = std.bytes.Bytes.new()
+    rx1.push_bytes(wire.view_of())
+    rx1.push_bytes(tail.view_of())
+    let (s1, p1) = hcc_expect_established(hcc_client_b().step(mut rx1, mut tx1)?)?
+    let ok1_tail: bool = rx1.len() == tail.len() && std.bytes.eq(rx1.view_of(), tail.view_of())
+    let ok1_tx: bool = holds_hex(tx1, HS_B_CLIENT_HANDSHAKE)
+    let t1a: bool = hs_open(mut s1, "", mut rx1, mut plain1, mut tx1) == HsOpened.Did { what: Opened.Handled }
+    let t1b: bool = hs_open(mut s1, "", mut rx1, mut plain1, mut tx1) == HsOpened.Did { what: Opened.Handled }
+    let d1: bool = hs_open(mut s1, "", mut rx1, mut plain1, mut tx1) == HsOpened.Did { what: Opened.Data }
+    s1.abort()
+    assert p1 == hcc_peer_b() && ok1_tail && ok1_tx
+    assert t1a && t1b && d1 && holds_hex(plain1, "676e69700a")
+    assert rx1.len() == sentinel.len() && std.bytes.eq(rx1.view_of(), sentinel.view_of())
+
+    // Direct entry into `hs_await_flight` (already keyed) with fragmented flight + trailing tail.
+    let wv: [u8] = wire.view_of()
+    // 1 CCS + ceil(122 / 11) = 12 ServerHello records = 13 records before protected flight.
+    let sh_end: u64 = hcc_record_end(wv, 13u64)?
+    let rx2 = std.bytes.Bytes.new()
+    let tx2 = std.bytes.Bytes.new()
+    let plain2 = std.bytes.Bytes.new()
+    rx2.push_bytes(wv[0u64..sh_end])
+    let hs2: TlsHandshake = hcc_expect_need_more(hcc_client_b().step(mut rx2, mut tx2)?)?
+    let ok2_mid: bool = rx2.len() == 0u64 && holds_hex(tx2, HS_B_CLIENT_HELLO)
+    rx2.push_bytes(wv[sh_end..wv.len])
+    rx2.push_bytes(tail.view_of())
+    let (s2, p2) = hcc_expect_established(hs2.step(mut rx2, mut tx2)?)?
+    let ok2_tail: bool = rx2.len() == tail.len() && std.bytes.eq(rx2.view_of(), tail.view_of())
+    let ok2_tx: bool = holds_hex(tx2, HS_B_CLIENT_HANDSHAKE)
+    let t2a: bool = hs_open(mut s2, "", mut rx2, mut plain2, mut tx2) == HsOpened.Did { what: Opened.Handled }
+    let t2b: bool = hs_open(mut s2, "", mut rx2, mut plain2, mut tx2) == HsOpened.Did { what: Opened.Handled }
+    let d2: bool = hs_open(mut s2, "", mut rx2, mut plain2, mut tx2) == HsOpened.Did { what: Opened.Data }
+    s2.abort()
+    assert ok2_mid && p2 == hcc_peer_b() && ok2_tail && ok2_tx
+    assert t2a && t2b && d2 && holds_hex(plain2, "676e69700a")
+    assert rx2.len() == sentinel.len() && std.bytes.eq(rx2.view_of(), sentinel.view_of())
+}
+
+test "cursor: partial trailing records in hello and flight phases stay intact across steps" {
+    // 2 CCS (12) + 12x10-byte SH records (180) + 1x2-byte SH record (7) = 199 bytes, then 1 CCS (6) + 51 protected records.
+    let wire: std.bytes.Bytes = hcc_reframe_b(10u64, 31u64, 2u64, 1u64)?
+    let wv: [u8] = wire.view_of()
+    let r5: u64 = hcc_record_end(wv, 5u64)?
+    let sh_end: u64 = hcc_record_end(wv, 15u64)?
+    let last_off: u64 = hcc_last_record_start(wv)?
+    let cut_fin: u64 = wv.len - 11u64
+    assert r5 == 57u64 && sh_end == 199u64 && last_off < cut_fin
+
+    // Exact end of ServerHello drains `rx` to 0 bytes and enters `EncryptedExtensions`.
+    let rx_exact = std.bytes.Bytes.new()
+    let tx_exact = std.bytes.Bytes.new()
+    rx_exact.push_bytes(wv[0u64..sh_end])
+    let hs_exact: TlsHandshake = hcc_expect_need_more(hcc_client_b().step(mut rx_exact, mut tx_exact)?)?
+    let exact_phase: Phase = hs_exact.abort()
+    assert exact_phase == Phase.EncryptedExtensions && rx_exact.len() == 0u64
+
+    // Step 1: 5 whole records + 7 partial bytes of the 6th (ServerHello fragment).
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    rx.push_bytes(wv[0u64..64u64])
+    let hs1: TlsHandshake = hcc_expect_need_more(hcc_client_b().step(mut rx, mut tx)?)?
+    let ok1: bool = rx.len() == 7u64 && std.bytes.eq(rx.view_of(), wv[57u64..64u64])
+
+    // Step 2: finish ServerHello + 3 partial bytes of the trailing CCS across the phase transition.
+    rx.push_bytes(wv[64u64..202u64])
+    let hs2: TlsHandshake = hcc_expect_need_more(hs1.step(mut rx, mut tx)?)?
+    let ok2: bool = rx.len() == 3u64 && std.bytes.eq(rx.view_of(), wv[199u64..202u64])
+
+    // Step 3: complete CCS + 50 protected records + partial final record (missing 11 bytes).
+    rx.push_bytes(wv[202u64..cut_fin])
+    let hs3: TlsHandshake = hcc_expect_need_more(hs2.step(mut rx, mut tx)?)?
+    let ok3: bool = rx.len() == cut_fin - last_off && std.bytes.eq(rx.view_of(), wv[last_off..cut_fin])
+
+    // Step 4: final 11 bytes complete Finished and drain `rx`.
+    rx.push_bytes(wv[cut_fin..wv.len])
+    let (s, p) = hcc_expect_established(hs3.step(mut rx, mut tx)?)?
+    s.abort()
+    assert ok1 && ok2 && ok3
+    assert p == hcc_peer_b() && rx.len() == 0u64 && holds_hex(tx, HS_B_CLIENT_HANDSHAKE)
+}
+
+test "cursor: HelloRetryRequest followed by ServerHello and flight in one buffer" {
+    let raw: std.bytes.Bytes = hex_bytes(HS_D_SERVER_HANDSHAKE)
+    let dv: [u8] = raw.view_of()
+    let tickets: Vec<u8> = hex(HS_D_SERVER_TICKETS)
+    let sentinel: std.bytes.Bytes = hcc_sentinel(128u64, 7u64)
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(tickets.view_of())
+    tail.push_bytes(sentinel.view_of())
+
+    // Single-step: HRR (93) + CCS (6) + ServerHello2 (160) + flight + tail all buffered together.
+    let rx1 = std.bytes.Bytes.new()
+    let tx1 = std.bytes.Bytes.new()
+    rx1.push_bytes(dv)
+    rx1.push_bytes(tail.view_of())
+    let (s1, p1) = hcc_expect_established(hcc_client_d().step(mut rx1, mut tx1)?)?
+    s1.abort()
+    assert p1 == hcc_peer_d()
+    assert holds_hex(tx1, HS_D_CLIENT_HANDSHAKE)
+    assert rx1.len() == tail.len() && std.bytes.eq(rx1.view_of(), tail.view_of())
+
+    // Split mid-header of ServerHello2 (after HRR + CCS = 99 bytes, 4 partial bytes left).
+    let rx2 = std.bytes.Bytes.new()
+    let tx2 = std.bytes.Bytes.new()
+    rx2.push_bytes(dv[0u64..103u64])
+    let hs2: TlsHandshake = hcc_expect_need_more(hcc_client_d().step(mut rx2, mut tx2)?)?
+    let ok_mid: bool = rx2.len() == 4u64 && std.bytes.eq(rx2.view_of(), dv[99u64..103u64])
+    rx2.push_bytes(dv[103u64..dv.len])
+    rx2.push_bytes(tail.view_of())
+    let (s2, p2) = hcc_expect_established(hs2.step(mut rx2, mut tx2)?)?
+    s2.abort()
+    assert ok_mid && p2 == hcc_peer_d()
+    assert holds_hex(tx2, HS_D_CLIENT_HANDSHAKE)
+    assert rx2.len() == tail.len() && std.bytes.eq(rx2.view_of(), tail.view_of())
+}
+
+test "cursor: error mid-stream in hello phase preserves offending record and trailing bytes" {
+    let sentinel: std.bytes.Bytes = hcc_sentinel(32u64, 3u64)
+
+    // 2 valid CCS + valid 4-byte ServerHello fragment, then offending CCS mid-fragment + sentinel.
+    let rx1 = std.bytes.Bytes.new()
+    let tx1 = std.bytes.Bytes.new()
+    let hs1: TlsHandshake = hcc_expect_need_more(hcc_client_b().step(mut rx1, mut tx1)?)?
+    tx1.clear()
+    push_dummy_ccs(mut rx1)
+    push_dummy_ccs(mut rx1)
+    let sh_frag: Vec<u8> = hex("160303000402000076")
+    rx1.push_bytes(sh_frag.view_of())
+    push_dummy_ccs(mut rx1)
+    rx1.push_bytes(sentinel.view_of())
+    let exp1 = std.bytes.Bytes.new()
+    push_dummy_ccs(mut exp1)
+    exp1.push_bytes(sentinel.view_of())
+    let err1: Option<Error> = hcc_step_err(move hs1, mut rx1, mut tx1)
+    assert err1 == Option.Some(Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.ServerHello })
+    assert rx1.len() == exp1.len() && std.bytes.eq(rx1.view_of(), exp1.view_of())
+    assert holds_hex(tx1, HCC_PLAIN_UNEXPECTED_ALERT)
+
+    // Error on the very first record (`at == 0`) leaves `rx` untouched.
+    let rx2 = std.bytes.Bytes.new()
+    let tx2 = std.bytes.Bytes.new()
+    let hs2: TlsHandshake = hcc_expect_need_more(hcc_client_b().step(mut rx2, mut tx2)?)?
+    tx2.clear()
+    let bad_hdr: Vec<u8> = hex("485454502f312e31")
+    let exp2 = std.bytes.Bytes.new()
+    exp2.push_bytes(bad_hdr.view_of())
+    exp2.push_bytes(sentinel.view_of())
+    rx2.push_bytes(exp2.view_of())
+    let err2: Option<Error> = hcc_step_err(move hs2, mut rx2, mut tx2)
+    assert err2 == Option.Some(Error.Protocol { rule: Rule.BadRecord, at: Phase.ServerHello })
+    assert rx2.len() == exp2.len() && std.bytes.eq(rx2.view_of(), exp2.view_of())
+    assert holds_hex(tx2, HCC_PLAIN_UNEXPECTED_ALERT)
+
+    // Peer alert after 2 valid CCS records consumes CCS and leaves alert + sentinel unanswered.
+    let rx3 = std.bytes.Bytes.new()
+    let tx3 = std.bytes.Bytes.new()
+    let hs3: TlsHandshake = hcc_expect_need_more(hcc_client_b().step(mut rx3, mut tx3)?)?
+    tx3.clear()
+    push_dummy_ccs(mut rx3)
+    push_dummy_ccs(mut rx3)
+    let peer_alert: Vec<u8> = hex("15030300020228")
+    let exp3 = std.bytes.Bytes.new()
+    exp3.push_bytes(peer_alert.view_of())
+    exp3.push_bytes(sentinel.view_of())
+    rx3.push_bytes(exp3.view_of())
+    let err3: Option<Error> = hcc_step_err(move hs3, mut rx3, mut tx3)
+    assert err3 == Option.Some(Error.Alert { code: 40u8, at: Phase.ServerHello })
+    assert rx3.len() == exp3.len() && std.bytes.eq(rx3.view_of(), exp3.view_of())
+    assert tx3.len() == 0u64
+}
+
+test "cursor: error mid-stream in flight phase preserves offending record and trailing bytes" {
+    let raw: std.bytes.Bytes = hex_bytes(HS_B_SERVER_HANDSHAKE)
+    let rv: [u8] = raw.view_of()
+    let sentinel: std.bytes.Bytes = hcc_sentinel(32u64, 9u64)
+
+    // 1) Transition across fragmented ServerHello, fail on the very first protected record (EE).
+    let rx1 = std.bytes.Bytes.new()
+    let tx1 = std.bytes.Bytes.new()
+    let hs1: TlsHandshake = hcc_expect_need_more(hcc_client_b().step(mut rx1, mut tx1)?)?
+    tx1.clear()
+    push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, rv[5u64..60u64], mut rx1)
+    push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, rv[60u64..127u64], mut rx1)
+    let bad_ee = std.bytes.Bytes.new()
+    bad_ee.push_bytes(rv[133u64..161u64])
+    bad_ee.set(27u64, bad_ee.byte(27u64) ^ 1u8)
+    let exp1 = std.bytes.Bytes.new()
+    exp1.push_bytes(bad_ee.view_of())
+    exp1.push_bytes(sentinel.view_of())
+    rx1.push_bytes(exp1.view_of())
+    let err1: Option<Error> = hcc_step_err(move hs1, mut rx1, mut tx1)
+    assert err1 == Option.Some(Error.Protocol { rule: Rule.BadRecordMac, at: Phase.EncryptedExtensions })
+    assert rx1.len() == exp1.len() && std.bytes.eq(rx1.view_of(), exp1.view_of())
+    assert holds_hex(tx1, HCC_B_BAD_MAC_ALERT)
+
+    // 2) Transition across ServerHello + CCS + EE, fail on corrupted Certificate (offset 161..1458).
+    let rx2 = std.bytes.Bytes.new()
+    let tx2 = std.bytes.Bytes.new()
+    let hs2: TlsHandshake = hcc_expect_need_more(hcc_client_b().step(mut rx2, mut tx2)?)?
+    tx2.clear()
+    let mut_full: std.bytes.Bytes = hex_bytes(HS_B_SERVER_HANDSHAKE)
+    mut_full.set(1457u64, mut_full.byte(1457u64) ^ 1u8)
+    let exp2 = std.bytes.Bytes.new()
+    exp2.push_bytes(mut_full.view_of()[161u64..1802u64])
+    exp2.push_bytes(sentinel.view_of())
+    rx2.push_bytes(mut_full.view_of())
+    rx2.push_bytes(sentinel.view_of())
+    let err2: Option<Error> = hcc_step_err(move hs2, mut rx2, mut tx2)
+    assert err2 == Option.Some(Error.Protocol { rule: Rule.BadRecordMac, at: Phase.Certificate })
+    assert rx2.len() == exp2.len() && std.bytes.eq(rx2.view_of(), exp2.view_of())
+    assert holds_hex(tx2, HCC_B_BAD_MAC_ALERT)
+
+    // 3) Direct `hs_await_flight` entry (`start == 0`), consume EE + Cert, fail on corrupted CV (1458..1744).
+    let rx3 = std.bytes.Bytes.new()
+    let tx3 = std.bytes.Bytes.new()
+    let hs3: TlsHandshake = hs_keyed(mut rx3, mut tx3)?
+    tx3.clear()
+    let mut_rest = std.bytes.Bytes.new()
+    mut_rest.push_bytes(rv[133u64..1802u64])
+    mut_rest.set(1610u64, mut_rest.byte(1610u64) ^ 1u8)
+    let exp3 = std.bytes.Bytes.new()
+    exp3.push_bytes(mut_rest.view_of()[1325u64..1669u64])
+    rx3.push_bytes(mut_rest.view_of())
+    let err3: Option<Error> = hcc_step_err(move hs3, mut rx3, mut tx3)
+    assert err3 == Option.Some(Error.Protocol { rule: Rule.BadRecordMac, at: Phase.CertificateVerify })
+    assert rx3.len() == exp3.len() && std.bytes.eq(rx3.view_of(), exp3.view_of())
+    assert holds_hex(tx3, HCC_B_BAD_MAC_ALERT)
+
+    // 4) Direct `hs_await_flight` entry failing on first record (`at == 0`) leaves `rx` unchanged.
+    let rx4 = std.bytes.Bytes.new()
+    let tx4 = std.bytes.Bytes.new()
+    let hs4: TlsHandshake = hs_keyed(mut rx4, mut tx4)?
+    tx4.clear()
+    rx4.push_bytes(exp1.view_of())
+    let err4: Option<Error> = hcc_step_err(move hs4, mut rx4, mut tx4)
+    assert err4 == Option.Some(Error.Protocol { rule: Rule.BadRecordMac, at: Phase.EncryptedExtensions })
+    assert rx4.len() == exp1.len() && std.bytes.eq(rx4.view_of(), exp1.view_of())
+
+    // 5) Protected alert after EE consumes EE and leaves alert + sentinel unanswered.
+    let (suite, secret) = hcc_hs_b_keys()?
+    let sealer: HalfConn = hs_peer(suite, secret, 1u64)
+    let alert_rec = std.bytes.Bytes.new()
+    let alert_body: [u8; 2] = [2u8, 40u8]
+    sealer.seal(RecordKind.Alert, alert_body, mut alert_rec)
+    sealer.wipe()
+    let rx5 = std.bytes.Bytes.new()
+    let tx5 = std.bytes.Bytes.new()
+    let hs5: TlsHandshake = hs_keyed(mut rx5, mut tx5)?
+    tx5.clear()
+    let exp5 = std.bytes.Bytes.new()
+    exp5.push_bytes(alert_rec.view_of())
+    exp5.push_bytes(sentinel.view_of())
+    rx5.push_bytes(rv[133u64..161u64])
+    rx5.push_bytes(exp5.view_of())
+    let err5: Option<Error> = hcc_step_err(move hs5, mut rx5, mut tx5)
+    assert err5 == Option.Some(Error.Alert { code: 40u8, at: Phase.Certificate })
+    assert rx5.len() == exp5.len() && std.bytes.eq(rx5.view_of(), exp5.view_of())
+    assert tx5.len() == 0u64
+
+    // 6) Idle CCS threshold boundary (32 allowed, 33rd rejected and left in `rx` with sentinel).
+    assert HS_MAX_IDLE == 32u8
+    let rx6 = std.bytes.Bytes.new()
+    let tx6 = std.bytes.Bytes.new()
+    let hs6: TlsHandshake = hs_keyed(mut rx6, mut tx6)?
+    for _: u64 in 0u64..31u64 { push_dummy_ccs(mut rx6) }
+    let hs6_after: TlsHandshake = hcc_expect_need_more(hs6.step(mut rx6, mut tx6)?)?
+    let p6: Phase = hs6_after.abort()
+    assert p6 == Phase.EncryptedExtensions && rx6.len() == 0u64
+
+    let rx7 = std.bytes.Bytes.new()
+    let tx7 = std.bytes.Bytes.new()
+    let hs7: TlsHandshake = hs_keyed(mut rx7, mut tx7)?
+    for _: u64 in 0u64..32u64 { push_dummy_ccs(mut rx7) }
+    rx7.push_bytes(sentinel.view_of())
+    let exp7 = std.bytes.Bytes.new()
+    push_dummy_ccs(mut exp7)
+    exp7.push_bytes(sentinel.view_of())
+    let err7: Option<Error> = hcc_step_err(move hs7, mut rx7, mut tx7)
+    assert err7 == Option.Some(Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.EncryptedExtensions })
+    assert rx7.len() == exp7.len() && std.bytes.eq(rx7.view_of(), exp7.view_of())
+
+    // 7) Empty and partial-only `rx` on direct `hs_await_flight` entry (`at == 0`).
+    let rx8 = std.bytes.Bytes.new()
+    let tx8 = std.bytes.Bytes.new()
+    let hs8a: TlsHandshake = hs_keyed(mut rx8, mut tx8)?
+    let hs8b: TlsHandshake = hcc_expect_need_more(hs8a.step(mut rx8, mut tx8)?)?
+    let ok8_empty: bool = rx8.len() == 0u64
+    let part: [u8; 3] = [0x17u8, 0x03u8, 0x03u8]
+    rx8.push_bytes(part)
+    let hs8c: TlsHandshake = hcc_expect_need_more(hs8b.step(mut rx8, mut tx8)?)?
+    let p8: Phase = hs8c.abort()
+    assert ok8_empty && p8 == Phase.EncryptedExtensions && holds_hex(rx8, "170303")
+}

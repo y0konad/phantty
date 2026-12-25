@@ -1,0 +1,540 @@
+/// Unit tests for `ThemeBank`, `ThemeTable`, `ThemeKey`, `SurfaceRow`, `Pt64`, `TokNs`,
+/// WCAG install-time contrast checks, linear premultiplied RGBA8 baking, `ThemeStamp`,
+/// and zero-heap-allocation lookups.
+namespace ui.tokens.theme_table_tests
+
+priv fn must_pack(axes: ui.tokens.ThemeAxes) -> ui.tokens.ThemeKey {
+    let .Some(k) = ui.tokens.ThemeKey.pack(axes) else {
+        assert false
+        return ui.tokens.ThemeKey.zero()
+    }
+    k
+}
+
+priv fn dark_draft(brand: u8) -> ui.tokens.ThemeDraft {
+    let key = must_pack(ui.tokens.ThemeAxes { brand, scheme: ui.tokens.SCHEME_DARK })
+    ui.tokens.ThemeDraft.from_spec(key, ui.tokens.ThemeSpec.dark())
+}
+
+priv fn empty_ns() -> [ui.tokens.TokNs; 0] {
+    []
+}
+
+priv fn empty_checks() -> [ui.tokens.ContrastCheck; 0] {
+    []
+}
+
+test "ThemeKey packs and unpacks all six axes and fails closed on overflow or reserved bits" {
+    let axes = ui.tokens.ThemeAxes {
+        brand: 0xa5,
+        scheme: 1,
+        contrast: 2,
+        density: 3,
+        motion: 4,
+        platform: 15,
+    }
+    let key = must_pack(axes)
+    assert !key.has_reserved_bits()
+    assert key.bits == (0xa5u64 | (1u64 << 8) | (2u64 << 12) | (3u64 << 16) | (4u64 << 20) | (15u64 << 24))
+    assert key.unpack() == axes
+    assert key.brand() == 0xa5
+    assert key.scheme() == 1
+    assert key.contrast() == 2
+    assert key.density() == 3
+    assert key.motion() == 4
+    assert key.platform() == 15
+    assert ui.tokens.ThemeKey.from_bits(key.bits) == .Some(key)
+
+    // Each 4-bit axis rejects 16 and 255.
+    assert ui.tokens.ThemeKey.pack(ui.tokens.ThemeAxes { scheme: 16 }).is_none()
+    assert ui.tokens.ThemeKey.pack(ui.tokens.ThemeAxes { contrast: 16 }).is_none()
+    assert ui.tokens.ThemeKey.pack(ui.tokens.ThemeAxes { density: 16 }).is_none()
+    assert ui.tokens.ThemeKey.pack(ui.tokens.ThemeAxes { motion: 16 }).is_none()
+    assert ui.tokens.ThemeKey.pack(ui.tokens.ThemeAxes { platform: 16 }).is_none()
+    assert ui.tokens.ThemeKey.pack(ui.tokens.ThemeAxes { brand: 255, scheme: 15, contrast: 15, density: 15, motion: 15, platform: 15 })
+        == .Some(ui.tokens.ThemeKey { bits: ui.tokens.THEME_KEY_MASK })
+
+    // Reserved bits 28..=63 are rejected by from_bits and cleared by from_bits_masked.
+    let dirty_bits: u64 = key.bits | (1u64 << 28) | (1u64 << 63)
+    assert ui.tokens.ThemeKey.from_bits(dirty_bits).is_none()
+    let raw_dirty = ui.tokens.ThemeKey { bits: dirty_bits }
+    assert raw_dirty.has_reserved_bits()
+    assert raw_dirty.unpack() == axes
+    assert ui.tokens.ThemeKey.from_bits_masked(dirty_bits) == key
+
+    assert ui.tokens.ThemeKey.from_theme(ui.tokens.Theme.Dark).scheme() == ui.tokens.SCHEME_DARK
+    assert ui.tokens.ThemeKey.from_theme(ui.tokens.Theme.Light).scheme() == ui.tokens.SCHEME_LIGHT
+    assert ui.tokens.ThemeKey.from_spec(ui.tokens.ThemeSpec.dark()).scheme() == ui.tokens.SCHEME_DARK
+    assert ui.tokens.ThemeKey.from_spec(ui.tokens.ThemeSpec.light()).scheme() == ui.tokens.SCHEME_LIGHT
+}
+
+test "Pt64 quantizes 1/64 pt values cleanly and handles non-finite and i32 bounds" {
+    assert ui.tokens.Pt64.zero().raw == 0
+    assert ui.tokens.Pt64.from_pt(12).raw == 768
+    assert ui.tokens.Pt64.from_pt(-4).to_f32() == -4.0
+    assert ui.tokens.Pt64.from_f32(1.5).raw == 96
+    assert ui.tokens.Pt64.from_f32(-1.5).raw == -96
+    assert ui.tokens.Pt64.from_f32(1.0 / 64.0).raw == 1
+    assert ui.tokens.Pt64.from_f32(0.5 / 64.0).raw == 1
+    assert ui.tokens.Pt64.from_f32(-0.5 / 64.0).raw == -1
+    assert ui.tokens.Pt64.from_raw(32).to_f64() == 0.5
+
+    let zero: f32 = 0.0
+    let nan_v: f32 = zero / zero
+    let pos_inf: f32 = 1.0 / zero
+    let neg_inf: f32 = -1.0 / zero
+    assert ui.tokens.Pt64.from_f32(nan_v).raw == 0
+    assert ui.tokens.Pt64.from_f32_checked(nan_v).is_none()
+    assert ui.tokens.Pt64.from_f32_checked(pos_inf).is_none()
+    assert ui.tokens.Pt64.from_f32_checked(neg_inf).is_none()
+    assert ui.tokens.Pt64.from_f32(pos_inf).raw > 0
+    assert ui.tokens.Pt64.from_f32(neg_inf).raw < 0
+
+    let big = ui.tokens.Pt64.from_raw(std.i32.MAX.to_i64() + 1)
+    let small = ui.tokens.Pt64.from_raw(std.i32.MIN.to_i64() - 1)
+    assert big.to_i32_checked().is_none()
+    assert small.to_i32_checked().is_none()
+    assert big.to_i32_sat() == std.i32.MAX
+    assert small.to_i32_sat() == std.i32.MIN
+}
+
+test "pack_linear_premul converts sRGB to linear premultiplied RGBA8 keeping alpha linear" {
+    assert ui.tokens.pack_linear_premul(0xffffffu32, 255u8) == 0xffff_ffffu32
+    assert ui.tokens.pack_linear_premul(0xffffffu32, 0u8) == 0x0000_0000u32
+    assert ui.tokens.pack_linear_premul(0x000000u32, 255u8) == 0x0000_00ffu32
+    // Upper byte of rgb is masked away.
+    assert ui.tokens.pack_linear_premul(0xabff_ffffu32, 255u8) == 0xffff_ffffu32
+    // sRGB 0x80 linearizes to ~0.21586 -> round(0.21586 * 255) = 55 (0x37).
+    assert ui.tokens.pack_linear_premul(0x808080u32, 255u8) == 0x3737_37ffu32
+    // Linear coverage alpha 128 stays 0x80; white premultiplied is 0x80.
+    assert ui.tokens.pack_linear_premul(0xffffffu32, 128u8) == 0x8080_8080u32
+    // sRGB 0x80 premultiplied by 128/255 -> round(0.21586 * 128) = 28 (0x1c).
+    assert ui.tokens.pack_linear_premul_rgba8(0x8080_8080u32) == 0x1c1c_1c80u32
+}
+
+test "all built-in ThemeSpec presets pass kit and surface contrast floors on install" {
+    let bank = ui.tokens.ThemeBank.new()
+    let presets: [ui.tokens.ThemeSpec; 4] = [
+        ui.tokens.ThemeSpec.dark(),
+        ui.tokens.ThemeSpec.light(),
+        ui.tokens.ThemeSpec.neutral_dark(),
+        ui.tokens.ThemeSpec.high_contrast_dark(),
+    ]
+    let kit_checks = ui.tokens.kit_contrast_checks()
+    let surf_checks = ui.tokens.surface_ink_checks(ui.tokens.CONTRAST_FLOOR_AA)
+    for i in 0..4 {
+        let scheme = if presets[i].is_dark { ui.tokens.SCHEME_DARK } else { ui.tokens.SCHEME_LIGHT }
+        let key = must_pack(ui.tokens.ThemeAxes { brand: i.to_u8(), scheme })
+        let draft = ui.tokens.ThemeDraft.from_spec(key, presets[i])
+        let tid = bank.install(draft, empty_ns(), kit_checks)?
+        let rep = bank.replace(tid, draft, empty_ns(), surf_checks)?
+        assert rep == ui.tokens.ThemeStamp { epoch: 0, table_rev: 2, theme: tid, surface: ui.tokens.Surface.Canvas }
+    }
+    assert bank.len() == 4
+    // Design scale dims baked from spec.blood constants.
+    assert bank.dim(ui.tokens.ThemeId { ix: 0 }, ui.tokens.TOK_DIM_SPACE_MD) == .Some(ui.tokens.Pt64.from_pt(12))
+    assert bank.dim(ui.tokens.ThemeId { ix: 0 }, ui.tokens.TOK_DIM_RADIUS_SM) == .Some(ui.tokens.Pt64.from_pt(4))
+    assert bank.dim(ui.tokens.ThemeId { ix: 0 }, ui.tokens.TOK_DIM_BORDER_FOCUS) == .Some(ui.tokens.Pt64.from_pt(2))
+}
+
+test "SurfaceRow remaps the five scoped roles and falls back for all other tokens" {
+    let draft = dark_draft(1)
+    let ext_tok = ui.tokens.TokColor { ix: 256 }
+    let sidebar_bg = ui.tokens.TokColor { ix: 257 }
+    let sidebar_ink = ui.tokens.TokColor { ix: 258 }
+    assert draft.set_color_rgb(ext_tok, 0x112233u32)
+    assert draft.set_color_rgb(sidebar_bg, 0x050505u32)
+    assert draft.set_color_rgb(sidebar_ink, 0xfafafau32)
+
+    let row = ui.tokens.SurfaceRow {
+        fill: sidebar_bg,
+        ink: sidebar_ink,
+        material: ui.tokens.Material.Frosted { blur_q: 640 },
+        ..ui.tokens.SurfaceRow.identity()
+    }
+    draft.set_surface(ui.tokens.Surface.Sidebar, row)
+
+    let ns = [ui.tokens.TokNs { name: "app", color_base: 256, color_len: 16, dim_base: 64, dim_len: 4 }]
+    let table_res = try draft.bake(ns, ui.tokens.surface_ink_checks(ui.tokens.CONTRAST_FLOOR_AA))
+    let .Ok(table) = table_res else {
+        assert false
+        return
+    }
+
+    // Sidebar remaps fill and ink; Canvas keeps the base palette.
+    assert table.color(ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Sidebar)
+        == .Some(ui.tokens.pack_linear_premul(0x050505u32, 255u8))
+    assert table.color(ui.tokens.TOK_INK_TEXT, ui.tokens.Surface.Sidebar)
+        == .Some(ui.tokens.pack_linear_premul(0xfafafau32, 255u8))
+    assert table.color(ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas)
+        != table.color(ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Sidebar)
+    // raw_color bypasses surface remapping.
+    assert table.raw_color(ui.tokens.TOK_SURFACE_BASE)
+        == table.color(ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas)
+    // Unremapped role and app extension token fall back unchanged.
+    assert table.color(ui.tokens.TOK_BORDER, ui.tokens.Surface.Sidebar)
+        == table.raw_color(ui.tokens.TOK_BORDER)
+    assert table.color(ext_tok, ui.tokens.Surface.Sidebar)
+        == .Some(ui.tokens.pack_linear_premul(0x112233u32, 255u8))
+    assert table.surface(ui.tokens.Surface.Sidebar).material == ui.tokens.Material.Frosted { blur_q: 640 }
+
+    // Surface index round-trips across all 9 variants.
+    for i in 0..ui.tokens.THEME_SURFACE_COUNT {
+        assert ui.tokens.ALL_SURFACES[i].index() == i
+        assert ui.tokens.Surface.from_index(i.to_u8()) == .Some(ui.tokens.ALL_SURFACES[i])
+    }
+    assert ui.tokens.Surface.from_index(9u8).is_none()
+}
+
+test "out-of-range tokens, dims, font slots, and theme IDs fail closed" {
+    let draft = dark_draft(0)
+    assert !draft.set_color_rgb(ui.tokens.TokColor { ix: 512 }, 0xffffffu32)
+    assert !draft.set_color_rgba(ui.tokens.TokColor { ix: 65535 }, 0xffff_ffffu32)
+    assert !draft.set_color_rgb_alpha(ui.tokens.TokColor { ix: 512 }, 0xffffffu32, 128u8)
+    assert !draft.set_dim(ui.tokens.TokDim { ix: 128 }, ui.tokens.Pt64.from_pt(4))
+    assert !draft.set_dim(ui.tokens.TokDim { ix: 0 }, ui.tokens.Pt64.from_raw(std.i32.MAX.to_i64() + 1))
+    let zero_f: f32 = 0.0
+    assert !draft.set_dim_pt(ui.tokens.TokDim { ix: 0 }, zero_f / zero_f)
+    assert !draft.set_dim_pt(ui.tokens.TokDim { ix: 0 }, 1.0 / zero_f)
+    assert !draft.set_dim_pt(ui.tokens.TokDim { ix: 0 }, 40_000_000.0)
+    assert draft.set_dim_pt(ui.tokens.TokDim { ix: 64 }, -2.25)
+    assert !draft.set_face(ui.tokens.FontSlot.App(11), ui.tokens.FaceId { ix: 9 })
+    assert draft.set_face(ui.tokens.FontSlot.App(10), ui.tokens.FaceId { ix: 77 })
+
+    let bank = ui.tokens.ThemeBank.new()
+    let .Ok(id) = (try bank.install(draft, empty_ns(), empty_checks())) else {
+        assert false
+        return
+    }
+    assert bank.color(id, ui.tokens.TokColor { ix: 512 }, ui.tokens.Surface.Canvas).is_none()
+    assert bank.dim(id, ui.tokens.TokDim { ix: 64 }) == .Some(ui.tokens.Pt64.from_raw(-144))
+    assert bank.dim(id, ui.tokens.TokDim { ix: 128 }).is_none()
+    assert bank.face(id, ui.tokens.FontSlot.App(10)) == .Some(ui.tokens.FaceId { ix: 77 })
+    assert bank.face(id, ui.tokens.FontSlot.App(0)).is_none()
+    assert bank.face(id, ui.tokens.FontSlot.App(11)).is_none()
+
+    let missing = ui.tokens.ThemeId { ix: 1 }
+    assert bank.table(missing).is_none()
+    assert bank.color(missing, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas).is_none()
+    assert bank.dim(missing, ui.tokens.TOK_DIM_SPACE_XS).is_none()
+    assert bank.face(missing, ui.tokens.FontSlot.Ui).is_none()
+    assert bank.stamp_for(missing, ui.tokens.Surface.Canvas).is_none()
+    assert (try bank.select(missing)) is .Err(ui.tokens.ThemeError.MissingTheme)
+    assert (try bank.replace(missing, draft, empty_ns(), empty_checks())) is .Err(ui.tokens.ThemeError.MissingTheme)
+
+    assert ui.tokens.TokColor.from_tone(ui.tokens.Tone.Inherit) == ui.tokens.TOK_SURFACE_BASE
+    assert ui.tokens.TokColor.from_ink(ui.tokens.Ink.Title) == ui.tokens.TOK_INK_TEXT
+    assert ui.tokens.TokColor.from_ink(ui.tokens.Ink.Code { tok: ui.tokens.Tok.Keyword }) == ui.tokens.TOK_INK_LINK
+    assert ui.tokens.TOK_SURFACE_BASE.is_kit() && !ui.tokens.TOK_SURFACE_BASE.is_app()
+    assert ui.tokens.TokColor { ix: 256 }.is_app() && !ui.tokens.TokColor { ix: 256 }.is_kit()
+    assert !ui.tokens.TokColor { ix: 512 }.is_valid()
+    assert ui.tokens.TokDim { ix: 63 }.is_kit() && ui.tokens.TokDim { ix: 64 }.is_app()
+    assert !ui.tokens.TokDim { ix: 128 }.is_valid()
+}
+
+test "install rejects low contrast, f32-rounding boundary, translucent backdrop, and invalid floors" {
+    let bank = ui.tokens.ThemeBank.new()
+
+    // Unreadable low-contrast pair on Canvas.
+    let low = dark_draft(0)
+    assert low.set_color_rgb(ui.tokens.TOK_INK_TEXT, 0x15181cu32)
+    assert (try bank.install(low, empty_ns(), [ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_TEXT, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas)]))
+        is .Err(ui.tokens.ThemeError.ContrastBelowFloor)
+
+    // Strict f64 boundary (0x458301 on 0x000000 rounds up to 4.5 in f32, strictly below in f64).
+    let edge = dark_draft(0)
+    assert edge.set_color_rgb(ui.tokens.TOK_SURFACE_BASE, 0x000000u32)
+    assert edge.set_color_rgb(ui.tokens.TOK_INK_TEXT, 0x458301u32)
+    assert (try bank.install(edge, empty_ns(), [ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_TEXT, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas)]))
+        is .Err(ui.tokens.ThemeError.ContrastBelowFloor)
+
+    // SurfaceRow remap introducing low contrast only on Popover is caught.
+    let bad_pop = dark_draft(0)
+    bad_pop.set_surface(ui.tokens.Surface.Popover, ui.tokens.SurfaceRow {
+        fill: ui.tokens.TOK_SURFACE_BASE,
+        ink: ui.tokens.TOK_SURFACE_RAISED,
+        ..ui.tokens.SurfaceRow.identity()
+    })
+    assert (try bank.install(bad_pop, empty_ns(), ui.tokens.surface_ink_checks(ui.tokens.CONTRAST_FLOOR_AA)))
+        is .Err(ui.tokens.ThemeError.ContrastBelowFloor)
+
+    // Mid-grey foreground (L~0.216) sits inside 50%-black glass's backdrop span [0.0, ~0.498],
+    // so some opaque backdrop matches it exactly (worst-case contrast 1.0:1).
+    let glass = dark_draft(0)
+    assert glass.set_color_rgb_alpha(ui.tokens.TOK_SURFACE_BASE, 0x000000u32, 128u8)
+    assert glass.set_color_rgb_alpha(ui.tokens.TOK_INK_TEXT, 0x808080u32, 255u8)
+    assert (try bank.install(glass, empty_ns(), [ui.tokens.ContrastCheck { fg: ui.tokens.TOK_INK_TEXT, bg: ui.tokens.TOK_SURFACE_BASE, surface: ui.tokens.Surface.Canvas, min_ratio: 1.01 }]))
+        is .Err(ui.tokens.ThemeError.ContrastBelowFloor)
+
+    // Translucent white over opaque black is composited in linear luminance:
+    // alpha 32 -> L~0.1255, contrast ~3.51:1 (fails AA); alpha 64 -> L~0.251, contrast ~6.02:1 (passes AA).
+    let faint_alpha = dark_draft(0)
+    assert faint_alpha.set_color_rgb(ui.tokens.TOK_SURFACE_BASE, 0x000000u32)
+    assert faint_alpha.set_color_rgb_alpha(ui.tokens.TOK_INK_TEXT, 0xffffffu32, 32u8)
+    assert (try bank.install(faint_alpha, empty_ns(), [ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_TEXT, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas)]))
+        is .Err(ui.tokens.ThemeError.ContrastBelowFloor)
+    assert faint_alpha.set_color_rgb_alpha(ui.tokens.TOK_INK_TEXT, 0xffffffu32, 64u8)
+    assert (try faint_alpha.bake(empty_ns(), [ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_TEXT, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas)]))
+        is .Ok(_)
+
+    // Opaque white over 50%-black glass over white backdrop has bg1=0.5, contrast=1.05/0.55<2 -> fails AA.
+    let glass_half = dark_draft(0)
+    assert glass_half.set_color_rgb_alpha(ui.tokens.TOK_SURFACE_BASE, 0x000000u32, 128u8)
+    assert glass_half.set_color_rgb_alpha(ui.tokens.TOK_INK_TEXT, 0xffffffu32, 255u8)
+    assert (try bank.install(glass_half, empty_ns(), [ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_TEXT, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas)]))
+        is .Err(ui.tokens.ThemeError.ContrastBelowFloor)
+
+    // Opaque white over 90%-black glass has worst-case bg1~0.10, contrast~1.05/0.15=7.0 -> passes AA.
+    let glass_dark = dark_draft(0)
+    assert glass_dark.set_color_rgb_alpha(ui.tokens.TOK_SURFACE_BASE, 0x000000u32, 230u8)
+    assert glass_dark.set_color_rgb_alpha(ui.tokens.TOK_INK_TEXT, 0xffffffu32, 255u8)
+    assert (try glass_dark.bake(empty_ns(), [ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_TEXT, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas)]))
+        is .Ok(_)
+
+    // Invalid contrast floors fail closed.
+    let good = dark_draft(0)
+    let zero: f64 = 0.0
+    assert (try bank.install(good, empty_ns(), [ui.tokens.ContrastCheck { fg: ui.tokens.TOK_INK_TEXT, bg: ui.tokens.TOK_SURFACE_BASE, surface: ui.tokens.Surface.Canvas, min_ratio: 0.9 }]))
+        is .Err(ui.tokens.ThemeError.InvalidContrastFloor)
+    assert (try bank.install(good, empty_ns(), [ui.tokens.ContrastCheck { fg: ui.tokens.TOK_INK_TEXT, bg: ui.tokens.TOK_SURFACE_BASE, surface: ui.tokens.Surface.Canvas, min_ratio: 22.0 }]))
+        is .Err(ui.tokens.ThemeError.InvalidContrastFloor)
+    assert (try bank.install(good, empty_ns(), [ui.tokens.ContrastCheck { fg: ui.tokens.TOK_INK_TEXT, bg: ui.tokens.TOK_SURFACE_BASE, surface: ui.tokens.Surface.Canvas, min_ratio: zero / zero }]))
+        is .Err(ui.tokens.ThemeError.InvalidContrastFloor)
+
+    // Failed installs leave the bank untouched.
+    assert bank.is_empty()
+    assert bank.epoch() == 0
+}
+
+test "install validates key, namespaces, surface row bounds, required Ui face, and bank capacity" {
+    let bank = ui.tokens.ThemeBank.with_capacity(1)
+    assert bank.capacity() == 1
+
+    // Reserved bits on key.
+    let bad_key = dark_draft(0)
+    bad_key.set_key(ui.tokens.ThemeKey { bits: 1u64 << 30 })
+    assert (try bank.install(bad_key, empty_ns(), empty_checks())) is .Err(ui.tokens.ThemeError.InvalidKey)
+
+    // Missing FontSlot.Ui on a blank draft.
+    let no_face = ui.tokens.ThemeDraft.new(ui.tokens.ThemeKey.zero())
+    assert (try bank.install(no_face, empty_ns(), empty_checks())) is .Err(ui.tokens.ThemeError.FaceMissing)
+
+    // Namespace errors: empty name, kit overlap, past-end range, duplicate name, pairwise overlap.
+    let good = dark_draft(0)
+    assert (try bank.install(good, [ui.tokens.TokNs { name: "", color_base: 256, color_len: 4, dim_base: 64, dim_len: 0 }], empty_checks()))
+        is .Err(ui.tokens.ThemeError.InvalidNamespace)
+    assert (try bank.install(good, [ui.tokens.TokNs { name: "bad", color_base: 255, color_len: 1, dim_base: 64, dim_len: 0 }], empty_checks()))
+        is .Err(ui.tokens.ThemeError.TokCollision)
+    assert (try bank.install(good, [ui.tokens.TokNs { name: "bad", color_base: 256, color_len: 0, dim_base: 63, dim_len: 1 }], empty_checks()))
+        is .Err(ui.tokens.ThemeError.TokCollision)
+    assert (try bank.install(good, [ui.tokens.TokNs { name: "big", color_base: 500, color_len: 13, dim_base: 64, dim_len: 0 }], empty_checks()))
+        is .Err(ui.tokens.ThemeError.RampRange)
+    assert (try bank.install(good, [ui.tokens.TokNs { name: "bigd", color_base: 256, color_len: 0, dim_base: 120, dim_len: 9 }], empty_checks()))
+        is .Err(ui.tokens.ThemeError.RampRange)
+    assert (try bank.install(good, [
+        ui.tokens.TokNs { name: "dup", color_base: 256, color_len: 4, dim_base: 64, dim_len: 0 },
+        ui.tokens.TokNs { name: "dup", color_base: 260, color_len: 4, dim_base: 64, dim_len: 0 },
+    ], empty_checks())) is .Err(ui.tokens.ThemeError.TokCollision)
+    assert (try bank.install(good, [
+        ui.tokens.TokNs { name: "a", color_base: 256, color_len: 8, dim_base: 64, dim_len: 0 },
+        ui.tokens.TokNs { name: "b", color_base: 263, color_len: 4, dim_base: 64, dim_len: 0 },
+    ], empty_checks())) is .Err(ui.tokens.ThemeError.TokCollision)
+
+    // TokNs offset helper bounds.
+    let slack = ui.tokens.TokNs { name: "slack", color_base: 256, color_len: 32, dim_base: 96, dim_len: 8 }
+    assert slack.color(0) == .Some(ui.tokens.TokColor { ix: 256 })
+    assert slack.color(31) == .Some(ui.tokens.TokColor { ix: 287 })
+    assert slack.color(32).is_none()
+    assert slack.dim(7) == .Some(ui.tokens.TokDim { ix: 103 })
+    assert slack.dim(8).is_none()
+
+    // Out-of-range SurfaceRow target fails closed with RampRange.
+    let bad_row = dark_draft(0)
+    bad_row.set_surface(ui.tokens.Surface.Menu, ui.tokens.SurfaceRow {
+        hover: ui.tokens.TokColor { ix: 512 },
+        ..ui.tokens.SurfaceRow.identity()
+    })
+    assert (try bank.install(bad_row, empty_ns(), empty_checks())) is .Err(ui.tokens.ThemeError.RampRange)
+
+    // u16 base + len overflow fails closed with RampRange instead of wrapping.
+    assert (try bank.install(good, [ui.tokens.TokNs { name: "wrap", color_base: 65530, color_len: 10, dim_base: 64, dim_len: 0 }], empty_checks()))
+        is .Err(ui.tokens.ThemeError.RampRange)
+    assert (try bank.install(good, [
+        ui.tokens.TokNs { name: "da", color_base: 256, color_len: 0, dim_base: 64, dim_len: 8 },
+        ui.tokens.TokNs { name: "db", color_base: 256, color_len: 0, dim_base: 71, dim_len: 4 },
+    ], empty_checks())) is .Err(ui.tokens.ThemeError.TokCollision)
+    // Out-of-range ContrastCheck token fails closed with RampRange.
+    assert (try bank.install(good, empty_ns(), [ui.tokens.ContrastCheck.aa(ui.tokens.TokColor { ix: 512 }, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas)]))
+        is .Err(ui.tokens.ThemeError.RampRange)
+
+    // BankFull on exceeding capacity (including zero-capacity bank).
+    let zero_bank = ui.tokens.ThemeBank.with_capacity(0)
+    assert (try zero_bank.install(good, empty_ns(), empty_checks())) is .Err(ui.tokens.ThemeError.BankFull)
+    let slack_ns = [slack]
+    assert (try bank.install(good, slack_ns, empty_checks())) is .Ok(_)
+    assert (try bank.install(good, slack_ns, empty_checks())) is .Err(ui.tokens.ThemeError.BankFull)
+    assert bank.len() == 1
+}
+
+test "resolve_key selects best lexicographic match with PLATFORM_ANY fallback and deterministic ties" {
+    let bank = ui.tokens.ThemeBank.new()
+    let q_mac_dark = must_pack(ui.tokens.ThemeAxes {
+        brand: 2,
+        scheme: ui.tokens.SCHEME_DARK,
+        contrast: ui.tokens.CONTRAST_HIGH,
+        density: ui.tokens.DENSITY_COMPACT,
+        motion: ui.tokens.MOTION_REDUCED,
+        platform: ui.tokens.PLATFORM_MACOS,
+    })
+    assert bank.resolve_key(q_mac_dark).is_none()
+    assert bank.resolve_exact(q_mac_dark).is_none()
+
+    let k_light_same_brand = must_pack(ui.tokens.ThemeAxes {
+        brand: 2,
+        scheme: ui.tokens.SCHEME_LIGHT,
+        contrast: ui.tokens.CONTRAST_HIGH,
+        density: ui.tokens.DENSITY_COMPACT,
+        motion: ui.tokens.MOTION_REDUCED,
+        platform: ui.tokens.PLATFORM_MACOS,
+    })
+    let k_dark_other_brand = must_pack(ui.tokens.ThemeAxes { brand: 9, scheme: ui.tokens.SCHEME_DARK })
+    let k_dark_brand_win = must_pack(ui.tokens.ThemeAxes { brand: 2, scheme: ui.tokens.SCHEME_DARK, contrast: ui.tokens.CONTRAST_HIGH, platform: ui.tokens.PLATFORM_WINDOWS })
+    let k_dark_brand_any = must_pack(ui.tokens.ThemeAxes { brand: 2, scheme: ui.tokens.SCHEME_DARK, contrast: ui.tokens.CONTRAST_HIGH, platform: ui.tokens.PLATFORM_ANY })
+    let k_dark_brand_any_dup = k_dark_brand_any
+    let k_exact = q_mac_dark
+
+    let .Ok(id_light) = (try bank.install(ui.tokens.ThemeDraft.from_spec(k_light_same_brand, ui.tokens.ThemeSpec.light()), empty_ns(), empty_checks())) else { assert false; return }
+    assert bank.resolve_key(q_mac_dark) == .Some(id_light)
+
+    // Scheme beats brand + contrast + platform + motion + density.
+    let .Ok(id_dark_other) = (try bank.install(ui.tokens.ThemeDraft.from_spec(k_dark_other_brand, ui.tokens.ThemeSpec.dark()), empty_ns(), empty_checks())) else { assert false; return }
+    assert bank.resolve_key(q_mac_dark) == .Some(id_dark_other)
+
+    // Matching brand + contrast wins even on Windows.
+    let .Ok(id_win) = (try bank.install(ui.tokens.ThemeDraft.from_spec(k_dark_brand_win, ui.tokens.ThemeSpec.dark()), empty_ns(), empty_checks())) else { assert false; return }
+    assert bank.resolve_key(q_mac_dark) == .Some(id_win)
+
+    // PLATFORM_ANY beats mismatched PLATFORM_WINDOWS.
+    let .Ok(id_any) = (try bank.install(ui.tokens.ThemeDraft.from_spec(k_dark_brand_any, ui.tokens.ThemeSpec.dark()), empty_ns(), empty_checks())) else { assert false; return }
+    assert bank.resolve_key(q_mac_dark) == .Some(id_any)
+
+    // Tie breaks toward the earlier ThemeId.
+    let _ = bank.install(ui.tokens.ThemeDraft.from_spec(k_dark_brand_any_dup, ui.tokens.ThemeSpec.dark()), empty_ns(), empty_checks())?
+    assert bank.resolve_key(q_mac_dark) == .Some(id_any)
+
+    // Exact match beats all fallbacks.
+    assert bank.resolve_exact(q_mac_dark).is_none()
+    let .Ok(id_exact) = (try bank.install(ui.tokens.ThemeDraft.from_spec(k_exact, ui.tokens.ThemeSpec.dark()), empty_ns(), empty_checks())) else { assert false; return }
+    assert bank.resolve_key(q_mac_dark) == .Some(id_exact)
+    assert bank.resolve_exact(q_mac_dark) == .Some(id_exact)
+
+    // Malformed query with reserved bits returns .None.
+    let dirty_q = ui.tokens.ThemeKey { bits: q_mac_dark.bits | (1u64 << 40) }
+    assert bank.resolve_key(dirty_q).is_none()
+    assert bank.resolve_exact(dirty_q).is_none()
+}
+
+test "ThemeStamp bumps monotonically on active swaps and active replacements" {
+    let bank = ui.tokens.ThemeBank.new()
+    assert bank.active().is_none()
+    assert bank.active_table().is_none()
+    assert bank.active_stamp(ui.tokens.Surface.Canvas).is_none()
+
+    let .Ok(a) = (try bank.install(dark_draft(0), empty_ns(), empty_checks())) else { assert false; return }
+    assert bank.epoch() == 0
+
+    let .Ok(s1) = (try bank.select(a)) else { assert false; return }
+    assert s1.epoch == 1 && s1.theme == a && s1.table_rev == 1 && s1.surface == ui.tokens.Surface.Canvas
+    assert bank.active() == .Some(a)
+    assert bank.active_stamp(ui.tokens.Surface.Canvas) == .Some(s1)
+
+    // No-op re-select does not bump epoch.
+    let .Ok(s1_again) = (try bank.select(a)) else { assert false; return }
+    assert s1_again == s1
+
+    // Installing an inactive theme does not disturb the active stamp; stamps differ by ThemeId.
+    let .Ok(b) = (try bank.install(dark_draft(1), empty_ns(), empty_checks())) else { assert false; return }
+    assert bank.active_stamp(ui.tokens.Surface.Canvas) == .Some(s1)
+    assert bank.stamp_for(b, ui.tokens.Surface.Canvas) != .Some(s1)
+
+    // Swapping A -> B -> A yields strictly increasing epochs and distinct stamps.
+    let .Ok(s2) = (try bank.select(b)) else { assert false; return }
+    assert s2.epoch == 2 && s2.theme == b && s2 != s1
+    let .Ok(s3) = (try bank.select(a)) else { assert false; return }
+    assert s3.epoch == 3 && s3.theme == a && s3 != s1 && s3 != s2
+
+    // Replacing inactive B bumps B's table_rev without bumping active A's epoch.
+    let .Ok(sb_rep) = (try bank.replace(b, dark_draft(1), empty_ns(), empty_checks())) else { assert false; return }
+    assert sb_rep.table_rev == 2 && sb_rep.epoch == 3
+    assert bank.active_stamp(ui.tokens.Surface.Canvas) == .Some(s3)
+
+    // Failed replace leaves A's rev, key, and bank epoch untouched.
+    let bad_a = dark_draft(99)
+    assert bad_a.set_color_rgb(ui.tokens.TOK_INK_TEXT, 0x0f1216u32)
+    assert (try bank.replace(a, bad_a, empty_ns(), [ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_TEXT, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas)]))
+        is .Err(ui.tokens.ThemeError.ContrastBelowFloor)
+    assert bank.active_stamp(ui.tokens.Surface.Canvas) == .Some(s3)
+    if bank.active_table() is .Some(atbl) {
+        assert atbl.key().brand() == 0 && atbl.rev() == 1
+    } else {
+        assert false
+    }
+
+    // Replacing active A bumps both table_rev and epoch.
+    let sa_rep = bank.replace(a, dark_draft(0), empty_ns(), empty_checks())?
+    assert sa_rep.table_rev == 2 && sa_rep.epoch == 4 && sa_rep != s3
+
+    // Surface reparenting produces a distinct stamp without mutating the bank.
+    let s_side = sa_rep.with_surface(ui.tokens.Surface.Sidebar)
+    assert s_side != sa_rep && s_side.surface == ui.tokens.Surface.Sidebar
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_lookup_round(bank: ui.tokens.ThemeBank, id: ui.tokens.ThemeId, query: ui.tokens.ThemeKey) -> u32 {
+    let found = bank.resolve_key(query)
+    let exact = bank.resolve_exact(query)
+    let c = bank.color(id, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Sidebar)
+    let d = bank.dim(id, ui.tokens.TOK_DIM_SPACE_LG)
+    let f = bank.face(id, ui.tokens.FontSlot.Mono)
+    let st = bank.active_stamp(ui.tokens.Surface.Canvas)
+    let _ = bank.stamp_for(id, ui.tokens.Surface.Modal)
+    let raw = if bank.table(id) is .Some(tbl) {
+        let _ = tbl.key()
+        let _ = tbl.rev()
+        let _ = tbl.surface(ui.tokens.Surface.Canvas)
+        let _ = tbl.color(ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Sidebar)
+        let _ = tbl.dim(ui.tokens.TOK_DIM_SPACE_LG)
+        let _ = tbl.face(ui.tokens.FontSlot.Mono)
+        tbl.raw_color(ui.tokens.TOK_INK_TEXT) ?? 0u32
+    } else {
+        0u32
+    }
+    let _ = if bank.active_table() is .Some(atbl) { atbl.rev() } else { 0u32 }
+    let acc: u32 = raw
+    if found is .Some(fid) { acc ^= fid.ix.to_u32() }
+    if exact is .Some(eid) { acc ^= (eid.ix.to_u32() << 1) }
+    if c is .Some(cv) { acc ^= cv }
+    if d is .Some(dv) { acc ^= dv.to_i32_sat().to_u32() }
+    if f is .Some(fv) { acc ^= fv.ix.to_u32() }
+    if st is .Some(sv) { acc ^= sv.table_rev }
+    acc
+}
+
+test "all ThemeBank and ThemeTable lookups execute with zero heap allocations" {
+    let bank = ui.tokens.ThemeBank.new()
+    let query = must_pack(ui.tokens.ThemeAxes { brand: 3, scheme: ui.tokens.SCHEME_DARK })
+    let draft = ui.tokens.ThemeDraft.from_spec(query, ui.tokens.ThemeSpec.dark())
+    assert draft.set_face(ui.tokens.FontSlot.Mono, ui.tokens.FaceId { ix: 2 })
+    let id = bank.install(draft, empty_ns(), ui.tokens.kit_contrast_checks())?
+    let _ = bank.select(id)?
+    let r1 = za_lookup_round(bank, id, query)
+    let r2 = za_lookup_round(bank, id, query)
+    assert r1 == r2
+    let st = za_select(mut bank, id)?
+    assert st.theme == id
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_select(mut bank: ui.tokens.ThemeBank, id: ui.tokens.ThemeId) -> ui.tokens.ThemeStamp fails { ui.tokens.ThemeError } {
+    bank.select(id)?
+}

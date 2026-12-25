@@ -1,0 +1,234 @@
+/// phantty: terminal emulator in Blood on `pkg/ui` (GPU) + `pkg/ui/terminal` + `pkg/vt` + `pkg/pty`.
+namespace phantty
+
+priv const FONT_SIZE_PT: f32 = 11.25
+priv const EVENT_BUF_CAP: u64 = 32u64
+priv const RX_CAP: u64 = 65_536u64
+priv const IDLE_WAIT_MS: u64 = 8u64
+priv const BUSY_GRACE_NS: u64 = 4_000_000u64
+
+priv struct App {
+    pane: ui.terminal.PaneState,
+    win_w: f32,
+    win_h: f32,
+}
+
+priv fn draw(app: App, mut v: ui.View<u8>) {
+    v.stack("phantty_root", ui.Box.fill()) { mut v =>
+        ui.terminal.view_pane(app.pane, mut v)
+    }
+}
+
+priv fn on(mut _app: App, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> {
+    cmds
+}
+
+priv fn window_scale(sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    let backing: f32 = match sh.window_display() {
+        .Some(dm) => if std.f32.is_finite(dm.scale) && dm.scale > 0.0 { dm.scale } else { 1.0 },
+        .None => 1.0,
+    }
+    let ui_s: f32 = sh.ui_scale()
+    let eff_ui: f32 = if std.f32.is_finite(ui_s) && ui_s > 0.0 { ui_s } else { 1.0 }
+    let total: f32 = backing * eff_ui
+    if std.f32.is_finite(total) && total > 0.0 { total } else { 1.0 }
+}
+
+priv fn measure_metrics(sh: ui.Window, defaults: ui.terminal.CellMetrics) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let scale_factor: f32 = window_scale(sh)
+    let sample_w: f32 = sh.measure_text("MMMMMMMMMM", FONT_SIZE_PT, ui.FACE_MONO, "")
+    let cell_w: f32 = if std.f32.is_finite(sample_w) && sample_w >= 20.0 {
+        sample_w / 10.0
+    } else {
+        defaults.cell_w
+    }
+    match sh.font_metrics(FONT_SIZE_PT, ui.FACE_MONO) {
+        .Some(fm) => {
+            if fm.valid() {
+                let raw_h: f32 = fm.line_h()
+                let cell_h: f32 = if raw_h >= 8.0 { raw_h * 1.12 } else { defaults.cell_h }
+                ui.terminal.CellMetrics {
+                    cell_w,
+                    cell_h,
+                    ascent: fm.ascent,
+                    descent: fm.descent,
+                    pad_x: defaults.pad_x,
+                    pad_y: defaults.pad_y,
+                    scale_factor,
+                }
+            } else {
+                ui.terminal.CellMetrics { cell_w, scale_factor, ..defaults }
+            }
+        }
+        .None => ui.terminal.CellMetrics { cell_w, scale_factor, ..defaults },
+    }
+}
+
+priv fn run() -> u8
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    let platform: ui.terminal.HostPlatform = ui.terminal.HostPlatform.current()
+    let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    let win_w: f32 = 960.0
+    let win_h: f32 = 600.0
+    let sh: ui.Window = ui.Window.open(win_w, win_h, "phantty", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { start_hidden: false, min_w_pt: 240.0, min_h_pt: 140.0 })
+    if !sh.is_open() {
+        return 1u8
+    }
+    let metrics: ui.terminal.CellMetrics = measure_metrics(sh, defaults)
+    let size: vt.GridSize = metrics.grid_for(win_w, win_h)
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(size.rows, size.cols, ui.terminal.ThemeKind.Dark)
+    pane.set_metrics(metrics, FONT_SIZE_PT)
+
+    let shell_env: Option<str> = std.sys.Env.var("SHELL")
+    let program: str = match shell_env {
+        .Some(s) => if s.len() > 0u64 { s } else { "/bin/bash" },
+        .None => "/bin/bash",
+    }
+    let session: ui.terminal.LocalSession = try {
+        ui.terminal.LocalSession.spawn(program, [], "", size)?
+    } catch {
+        _ => {
+            sh.close()
+            return 1u8
+        },
+    }
+    let sess: ui.terminal.LocalSession = move session
+
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        EVENT_BUF_CAP,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 },
+    )
+    let scene: ui.Scene<u8> = ui.Scene.open<u8>(512u64, win_w, win_h)
+    scene.prefer(.Instant)
+    let app: App = App { pane: move pane, win_w, win_h }
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let tracker: ui.terminal.InputTracker = ui.terminal.InputTracker.new()
+    let open: bool = true
+    let busy_until_ns: u64 = 0u64
+    let first_frame: bool = true
+
+    while open {
+        let now_ns: u64 = std.sys.Clock.now()
+        // Drain PTY output first so a fresh prompt paints in this same turn.
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
+        let got: u64 = try {
+            match sess.poll_read(mut chunk)? {
+                .Ready(n) => n,
+                .Pending => 0u64,
+                .Eof => 0u64,
+            }
+        } catch {
+            _ => 0u64,
+        }
+        if got > 0u64 {
+            app.pane.feed(chunk.view_of(), now_ns, mut actions)
+            busy_until_ns = now_ns + BUSY_GRACE_NS
+        }
+
+        app.pane.tick(now_ns, mut actions)
+
+        // Dispatch emulator replies and PTY-side effects.
+        if actions.len() > 0u64 {
+            let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+            for act in move drained {
+                match move act {
+                    .SendBytes(bytes) => {
+                        let sent: u64 = try {
+                            sess.send(bytes.view_of())?
+                        } catch {
+                            _ => 0u64,
+                        }
+                        let _ = sent
+                    }
+                    .ResizePty { size, pixels } => {
+                        let done: bool = try {
+                            sess.resize(size, pixels)?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        let _ = done
+                    }
+                    .TitleChanged(title) => {
+                        let _ = sh.set_title(title)
+                    }
+                    .Bell => {}
+                    .CopyText(_) => {}
+                    .RequestPaste => {}
+                    .OpenLink(_) => {}
+                    .OscExt(_) => {}
+                    .CwdChanged(_) => {}
+                    .TmuxControl(_) => {}
+                }
+            }
+        }
+
+        if app.pane.has_pending_snapshot() {
+            app.pane.flush_snapshot()
+        }
+        if app.pane.has_pending_media_sync() {
+            app.pane.sync_gpu_media(mut sh)
+        }
+
+        let wait_ms: u64 = if now_ns < busy_until_ns { 0u64 } else { IDLE_WAIT_MS }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut(mut ev_buf, 0u64, EVENT_BUF_CAP)
+        let count: u64 = sh.poll(wait_ms, mut into)
+        for i in 0..count {
+            let ev: ui.engine.HostEvent = ev_buf.get(i)
+            if ev.kind == ui.engine.EV_QUIT {
+                open = false
+                break
+            }
+            let ev_mono_ns: u64 = std.sys.Clock.now()
+            let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: ev_mono_ns, ..ev }
+            let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
+                overlay_open: !(app.pane.overlay is ui.terminal.Overlay.None),
+                has_selection: app.pane.selection is .Some(_),
+                platform,
+            }
+            if ui.terminal.translate_host_event(ev_mono, app.pane.metrics, app.pane.term.size(), 0.0, 0.0, ctx, "", mut tracker) is .Some(inp) {
+                app.pane.handle_input(inp, ev_mono_ns, mut actions)
+            }
+        }
+
+        let need_draw: bool = app.pane.dirty || first_frame
+        if need_draw {
+            app.pane.dirty = false
+            first_frame = false
+            scene.invalidate()
+            let kind: ui.engine.FrameKind = scene.step_host_with(app, mut sh, draw)
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+        }
+    }
+
+    if app.pane.has_pending_media_sync() {
+        app.pane.release_gpu_media(mut sh)
+    }
+    let _ = sess.kill_and_close()
+    sh.close()
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Dns.Live,
+        std.os.Libc,
+        pty.PtySys,
+        ui.WindowHost,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        run()
+    }
+}

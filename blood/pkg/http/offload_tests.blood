@@ -1,0 +1,661 @@
+/// Tests for `offload.blood`: bounded admission gate, linear permit accounting, `Overloaded`
+/// responses, zero-allocation `503` wire formatting, bounded `OffloadQueue` completion and
+/// backpressure, `Poll` waker and `UringWake` notifications, and concurrent `PoolTasks` stress.
+namespace http
+
+priv linear struct OffloadLinVal {
+    tag: u64,
+}
+
+priv fn offload_record_peak(peak: std.sync.Atomic<u64>, seen: u64) {
+    let cur: u64 = peak.load(std.sync.Ordering.Acquire)
+    while seen > cur {
+        let (prev, ok): (u64, bool) = peak.compare_exchange(
+            cur,
+            seen,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if ok { return }
+        cur = prev
+    }
+}
+
+priv fn offload_try_acquire_status(gate: OffloadGate) -> Result<(), Overloaded> {
+    try {
+        let p: OffloadPermit = gate.try_acquire()?
+        p.release()
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn offload_write_503_zero_alloc(
+    mut tx: std.bytes.Bytes,
+    date: [u8],
+    retry_after_secs: Option<u64>,
+    close: bool,
+) -> u64 {
+    write_overloaded_503(mut tx, date, retry_after_secs, close)
+    tx.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn offload_gate_admit_release_zero_alloc(gate: OffloadGate) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let ok: bool = try {
+            let p: OffloadPermit = gate.try_acquire()?
+            p.release()
+            true
+        } catch {
+            Overloaded { .. } => false,
+        }
+        if ok { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn offload_gate_reject_zero_alloc(gate: OffloadGate) -> u64 {
+    try {
+        let p: OffloadPermit = gate.try_acquire()?
+        p.release()
+        0u64
+    } catch {
+        Overloaded { in_flight, .. } => in_flight + 1u64,
+    }
+}
+
+priv fn offload_gate_stress_worker(
+    gate: OffloadGate,
+    peak: std.sync.Atomic<u64>,
+    max_cap: u64,
+    iters: u64,
+) -> u64 {
+    let admitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < iters {
+        let got: bool = try {
+            let permit: OffloadPermit = gate.try_acquire()?
+            let cur: u64 = gate.in_flight()
+            offload_record_peak(peak, cur)
+            let spin: u64 = 0u64
+            while spin < 16u64 {
+                spin += 1u64
+            }
+            permit.release()
+            assert cur <= max_cap
+            true
+        } catch {
+            Overloaded { in_flight, max_in_flight, .. } => {
+                assert max_in_flight == max_cap
+                assert in_flight <= max_cap
+                false
+            },
+        }
+        if got { admitted += 1u64 }
+        i += 1u64
+    }
+    admitted
+}
+
+priv fn offload_queue_stress_worker(
+    queue: OffloadQueue<u64>,
+    peak: std.sync.Atomic<u64>,
+    completed_sum: std.sync.Atomic<u64>,
+    received_sum: std.sync.Atomic<u64>,
+    max_cap: u64,
+    worker_id: u64,
+    iters: u64,
+) -> (u64, u64) {
+    let sent: u64 = 0u64
+    let recvd: u64 = 0u64
+    let i: u64 = 0u64
+    while i < iters {
+        let conn = ConnId { slot: worker_id.to_u32(), gen: (i + 1u64).to_u32() }
+        let payload: u64 = worker_id * 1000u64 + i + 1u64
+        let sub_res: Result<u64, Overloaded> = try {
+            let job: OffloadJob<u64> = queue.try_submit(conn)?
+            let cur: u64 = queue.in_flight()
+            offload_record_peak(peak, cur)
+            let out: Result<u64, Overloaded> = if (i % 5u64) == 0u64 {
+                job.cancel()
+                Result.Ok(0u64)
+            } else {
+                let put: Result<(), u64> = job.complete(payload)
+                assert put is .Ok(_)
+                Result.Ok(payload)
+            }
+            assert cur <= max_cap
+            out
+        } catch {
+            err => Result.Err(err),
+        }
+        match sub_res {
+            .Ok(val) => {
+                if val > 0u64 {
+                    sent += 1u64
+                    let _ = completed_sum.fetch_add(val, std.sync.Ordering.Relaxed)
+                }
+            },
+            .Err(err) => {
+                assert err.max_in_flight == max_cap
+            },
+        }
+        if queue.try_recv() is .Some(done) {
+            recvd += 1u64
+            let _ = received_sum.fetch_add(done.value, std.sync.Ordering.Relaxed)
+        }
+        i += 1u64
+    }
+    (sent, recvd)
+}
+
+test "OffloadGate enforces fail-closed zero cap, bounded admission, and independent gates" {
+    let defaults = OffloadOptions {}
+    assert defaults.max_in_flight == 64u64
+    assert defaults.retry_after_secs == Option.Some(1u64)
+
+    let closed_gate: OffloadGate = OffloadGate.new(OffloadOptions {
+        max_in_flight: 0u64,
+        retry_after_secs: Option.Some(7u64),
+    })
+    defer closed_gate.release()
+    assert closed_gate.max_in_flight() == 0u64
+    assert closed_gate.in_flight() == 0u64
+    assert closed_gate.retry_after_secs() == Option.Some(7u64)
+    match offload_try_acquire_status(closed_gate) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err == Overloaded { in_flight: 0u64, max_in_flight: 0u64, retry_after_secs: Option.Some(7u64) },
+    }
+    assert closed_gate.in_flight() == 0u64
+
+    let gate_a: OffloadGate = OffloadGate.new(OffloadOptions {
+        max_in_flight: 2u64,
+        retry_after_secs: Option.Some(3u64),
+    })
+    defer gate_a.release()
+    let gate_b: OffloadGate = OffloadGate.new(OffloadOptions {
+        max_in_flight: 1u64,
+        retry_after_secs: Option.None,
+    })
+    defer gate_b.release()
+
+    let p1: OffloadPermit = try { gate_a.try_acquire()? } catch { _ => { assert false; return } }
+    let p2: OffloadPermit = try { gate_a.try_acquire()? } catch { _ => { p1.release(); assert false; return } }
+    assert gate_a.in_flight() == 2u64
+    match offload_try_acquire_status(gate_a) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err == Overloaded {
+            in_flight: 2u64,
+            max_in_flight: 2u64,
+            retry_after_secs: Option.Some(3u64),
+        },
+    }
+
+    // Releasing a permit from gate_b cannot affect gate_a.
+    let pb: OffloadPermit = try { gate_b.try_acquire()? } catch { _ => { p1.release(); p2.release(); assert false; return } }
+    assert gate_b.in_flight() == 1u64
+    pb.release()
+    assert gate_b.in_flight() == 0u64
+    assert gate_a.in_flight() == 2u64
+
+    // Releasing one permit from gate_a re-admits immediately; try_run releases on return.
+    p1.release()
+    assert gate_a.in_flight() == 1u64
+    let ran: u64 = try {
+        gate_a.try_run<u64>(|| -> u64 { 42u64 })?
+    } catch {
+        Overloaded { .. } => 0u64,
+    }
+    assert ran == 42u64
+    assert gate_a.in_flight() == 1u64
+
+    let shared_a: OffloadGate = gate_a.share()
+    assert shared_a.in_flight() == 1u64
+    shared_a.release()
+
+    p2.release()
+    assert gate_a.in_flight() == 0u64
+}
+
+test "Overloaded implements Status 503 and builds Response with optional Retry-After" {
+    let with_retry = Overloaded { in_flight: 4u64, max_in_flight: 4u64, retry_after_secs: Option.Some(12u64) }
+    assert status_of(with_retry) == 503u16
+    let r1: Response = with_retry.to_response()
+    assert r1.status == 503u16
+    assert r1.content_type == "text/plain"
+    assert r1.body == Body.Text("Service Unavailable")
+    assert r1.header("Retry-After") == Option.Some("12")
+
+    let via_trait: Response = Overloaded.into_response(with_retry)
+    assert via_trait.status == 503u16
+    assert via_trait.header("Retry-After") == Option.Some("12")
+
+    let zero_retry = Overloaded { in_flight: 1u64, max_in_flight: 1u64, retry_after_secs: Option.Some(0u64) }
+    let r_zero: Response = zero_retry.to_response()
+    assert r_zero.status == 503u16
+    assert r_zero.header("Retry-After") == Option.Some("0")
+
+    let no_retry = Overloaded { in_flight: 2u64, max_in_flight: 2u64, retry_after_secs: Option.None }
+    assert status_of(no_retry) == 503u16
+    let r2: Response = no_retry.to_response()
+    assert r2.status == 503u16
+    assert r2.body == Body.Text("Service Unavailable")
+    assert r2.header("Retry-After") == Option.None
+}
+
+test "OVERLOADED_503_WIRE and write_overloaded_503 format exact bytes and skip invalid dates" {
+    assert OVERLOADED_503_WIRE.len() == 136u64
+    let empty_date: [u8; 0] = []
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // Matches static OVERLOADED_503_WIRE byte for byte when empty date, Retry-After: 1, close: true.
+    write_overloaded_503(mut tx, empty_date, Option.Some(1u64), true)
+    assert std.bytes.eq(OVERLOADED_503_WIRE, tx.view_of())
+    assert tx.to_str()? == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\nRetry-After: 1\r\n\r\nService Unavailable"
+
+    // With valid Date header, Retry-After: 5, keep-alive (close: false).
+    tx.clear()
+    let date_line: [u8; 37] = http.date_header(std.time.Timestamp { ns: 784_111_777 * 1_000_000_000 })
+    write_overloaded_503(mut tx, date_line, Option.Some(5u64), false)
+    assert tx.to_str()? == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nRetry-After: 5\r\n\r\nService Unavailable"
+
+    // Without Retry-After and without Connection: close.
+    tx.clear()
+    write_overloaded_503(mut tx, empty_date, Option.None, false)
+    assert tx.to_str()? == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\n\r\nService Unavailable"
+
+    // With Retry-After: 0 and u64.MAX and Connection: close.
+    tx.clear()
+    write_overloaded_503(mut tx, empty_date, Option.Some(0u64), true)
+    assert tx.to_str()? == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\nRetry-After: 0\r\n\r\nService Unavailable"
+
+    tx.clear()
+    write_overloaded_503(mut tx, empty_date, Option.Some(std.u64.MAX), false)
+    assert tx.to_str()? == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nRetry-After: 18446744073709551615\r\n\r\nService Unavailable"
+
+    // Malformed / CRLF-injected date lines are skipped instead of emitted.
+    tx.clear()
+    write_overloaded_503(mut tx, b"Date: Sun, 06 Nov 1994\r\nX-Inject: 1\r\n", Option.None, true)
+    assert tx.to_str()? == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nService Unavailable"
+
+    tx.clear()
+    write_overloaded_503(mut tx, b"Date:\r\n", Option.None, false)
+    let empty_date_str: str = tx.to_str()?
+    assert !empty_date_str.contains("Date:")
+    tx.clear()
+    write_overloaded_503(mut tx, b"Date:   \t\r\n", Option.None, false)
+    let ows_date_str: str = tx.to_str()?
+    assert !ows_date_str.contains("Date:")
+    tx.clear()
+    write_overloaded_503(mut tx, b"X-Not-Date: ok\r\n", Option.None, false)
+    assert tx.to_str()? == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\n\r\nService Unavailable"
+}
+
+test "write_overloaded_503 and OffloadGate acquire/release/reject allocate zero heap bytes" {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let date_line: [u8; 37] = http.date_header(std.time.Timestamp { ns: 0 })
+    let n: u64 = offload_write_503_zero_alloc(mut tx, date_line, Option.Some(123_456u64), true)
+    assert n == tx.len()
+    assert n > 136u64
+
+    let gate: OffloadGate = OffloadGate.new(OffloadOptions { max_in_flight: 1u64, retry_after_secs: Option.Some(2u64) })
+    defer gate.release()
+    assert offload_gate_admit_release_zero_alloc(gate) == 8u64
+    assert gate.in_flight() == 0u64
+
+    let held: OffloadPermit = try { gate.try_acquire()? } catch { _ => { assert false; return } }
+    assert offload_gate_reject_zero_alloc(gate) == 2u64
+    held.release()
+    assert gate.in_flight() == 0u64
+}
+
+test "OffloadQueue round-trips, rejects when full, cancels, and closes cleanly including linear payloads" {
+    // Zero-capacity queue always rejects and keeps a bounded internal channel.
+    let q0: OffloadQueue<u64> = OffloadQueue.new<u64>(OffloadOptions { max_in_flight: 0u64, retry_after_secs: Option.None })
+    defer q0.release()
+    let c0 = ConnId { slot: 0u32, gen: 1u32 }
+    let rej0: bool = try {
+        let j: OffloadJob<u64> = q0.try_submit(c0)?
+        j.cancel()
+        false
+    } catch {
+        Overloaded { in_flight, max_in_flight, retry_after_secs } => {
+            in_flight == 0u64 && max_in_flight == 0u64 && retry_after_secs == Option.None
+        },
+    }
+    assert rej0
+    assert q0.try_recv() == Option.None
+
+    let q: OffloadQueue<u64> = OffloadQueue.new<u64>(OffloadOptions { max_in_flight: 2u64, retry_after_secs: Option.Some(4u64) })
+    let gate_view: OffloadGate = q.share_gate()
+    defer gate_view.release()
+
+    let c1 = ConnId { slot: 1u32, gen: 10u32 }
+    let c2 = ConnId { slot: 2u32, gen: 20u32 }
+    let c3 = ConnId { slot: 3u32, gen: 30u32 }
+
+    let j1: OffloadJob<u64> = try { q.try_submit(c1)? } catch { _ => { q.release(); assert false; return } }
+    let j2: OffloadJob<u64> = try { q.try_submit(c2)? } catch { _ => { j1.cancel(); q.release(); assert false; return } }
+    assert j1.conn() == c1
+    assert j2.conn() == c2
+    assert q.in_flight() == 2u64
+    assert q.pending() == 0u64
+
+    // 3rd submission is rejected without blocking.
+    let full: bool = try {
+        let j3: OffloadJob<u64> = q.try_submit(c3)?
+        j3.cancel()
+        false
+    } catch {
+        Overloaded { in_flight, max_in_flight, retry_after_secs } => {
+            in_flight == 2u64 && max_in_flight == 2u64 && retry_after_secs == Option.Some(4u64)
+        },
+    }
+    assert full
+
+    // Completing j1 keeps its slot counted until drained so the completion queue cannot overflow.
+    assert j1.complete(111u64) is .Ok(_)
+    assert q.pending() == 1u64
+    assert q.in_flight() == 2u64
+
+    // Cancelling j2 frees its slot immediately without adding a completion.
+    j2.cancel()
+    assert q.pending() == 1u64
+    assert q.in_flight() == 1u64
+
+    // Submitting c3 succeeds now, and drain_into harvests both completions and restores in_flight == 0.
+    let j3: OffloadJob<u64> = try { q.try_submit(c3)? } catch { _ => { q.release(); assert false; return } }
+    assert j3.complete(333u64) is .Ok(_)
+    let out: Vec<OffloadResult<u64>> = Vec.new<OffloadResult<u64>>()
+    let drained: u64 = q.drain_into(mut out)
+    assert drained == 2u64
+    assert out.len() == 2u64
+    assert out[0] == OffloadResult<u64> { conn: c1, value: 111u64 }
+    assert out[1] == OffloadResult<u64> { conn: c3, value: 333u64 }
+    assert q.in_flight() == 0u64
+    assert q.pending() == 0u64
+
+    // Close leaves buffered completions readable, rejects new submissions, and makes in-flight
+    // completions return Err(value) while releasing their slot.
+    let j_buf: OffloadJob<u64> = try { q.try_submit(c1)? } catch { _ => { q.release(); assert false; return } }
+    let j_late: OffloadJob<u64> = try { q.try_submit(c2)? } catch { _ => { j_buf.cancel(); q.release(); assert false; return } }
+    assert j_buf.complete(555u64) is .Ok(_)
+    q.close()
+    assert q.is_closed()
+
+    let closed_rej: bool = try {
+        let jx: OffloadJob<u64> = q.try_submit(c3)?
+        jx.cancel()
+        false
+    } catch {
+        Overloaded { max_in_flight, .. } => max_in_flight == 2u64,
+    }
+    assert closed_rej
+
+    // Release drops the buffered completion (releasing its slot), while j_late still keeps 1 slot
+    // until j_late.complete returns Err(777).
+    q.release()
+    assert gate_view.in_flight() == 1u64
+    match j_late.complete(777u64) {
+        .Ok(_) => assert false,
+        .Err(back) => assert back == 777u64,
+    }
+    assert gate_view.in_flight() == 0u64
+
+}
+
+test "OffloadQueue.close_drain disposes linear payloads and releases their slots" {
+    let ql: OffloadQueue<OffloadLinVal> = OffloadQueue.new<OffloadLinVal>(OffloadOptions { max_in_flight: 2u64, retry_after_secs: Option.None })
+    let gl: OffloadGate = ql.share_gate()
+    let c1 = ConnId { slot: 1u32, gen: 10u32 }
+    let submitted: bool = try {
+        let jl: OffloadJob<OffloadLinVal> = ql.try_submit(c1)?
+        let put_lin: Result<(), OffloadLinVal> = jl.complete(OffloadLinVal { tag: 99u64 })
+        match move put_lin {
+            .Ok(_) => true,
+            .Err(v) => {
+                let OffloadLinVal { .. } = move v
+                false
+            },
+        }
+    } catch {
+        Overloaded { .. } => false,
+    }
+    let seen_tag: u64 = 0u64
+    ql.close_drain(|move r: OffloadResult<OffloadLinVal>| {
+        let OffloadResult { value, .. } = move r
+        let OffloadLinVal { tag } = move value
+        seen_tag = tag
+    })
+    let remaining: u64 = gl.in_flight()
+    gl.release()
+    assert submitted
+    assert seen_tag == 99u64
+    assert remaining == 0u64
+}
+
+test "OffloadQueue signals Poll Waker on completion" {
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut p) ?? () }
+        let waker: std.sys.Waker = p.waker(std.sys.WAKE_TOKEN)?
+        let observer: std.sys.Waker = waker.share()
+        defer observer.release()
+
+        let q: OffloadQueue<str> = OffloadQueue.with_wake<str>(
+            OffloadOptions { max_in_flight: 4u64, retry_after_secs: Option.Some(1u64) },
+            OffloadWake.from_waker(move waker),
+        )
+        defer q.release()
+
+        let conn = ConnId { slot: 5u32, gen: 2u32 }
+        let job: OffloadJob<str> = try { q.try_submit(conn)? } catch { _ => { assert false; return } }
+        assert observer.signal_count() == 0u64
+        assert job.complete("done") is .Ok(_)
+        assert observer.signal_count() == 1u64
+
+        let got: Option<OffloadResult<str>> = q.try_recv()
+        assert got == Option.Some(OffloadResult<str> { conn, value: "done" })
+        assert q.in_flight() == 0u64
+    }
+}
+
+test "OffloadQueue signals UringWake on Linux when available" {
+    provide { std.sys.Net.Live } {
+        let listener_res: Result<std.os.Fd, std.sys.IoError> = try { Result.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?) } catch { e => Result.Err(e) }
+        let listener: std.os.Fd = match move listener_res {
+            .Ok(fd) => fd,
+            .Err(_) => return,
+        }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let wk_opt: Option<std.sys.UringWake> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.UringWake.open(nat),
+            .None => Option.None,
+        }
+        let wk: std.sys.UringWake = match move wk_opt {
+            .None => return,
+            .Some(w) => w,
+        }
+        let shared_wk: std.sync.Shared<std.sys.UringWake> = std.sync.Shared.new<std.sys.UringWake>(move wk)
+        let q: OffloadQueue<u64> = OffloadQueue.with_wake<u64>(
+            OffloadOptions { max_in_flight: 2u64, retry_after_secs: Option.Some(1u64) },
+            OffloadWake.from_shared_uring(std.sync.Shared.share<std.sys.UringWake>(shared_wk)),
+        )
+        defer {
+            q.release()
+            std.sync.Shared.release_with<std.sys.UringWake>(
+                move shared_wk,
+                |move u: std.sys.UringWake| { std.sys.UringWake.close(move u) },
+            )
+        }
+
+        let conn = ConnId { slot: 9u32, gen: 3u32 }
+        let job: OffloadJob<u64> = try { q.try_submit(conn)? } catch { _ => { assert false; return } }
+        assert job.complete(404u64) is .Ok(_)
+        q.drain_wake()
+        assert q.try_recv() == Option.Some(OffloadResult<u64> { conn, value: 404u64 })
+        assert q.in_flight() == 0u64
+
+        // Verify live io_uring poll_wake does not retrigger after drain_wake and wakes on next completion.
+        let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.Uring.open(nat),
+            .None => Option.None,
+        }
+        let ring: std.sys.Uring = match move opened {
+            .Some(u) => u,
+            .None => return,
+        }
+        defer { std.sys.Uring.close(move ring) }
+        let armed_idle: bool = std.sync.Shared.with<std.sys.UringWake, bool>(
+            shared_wk,
+            |u: std.sys.UringWake| -> bool { ring.push_poll_wake(u, 901u64) },
+        )
+        assert armed_idle
+        assert ring.push_timeout(10_000_000u64, 902u64)
+        let _ = ring.submit_and_wait(1u32)
+        let idle: std.sys.UringCqe = ring.pop_cqe()
+        ring.commit_cq()
+        assert idle.ok && idle.user_data == 902u64 && idle.res == -62
+
+        let job2: OffloadJob<u64> = try { q.try_submit(conn)? } catch { _ => { assert false; return } }
+        assert job2.complete(200u64) is .Ok(_)
+        let _ = ring.submit_and_wait(1u32)
+        let woke: std.sys.UringCqe = ring.pop_cqe()
+        ring.commit_cq()
+        assert woke.ok && woke.user_data == 901u64 && woke.res > 0
+        q.drain_wake()
+        assert q.try_recv() == Option.Some(OffloadResult<u64> { conn, value: 200u64 })
+        assert q.in_flight() == 0u64
+    }
+}
+
+test "OffloadGate and OffloadQueue preserve in_flight bounds under concurrent PoolTasks workers" {
+    let max_cap: u64 = 3u64
+    let gate: OffloadGate = OffloadGate.new(OffloadOptions { max_in_flight: max_cap, retry_after_secs: Option.Some(1u64) })
+    defer gate.release()
+    let gate_peak: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    let total_admitted: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { offload_gate_stress_worker(gate, gate_peak, max_cap, 150u64) }
+            let t1 = fork { offload_gate_stress_worker(gate, gate_peak, max_cap, 150u64) }
+            let t2 = fork { offload_gate_stress_worker(gate, gate_peak, max_cap, 150u64) }
+            let t3 = fork { offload_gate_stress_worker(gate, gate_peak, max_cap, 150u64) }
+            let r0: u64 = std.tasks.Task.join_ok<u64>(move t0)
+            let r1: u64 = std.tasks.Task.join_ok<u64>(move t1)
+            let r2: u64 = std.tasks.Task.join_ok<u64>(move t2)
+            let r3: u64 = std.tasks.Task.join_ok<u64>(move t3)
+            r0 + r1 + r2 + r3
+        }
+    }
+    assert total_admitted > 0u64
+    assert gate_peak.load(std.sync.Ordering.Acquire) <= max_cap
+    assert gate.in_flight() == 0u64
+
+    let q_cap: u64 = 4u64
+    let queue: OffloadQueue<u64> = OffloadQueue.new<u64>(OffloadOptions { max_in_flight: q_cap, retry_after_secs: Option.Some(1u64) })
+    defer queue.release()
+    let q_peak: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let completed_sum: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let received_sum: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    let (total_sent, total_recvd): (u64, u64) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let w0 = fork { offload_queue_stress_worker(queue, q_peak, completed_sum, received_sum, q_cap, 1u64, 100u64) }
+            let w1 = fork { offload_queue_stress_worker(queue, q_peak, completed_sum, received_sum, q_cap, 2u64, 100u64) }
+            let w2 = fork { offload_queue_stress_worker(queue, q_peak, completed_sum, received_sum, q_cap, 3u64, 100u64) }
+            let w3 = fork { offload_queue_stress_worker(queue, q_peak, completed_sum, received_sum, q_cap, 4u64, 100u64) }
+            let (s0, c0): (u64, u64) = std.tasks.Task.join_ok<(u64, u64)>(move w0)
+            let (s1, c1): (u64, u64) = std.tasks.Task.join_ok<(u64, u64)>(move w1)
+            let (s2, c2): (u64, u64) = std.tasks.Task.join_ok<(u64, u64)>(move w2)
+            let (s3, c3): (u64, u64) = std.tasks.Task.join_ok<(u64, u64)>(move w3)
+            (s0 + s1 + s2 + s3, c0 + c1 + c2 + c3)
+        }
+    }
+
+    let tail: Vec<OffloadResult<u64>> = Vec.new<OffloadResult<u64>>()
+    let tail_n: u64 = queue.drain_into(mut tail)
+    for item in tail {
+        let _ = received_sum.fetch_add(item.value, std.sync.Ordering.Relaxed)
+    }
+    assert total_sent > 0u64
+    assert total_recvd + tail_n == total_sent
+    assert received_sum.load(std.sync.Ordering.Acquire) == completed_sum.load(std.sync.Ordering.Acquire)
+    assert q_peak.load(std.sync.Ordering.Acquire) <= q_cap
+    assert queue.in_flight() == 0u64
+    assert queue.pending() == 0u64
+}
+
+priv fn offload_channel_worker(work: std.sync.Channel<OffloadJob<u64>>) -> u64 {
+    let done: u64 = 0u64
+    loop {
+        match work.try_recv() {
+            .Ok(job) => {
+                let id: u64 = job.conn().slot.to_u64() * 10u64 + job.conn().gen.to_u64()
+                let _ = job.complete(id)
+                done += 1u64
+            },
+            .Err(err) => {
+                if err is .Closed { break }
+                if err is .Empty { break }
+            },
+        }
+    }
+    done
+}
+
+test "OffloadJob moves across PoolTasks workers through a bounded Channel" {
+    let q: OffloadQueue<u64> = OffloadQueue.new<u64>(OffloadOptions { max_in_flight: 4u64, retry_after_secs: Option.Some(1u64) })
+    defer q.release()
+    let work: std.sync.Channel<OffloadJob<u64>> = std.sync.Channel.new<OffloadJob<u64>>(4u64)
+    let queued: u64 = 0u64
+    let i: u64 = 1u64
+    while i <= 4u64 {
+        let ok: bool = try {
+            let job: OffloadJob<u64> = q.try_submit(ConnId { slot: i.to_u32(), gen: (i + 1u64).to_u32() })?
+            match work.try_send(move job) {
+                .Ok(_) => true,
+                .Err(err) => {
+                    match err {
+                        .Full { item } => item.cancel(),
+                        .Closed { item } => item.cancel(),
+                    }
+                    false
+                },
+            }
+        } catch {
+            Overloaded { .. } => false,
+        }
+        if ok { queued += 1u64 }
+        i += 1u64
+    }
+    work.close()
+
+    let processed: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork { offload_channel_worker(work) }
+            let b = fork { offload_channel_worker(work) }
+            std.tasks.Task.join_ok<u64>(move a) + std.tasks.Task.join_ok<u64>(move b)
+        }
+    }
+    work.close_drain(|move job: OffloadJob<u64>| { job.cancel() })
+
+    let results: Vec<OffloadResult<u64>> = Vec.new<OffloadResult<u64>>()
+    let drained: u64 = q.drain_into(mut results)
+    let sum: u64 = 0u64
+    for r in results {
+        sum += r.value
+    }
+    assert queued == 4u64
+    assert processed == 4u64
+    assert drained == 4u64
+    assert sum == (12u64 + 23u64 + 34u64 + 45u64)
+    assert q.in_flight() == 0u64
+}

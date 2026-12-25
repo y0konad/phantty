@@ -1,0 +1,9 @@
+/// @derive(http.Api) must refuse duplicate header parameters ignoring ASCII case: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service DupHeaderApi {
+    @http.get(path: "/")
+    @http.headers(a: "X-Tok", b: "x-tok")
+    fn f(a: str, b: str) -> str
+}

@@ -1,0 +1,663 @@
+/// Pure, deterministic `needs {}` unit tests for runtime theming (`pkg/ui/theme_scope.blood`):
+/// `FontRegistry` precedence & fallback, `ThemeScopeStack` nesting/overflow/underflow/reset and
+/// fail-closed lookups, `ThemeStamp` & `ThemeMemoStamp` invalidation (including active vs inactive
+/// `ThemeBank.replace`, `select`, and `FontRegistry.set_default`), `Paranoid` memo mismatch
+/// detection, `StyleToken` / `StyleSet` / `StyleSetTable` concrete resolution across surfaces and
+/// states, struct layout bounds (`Copy <= 64` bytes), and `@budget(max_heap_allocs: 0)` warm paths.
+namespace ui.theme_scope_tests
+
+priv const EXT_SIDEBAR_FILL: ui.tokens.TokColor = ui.tokens.TokColor { ix: 256u16 }
+priv const EXT_SIDEBAR_INK: ui.tokens.TokColor = ui.tokens.TokColor { ix: 257u16 }
+priv const EXT_POPOVER_FILL: ui.tokens.TokColor = ui.tokens.TokColor { ix: 258u16 }
+priv const EXT_POPOVER_BORDER: ui.tokens.TokColor = ui.tokens.TokColor { ix: 259u16 }
+priv const EXT_PRESS_FILL: ui.tokens.TokColor = ui.tokens.TokColor { ix: 260u16 }
+priv const EXT_CLEAR: ui.tokens.TokColor = ui.tokens.TokColor { ix: 261u16 }
+priv const EXT_DISABLED_INK: ui.tokens.TokColor = ui.tokens.TokColor { ix: 262u16 }
+priv const EXT_FOCUS_BORDER: ui.tokens.TokColor = ui.tokens.TokColor { ix: 263u16 }
+priv const EXT_ZERO_DIM: ui.tokens.TokDim = ui.tokens.TokDim { ix: 64u16 }
+priv const BAD_COLOR: ui.tokens.TokColor = ui.tokens.TokColor { ix: 512u16 }
+priv const BAD_DIM: ui.tokens.TokDim = ui.tokens.TokDim { ix: 128u16 }
+priv const BAD_THEME: ui.tokens.ThemeId = ui.tokens.ThemeId { ix: 99u16 }
+
+priv fn test_ns() -> [ui.tokens.TokNs; 1] {
+    [ui.tokens.TokNs {
+        name: "theme_scope_test",
+        color_base: 256u16,
+        color_len: 16u16,
+        dim_base: 64u16,
+        dim_len: 8u16,
+    }]
+}
+
+priv fn empty_checks() -> [ui.tokens.ContrastCheck; 0] {
+    []
+}
+
+priv fn must_key(brand: u8, scheme: u8) -> ui.tokens.ThemeKey {
+    let .Some(k) = ui.tokens.ThemeKey.pack(ui.tokens.ThemeAxes { brand, scheme }) else {
+        assert false
+        return ui.tokens.ThemeKey.zero()
+    }
+    k
+}
+
+priv fn make_draft(brand: u8, scheme: u8, canvas_rgb: u32, sidebar_rgb: u32, popover_rgb: u32) -> ui.tokens.ThemeDraft {
+    let key = must_key(brand, scheme)
+    let spec = if scheme == ui.tokens.SCHEME_DARK { ui.tokens.ThemeSpec.dark() } else { ui.tokens.ThemeSpec.light() }
+    let d = ui.tokens.ThemeDraft.from_spec(key, spec)
+    let _ = d.set_color_rgb(ui.tokens.TOK_SURFACE_BASE, canvas_rgb)
+    let _ = d.set_color_rgb(ui.tokens.TOK_INK_TEXT, 0xf5f5f5u32)
+    let _ = d.set_color_rgb(ui.tokens.TOK_BORDER, 0x333333u32)
+    let _ = d.set_color_rgb(ui.tokens.TOK_HOVER, 0x222244u32)
+    let _ = d.set_color_rgb(ui.tokens.TOK_SURFACE_SELECTED, 0x114488u32)
+    let _ = d.set_color_rgb(EXT_SIDEBAR_FILL, sidebar_rgb)
+    let _ = d.set_color_rgb(EXT_SIDEBAR_INK, 0xd0d8e0u32)
+    let _ = d.set_color_rgb(EXT_POPOVER_FILL, popover_rgb)
+    let _ = d.set_color_rgb(EXT_POPOVER_BORDER, 0x8899aau32)
+    let _ = d.set_color_rgb(EXT_PRESS_FILL, 0x102030u32)
+    let _ = d.set_color_rgba(EXT_CLEAR, 0x0000_0000u32)
+    let _ = d.set_color_rgb(EXT_DISABLED_INK, 0x666666u32)
+    let _ = d.set_color_rgb(EXT_FOCUS_BORDER, 0x44aaffu32)
+    let _ = d.set_dim(EXT_ZERO_DIM, ui.tokens.Pt64.zero())
+    let _ = d.set_face(ui.tokens.FontSlot.Ui, ui.tokens.FaceId { ix: 1u16 })
+    let _ = d.set_face(ui.tokens.FontSlot.Mono, ui.tokens.FaceId { ix: ui.FACE_MONO.to_u16() })
+    let _ = d.set_face(ui.tokens.FontSlot.App(0u8), ui.tokens.FaceId { ix: 17u16 })
+
+    d.set_surface(ui.tokens.Surface.Sidebar, ui.tokens.SurfaceRow {
+        fill: EXT_SIDEBAR_FILL,
+        ink: EXT_SIDEBAR_INK,
+        border: ui.tokens.TOK_BORDER,
+        hover: EXT_PRESS_FILL,
+        selection: ui.tokens.TOK_SURFACE_SELECTED,
+        material: ui.tokens.Material.Translucent { alpha: 220u8 },
+    })
+    d.set_surface(ui.tokens.Surface.Popover, ui.tokens.SurfaceRow {
+        fill: EXT_POPOVER_FILL,
+        ink: ui.tokens.TOK_INK_TEXT,
+        border: EXT_POPOVER_BORDER,
+        hover: ui.tokens.TOK_HOVER,
+        selection: ui.tokens.TOK_SURFACE_SELECTED,
+        material: ui.tokens.Material.Frosted { blur_q: 24u16 },
+    })
+    d
+}
+
+priv fn make_sparse_table() -> ui.tokens.ThemeTable fails { ui.tokens.ThemeError } {
+    let d = ui.tokens.ThemeDraft.new(must_key(7u8, ui.tokens.SCHEME_DARK))
+    let _ = d.set_face(ui.tokens.FontSlot.Ui, ui.tokens.FaceId { ix: 3u16 })
+    let _ = d.set_face(ui.tokens.FontSlot.Mono, ui.tokens.FaceId { ix: 4u16 })
+    d.bake([], empty_checks())?
+}
+
+priv fn must_resolved(opt: Option<ui.ResolvedStyle>) -> ui.ResolvedStyle {
+    let .Some(r) = opt else {
+        assert false
+        return ui.ResolvedStyle.empty()
+    }
+    r
+}
+
+priv fn must_stamp(opt: Option<ui.ThemeMemoStamp>) -> ui.ThemeMemoStamp {
+    let .Some(s) = opt else {
+        assert false
+        return ui.ThemeMemoStamp.new(
+            ui.tokens.ThemeStamp {
+                epoch: 0u64,
+                table_rev: 0u32,
+                theme: ui.tokens.ThemeId { ix: 0u16 },
+                surface: ui.tokens.Surface.Canvas,
+            },
+            0u64,
+        )
+    }
+    s
+}
+
+test "Copy structs stay within 64 bytes and non-Copy structs exceed 64 bytes" {
+    assert std.mem.size_of<ui.ThemeScope>() <= 64u64
+    assert std.mem.size_of<ui.FontRegistry>() <= 64u64
+    assert std.mem.size_of<ui.StyleToken>() <= 64u64
+    assert std.mem.size_of<ui.ResolvedStyle>() == 64u64
+    assert std.mem.size_of<ui.ThemeMemoStamp>() <= 64u64
+    assert std.mem.size_of<ui.StyleSetId>() == 4u64
+    assert std.mem.size_of<ui.StyleSet>() > 64u64
+    assert std.mem.size_of<ui.ThemeScopeStack>() > 64u64
+    assert ui.FACE_REGULAR == 0u8
+}
+
+test "FontRegistry enforces precedence, fallback to Ui, invalid slot rejection, and rev tracking" {
+    let tbl = make_sparse_table()?
+    let fonts = ui.FontRegistry.new()
+    assert fonts.rev() == 0u64
+    assert fonts.default_face().is_none()
+    assert fonts.slot_override(ui.tokens.FontSlot.Ui).is_none()
+
+    // Base resolution: Ui -> 3, Mono -> 4, unset Display & App(2) -> fallback Ui (3), OOB App(11) -> Ui (3).
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Ui) == ui.tokens.FaceId { ix: 3u16 }
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Mono) == ui.tokens.FaceId { ix: 4u16 }
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Display) == ui.tokens.FaceId { ix: 3u16 }
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Numeric) == ui.tokens.FaceId { ix: 3u16 }
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Serif) == ui.tokens.FaceId { ix: 3u16 }
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.App(2u8)) == ui.tokens.FaceId { ix: 3u16 }
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.App(11u8)) == ui.tokens.FaceId { ix: 3u16 }
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.App(255u8)) == ui.tokens.FaceId { ix: 3u16 }
+
+    // set_default overrides Ui and unset-slot fallbacks while preserving explicit table Mono.
+    let lato = ui.tokens.FaceId { ix: ui.FACE_USER.to_u16() }
+    fonts.set_default(lato)
+    assert fonts.rev() == 1u64
+    assert fonts.default_face() == .Some(lato)
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Ui) == lato
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Display) == lato
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.App(0u8)) == lato
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Mono) == ui.tokens.FaceId { ix: 4u16 }
+
+    // Repeating set_default with the same face is a no-op.
+    fonts.set_default(lato)
+    assert fonts.rev() == 1u64
+
+    // Per-slot override beats both ThemeTable and set_default; invalid App slot fails closed.
+    assert !fonts.set_slot_override(ui.tokens.FontSlot.App(ui.tokens.FONT_APP_SLOTS), ui.tokens.FaceId { ix: 99u16 })
+    assert !fonts.clear_slot_override(ui.tokens.FontSlot.App(ui.tokens.FONT_APP_SLOTS))
+    assert fonts.slot_override(ui.tokens.FontSlot.App(ui.tokens.FONT_APP_SLOTS)).is_none()
+    assert fonts.rev() == 1u64
+
+    let jb = ui.tokens.FaceId { ix: 20u16 }
+    let ui_over = ui.tokens.FaceId { ix: 21u16 }
+    let app_last = ui.tokens.FaceId { ix: 22u16 }
+    assert fonts.set_slot_override(ui.tokens.FontSlot.Mono, jb)
+    assert fonts.rev() == 2u64
+    assert fonts.set_slot_override(ui.tokens.FontSlot.Mono, jb)
+    assert fonts.rev() == 2u64
+    assert fonts.set_slot_override(ui.tokens.FontSlot.Ui, ui_over)
+    assert fonts.rev() == 3u64
+    assert fonts.set_slot_override(ui.tokens.FontSlot.App(10u8), app_last)
+    assert fonts.rev() == 4u64
+    assert fonts.slot_override(ui.tokens.FontSlot.Mono) == .Some(jb)
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Mono) == jb
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Ui) == ui_over
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Display) == ui_over
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.App(10u8)) == app_last
+
+    // ui.Font.explicit_face wins over all registry overrides and table entries.
+    let explicit = ui.Font.sized(14.0, ui.FACE_BOLD)
+    let implicit = ui.Font.body()
+    assert fonts.resolve_font(tbl, explicit, ui.tokens.FontSlot.Mono) == ui.tokens.FaceId { ix: ui.FACE_BOLD.to_u16() }
+    assert fonts.resolve_font(tbl, implicit, ui.tokens.FontSlot.Mono) == jb
+
+    // clear_slot_override on unset slot preserves rev; on set slot bumps rev once.
+    assert fonts.clear_slot_override(ui.tokens.FontSlot.Serif)
+    assert fonts.rev() == 4u64
+    assert fonts.clear_slot_override(ui.tokens.FontSlot.Mono)
+    assert fonts.rev() == 5u64
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Mono) == ui.tokens.FaceId { ix: 4u16 }
+
+    // clear_overrides drops remaining per-slot overrides without clearing default_face.
+    fonts.clear_overrides()
+    assert fonts.rev() == 6u64
+    fonts.clear_overrides()
+    assert fonts.rev() == 6u64
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Ui) == lato
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.App(10u8)) == lato
+
+    // clear_default restores table Ui and is idempotent.
+    fonts.clear_default()
+    assert fonts.rev() == 7u64
+    fonts.clear_default()
+    assert fonts.rev() == 7u64
+    assert fonts.resolve(tbl, ui.tokens.FontSlot.Ui) == ui.tokens.FaceId { ix: 3u16 }
+}
+
+test "ThemeScopeStack handles nesting, underflow, overflow, pop_to, reset, and invalid ThemeId" {
+    let bank = ui.tokens.ThemeBank.new()
+    let fonts = ui.FontRegistry.new()
+    let dark = bank.install(make_draft(1u8, ui.tokens.SCHEME_DARK, 0x101010u32, 0x181818u32, 0x202020u32), test_ns(), empty_checks())?
+    let light = bank.install(make_draft(1u8, ui.tokens.SCHEME_LIGHT, 0xf0f0f0u32, 0xe4e4e4u32, 0xffffffu32), test_ns(), empty_checks())?
+
+    let s = ui.ThemeScopeStack.new()
+    assert s.is_empty()
+    assert s.depth() == 0u64
+    assert s.capacity() == ui.THEME_SCOPE_MAX_DEPTH
+    assert s.current().is_none()
+    assert s.current_theme().is_none()
+    assert s.current_surface().is_none()
+    assert s.current_stamp(bank).is_none()
+    assert s.resolve_color(bank, ui.tokens.TOK_SURFACE_BASE).is_none()
+    assert s.resolve_dim(bank, ui.tokens.TOK_DIM_SPACE_MD).is_none()
+    assert s.resolve_surface(bank).is_none()
+    assert s.resolve_material(bank).is_none()
+    assert s.resolve_face(bank, fonts, ui.tokens.FontSlot.Ui).is_none()
+    assert s.pop().is_none()
+    assert !s.push_surface(ui.tokens.Surface.Sidebar)
+    assert !s.push_active(bank)
+    assert !s.push_theme_checked(bank, BAD_THEME)
+    assert s.depth() == 0u64
+
+    // Active push, surface inheritance, nested theme swap preserving surface, and pop_to.
+    let _ = bank.select(dark)?
+    assert s.push_active(bank)
+    assert s.current_theme() == .Some(dark)
+    assert s.current_surface() == .Some(ui.tokens.Surface.Canvas)
+    assert s.resolve_material(bank) == .Some(ui.tokens.Material.Opaque)
+
+    assert s.push_surface(ui.tokens.Surface.Sidebar)
+    assert s.current_theme() == .Some(dark)
+    assert s.current_surface() == .Some(ui.tokens.Surface.Sidebar)
+    assert s.resolve_material(bank) == .Some(ui.tokens.Material.Translucent { alpha: 220u8 })
+
+    let mark = s.depth()
+    assert s.push_theme(light)
+    assert s.current_theme() == .Some(light)
+    assert s.current_surface() == .Some(ui.tokens.Surface.Sidebar)
+    assert s.resolve_color(bank, ui.tokens.TOK_SURFACE_BASE) == .Some(ui.tokens.pack_linear_premul(0xe4e4e4u32, 255u8))
+    assert s.resolve_color(bank, BAD_COLOR).is_none()
+    assert s.resolve_dim(bank, BAD_DIM).is_none()
+    assert s.resolve_face(bank, fonts, ui.tokens.FontSlot.App(0u8)) == .Some(ui.tokens.FaceId { ix: 17u16 })
+
+    assert s.push_surface(ui.tokens.Surface.Popover)
+    assert s.resolve_material(bank) == .Some(ui.tokens.Material.Frosted { blur_q: 24u16 })
+    assert s.depth() == 4u64
+
+    // pop_to >= depth is a no-op; pop_to(mark) unwinds to depth 2.
+    s.pop_to(10u64)
+    assert s.depth() == 4u64
+    s.pop_to(mark)
+    assert s.depth() == 2u64
+    assert s.current_theme() == .Some(dark)
+    assert s.current_surface() == .Some(ui.tokens.Surface.Sidebar)
+
+    // Invalid ThemeId pushed via unchecked push_theme fails closed on all bank-backed queries.
+    assert s.push_theme(BAD_THEME)
+    assert s.current_theme() == .Some(BAD_THEME)
+    assert s.current_stamp(bank).is_none()
+    assert s.current_memo_stamp(bank, fonts).is_none()
+    assert s.resolve_color(bank, ui.tokens.TOK_SURFACE_BASE).is_none()
+    assert s.resolve_dim(bank, ui.tokens.TOK_DIM_SPACE_SM).is_none()
+    assert s.resolve_surface(bank).is_none()
+    assert s.resolve_material(bank).is_none()
+    assert s.resolve_face(bank, fonts, ui.tokens.FontSlot.Ui).is_none()
+    assert s.resolve_style(bank, fonts, ui.StyleToken.empty()).is_none()
+    assert s.pop() == .Some(ui.ThemeScope { theme: BAD_THEME, surface: ui.tokens.Surface.Sidebar })
+
+    // Pop/reset ignore stale trailing slots when comparing ThemeScopeStacks for equality.
+    assert s.pop_to(1u64) == ()
+    assert s == ui.ThemeScopeStack.with_root(dark, ui.tokens.Surface.Canvas)
+    s.reset()
+    assert s.is_empty()
+    assert s == ui.ThemeScopeStack.new()
+    assert s.capacity() == ui.THEME_SCOPE_MAX_DEPTH
+    assert s.pop().is_none()
+    assert s.push_theme(light)
+    assert s.current() == .Some(ui.ThemeScope { theme: light, surface: ui.tokens.Surface.Canvas })
+    let .Some(row) = s.resolve_surface(bank) else {
+        assert false
+        return ()
+    }
+    assert row.fill == ui.tokens.TOK_SURFACE_BASE
+
+    // Overflow at THEME_SCOPE_MAX_DEPTH fails closed without mutating the stack.
+    let seeded = ui.ThemeScopeStack.with_root(dark, ui.tokens.Surface.Canvas)
+    assert seeded.depth() == 1u64
+    for i in 1u64..ui.THEME_SCOPE_MAX_DEPTH {
+        let ok = if (i & 1u64) == 0u64 {
+            seeded.push_surface(ui.tokens.Surface.Canvas)
+        } else {
+            seeded.push_surface(ui.tokens.Surface.Menu)
+        }
+        assert ok
+    }
+    assert seeded.depth() == ui.THEME_SCOPE_MAX_DEPTH
+    let top_before = seeded.current()
+    assert !seeded.push_surface(ui.tokens.Surface.Toast)
+    assert !seeded.push_theme(light)
+    assert !seeded.push(ui.ThemeScope { theme: light, surface: ui.tokens.Surface.Modal })
+    assert seeded.depth() == ui.THEME_SCOPE_MAX_DEPTH
+    assert seeded.current() == top_before
+
+    assert seeded.pop().is_some()
+    assert seeded.push(ui.ThemeScope { theme: light, surface: ui.tokens.Surface.Toast })
+    assert seeded.current() == .Some(ui.ThemeScope { theme: light, surface: ui.tokens.Surface.Toast })
+}
+
+test "ThemeMemoStamp tracks active vs inactive replace, select, surface, font rev, and Paranoid mode" {
+    let bank = ui.tokens.ThemeBank.new()
+    let fonts = ui.FontRegistry.new()
+    let t0 = bank.install(make_draft(1u8, ui.tokens.SCHEME_DARK, 0x101010u32, 0x181818u32, 0x202020u32), test_ns(), empty_checks())?
+    let t1 = bank.install(make_draft(2u8, ui.tokens.SCHEME_LIGHT, 0xf0f0f0u32, 0xe0e0e0u32, 0xd0d0d0u32), test_ns(), empty_checks())?
+    let _ = bank.select(t0)?
+
+    let s0 = ui.ThemeScopeStack.with_root(t0, ui.tokens.Surface.Canvas)
+    let s1 = ui.ThemeScopeStack.with_root(t1, ui.tokens.Surface.Canvas)
+    let m0 = must_stamp(ui.ThemeMemoStamp.capture(s0, bank, fonts))
+    let m1 = must_stamp(s1.current_memo_stamp(bank, fonts))
+
+    assert ui.ThemeMemoStamp.matches(m0, m0, ui.ThemeMemoMode.Normal)
+    assert !ui.ThemeMemoStamp.matches(m0, m0, ui.ThemeMemoMode.Paranoid)
+    assert !ui.ThemeMemoStamp.invalidated_by_theme(m0, m0)
+    assert !ui.ThemeMemoStamp.invalidated_by_surface(m0, m0)
+    assert !ui.ThemeMemoStamp.invalidated_by_font(m0, m0)
+    // Distinct ThemeIds sharing equal epoch and table_rev still invalidate by theme.
+    assert m0.theme.epoch == m1.theme.epoch
+    assert m0.theme.table_rev == m1.theme.table_rev
+    assert ui.ThemeMemoStamp.invalidated_by_theme(m0, m1)
+    assert !ui.ThemeMemoStamp.invalidated_by_surface(m0, m1)
+    assert !ui.ThemeMemoStamp.invalidated_by_font(m0, m1)
+
+    // Replacing the INACTIVE theme t1 leaves active t0's stamp unchanged, but bumps t1's stamp.
+    let _ = bank.replace(t1, make_draft(2u8, ui.tokens.SCHEME_LIGHT, 0xf8f8f8u32, 0xe0e0e0u32, 0xd0d0d0u32), test_ns(), empty_checks())?
+    let m0_after_inactive = must_stamp(s0.current_memo_stamp(bank, fonts))
+    let m1_after_inactive = must_stamp(s1.current_memo_stamp(bank, fonts))
+    assert ui.ThemeMemoStamp.matches(m0, m0_after_inactive, ui.ThemeMemoMode.Normal)
+    assert m0.digest() == m0_after_inactive.digest()
+    assert !ui.ThemeMemoStamp.matches(m1, m1_after_inactive, ui.ThemeMemoMode.Normal)
+    assert ui.ThemeMemoStamp.invalidated_by_theme(m1, m1_after_inactive)
+    assert !ui.ThemeMemoStamp.invalidated_by_surface(m1, m1_after_inactive)
+    assert !ui.ThemeMemoStamp.invalidated_by_font(m1, m1_after_inactive)
+
+    // Replacing the ACTIVE theme t0 bumps both epoch and t0's table_rev.
+    let _ = bank.replace(t0, make_draft(1u8, ui.tokens.SCHEME_DARK, 0x141414u32, 0x181818u32, 0x202020u32), test_ns(), empty_checks())?
+    let m0_after_active = must_stamp(s0.current_memo_stamp(bank, fonts))
+    assert m0_after_active.theme.epoch == m0.theme.epoch + 1u64
+    assert m0_after_active.theme.table_rev == m0.theme.table_rev + 1u32
+    assert !ui.ThemeMemoStamp.matches(m0, m0_after_active, ui.ThemeMemoMode.Normal)
+    assert ui.ThemeMemoStamp.invalidated_by_theme(m0, m0_after_active)
+    assert !ui.ThemeMemoStamp.invalidated_by_surface(m0, m0_after_active)
+    assert !ui.ThemeMemoStamp.invalidated_by_font(m0, m0_after_active)
+
+    // Selecting the already-active theme preserves the stamp; selecting t1 bumps epoch.
+    let _ = bank.select(t0)?
+    assert must_stamp(s0.current_memo_stamp(bank, fonts)) == m0_after_active
+    let _ = bank.select(t1)?
+    let m0_after_select = must_stamp(s0.current_memo_stamp(bank, fonts))
+    assert m0_after_select.theme.epoch == m0_after_active.theme.epoch + 1u64
+    assert ui.ThemeMemoStamp.invalidated_by_theme(m0_after_active, m0_after_select)
+
+    // Surface-only change invalidates only by surface.
+    let m_surf = m0_after_select.with_surface(ui.tokens.Surface.Popover)
+    assert !ui.ThemeMemoStamp.invalidated_by_theme(m0_after_select, m_surf)
+    assert ui.ThemeMemoStamp.invalidated_by_surface(m0_after_select, m_surf)
+    assert !ui.ThemeMemoStamp.invalidated_by_font(m0_after_select, m_surf)
+    assert m0_after_select.mix_into(42u64) != m_surf.mix_into(42u64)
+
+    // FontRegistry.set_default invalidates only by font.
+    fonts.set_default(ui.tokens.FaceId { ix: 30u16 })
+    let m_font = must_stamp(s0.current_memo_stamp(bank, fonts))
+    assert !ui.ThemeMemoStamp.invalidated_by_theme(m0_after_select, m_font)
+    assert !ui.ThemeMemoStamp.invalidated_by_surface(m0_after_select, m_font)
+    assert ui.ThemeMemoStamp.invalidated_by_font(m0_after_select, m_font)
+    assert m_font == m0_after_select.with_font_rev(fonts.rev())
+    assert m0_after_select.mix_into(42u64) != m_font.mix_into(42u64)
+    assert m_font.mix_into(42u64) != m_font.mix_into(43u64)
+
+    // Paranoid mode forces recompute and catches a stale cached hash when stamps match.
+    let cached_hash: u64 = 0x1234_5678u64
+    let stale_hash: u64 = 0x9abc_def0u64
+    assert ui.ThemeMemoStamp.verify_unchanged(cached_hash, cached_hash)
+    assert !ui.ThemeMemoStamp.verify_unchanged(cached_hash, stale_hash)
+    assert !ui.ThemeMemoStamp.is_stale_hit(m_font, m_font, cached_hash, cached_hash)
+    assert ui.ThemeMemoStamp.is_stale_hit(m_font, m_font, cached_hash, stale_hash)
+    // When stamps differ, a different hash is a normal miss rather than a silent stale hit.
+    assert !ui.ThemeMemoStamp.is_stale_hit(m0_after_select, m_font, cached_hash, stale_hash)
+}
+
+test "StyleSet resolves concrete linear premul colors, dims, and faces across surfaces and states" {
+    let bank = ui.tokens.ThemeBank.new()
+    let fonts = ui.FontRegistry.new()
+    let dark = bank.install(make_draft(1u8, ui.tokens.SCHEME_DARK, 0x102030u32, 0x405060u32, 0x708090u32), test_ns(), empty_checks())?
+    let _ = bank.select(dark)?
+
+    let base = ui.StyleToken.empty()
+        .with_bg(ui.tokens.TOK_SURFACE_BASE)
+        .with_fg(ui.tokens.TOK_INK_TEXT)
+        .with_border(ui.tokens.TOK_BORDER)
+        .with_hover_bg(ui.tokens.TOK_HOVER)
+        .with_selected_bg(ui.tokens.TOK_SURFACE_SELECTED)
+        .with_radius(ui.tokens.TOK_DIM_RADIUS_MD)
+        .with_border_w(ui.tokens.TOK_DIM_BORDER_HAIRLINE)
+        .with_pad_x(ui.tokens.TOK_DIM_SPACE_MD)
+        .with_pad_y(ui.tokens.TOK_DIM_SPACE_SM)
+        .with_gap(ui.tokens.TOK_DIM_SPACE_XS)
+        .with_font(ui.tokens.FontSlot.Mono)
+
+    let set = ui.StyleSet.from_base(base)
+        .with_state(ui.StyleState.Pressed, ui.StyleToken.empty().with_bg(EXT_PRESS_FILL))
+        .with_state(ui.StyleState.Focused, ui.StyleToken.empty().with_border(EXT_FOCUS_BORDER).with_border_w(ui.tokens.TOK_DIM_BORDER_FOCUS))
+        .with_state(ui.StyleState.Disabled, ui.StyleToken.empty().with_fg(EXT_DISABLED_INK))
+        .with_state_font(ui.StyleState.Selected, ui.tokens.FontSlot.App(0u8))
+
+    assert set.base() == base
+    assert set.has_state(ui.StyleState.Normal)
+    assert !set.has_state(ui.StyleState.Hover)
+    assert set.has_state(ui.StyleState.Pressed)
+    assert set.has_state(ui.StyleState.Selected)
+    assert set.state_font(ui.StyleState.Pressed).is_none()
+    assert set.state_font(ui.StyleState.Selected) == .Some(ui.tokens.FontSlot.App(0u8))
+
+    // Store in StyleSetTable with capacity cap and verify overflow-safe indexing.
+    let table = ui.StyleSetTable.with_capacity(1u32)
+    assert table.is_empty()
+    assert table.capacity() == 1u32
+    let .Some(sid) = table.insert(move set) else {
+        assert false
+        return ()
+    }
+    assert table.len() == 1u64
+    assert table.insert(ui.StyleSet.empty()).is_none()
+    assert table.get(ui.StyleSetId { ix: 1u32 }).is_none()
+    assert table.get(sid).is_some()
+
+    let scope = ui.ThemeScopeStack.with_root(dark, ui.tokens.Surface.Canvas)
+    let r_canvas = must_resolved(scope.resolve_style_id(bank, fonts, table, sid, ui.StyleState.Normal))
+    assert r_canvas.bg == ui.tokens.pack_linear_premul(0x102030u32, 255u8)
+    assert r_canvas.fg == ui.tokens.pack_linear_premul(0xf5f5f5u32, 255u8)
+    assert r_canvas.border == ui.tokens.pack_linear_premul(0x333333u32, 255u8)
+    assert r_canvas.hover_bg == ui.tokens.pack_linear_premul(0x222244u32, 255u8)
+    assert r_canvas.selected_bg == ui.tokens.pack_linear_premul(0x114488u32, 255u8)
+    assert r_canvas.face == ui.tokens.FaceId { ix: ui.FACE_MONO.to_u16() }
+    assert r_canvas.radius == ui.tokens.Pt64.from_f32(ui.tokens.RADIUS_MD)
+    assert r_canvas.pad_x == ui.tokens.Pt64.from_f32(ui.tokens.SPACE_MD)
+    assert r_canvas.pad_y == ui.tokens.Pt64.from_f32(ui.tokens.SPACE_SM)
+    assert r_canvas.gap == ui.tokens.Pt64.from_f32(ui.tokens.SPACE_XS)
+    assert r_canvas.border_w == ui.tokens.Pt64.from_f32(ui.tokens.BORDER_HAIRLINE)
+
+    // Hover promotes hover_bg without an explicit Hover overlay; Pressed keeps base Mono font.
+    let r_hover = must_resolved(scope.resolve_style_id(bank, fonts, table, sid, ui.StyleState.Hover))
+    assert r_hover.bg == ui.tokens.pack_linear_premul(0x222244u32, 255u8)
+    assert r_hover.face == ui.tokens.FaceId { ix: ui.FACE_MONO.to_u16() }
+
+    let r_press = must_resolved(scope.resolve_style_id(bank, fonts, table, sid, ui.StyleState.Pressed))
+    assert r_press.bg == ui.tokens.pack_linear_premul(0x102030u32, 255u8)
+    assert r_press.face == ui.tokens.FaceId { ix: ui.FACE_MONO.to_u16() }
+
+    let r_focus = must_resolved(scope.resolve_style_id(bank, fonts, table, sid, ui.StyleState.Focused))
+    assert r_focus.border == ui.tokens.pack_linear_premul(0x44aaffu32, 255u8)
+    assert r_focus.border_w == ui.tokens.Pt64.from_f32(ui.tokens.BORDER_FOCUS)
+
+    let r_disabled = must_resolved(scope.resolve_style_id(bank, fonts, table, sid, ui.StyleState.Disabled))
+    assert r_disabled.fg == ui.tokens.pack_linear_premul(0x666666u32, 255u8)
+
+    let r_sel = must_resolved(scope.resolve_style_id(bank, fonts, table, sid, ui.StyleState.Selected))
+    assert r_sel.bg == ui.tokens.pack_linear_premul(0x114488u32, 255u8)
+    assert r_sel.face == ui.tokens.FaceId { ix: 17u16 }
+
+    // Same StyleSet resolves differently on Sidebar and Popover via SurfaceRow remap.
+    assert scope.push_surface(ui.tokens.Surface.Sidebar)
+    let r_sidebar = must_resolved(scope.resolve_style_id(bank, fonts, table, sid, ui.StyleState.Normal))
+    assert r_sidebar.bg == ui.tokens.pack_linear_premul(0x405060u32, 255u8)
+    assert r_sidebar.fg == ui.tokens.pack_linear_premul(0xd0d8e0u32, 255u8)
+    assert r_sidebar.bg != r_canvas.bg
+
+    assert scope.push_surface(ui.tokens.Surface.Popover)
+    let r_popover = must_resolved(scope.resolve_style_id(bank, fonts, table, sid, ui.StyleState.Normal))
+    assert r_popover.bg == ui.tokens.pack_linear_premul(0x708090u32, 255u8)
+    assert r_popover.border == ui.tokens.pack_linear_premul(0x8899aau32, 255u8)
+    assert r_popover.bg != r_sidebar.bg
+
+    // Explicit Hover overlay bg wins over hover_bg shorthand, and clear_state restores shorthand.
+    let s_over = ui.StyleSet.from_base(base)
+        .with_state(ui.StyleState.Hover, ui.StyleToken.empty().with_bg(EXT_POPOVER_BORDER))
+        .with_state_font(ui.StyleState.Hover, ui.tokens.FontSlot.Ui)
+    let r_over = must_resolved(scope.resolve_style_set(bank, fonts, s_over, ui.StyleState.Hover))
+    assert r_over.bg == ui.tokens.pack_linear_premul(0x8899aau32, 255u8)
+    assert r_over.face == ui.tokens.FaceId { ix: 1u16 }
+    // Replacing overlay via set_state retains the explicit Hover font override.
+    s_over.set_state(ui.StyleState.Hover, ui.StyleToken.empty().with_bg(EXT_FOCUS_BORDER))
+    let r_over2 = must_resolved(scope.resolve_style_set(bank, fonts, s_over, ui.StyleState.Hover))
+    assert r_over2.bg == ui.tokens.pack_linear_premul(0x44aaffu32, 255u8)
+    assert r_over2.face == ui.tokens.FaceId { ix: 1u16 }
+    s_over.clear_state(ui.StyleState.Hover)
+    assert !s_over.has_state(ui.StyleState.Hover)
+    let r_restored = must_resolved(scope.resolve_style_set(bank, fonts, s_over, ui.StyleState.Hover))
+    assert r_restored.bg == ui.tokens.pack_linear_premul(0x222244u32, 255u8)
+    assert r_restored.face == ui.tokens.FaceId { ix: ui.FACE_MONO.to_u16() }
+
+    // Explicit transparent color and zero dim are distinguished from unset (.None).
+    let zero_tok = ui.StyleToken.empty().with_bg(EXT_CLEAR).with_radius(EXT_ZERO_DIM)
+    let r_zero = must_resolved(scope.resolve_style(bank, fonts, zero_tok))
+    assert !r_zero.is_empty()
+    assert r_zero.bg_opt() == .Some(0u32)
+    assert r_zero.fg_opt().is_none()
+    assert r_zero.border_opt().is_none()
+    assert r_zero.hover_bg_opt().is_none()
+    assert r_zero.selected_bg_opt().is_none()
+    assert r_zero.radius_opt() == .Some(ui.tokens.Pt64.zero())
+    assert r_zero.border_w_opt().is_none()
+    assert r_zero.pad_x_opt().is_none()
+    assert r_zero.pad_y_opt().is_none()
+    assert r_zero.gap_opt().is_none()
+    assert must_resolved(scope.resolve_style(bank, fonts, ui.StyleToken.empty())).is_empty()
+
+    // Ignored overlay.font stays canonical for Eq/Hash unless set_state_font is called.
+    let canon_a = ui.StyleSet.from_base(base).with_state(ui.StyleState.Hover, ui.StyleToken.empty().with_bg(EXT_PRESS_FILL))
+    let canon_b = ui.StyleSet.from_base(base).with_state(ui.StyleState.Hover, ui.StyleToken.empty().with_bg(EXT_PRESS_FILL).with_font(ui.tokens.FontSlot.Serif))
+    assert canon_a == canon_b
+    assert canon_a.effective_token(ui.StyleState.Hover).font == ui.tokens.FontSlot.Mono
+
+    // Invalid token indices fail closed; invalid FontSlot falls back cleanly to Ui.
+    assert scope.resolve_style(bank, fonts, ui.StyleToken.empty().with_bg(BAD_COLOR)).is_none()
+    assert scope.resolve_style(bank, fonts, ui.StyleToken.empty().with_gap(BAD_DIM)).is_none()
+    assert scope.resolve_style_id(bank, fonts, table, ui.StyleSetId { ix: 99u32 }, ui.StyleState.Normal).is_none()
+    let r_bad_slot = must_resolved(scope.resolve_style(bank, fonts, ui.StyleToken.empty().with_font(ui.tokens.FontSlot.App(99u8))))
+    assert r_bad_slot.face == ui.tokens.FaceId { ix: 1u16 }
+    let zero_table = ui.StyleSetTable.with_capacity(0u32)
+    assert zero_table.insert(ui.StyleSet.empty()).is_none()
+
+    // StyleState index round-trip.
+    for i in 0u64..ui.STYLE_STATE_COUNT {
+        let st = ui.ALL_STYLE_STATES[i]
+        assert st.index() == i
+        assert ui.StyleState.from_index(i.to_u8()) == .Some(st)
+    }
+    assert ui.StyleState.from_index(6u8).is_none()
+    assert ui.StyleState.from_index(255u8).is_none()
+
+    // replace and clear keep capacity and stay fail-closed on invalid id.
+    assert !table.replace(ui.StyleSetId { ix: 5u32 }, ui.StyleSet.empty())
+    assert table.replace(sid, move s_over)
+    table.clear()
+    assert table.is_empty()
+    assert table.capacity() == 1u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_warm_round(
+    mut scope: ui.ThemeScopeStack,
+    bank: ui.tokens.ThemeBank,
+    mut fonts: ui.FontRegistry,
+    styles: ui.StyleSetTable,
+    sid: ui.StyleSetId,
+    t0: ui.tokens.ThemeId,
+    t1: ui.tokens.ThemeId,
+) -> u64 {
+    let acc: u64 = 0u64
+    scope.reset()
+    let _ = scope.push_theme(t0)
+    let _ = scope.push_surface(ui.tokens.Surface.Sidebar)
+    let _ = scope.push_theme_checked(bank, t1)
+    let _ = scope.push_surface(ui.tokens.Surface.Popover)
+    if scope.resolve_color(bank, ui.tokens.TOK_SURFACE_BASE) is .Some(c) { acc ^= c.to_u64() }
+    if scope.resolve_dim(bank, ui.tokens.TOK_DIM_SPACE_MD) is .Some(d) { acc ^= d.raw.to_u64() }
+    if scope.resolve_face(bank, fonts, ui.tokens.FontSlot.Mono) is .Some(f) { acc ^= f.ix.to_u64() }
+    if scope.resolve_material(bank) is .Some(ui.tokens.Material.Frosted { blur_q }) { acc ^= blur_q.to_u64() }
+    if scope.resolve_style_id(bank, fonts, styles, sid, ui.StyleState.Hover) is .Some(r) {
+        acc ^= r.bg.to_u64()
+        acc ^= r.face.ix.to_u64() << 32
+    }
+    let st_a = scope.current_memo_stamp(bank, fonts)
+    fonts.set_default(ui.tokens.FaceId { ix: 25u16 })
+    let _ = fonts.set_slot_override(ui.tokens.FontSlot.App(0u8), ui.tokens.FaceId { ix: 26u16 })
+    let st_b = ui.ThemeMemoStamp.capture(scope, bank, fonts)
+    if st_a is .Some(a) {
+        if st_b is .Some(b) {
+            if !ui.ThemeMemoStamp.matches(a, b, ui.ThemeMemoMode.Normal) {
+                acc ^= b.mix_into(7u64)
+            }
+            if !ui.ThemeMemoStamp.matches(a, a, ui.ThemeMemoMode.Paranoid) {
+                acc ^= a.digest()
+            }
+        }
+    }
+    fonts.clear_overrides()
+    fonts.clear_default()
+    let _ = scope.pop()
+    scope.pop_to(1u64)
+    let _ = scope.pop()
+    acc
+}
+
+test "warm scope, font, style, and memo stamp lookups perform zero heap allocations" {
+    let bank = ui.tokens.ThemeBank.new()
+    let t0 = bank.install(make_draft(1u8, ui.tokens.SCHEME_DARK, 0x101010u32, 0x202020u32, 0x303030u32), test_ns(), empty_checks())?
+    let t1 = bank.install(make_draft(2u8, ui.tokens.SCHEME_LIGHT, 0xf0f0f0u32, 0xe0e0e0u32, 0xd0d0d0u32), test_ns(), empty_checks())?
+    let _ = bank.select(t0)?
+    let styles = ui.StyleSetTable.new()
+    let base = ui.StyleToken.empty()
+        .with_bg(ui.tokens.TOK_SURFACE_BASE)
+        .with_fg(ui.tokens.TOK_INK_TEXT)
+        .with_hover_bg(ui.tokens.TOK_HOVER)
+        .with_pad_x(ui.tokens.TOK_DIM_SPACE_MD)
+    let .Some(sid) = styles.insert(ui.StyleSet.from_base(base)) else {
+        assert false
+        return ()
+    }
+    let scope = ui.ThemeScopeStack.new()
+    let fonts = ui.FontRegistry.new()
+    let r1 = za_warm_round(mut scope, bank, mut fonts, styles, sid, t0, t1)
+    let r2 = za_warm_round(mut scope, bank, mut fonts, styles, sid, t0, t1)
+    assert r1 != 0u64
+    assert r2 != 0u64
+    assert scope.is_empty()
+}
+
+test "StyleSet.resolve_paint maps Normal/Hover/Pressed onto ui.Style without clobbering explicit_face" {
+    let bank = ui.tokens.ThemeBank.new()
+    let t0 = bank.install(make_draft(1u8, ui.tokens.SCHEME_DARK, 0x101010u32, 0x202020u32, 0x303030u32), test_ns(), empty_checks())?
+    let _ = bank.select(t0)?
+    let .Some(table) = bank.table(t0) else { assert false; return () }
+    let fonts = ui.FontRegistry.new()
+    fonts.set_default(ui.tokens.FaceId { ix: 7u16 })
+    let set = ui.StyleSet.from_base(
+        ui.StyleToken.empty()
+            .with_bg(ui.tokens.TOK_SURFACE_BASE)
+            .with_hover_bg(ui.tokens.TOK_HOVER)
+            .with_pad_x(ui.tokens.TOK_DIM_SPACE_MD),
+    ).with_state(.Pressed, ui.StyleToken.empty().with_bg(ui.tokens.TOK_SURFACE_SELECTED))
+    let explicit_base = ui.Style {
+        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center),
+        pad: ui.Insets { left: 1.0, right: 1.0, top: 4.0, bottom: 6.0, specified: true },
+        opacity: 0.75,
+    }
+    let .Some(got) = set.resolve_paint(table, .Canvas, fonts, explicit_base) else { assert false; return () }
+    assert got.bg.is_some() && got.hover_bg.is_some() && got.pressed_bg.is_some()
+    assert got.font.face == ui.FACE_BOLD && got.font.explicit_face
+    assert got.pad.top == 4.0 && got.pad.bottom == 6.0 && got.pad.left == got.pad.right
+    assert got.opacity == 0.75
+    // Inherited font resolves through FontRegistry when explicit_face is false.
+    let .Some(got_inh) = set.resolve_paint(table, .Canvas, fonts, ui.Style.plain()) else { assert false; return () }
+    assert got_inh.font.face == 7u8
+    // Border-only hover overlay does not populate hover_bg.
+    let border_only = ui.StyleSet.from_base(ui.StyleToken.empty().with_bg(ui.tokens.TOK_SURFACE_BASE))
+        .with_state(.Hover, ui.StyleToken.empty().with_border(ui.tokens.TOK_BORDER))
+    let .Some(got_b) = border_only.resolve_paint(table, .Canvas, fonts, ui.Style.plain()) else { assert false; return () }
+    assert got_b.hover_bg is .None && got_b.pressed_bg is .None
+}

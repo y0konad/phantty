@@ -1,0 +1,4 @@
+/// External namespaces must not construct http.FlightId with a struct literal: privacy_violation.
+namespace http.refusals
+
+pub fn make_flight_id() -> http.FlightId { http.FlightId { raw: 1u64 } }

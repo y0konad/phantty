@@ -1,0 +1,350 @@
+namespace http
+
+test "HTTP/1.1 origin and absolute targets route by the URI and reject invalid octets" {
+    let wire: str = "GET https://example.com:8443/a%2Fb?k=v HTTP/1.1\r\nHost: ignored.example\r\n\r\n"
+    let head = parse_head(wire, wire.len())?
+    let authority = header(wire, head, "Host")?
+    assert wire[authority.off.to_u64()..authority.off.to_u64() + authority.len.to_u64()] == "example.com:8443"
+    assert path(wire, head) == "/a%2Fb"
+    assert query_text(wire, head) == "k=v"
+    let root: str = "GET http://example.com?x HTTP/1.1\r\nHost: local\r\n\r\n"
+    assert path(root, parse_head(root, root.len())?) == "/"
+    for uri in ["*", "relative", "/x#frag", "/<bad>", "/x\\y", "/%0z", "/?truncated%", "http://u@host/", "http:///"] {
+        let request: str = "GET $uri HTTP/1.1\r\nHost: h\r\n\r\n"
+        assert (try parse_head(request, request.len())) is .Err(Rejected { status: 400, .. })
+    }
+    let both: str = "${wire}${wire}"
+    assert (try parse_head(both, both.len())) is .Err { .. }
+}
+
+test "HTTP/1.1 bad line endings are refused without a blank line, including a split bare CR" {
+    for bad in ["GET / HTTP/1.1\n", "GET / HTTP/1.1\r\nHost: a\rX", "GET / HTTP/1.1\r\nX: bad\0"] {
+        let scan: u64 = 0
+        assert next_head(bad[0..bad.len() - 1], mut scan) is .More
+        assert next_head(bad, mut scan) is .Refused { status: 400, .. }
+    }
+    let h: str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    let scan: u64 = 0
+    for i in 0..h.len() { assert next_head(h[0..i], mut scan) is .More }
+    assert next_head(h, mut scan) is .Whole { .. }
+}
+
+test "HTTP/1.1 ambiguous transfer coding and connection-nominated framing never reach a handler" {
+    for field in ["Transfer-Encoding: gzip", "Transfer-Encoding: chunked, chunked",
+                  "Transfer-Encoding: chunked, gzip", "Transfer-Encoding: gzip, chunked\r\nContent-Length: 0",
+                  "Connection: Host", "Connection: x, Content-Length", "Connection: Transfer-Encoding"] {
+        let wire: str = "POST / HTTP/1.1\r\nHost: example.org\r\n$field\r\n\r\n"
+        assert (try parse_head(wire, wire.len())) is .Err(Rejected { status: 400, .. })
+    }
+    let unknown: str = "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+    assert (try parse_head(unknown, unknown.len())) is .Err(Rejected { status: 501, .. })
+}
+
+test "HTTP/1.1 100 Continue follows the gate once; a refusal, a complete body or 1.0 skips it" {
+    let cfg = Config { max_body: 5 }
+    let now = at(0)
+    let h = GateHandler { checks: 0, handles: 0 }
+    let prefix: str = "POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-Continue\r\nAuthorization: test\r\n"
+    let c = Conn.open(cfg, 0)
+    c.rx.push_str("${prefix}Content-Length: 5\r\n\r\n")
+    received_with(mut c, mut h, cfg, now)
+    assert unsent(c) == "HTTP/1.1 100 Continue\r\n\r\n"
+    wrote(mut c, 3, cfg, 0)
+    wrote(mut c, c.tx.len() - c.sent, cfg, 0)
+    for b in b"hell" {
+        c.rx.push_byte(b)
+        received_with(mut c, mut h, cfg, now)
+        assert c.tx.len() == 0
+    }
+    c.rx.push_str("o")
+    received_with(mut c, mut h, cfg, now)
+    assert h.checks == 1 && h.handles == 1
+    assert unsent(c).ends_with("\r\n\r\nhello")
+    let other = Conn.open(cfg, 0)
+    other.rx.push_str("${prefix}Content-Length: 1\r\n\r\nx")
+    other.rx.push_str("${prefix}Content-Length: 6\r\n\r\n")
+    received_with(mut other, mut h, cfg, now)
+    assert !unsent(other).contains("100 Continue")
+    assert unsent(other).contains("413 Content Too Large")
+    let old = Conn.open(cfg, 0)
+    old.rx.push_str("POST / HTTP/1.0\r\nAuthorization: ok\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+    received_with(mut old, mut h, cfg, now)
+    assert old.tx.len() == 0
+    let denied = Conn.open(cfg, 0)
+    denied.rx.push_str("POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+    received_with(mut denied, mut h, cfg, now)
+    assert unsent(denied).starts_with("HTTP/1.1 401 ")
+}
+
+test "HTTP/1.1 chunk writer preserves binary data and separate trailers even across a following response" {
+    let tx = std.bytes.Bytes.new()
+    let response = begin_response(mut tx, 200, b"")
+    assert push_header(mut tx, response, "Content-Length", "0")
+    assert !push_header(mut tx, response, "Transfer-Encoding", "chunked")
+    let chunks = begin_chunks(mut tx, move response)
+    write_chunk(mut tx, chunks, b"")
+    write_chunk(mut tx, chunks, [0xffu8, 0, 1])
+    write_chunk(mut tx, chunks, b"0123456789")
+    assert finish_chunks(mut tx, move chunks, "X-Checksum: ok\r\n")
+    let end = tx.len()
+    tx.push_str("HTTP/1.1 204 No Content\r\n\r\n")
+    let reply = parse_reply(tx.view_of(), false)?
+    assert reply.headers == "Transfer-Encoding: chunked\r\n"
+    assert reply.trailers == "X-Checksum: ok\r\n"
+    assert reply.body.len() == 13 && reply.body[0] == 255 && reply.body[1] == 0
+    let reader = Reader.new(32, false)
+    reader.plain.push_bytes(tx.view_of())
+    reader.process()?
+    assert reader.consumed() == end
+    assert !reader.can_keep_alive()
+    assert reader.reply()?.trailers == "X-Checksum: ok\r\n"
+    let r = begin_response(mut tx, 200, b"")
+    let invalid = begin_chunks(mut tx, move r)
+    assert !finish_chunks(mut tx, move invalid, "HOST: second\r\n")
+    assert std.bytes.eq(tx.view_range(tx.len() - 5, tx.len()), b"0\r\n\r\n")
+}
+
+@derive(Copy)
+priv struct TrailerHandler { hits: u64, size: u64 }
+impl Handler for TrailerHandler {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.hits += 1
+        h.size = req.wire_len()
+        assert (try header_in(rx, req.trailers, "X-Hash")) is .Ok { .. }
+        assert (try header(rx, req.head, "X-Hash")) is .Err { .. }
+        let body = req.body.off.to_u64()
+        write_bytes_response(mut tx, 200, "text/plain", rx[body..body + req.body.len.to_u64()], date, close)
+    }
+}
+
+test "HTTP/1.1 chunked request and trailers survive every byte split without rewriting header fields" {
+    let wire = std.bytes.Bytes.new()
+    let url = parse_url("http://example.org/upload")?
+    let chunks = begin_chunked_request(mut wire, .Post, url, "Trailer: X-Hash\r\n", true)?
+    write_chunk(mut wire, chunks, b"abcd")
+    assert finish_chunks(mut wire, move chunks, "X-Hash: ok\r\n")
+    let h = TrailerHandler { hits: 0, size: 0 }
+    let c = Conn.open(Config {}, 0)
+    for b in wire.view_of() {
+        c.rx.push_byte(b)
+        received_with(mut c, mut h, Config {}, at(1))
+    }
+    assert h.hits == 1 && h.size == wire.len()
+    assert unsent(c).ends_with("\r\n\r\nabcd")
+    for name in ["HoSt", "Transfer-Encoding", "CoNtEnT-LeNgTh", "Connection", "PRoXY-Authenticate", "if-range", "set-cookie"] {
+        let bad = Conn.open(Config {}, 0)
+        bad.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
+        for j in 0..name.len() { bad.rx.push_byte(name.byte(j)); received_with(mut bad, mut h, Config {}, at(1)) }
+        bad.rx.push_str(": value\r\n\r\n")
+        received_with(mut bad, mut h, Config {}, at(1))
+        assert unsent(bad).starts_with("HTTP/1.1 400 ")
+    }
+    assert h.hits == 1
+}
+
+test "HTTP/1.1 no-content responses, date injection and conflicting raw lengths are safe" {
+    for code in [100u16, 204, 205, 304] {
+        let tx = std.bytes.Bytes.new()
+        let r = begin_response(mut tx, code, b"Content-Length: 99\r\n")
+        let body = begin_body(mut tx, move r)
+        tx.push_str("not allowed")
+        end_response(mut tx, move body)
+        let wire = tx.to_str()?
+        assert !wire.contains("99") && wire.ends_with("\r\n\r\n")
+        assert wire.contains("Content-Length: 0") == (code == 205)
+    }
+    let tx = std.bytes.Bytes.new()
+    let r = begin_response(mut tx, 200, b"")
+    push_header_lines(mut tx, r, "Content-Length: 8\r\nTransfer-Encoding: chunked\r\n")
+    assert push_header(mut tx, r, "Content-Length", "4")
+    assert !push_header(mut tx, r, "CONTENT-LENGTH", "5")
+    assert !push_header(mut tx, r, "Connection", "content-length")
+    let body = begin_body(mut tx, move r)
+    tx.push_str("ok")
+    end_response(mut tx, move body)
+    assert tx.to_str()? == "HTTP/1.1 200 OK\r\nContent-Length:      2\r\n\r\nok"
+}
+
+test "HTTP/1.1 writing 100 Continue does not renew the absolute request deadline" {
+    let cfg = Config { idle_ms: 90, read_progress_ms: 70, write_ms: 30 }
+    let c = Conn.open(cfg, 0)
+    let h = GateHandler { checks: 0, handles: 0 }
+    c.rx.push_str("POST / HTTP/1.1\r\nHost: h\r\nAuthorization: ok\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+    received_with(mut c, mut h, cfg, at(50))
+    assert c.phase() is .Writing { keep: true, until_ms: 80 }
+    wrote(mut c, 2, cfg, 55)
+    wrote(mut c, c.tx.len() - c.sent, cfg, 65)
+    c.rx.push_byte('x')
+    received_with(mut c, mut h, cfg, at(84))
+    assert c.phase() is .Reading(90)
+    tick(mut c, cfg, at(90))
+    assert unsent(c).starts_with("HTTP/1.1 408 ")
+    assert h.handles == 0 && h.checks == 1
+}
+
+test "HTTP/1.1 prepared representation varies by date and persistence, HEAD keeps the exact length" {
+    let body = std.bytes.Bytes.new()
+    body.push_str("different body")
+    let prepared = PreparedReply.new(201, "application/test", move body)
+    let tx = std.bytes.Bytes.new()
+    let first = date_header(std.time.Timestamp { ns: 0 })
+    let second = date_header(std.time.Timestamp { ns: 1_000_000_000 })
+    prepared.write(mut tx, first, false, .Full)
+    let reply = parse_reply(tx.view_of(), false)?
+    assert reply.status == 201 && body_text(reply)? == "different body"
+    assert reply.headers.contains("Content-Type: application/test\r\n")
+    assert reply.headers.contains("00:00:00 GMT\r\n") && reply.headers.contains("Connection: keep-alive\r\n")
+    tx.clear()
+    prepared.write(mut tx, second, false, .HeadOnly)
+    assert tx.to_str()?.ends_with("00:00:01 GMT\r\nConnection: keep-alive\r\n\r\n")
+    assert tx.to_str()?.contains("Content-Length: 14\r\n")
+    tx.clear()
+    prepared.write(mut tx, second, true, .Full)
+    assert tx.to_str()?.ends_with("00:00:01 GMT\r\nConnection: close\r\n\r\ndifferent body")
+}
+
+test "HTTP/1.1 chunk size beyond the span limit is never truncated across a split size terminator" {
+    let cfg = Config { max_body: std.u64.MAX }
+    let c = Conn.open(cfg, 0)
+    let h = AuthHandler { handles: 0, checks: 0 }
+    c.rx.push_str("POST / HTTP/1.1\r\nHost: h\r\nAuthorization: ok\r\nTransfer-Encoding: chunked\r\n\r\n100000000\r")
+    received_with(mut c, mut h, cfg, at(1))
+    assert unsent(c).starts_with("HTTP/1.1 413 ")
+    assert h.handles == 0
+}
+
+test "HTTP/1.1 status separators, malformed Connection, missing CRLF and nonempty 205 fail closed" {
+    for wire in ["HTTP/1.1 200\r\n\r\n", "HTTP/1.1 200 OK\r\nConnection: not valid\r\n\r\n",
+                 "HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx",
+                 "HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"] {
+        let got: Option<Reply> = try parse_reply(wire, false)
+        assert got is .None
+    }
+    let reader = Reader.new(8, false)
+    reader.plain.push_str("HTTP/1.1 200 OK\r")
+    reader.process()?
+    reader.plain.push_str("X")
+    assert (try reader.process()) is .Err(.Reply { .. })
+}
+
+test "HTTP/1.1 header_in rejects an empty name on a leading-colon line" {
+    let raw: [u8] = b":foo\r\nx: bar\r\n"
+    let lines = std.bytes.Span { off: 0u32, len: raw.len.to_u32() }
+    let missing: bool = try { let _ = http.header_in(raw, lines, "")?; false } catch { NotFound {} => true }
+    assert missing
+    let found: std.bytes.Span = http.header_in(raw, lines, "x")?
+    assert http.text(raw, found.off.to_u64(), found.off.to_u64() + found.len.to_u64())? == "bar"
+}
+
+test "HTTP/1.1 header rejects out-of-bounds synthetic authority spans with NotFound" {
+    let wire: str = "GET / HTTP/1.1\r\nHost: real.example\r\n\r\n"
+    let base: RequestHead = parse_head(wire, wire.len())?
+    let host: std.bytes.Span = http.header(wire, base, "Host")?
+    assert wire[host.off.to_u64()..host.off.to_u64() + host.len.to_u64()] == "real.example"
+    let n: u32 = wire.len().to_u32()
+    for bad in [
+        std.bytes.Span { off: n, len: 1u32 },
+        std.bytes.Span { off: n + 5u32, len: 1u32 },
+        std.bytes.Span { off: n - 2u32, len: 3u32 },
+        std.bytes.Span { off: 0u32, len: n + 1u32 },
+        std.bytes.Span { off: std.u32.MAX, len: 1u32 },
+        std.bytes.Span { off: std.u32.MAX, len: std.u32.MAX },
+    ] {
+        let head: RequestHead = base
+        head.authority = bad
+        let miss_upper: bool = try { let _ = http.header(wire, head, "Host")?; false } catch { NotFound {} => true }
+        let miss_lower: bool = try { let _ = http.header(wire, head, "host")?; false } catch { NotFound {} => true }
+        assert miss_upper && miss_lower
+    }
+    let exact: RequestHead = base
+    exact.authority = std.bytes.Span { off: n - 4u32, len: 4u32 }
+    assert http.header(wire, exact, "Host")? == exact.authority
+
+    let empty_rx: [u8; 0] = b""
+    let empty_head: RequestHead = base
+    empty_head.authority = std.bytes.Span { off: 0u32, len: 1u32 }
+    let miss_empty: bool = try { let _ = http.header(empty_rx, empty_head, "Host")?; false } catch { NotFound {} => true }
+    assert miss_empty
+}
+
+test "query_bytes_ok, target_bytes_ok, and HTTP/1.1 allow unencoded brackets only after ?" {
+    // uri_bytes_ok remains strict RFC 3986.
+    assert !uri_bytes_ok("?a[0]=1", 0, 7)
+    assert !uri_bytes_ok("/a?b[0]=1", 0, 9)
+    assert query_bytes_ok("?location[directory]=/tmp/a", 0, 27)
+    assert query_bytes_ok("?a[0]=%2F&b[]=%aB", 0, 17)
+    assert !query_bytes_ok("?a[0]=%", 0, 7)
+    assert !query_bytes_ok("?a[0]=%2", 0, 8)
+    assert !query_bytes_ok("?a[0]=%ZZ", 0, 9)
+    assert !query_bytes_ok("?a[0]=%2G", 0, 9)
+
+    // Every byte in 0..=255 matches RFC 3986 query octets plus '[' and ']'.
+    let probe = std.bytes.Bytes.new()
+    for b in 0..256 {
+        let c: u8 = b.to_u8()
+        probe.clear()
+        probe.push_bytes(b"?a")
+        probe.push_byte(c)
+        probe.push_bytes(b"zzzz")
+        let allowed: bool = c > ' ' && c < 127u8 && c != 37u8 && c != '"' && c != 35u8 && c != 60u8 && c != 62u8
+            && c != '\\' && c != 94u8 && c != 96u8 && c != '{' && c != 124u8 && c != '}'
+        assert query_bytes_ok(probe.view_of(), 0, probe.len()) == allowed
+    }
+
+    let pad_a: str = std.text.repeat("a", 40)
+    let pad_b: str = std.text.repeat("b", 40)
+    let long_q: str = "/p?${pad_a}[0]=1&${pad_b}]=2"
+    assert target_bytes_ok(long_q, 0, long_q.len())
+    assert !uri_bytes_ok(long_q, 0, long_q.len())
+    assert target_bytes_ok("", 0, 0)
+    assert target_bytes_ok("/items?location[directory]=/tmp/a", 0, 33)
+    assert !target_bytes_ok("/a[0]", 0, 5)
+    assert !target_bytes_ok("/a]b?c=1", 0, 8)
+    assert !target_bytes_ok("/a?b[0]=1#frag", 0, 14)
+    assert !target_bytes_ok("/a?b[0]=1 2", 0, 11)
+    assert !target_bytes_ok("/a?b[0]=%ZZ", 0, 11)
+
+    let origin: str = "GET /items?location[directory]=/tmp/a HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let oh = parse_head(origin, origin.len())?
+    assert path(origin, oh) == "/items" && query_text(origin, oh) == "location[directory]=/tmp/a"
+
+    let root_q: str = "GET /?location[directory]=/tmp/a HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let rqh = parse_head(root_q, root_q.len())?
+    assert path(root_q, rqh) == "/" && query_text(root_q, rqh) == "location[directory]=/tmp/a"
+
+    let abs_noslash: str = "GET http://example.com?a[0]=1 HTTP/1.1\r\nHost: ignored.example\r\n\r\n"
+    let anh = parse_head(abs_noslash, abs_noslash.len())?
+    let auth = header(abs_noslash, anh, "Host")?
+    assert abs_noslash[auth.off.to_u64()..auth.off.to_u64() + auth.len.to_u64()] == "example.com"
+    assert path(abs_noslash, anh) == "/" && query_text(abs_noslash, anh) == "a[0]=1"
+
+    let abs_full: str = "GET https://example.com/items?a[0]=%20&b[]=2 HTTP/1.1\r\nHost: ignored.example\r\n\r\n"
+    let afh = parse_head(abs_full, abs_full.len())?
+    assert path(abs_full, afh) == "/items" && query_text(abs_full, afh) == "a[0]=%20&b[]=2"
+
+    let ipv6: str = "GET http://[::1]:8080/items?a[0]=1 HTTP/1.1\r\nHost: ignored.example\r\n\r\n"
+    let v6h = parse_head(ipv6, ipv6.len())?
+    assert path(ipv6, v6h) == "/items" && query_text(ipv6, v6h) == "a[0]=1"
+
+    let two_q: str = "GET /items?a?b[0]=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    assert query_text(two_q, parse_head(two_q, two_q.len())?) == "a?b[0]=1"
+
+    for uri in [
+        "/a[0]", "/a]b", "/a[0]?b=1", "http://h/a]b", "http://h/a[0]?b=1",
+        "http://a[b]/ok?c=1", "http://a[b]?c=1", "/items?a[0]=1#frag",
+        "/items?a[0]=1 2", "/items?a[0]=%ZZ", "/items?a[0]=%2",
+        "/items?a[0]=%", "/items?a[0]={x}", "/items?a[0]=\\x",
+    ] {
+        let req: str = "GET $uri HTTP/1.1\r\nHost: h\r\n\r\n"
+        assert (try parse_head(req, req.len())) is .Err(Rejected { status: 400, .. })
+    }
+    for raw in [
+        "GET /items?a[0]=1 HTTP/1.1\r\nHost: a[b]\r\n\r\n",
+        "GET /items?a[0]=1 HTTP/1.1\r\nHost: h?a[0]=1\r\n\r\n",
+        "CONNECT example.com:443?a[0]=1 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+        "CONNECT a[b]:443 HTTP/1.1\r\nHost: a[b]:443\r\n\r\n",
+    ] {
+        assert (try parse_head(raw, raw.len())) is .Err(Rejected { status: 400, .. })
+    }
+}

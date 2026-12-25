@@ -1,0 +1,302 @@
+/// Runnable HTTP v2 staged-DSL gauntlet (`b1174`).
+///
+/// Exercises the Rung 0, Rung 2, and Rung 3 ladder, Option B pure domain `service` paired with a
+/// separate typed `Client` struct over `http.Call` + `http.Call.Loopback`, composable `Exchange`
+/// middleware (`check_head`, `on_send`, `Outcome.Pull`, `on_close`), `MethodSet` / `TraceContext` /
+/// `BodyPlan`, `With<T>`, `ApiContract` / `openapi()`, and RFC 3986 reverse URLs.
+namespace http
+
+// ── R0: Value algebra & policy routing (U01, U04) ───────────────────────────────────────────
+
+test "gauntlet R0: MethodSet, BodyPlan, TraceContext, and RouterBuilder prefix policies" {
+    let read_only: MethodSet = MethodSet.of(Method.Get).with(Method.Head).with(Method.Query)
+    assert read_only.contains(Method.Get)
+    assert read_only.contains(Method.Query)
+    assert !read_only.contains(Method.Post)
+    assert read_only.len() == 3u32
+
+    let writes: MethodSet = MethodSet.of(Method.Post).with(Method.Delete)
+    assert MethodSet.intersect(read_only, writes).is_empty()
+    assert MethodSet.union(read_only, writes).len() == 5u32
+
+    assert BodyPlan.Discard.effective_max_body(Option.Some(1024u64)) == Option.Some(0u64)
+    assert BodyPlan.Buffer { max_bytes: Option.Some(64u64) }.effective_max_body(Option.None) == Option.Some(64u64)
+    assert BodyPlan.Buffer { max_bytes: Option.Some(64u64) }.effective_max_body(Option.Some(32u64)) == Option.Some(32u64)
+    assert BodyPlan.Spool { max_bytes: 128u64 }.effective_max_body(Option.None) == Option.Some(128u64)
+    assert BodyPlan.Worker { max_bytes: Option.Some(256u64) }.effective_max_body(Option.Some(512u64)) == Option.Some(256u64)
+
+    let raw_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let .Some(tc) = TraceContext.parse(raw_tp) else { assert false; return }
+    assert tc.is_valid() && tc.is_sampled()
+    assert tc.format() == raw_tp
+    let child = tc.child([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8], false)
+    assert child.format() == "00-4bf92f3577b34da6a3ce929d0e0e4736-0102030405060708-00"
+    assert TraceContext.parse("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
+
+    let b: RouterBuilder = RouterBuilder.new()
+    b.push_prefix("/api/v1")?
+    assert b.current_param_count()? == 0u8
+    b.add(Method.Query, "/search", 1u32)?
+    b.add(
+        Method.Post,
+        "/upload",
+        2u32,
+        RoutePolicy { body_plan: BodyPlan.Spool { max_bytes: 8u64 }, max_body: Option.Some(8u64) },
+    )?
+    let _ = b.pop_prefix()
+    let router: Router = RouterBuilder.compile(move b)?
+    assert router.len() == 2u64
+
+    let bd: RouterBuilder = RouterBuilder.new()
+    bd.add(Method.Query, "/api/v1/search", 1u32)?
+    bd.add(Method.Query, "/api/v1/search", 2u32)?
+    let dup: bool = (try RouterBuilder.compile(move bd)) is .Err(_)
+    assert dup
+}
+
+// ── R2: Unified Exchange middleware, pre-body gate, Pull streaming, on_close (U06, U07) ─────
+
+priv service GauntletLog {
+    fn inc_close()
+    fn closes() -> u64
+    fn set_last_sampled(v: bool)
+    fn last_sampled() -> bool
+}
+
+priv layer GauntletLogMem: GauntletLog {
+    let close_n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let sampled: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
+    fn inc_close() { let _ = close_n.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn closes() -> u64 { close_n.load(std.sync.Ordering.Acquire) }
+    fn set_last_sampled(v: bool) { sampled.store(if v { 1u8 } else { 0u8 }, std.sync.Ordering.Release) }
+    fn last_sampled() -> bool { sampled.load(std.sync.Ordering.Acquire) != 0u8 }
+}
+
+priv layer GauntletPullEx: Exchange needs { GauntletLog } {
+    let step: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/stream", 10u32)?
+        b.add(
+            Method.Post,
+            "/drop",
+            11u32,
+            RoutePolicy { body_plan: BodyPlan.Discard },
+        )?
+        b.add(
+            Method.Post,
+            "/spool",
+            12u32,
+            RoutePolicy { body_plan: BodyPlan.Spool { max_bytes: 8u64 } },
+        )?
+    }
+
+    fn handle(meta: RequestMeta, mut req: Request, body: CompletedBody) -> Outcome {
+        let is_s: bool = match meta.trace { .Some(tc) => tc.is_sampled(), .None => false }
+        GauntletLog.set_last_sampled(is_s)
+        if meta.route_id == 10u32 {
+            step.store(0u64, std.sync.Ordering.Release)
+            let head: ResponseHead = (try ResponseHead.ok().with_content_type("text/plain")).ok() ?? ResponseHead.ok()
+            Outcome.Pull { head, flight: FlightId.new(1u64) }
+        } else if meta.route_id == 11u32 {
+            let tag = match body { .Empty => "empty", .Buffered => "buf", .Spooled { .. } => "spool" }
+            Outcome.Reply(Response.text(200u16, tag))
+        } else if meta.route_id == 12u32 {
+            Outcome.Reply(Response.text(200u16, "len=${req.body_bytes().len()}"))
+        } else {
+            Outcome.Reply(Response.status(meta.match_status))
+        }
+    }
+
+    fn pull(_meta: RequestMeta, _flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        let n: u64 = step.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if n == 0u64 {
+            out.push_str("chunk-1;")
+            PullStep.More
+        } else if n == 1u64 {
+            out.push_str("chunk-2")
+            PullStep.Done
+        } else {
+            PullStep.Done
+        }
+    }
+
+    fn on_close(_meta: RequestMeta, _reason: StreamCloseReason) {
+        GauntletLog.inc_close()
+    }
+}
+
+priv layer GauntletAuthGate: Exchange needs { Exchange } {
+    fn check_head(meta: RequestMeta, req: Request) -> ExchangeHeadVerdict {
+        if meta.match_status == 200u16 {
+            let tok = req.header("Authorization") ?? ""
+            if tok != "Bearer ok" {
+                return ExchangeHeadVerdict.Reply(Response.text(401u16, "unauthorized"))
+            }
+        }
+        Exchange.check_head(meta, req)
+    }
+    ..
+}
+
+priv layer GauntletSecHeaders: Exchange needs { Exchange } {
+    fn on_send(meta: RequestMeta, mut head: ResponseHead) {
+        let st: u16 = head.status
+        if (try ResponseHead.with_header(move head, "X-Content-Type-Options", "nosniff")) is .Ok(h2) {
+            head = move h2
+        } else {
+            head = ResponseHead.new(st)
+        }
+        if (try ResponseHead.with_header(move head, "X-Request-Id", "${meta.request_id}")) is .Ok(h3) {
+            head = move h3
+        } else {
+            head = ResponseHead.new(st)
+        }
+        Exchange.on_send(meta, mut head)
+    }
+    ..
+}
+
+test "gauntlet R2: Exchange middleware covers check_head, Pull streaming, BodyPlan, traceparent, and on_close" {
+    provide { GauntletLogMem, GauntletPullEx, GauntletAuthGate, GauntletSecHeaders } {
+        let srv: TestServer = TestServer.new()?
+
+        // Pre-body 401 still passes through on_send choke point.
+        let unauth = srv.get("/stream")
+        assert unauth.status == 401u16
+        assert unauth.header("X-Content-Type-Options") == .Some("nosniff")
+        assert unauth.header("X-Request-Id") is .Some(_)
+
+        // Authenticated Pull stream carries on_send headers, traceparent, and fires on_close.
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let st = srv.call(TestReq.get("/stream").bearer("ok").header("traceparent", tp))
+        assert st.status == 200u16
+        assert st.body_text()? == "chunk-1;chunk-2"
+        assert st.header("X-Content-Type-Options") == .Some("nosniff")
+        assert GauntletLog.last_sampled()
+
+        // BodyPlan.Discard accepts empty body and rejects non-empty body.
+        assert srv.call(TestReq.post("/drop").bearer("ok")).body_text()? == "empty"
+        assert srv.call(TestReq.post("/drop").bearer("ok").body_text("x")).status == 413u16
+
+        // BodyPlan.Spool enforces max_bytes: 8.
+        assert srv.call(TestReq.post("/spool").bearer("ok").body_text("12345678")).body_text()? == "len=8"
+        assert srv.call(TestReq.post("/spool").bearer("ok").body_text("123456789")).status == 413u16
+
+        // 404 still gets on_send security headers.
+        let nf = srv.get("/missing")
+        assert nf.status == 404u16
+        assert nf.header("X-Content-Type-Options") == .Some("nosniff")
+        assert GauntletLog.closes() >= 5u64
+    }
+}
+
+// ── R3 + Option B: pure domain service, separate T.Client over Call + Call.Loopback (U02, U03) ───
+
+@derive(std.Json, Eq, Show)
+pub struct GauntletItem {
+    id: u64,
+    name: str,
+}
+
+@derive(std.Json)
+pub struct GauntletNewItem {
+    name: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GauntletErr {
+    NotFound,
+}
+
+impl Status for GauntletErr {
+    fn status(_e: Self) -> u16 { 404u16 }
+}
+
+@derive(http.Api)
+@http.api(prefix: "/items", summary: "Items API")
+pub service GauntletItems {
+    @http.get(path: "/{id}")
+    @http.headers(tenant: "X-Tenant")
+    fn get(id: u64, tenant: str) -> GauntletItem fails { GauntletErr }
+
+    @http.post(path: "/", status: 201)
+    fn create(input: GauntletNewItem) -> With<GauntletItem>
+}
+
+priv layer GauntletItemsLive: GauntletItems {
+    fn get(id: u64, tenant: str) -> GauntletItem fails { GauntletErr } {
+        if id == 0u64 { fail GauntletErr.NotFound }
+        GauntletItem { id, name: "${tenant}#${id}" }
+    }
+    fn create(input: GauntletNewItem) -> With<GauntletItem> {
+        With.created(GauntletItem { id: 9u64, name: input.name.clone() }).with_header("ETag", "\"v1\"")
+    }
+}
+
+/// Option B separate client struct backed by `http.Call` (zero socket via `http.Call.Loopback`).
+pub struct GauntletItemsClient {
+    base: str,
+    tenant: str,
+}
+
+priv fn GauntletItemsClient.get(c: GauntletItemsClient, id: u64) -> GauntletItem needs { Call } fails { ClientError, InvalidHeader } {
+    let url: str = "${c.base}${GauntletItems.Url.of(GauntletItems.Url {}, GauntletItems.Route.Get { id })}"
+    let req: ClientRequest = ClientRequest.get(url).with_header("X-Tenant", c.tenant)?
+    let resp: ClientResponse = Call.execute(req)?.filter_status_ok()?
+    resp.json<GauntletItem>()?
+}
+
+priv fn GauntletItemsClient.create(c: GauntletItemsClient, input: GauntletNewItem) -> With<GauntletItem> needs { Call } fails { ClientError } {
+    let url: str = "${c.base}${GauntletItems.Url.of(GauntletItems.Url {}, GauntletItems.Route.Create)}"
+    let resp: ClientResponse = Call.execute(ClientRequest.post(url).with_json(input))?.filter_status_ok()?
+    With.from_client_json<GauntletItem>(move resp)?
+}
+
+test "gauntlet R3: Option B Client over Call.Loopback + Exchange middleware wrapping @derive(http.Api)" {
+    let cli = GauntletItemsClient { base: "http://local", tenant: "acme" }
+    provide { GauntletItemsLive, GauntletItems.App } {
+        // 1. Typed zero-socket round-trip via Option B client + Call.Loopback.
+        provide { http.Call.Loopback } {
+            let item = cli.get(7u64)?
+            assert item == GauntletItem { id: 7u64, name: "acme#7" }
+
+            let created = cli.create(GauntletNewItem { name: "widget" })?
+            assert created.status == 201u16
+            assert created.header("ETag") == .Some("\"v1\"")
+            assert created.into_body() == GauntletItem { id: 9u64, name: "widget" }
+
+            let miss: bool = try {
+                let _ = cli.get(0u64)?
+                false
+            } catch {
+                ClientError.Response { status: 404u16, .. } => true,
+                ClientError.Response { .. } | ClientError.Request { .. } => false,
+                InvalidHeader.EmptyName | InvalidHeader.BadNameByte { .. } | InvalidHeader.BadValueByte { .. } | InvalidHeader.EmptyBearerToken => false,
+            }
+            assert miss
+        }
+
+        // 2. Lift the exact same derived App into Exchange middleware (auth + security headers).
+        provide { http.Exchange.FromApp, GauntletAuthGate, GauntletSecHeaders } {
+            let srv: TestServer = TestServer.new()?
+            assert srv.get("/items/7").status == 401u16
+            let ok = srv.call(TestReq.get("/items/7").bearer("ok").header("X-Tenant", "acme"))
+            assert ok.status == 200u16
+            assert ok.header("X-Content-Type-Options") == .Some("nosniff")
+            assert ok.json<GauntletItem>()? == GauntletItem { id: 7u64, name: "acme#7" }
+
+            let err = srv.call(TestReq.get("/items/0").bearer("ok").header("X-Tenant", "acme"))
+            assert err.status == 404u16
+            assert err.header("X-Content-Type-Options") == .Some("nosniff")
+        }
+    }
+
+    // 3. Contract & ParamContract metadata.
+    let ct: ApiContract = GauntletItems.contract()
+    assert ct.endpoints.len() == 2u64
+    assert ct.endpoints[0].params.len() == 2u64
+    assert ct.endpoints[0].params[0].required && !ct.endpoints[0].params[0].wildcard
+    assert ct.endpoints[0].params[1].wire_name == "X-Tenant" && ct.endpoints[0].params[1].location == ParamIn.Header
+    assert std.text.contains(ct.openapi(), "/items/{id}")
+}

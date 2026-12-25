@@ -1,0 +1,11 @@
+Package {
+    name: "phantty"
+    entry: "phantty.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "pty", allow_ffi: true }
+        Dep { name: "vt" }
+        Dep { name: "ui.terminal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

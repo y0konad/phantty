@@ -1,0 +1,199 @@
+/// Tests for precomputed AeadKey schedule & zeroization, direct multi-span sealing without
+/// intermediate plaintext buffers, and Session.seal_pair bit-exact equivalence across suites
+/// and KeyUpdate boundaries.
+namespace tls
+
+priv fn l1_concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(a.len + b.len)
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    out
+}
+
+priv fn l1_pattern(n: u64, salt: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push(((i * 131 + salt * 17 + (i >> 8) * 7) % 256).to_u8())
+    }
+    out
+}
+
+priv fn l1_pair_sessions_at(suite: CipherSuite, seq: u64) -> (Session, Session, Session) {
+    let read_sec: [u8; 48] = [0x33; 48]
+    let write_sec: [u8; 48] = [0x77; 48]
+    let s_single = hs_established(TrafficState {
+        suite,
+        role: .Server,
+        read: hs_peer(suite, read_sec, 0),
+        write: hs_peer(suite, write_sec, seq),
+        read_secret: read_sec,
+        write_secret: write_sec,
+        inbox: std.bytes.Bytes.new(),
+        peer_closed: false,
+        idle: 0,
+    })
+    let s_pair = hs_established(TrafficState {
+        suite,
+        role: .Server,
+        read: hs_peer(suite, read_sec, 0),
+        write: hs_peer(suite, write_sec, seq),
+        read_secret: read_sec,
+        write_secret: write_sec,
+        inbox: std.bytes.Bytes.new(),
+        peer_closed: false,
+        idle: 0,
+    })
+    let peer = hs_established(TrafficState {
+        suite,
+        role: .Client,
+        read: hs_peer(suite, write_sec, seq),
+        write: hs_peer(suite, read_sec, 0),
+        read_secret: write_sec,
+        write_secret: read_sec,
+        inbox: std.bytes.Bytes.new(),
+        peer_closed: false,
+        idle: 0,
+    })
+    (s_single, s_pair, peer)
+}
+
+priv fn l1_check_seal_pair_equiv(suite: CipherSuite, head_len: u64, body_len: u64) -> bool {
+    let head = l1_pattern(head_len, 3)
+    let body = l1_pattern(body_len, 19)
+    let joined = l1_concat(head.view_of(), body.view_of())
+    let (s_single, s_pair, peer) = l1_pair_sessions_at(suite, 0)
+    let tx_single = std.bytes.Bytes.with_capacity(sealed_len(joined.len()))
+    let tx_pair = std.bytes.Bytes.with_capacity(sealed_len(head.len() + body.len()))
+    let ok1 = s_single.seal(joined.view_of(), mut tx_single) is .Ok(())
+    let ok2 = s_pair.seal_pair(head.view_of(), body.view_of(), mut tx_pair) is .Ok(())
+    let same_wire = tx_single.view_of().eq(tx_pair.view_of())
+    let same_seq = s_single.state.write.seq() == s_pair.state.write.seq()
+    let plain = std.bytes.Bytes.with_capacity(joined.len())
+    let reply_tx = std.bytes.Bytes.new()
+    let decrypt_ok = loop {
+        if tx_pair.len() == 0 { break true }
+        let step: Result<Opened, Error> = try { .Ok(peer.open(mut tx_pair, mut plain, mut reply_tx)?) } catch { err => .Err(err) }
+        match step {
+            .Ok(.Data) | .Ok(.Handled) => continue,
+            _ => break false,
+        }
+    }
+    let same_plain = plain.view_of().eq(joined.view_of())
+    s_single.abort()
+    s_pair.abort()
+    peer.abort()
+    ok1 && ok2 && same_wire && same_seq && decrypt_ok && same_plain
+}
+
+test "AeadKey precomputes FIPS 197 round keys and GHASH H and wipes all fields on zeroize" {
+    let k16a = hex("000102030405060708090a0b0c0d0e0f")
+    let k16b = hex("2b7e151628aed2a6abf7158809cf4f3c")
+    let k32 = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let nonce = hex12("070000004041424344454647")
+    let a128 = AeadKey.new(AeadAlg.Aes128Gcm, k16a.view_of())
+    assert !a128.aes.is_wiped() && a128.aes.rounds() == 10u8
+
+    let sealed = std.bytes.Bytes.new()
+    a128.seal(nonce, "hdr", "payload", mut sealed)
+
+    // Refill replaces the underlying AesGcmKey in place and rejects ciphertext from the prior key.
+    aead_refill(mut a128, k16b.view_of())
+    assert !a128.aes.is_wiped() && a128.aes.rounds() == 10u8
+    let sealed_b = std.bytes.Bytes.new()
+    let want_b = std.bytes.Bytes.new()
+    a128.seal(nonce, "hdr", "payload", mut sealed_b)
+    soft_gcm_seal(k16b.view_of(), nonce, "hdr", "payload", mut want_b)
+    assert std.bytes.eq(sealed_b.view_of(), want_b.view_of())
+    let prior_out = hex_bytes("beef")
+    let prior_rejected = try { a128.open(nonce, "hdr", sealed.view_of(), mut prior_out)?; false } catch { BadTag { .. } => true }
+    assert prior_rejected && holds_hex(prior_out, "beef")
+
+    // Zeroize wipes key bytes and embedded AesGcmKey; open fails closed.
+    a128.zeroize()
+    assert a128.aes.is_wiped() && a128.aes.rounds() == 0u8
+    for i in 0..32 { assert a128.key[i] == 0 }
+    let out = hex_bytes("cafe")
+    let rejected = try { a128.open(nonce, "hdr", sealed_b.view_of(), mut out)?; false } catch { BadTag { .. } => true }
+    assert rejected && holds_hex(out, "cafe")
+    tls.internal.disarm_aead_key(move a128)
+
+    let a256 = AeadKey.new(AeadAlg.Aes256Gcm, k32.view_of())
+    assert !a256.aes.is_wiped() && a256.aes.rounds() == 14u8
+    a256.zeroize()
+    assert a256.aes.is_wiped() && a256.aes.rounds() == 0u8
+    tls.internal.disarm_aead_key(move a256)
+    let cc = AeadKey.new(AeadAlg.ChaCha20Poly1305, k32.view_of())
+    assert cc.aes.is_wiped() && cc.aes.rounds() == 0u8
+    cc.wipe()
+}
+
+test "Session.seal_pair matches Session.seal byte for byte across 64 KiB and unaligned splits" {
+    let splits: [u64; 14] = [0, 1, 15, 16, 17, 63, 64, 65, 137, 239, 240, 241, 513, 16384]
+    for suite in [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384] {
+        for hlen in splits {
+            assert l1_check_seal_pair_equiv(suite, hlen, 65536)
+        }
+        // Sub-record, exact-record, and oversized (>16 KiB) head coalescing with body.
+        assert l1_check_seal_pair_equiv(suite, 128, 0)
+        assert l1_check_seal_pair_equiv(suite, 128, 300)
+        assert l1_check_seal_pair_equiv(suite, 128, 16256)
+        assert l1_check_seal_pair_equiv(suite, 20000, 14000)
+    }
+    for hlen in splits {
+        assert l1_check_seal_pair_equiv(CipherSuite.ChaCha20Poly1305Sha256, hlen, 65536)
+    }
+    assert l1_check_seal_pair_equiv(CipherSuite.ChaCha20Poly1305Sha256, 128, 300)
+    assert l1_check_seal_pair_equiv(CipherSuite.ChaCha20Poly1305Sha256, 20000, 14000)
+}
+
+test "Session.seal_pair handles empty pairs, dead sessions, and KeyUpdate rotation cleanly" {
+    for suite in [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384, CipherSuite.ChaCha20Poly1305Sha256] {
+        // Empty seal_pair preserves a standing queued KeyUpdate and advances nothing.
+        let (s_idle, unused_idle, peer_idle) = l1_pair_sessions_at(suite, 0)
+        unused_idle.abort()
+        let ku_tx = std.bytes.Bytes.with_capacity(256)
+        assert s_idle.update_keys(.NotRequested, mut ku_tx) is .Ok(())
+        let ku_len = ku_tx.len()
+        assert s_idle.state.key_update_tail is .Some(saved_tail) && saved_tail.len == ku_len
+        assert s_idle.seal_pair("", "", mut ku_tx) is .Ok(())
+        assert ku_tx.len() == ku_len
+        assert s_idle.state.write.seq() == 0
+        assert s_idle.state.key_update_tail is .Some(still_tail) && still_tail.len == ku_len
+        s_idle.abort()
+        peer_idle.abort()
+
+        // Position both writers 1 record below KEY_UPDATE_AFTER so the 2nd record of the 64 KiB
+        // reply triggers KeyUpdate under the old key and refreshes hoisted AES state mid-call.
+        let (s_single, s_pair, peer) = l1_pair_sessions_at(suite, KEY_UPDATE_AFTER - 1)
+        let head = l1_pattern(149, 5)
+        let body = l1_pattern(65536, 11)
+        let joined = l1_concat(head.view_of(), body.view_of())
+        let tx_single = std.bytes.Bytes.with_capacity(sealed_len(joined.len()))
+        let tx_pair = std.bytes.Bytes.with_capacity(sealed_len(head.len() + body.len()))
+        assert s_single.seal(joined.view_of(), mut tx_single) is .Ok(())
+        assert s_pair.seal_pair(head.view_of(), body.view_of(), mut tx_pair) is .Ok(())
+        assert tx_single.view_of().eq(tx_pair.view_of())
+        // 5 records total: 1 before KeyUpdate, then KeyUpdate rotates to seq 0, then 4 records -> seq 4.
+        assert s_pair.state.write.seq() == 4
+        assert s_pair.state.key_update_tail is .None
+
+        let plain = std.bytes.Bytes.with_capacity(joined.len())
+        let reply_tx = std.bytes.Bytes.new()
+        while tx_pair.len() > 0 {
+            let step: Result<Opened, Error> = try { .Ok(peer.open(mut tx_pair, mut plain, mut reply_tx)?) } catch { err => .Err(err) }
+            assert step is .Ok(opened) && (opened is .Data || opened is .Handled)
+        }
+        assert plain.view_of().eq(joined.view_of())
+
+        // Failing the session wipes precomputed round keys and refuses seal_pair.
+        s_pair.mark_failed()
+        assert s_pair.state.write.key.aes.is_wiped() && s_pair.state.write.key.aes.rounds() == 0u8
+        let dead_tx = std.bytes.Bytes.with_capacity(128)
+        assert s_pair.seal_pair("h", "b", mut dead_tx) is .Err(err) && err == Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected }
+        assert dead_tx.len() == 0
+
+        s_single.abort()
+        s_pair.abort()
+        peer.abort()
+    }
+}

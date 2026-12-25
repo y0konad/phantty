@@ -1,0 +1,619 @@
+/// Unit tests for `workspaces.blood`: LRU idle detachment, active-tab protection, VT snapshot
+/// reattach round-trip, `restore_detached` startup, persist debounce, and clock-underflow safety.
+namespace ui.terminal
+
+priv fn wst_id(idx: u64) -> str {
+    let out: str = std.text.with_capacity(12u64)
+    out.push("tab-")
+    std.text.push_u64(mut out, idx)
+    out
+}
+
+priv fn wst_make_pane(rows: u64, cols: u64, kind: ThemeKind, text: str, now_ns: u64) -> PaneState {
+    let p: PaneState = PaneState.new(rows, cols, kind)
+    if text.len() > 0u64 {
+        let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+        p.feed(text, now_ns, mut actions)
+    }
+    p
+}
+
+priv fn wst_custom_pane_ok(p: PaneState) -> bool {
+    let fg: Srgb = Srgb { r: 240u8, g: 241u8, b: 242u8 }
+    let bg: Srgb = Srgb { r: 17u8, g: 23u8, b: 31u8 }
+    let ansi0: Srgb = Srgb { r: 11u8, g: 22u8, b: 33u8 }
+    p.theme.fg == fg
+        && p.theme.bg == bg
+        && p.theme.ansi[0u64] == ansi0
+        && p.theme.selection_alpha == 0.27
+        && p.snap_theme.fg == fg
+        && p.snap_theme.bg == bg
+        && p.snap_theme.selection_alpha == 0.27
+        && p.theme_kind() == ThemeKind.Dark
+        && p.scrollback_lines == 42u64
+        && p.bg_alpha == 0.72
+        && p.dim_alpha == 0.35
+        && !p.cursor_blink_enabled
+        && p.copy_on_select
+        && p.selection_bg_override == .Some(Srgb { r: 0x12u8, g: 0x34u8, b: 0x56u8 })
+        && p.selection_fg_override == .Some(Srgb { r: 0xABu8, g: 0xCDu8, b: 0xEFu8 })
+}
+
+test "WorkspaceManager keeps 4 warm background tabs, detaches oldest after 90 s, and never detaches active" {
+    let wm: WorkspaceManager = WorkspaceManager.new()
+    assert wm.tab_count() == 0u64 && wm.live_count() == 0u64 && wm.detached_count() == 0u64
+    let actions: Vec<TabAction> = Vec.new<TabAction>()
+
+    // Open 6 tabs at staggered timestamps: tab-0 is oldest (1 s), tab-5 is newest (6 s).
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let t: u64 = (i + 1u64) * 1_000_000_000u64
+        assert wm.open(wst_id(i), wst_make_pane(12u64, 50u64, .Dark, "", t), t)
+        i += 1u64
+    }
+    // Duplicate open is rejected.
+    assert !wm.open("tab-0", PaneState.new(4u64, 10u64, .Dark), 7_000_000_000u64)
+
+    // Focus tab-0 at t=10 s so tab-0 is active and tab-1..tab-5 are 5 background tabs (tab-1 oldest at t=2 s).
+    assert wm.focus("tab-0", 10_000_000_000u64)
+    assert wm.active_id() == .Some("tab-0")
+    assert wm.tab_count() == 6u64 && wm.live_count() == 6u64 && wm.detached_count() == 0u64
+
+    // Just before 90 s past tab-1 (2 s + 90 s - 1 ns): nothing detaches.
+    let r_before: WorkspaceTickReport = wm.tick(91_999_999_999u64, mut actions)
+    assert r_before.detached_count == 0u64 && wm.live_count() == 6u64 && wm.detached_count() == 0u64
+
+    // At 2 s + 90 s: only tab-1 detaches (leaving 1 active + 4 warm background = 5 live).
+    let r_after: WorkspaceTickReport = wm.tick(92_000_000_000u64, mut actions)
+    assert r_after.detached_count == 1u64
+    assert !wm.is_live("tab-1")
+    assert wm.is_live("tab-0") && wm.is_live("tab-2") && wm.is_live("tab-3") && wm.is_live("tab-4") && wm.is_live("tab-5")
+    assert wm.live_count() == 5u64 && wm.detached_count() == 1u64
+
+    // Even far in the future (1 hour), 4 warm background tabs stay live and active tab-0 is NEVER detached.
+    let r_far: WorkspaceTickReport = wm.tick(3_600_000_000_000u64, mut actions)
+    assert r_far.detached_count == 0u64
+    assert wm.is_live("tab-0") && wm.live_count() == 5u64
+
+    // Even with max_warm_background = 0, the active tab is never detached.
+    let wm0: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: 1_000u64,
+        max_persist_rows: 100u64,
+        persist_debounce_ns: 100u64,
+    })
+    assert wm0.open("only", PaneState.new(6u64, 20u64, .Dark), 10u64)
+    let r0: WorkspaceTickReport = wm0.tick(1_000_000u64, mut actions)
+    assert r0.detached_count == 0u64 && wm0.is_live("only")
+}
+
+test "WorkspaceManager focus reattaches detached tab preserving text, color, cursor, title, cwd, size, and theme" {
+    let wm: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: 100u64,
+        max_persist_rows: 500u64,
+        persist_debounce_ns: 1_000u64,
+    })
+    let rich: str = "\x1b]2;deploy\x07\x1b]7;file://host/work/app\x07\x1b[38;2;12;34;56mhello\x1b[0m world"
+    assert wm.open("bg", wst_make_pane(18u64, 72u64, .Light, rich, 10u64), 10u64)
+    wm.set_cursor("bg", .Some(4242u64))
+    assert wm.open("fg", PaneState.new(10u64, 40u64, .Dark), 20u64)
+    assert wm.focus("fg", 20u64)
+
+    let actions: Vec<TabAction> = Vec.new<TabAction>()
+    let rep: WorkspaceTickReport = wm.tick(200u64, mut actions)
+    assert rep.detached_count == 1u64 && !wm.is_live("bg")
+    assert wm.cursor("bg") == .Some(4242u64)
+
+    // Reattach via focus.
+    assert wm.focus("bg", 300u64)
+    assert wm.is_live("bg") && wm.active_id() == .Some("bg")
+    assert wm.cursor("bg") == .Some(4242u64)
+
+    let verified: Option<bool> = wm.with_pane("bg", |p: PaneState| -> bool {
+        let sz: vt.GridSize = p.term.size()
+        let line: str = p.term.row_text(0u64)
+        let st: vt.Style = p.term.style_at(0u64, 0u64)
+        let fg_ok: bool = match st.fg() {
+            .Rgb { r, g, b } => r == 12u8 && g == 34u8 && b == 56u8,
+            _ => false,
+        }
+        sz.rows == 18u64
+            && sz.cols == 72u64
+            && p.theme_kind() == ThemeKind.Light
+            && p.term.title() == "deploy"
+            && p.published_title() == "deploy"
+            && p.term.cwd() == "file://host/work/app"
+            && line.contains("hello world")
+            && fg_ok
+    })
+    assert verified == .Some(true)
+}
+
+test "WorkspaceManager restore_detached, export_snapshot, persist debounce, close, and clock underflow" {
+    let wm: WorkspaceManager = WorkspaceManager.new()
+    let tab: DetachedTab = DetachedTab {
+        vt_snapshot: "restored line",
+        size: vt.GridSize.new(10u64, 30u64),
+        title: "shell",
+        cwd: "/work/repo",
+        cursor: .Some(99u64),
+        detached_at_ns: 5_000u64,
+        theme_kind: ThemeKind.Dark,
+        profile: PaneProfile.default(),
+    }
+    assert wm.restore_detached("r1", move tab)
+    assert !wm.is_live("r1") && wm.detached_count() == 1u64 && wm.active_id() is .None
+    assert wm.cursor("r1") == .Some(99u64)
+
+    let .Some(exported) = wm.export_snapshot("r1", 6_000u64) else { assert false; return }
+    assert exported.vt_snapshot == "restored line" && exported.title == "shell" && exported.cursor == .Some(99u64)
+
+    // Persist debounce (1 s default) + clock underflow safety.
+    wm.mark_dirty_for_persist("r1", 10_000_000_000u64)
+    let ready: Vec<str> = Vec.new<str>()
+    wm.collect_persist_ready(9_000_000_000u64, mut ready)
+    assert ready.len() == 0u64
+    wm.collect_persist_ready(10_999_999_999u64, mut ready)
+    assert ready.len() == 0u64
+    let actions: Vec<TabAction> = Vec.new<TabAction>()
+    let r_under: WorkspaceTickReport = wm.tick(1u64, mut actions)
+    assert r_under.persist_ready_count == 0u64 && r_under.detached_count == 0u64
+
+    let r_due: WorkspaceTickReport = wm.tick(11_000_000_000u64, mut actions)
+    assert r_due.persist_ready_count == 1u64
+    wm.collect_persist_ready(11_000_000_000u64, mut ready)
+    assert ready.len() == 1u64 && ready[0u64] == "r1"
+    ready.clear()
+    wm.collect_persist_ready(12_000_000_000u64, mut ready)
+    assert ready.len() == 0u64
+
+    // with_pane_mut returns .None on detached, .Some after focus.
+    assert wm.with_pane_mut("r1", |mut p: PaneState| -> u64 { p.term.rows() }) is .None
+    assert wm.focus("r1", 12_000_000_000u64)
+    assert wm.with_active_pane_mut(|mut p: PaneState| -> u64 { p.term.rows() }) == .Some(10u64)
+
+    assert wm.close("r1")
+    assert !wm.close("r1")
+    assert wm.tab_count() == 0u64 && wm.active_id() is .None
+}
+
+test "WorkspaceManager preserves terminal modes and PaneProfile on detach/reattach without replay replies, and defers alt screen" {
+    let wm: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: 100u64,
+        max_persist_rows: 200u64,
+        persist_debounce_ns: 1_000u64,
+    })
+    let custom_metrics: CellMetrics = CellMetrics { cell_w: 9.5, cell_h: 19.0, ascent: 14.0, descent: 5.0, pad_x: 6.0, pad_y: 4.0 }
+    let p: PaneState = PaneState.with_platform(14u64, 60u64, .Light, HostPlatform.MacOs)
+    p.set_metrics(custom_metrics, 15.0)
+    assert PaneProfile.default().bold_italic_face == ui.FACE_MONO
+    p.mono_face = 1u8
+    p.bold_face = 2u8
+    p.italic_face = 3u8
+    p.bold_italic_face = ui.FACE_USER + 2u8
+    p.option_as_alt = vt.OptionAsAlt.Left
+    p.min_contrast = 4.5
+    p.color_emoji_icons = true
+    let modes_seq: str = "\x1b[?1h\x1b=\x1b[20h\x1b[?80h\x1b[?1004h\x1b[?2004h\x1b[?1007l\x1b[?2027l\x1b[?2031h\x1b[?2048h\x1b[?9001h\x1b[?5h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1016h\x1b[>4;2m\x1b[=7;1u"
+    let feed_acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    p.feed(modes_seq, 10u64, mut feed_acts)
+    assert wm.open("modes", move p, 10u64)
+
+    // Alternate-screen tab must never auto-detach.
+    let p_alt: PaneState = wst_make_pane(10u64, 40u64, .Dark, "\x1b[?1049hvim", 10u64)
+    assert wm.open("alt", move p_alt, 10u64)
+    assert wm.open("fg", PaneState.new(10u64, 40u64, .Dark), 20u64)
+    assert wm.focus("fg", 20u64)
+
+    let out: Vec<TabAction> = Vec.new<TabAction>()
+    let rep: WorkspaceTickReport = wm.tick(1_000_000u64, mut out)
+    assert rep.detached_count == 1u64
+    assert !wm.is_live("modes")
+    assert wm.is_live("alt")
+    assert wm.is_live("fg")
+
+    // Reattach "modes" and confirm every mode, profile field, and zero stray queued replies (e.g. CSI 48).
+    assert wm.focus("modes", 2_000_000u64)
+    let ok: Option<bool> = wm.with_pane_mut("modes", |mut rp: PaneState| -> bool {
+        let evs: Vec<vt.Event> = Vec.new<vt.Event>()
+        rp.term.drain_events(mut evs)
+        let m: vt.Modes = rp.term.modes()
+        let mok_ok: bool = m.modify_other_keys is vt.ModifyOtherKeys.All
+        let plat_ok: bool = rp.platform is HostPlatform.MacOs
+        let opt_ok: bool = rp.option_as_alt is vt.OptionAsAlt.Left
+        evs.len() == 0u64
+            && m.app_cursor
+            && m.app_keypad
+            && m.newline_mode
+            && m.sixel_display
+            && m.focus_events
+            && m.bracketed_paste
+            && !m.alt_scroll
+            && !m.grapheme_cluster
+            && m.color_scheme_reports
+            && m.in_band_resize
+            && m.win32_input
+            && m.reverse_video
+            && m.has_mouse_tracking_bit(1000u64)
+            && m.has_mouse_tracking_bit(1002u64)
+            && !m.has_mouse_tracking_bit(1003u64)
+            && m.has_mouse_encoding_bit(1006u64)
+            && m.has_mouse_encoding_bit(1016u64)
+            && mok_ok
+            && rp.term.kitty_flags().bits() == 7u8
+            && plat_ok
+            && rp.metrics == custom_metrics
+            && rp.font_size_pt == 15.0
+            && rp.mono_face == 1u8
+            && rp.bold_face == 2u8
+            && rp.italic_face == 3u8
+            && rp.bold_italic_face == ui.FACE_USER + 2u8
+            && opt_ok
+            && rp.min_contrast == 4.5
+            && rp.color_emoji_icons
+    })
+    assert ok == .Some(true)
+}
+
+test "WorkspaceManager stamps outgoing active tab on focus switch and forwards background TabActions" {
+    let sec: u64 = 1_000_000_000u64
+    let wm: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: 90u64 * sec,
+        max_persist_rows: 100u64,
+        persist_debounce_ns: sec,
+    })
+    assert wm.open("A", PaneState.new(10u64, 40u64, .Dark), 0u64)
+    assert wm.open("B", PaneState.new(10u64, 40u64, .Dark), 0u64)
+
+    // Use A until t=120 s, start a debounced resize on A, then switch to B at t=120 s.
+    let _ = wm.with_pane_mut("A", |mut p: PaneState| -> u64 {
+        let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+        p.handle_input(PaneInput.Resize { width_pt: 800.0, height_pt: 400.0 }, 120u64 * sec, mut acts)
+        0u64
+    })
+    assert wm.focus("B", 120u64 * sec)
+
+    // At t=121 s: A MUST stay live (full 90 s grace period after leaving) AND A's ResizePty fires!
+    let out: Vec<TabAction> = Vec.new<TabAction>()
+    let r1: WorkspaceTickReport = wm.tick(121u64 * sec, mut out)
+    assert r1.detached_count == 0u64
+    assert wm.is_live("A")
+    let saw_a_resize: bool = false
+    for ta in out {
+        if ta.tab_id == "A" && (ta.action is PaneAction.ResizePty { .. }) {
+            saw_a_resize = true
+        }
+    }
+    assert saw_a_resize
+
+    // At t=211 s (91 s after leaving A): A detaches.
+    out.clear()
+    let r2: WorkspaceTickReport = wm.tick(211u64 * sec, mut out)
+    assert r2.detached_count == 1u64
+    assert !wm.is_live("A")
+}
+
+priv fn ws_test_feed(mut wm: WorkspaceManager, id: str, data: str) {
+    let _ = wm.with_pane_mut(id, |mut p: PaneState| -> u64 {
+        let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+        p.feed(data, 1u64, mut acts)
+        0u64
+    })
+}
+
+test "WorkspaceManager preserves insert_mode and defers detach for mid-sequence parser or nested Kitty stack" {
+    let sec: u64 = 1_000_000_000u64
+    // With max_warm_background = 1, non-detachable tabs (mid-CSI, mid-UTF-8, nested Kitty stack)
+    // must not count toward the warm budget and force `irm` to detach.
+    let wm_keep: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 1u64,
+        detach_after_ns: sec,
+        max_persist_rows: 100u64,
+        persist_debounce_ns: sec,
+    })
+    assert wm_keep.open("irm", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm_keep.open("mid_csi", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm_keep.open("mid_utf8", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm_keep.open("kitty", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm_keep.open("active", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    ws_test_feed(mut wm_keep, "mid_csi", "ok\x1b[?200")
+    let _ = wm_keep.with_pane_mut("mid_utf8", |mut p: PaneState| -> u64 {
+        p.term.feed([0xE2u8, 0x82u8])
+        0u64
+    })
+    ws_test_feed(mut wm_keep, "kitty", "\x1b[>1u\x1b[>3u")
+    let _ = wm_keep.focus("active", 2u64)
+    let out_keep: Vec<TabAction> = Vec.new<TabAction>()
+    assert wm_keep.tick(10u64 * sec, mut out_keep).detached_count == 0u64
+    assert wm_keep.is_live("irm")
+
+    let wm: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: sec,
+        max_persist_rows: 100u64,
+        persist_debounce_ns: sec,
+    })
+    assert wm.open("irm", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm.open("mid_csi", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm.open("mid_utf8", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm.open("kitty", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm.open("active", PaneState.new(5u64, 20u64, .Dark), 0u64)
+
+    ws_test_feed(mut wm, "irm", "ac\x1b[1;2H\x1b[4h")
+    ws_test_feed(mut wm, "mid_csi", "ok\x1b[?200")
+    let _ = wm.with_pane_mut("mid_utf8", |mut p: PaneState| -> u64 {
+        p.term.feed([0xE2u8, 0x82u8])
+        0u64
+    })
+    ws_test_feed(mut wm, "kitty", "\x1b[>1u\x1b[>3u")
+
+    let _ = wm.focus("active", 2u64)
+    let out: Vec<TabAction> = Vec.new<TabAction>()
+    let rep: WorkspaceTickReport = wm.tick(10u64 * sec, mut out)
+    assert rep.detached_count == 1u64
+    assert !wm.is_live("irm")
+    assert wm.is_live("mid_csi")
+    assert wm.is_live("mid_utf8")
+    assert wm.is_live("kitty")
+
+    // Reattach `irm` and verify insert mode inserts 'b' between 'a' and 'c' instead of overwriting.
+    assert wm.focus("irm", 11u64 * sec)
+    ws_test_feed(mut wm, "irm", "b")
+    let row0: Option<str> = wm.with_pane_mut("irm", |mut p: PaneState| -> str { p.term.row_text(0u64) })
+    assert row0 == .Some("abc")
+}
+
+test "WorkspaceManager keeps media-bearing tabs live and drains Release ops on close" {
+    let sec: u64 = 1_000_000_000u64
+    let wm: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: 1u64 * sec,
+        persist_debounce_ns: 5u64 * sec,
+        max_persist_rows: 100u64,
+    })
+    assert wm.open("img", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm.open("glyph", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm.open("active", PaneState.new(5u64, 20u64, .Dark), 0u64)
+
+    // Populate and sync a 1x1 Kitty image in "img", and register a custom glyph in "glyph".
+    let _ = wm.with_pane_mut("img", |mut p: PaneState| -> u64 {
+        let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+        let seq: str = "\x1b_Ga=T,i=1,f=32,s=1,v=1,C=1,q=2;AQID/w==\x1b\\"
+        p.feed(seq, 1u64, mut acts)
+        let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+        p.plan_media_sync(mut ops)
+        if ops.len() == 1u64 && ops[0u64] is .Upload { slot_key, .. } {
+            let res: Vec<MediaUploadResult> = [MediaUploadResult { slot_key, image_id: ui.ImageId { raw: 77u32 } }]
+            p.commit_media_sync(res.view_of())
+        }
+        0u64
+    })
+    ws_test_feed(mut wm, "glyph", "\x1b_25a1;r;cp=e000;AAEAZABkA4QDhAACAAABAQEB9P5wAyADhPzgAAA=\x1b\\")
+
+    let _ = wm.focus("active", 2u64)
+    let out: Vec<TabAction> = Vec.new<TabAction>()
+    let rep: WorkspaceTickReport = wm.tick(10u64 * sec, mut out)
+    assert rep.detached_count == 0u64
+    assert wm.is_live("img") && wm.is_live("glyph")
+
+    assert wm.close("img")
+    let rels: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    wm.drain_media_releases(mut rels)
+    assert rels.len() == 1u64
+    if rels[0u64] is .Release { image_id } {
+        assert image_id == ui.ImageId { raw: 77u32 }
+    } else {
+        assert false
+    }
+    let rels2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    wm.drain_media_releases(mut rels2)
+    assert rels2.len() == 0u64
+}
+
+test "WorkspaceManager keeps pending Kitty upload live and preserves selection colors across detach" {
+    let sec: u64 = 1_000_000_000u64
+    let wm: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: 1u64 * sec,
+        persist_debounce_ns: 5u64 * sec,
+        max_persist_rows: 100u64,
+    })
+    assert wm.open("pending", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm.open("colored", PaneState.new(5u64, 20u64, .Dark), 0u64)
+    assert wm.open("active", PaneState.new(5u64, 20u64, .Dark), 0u64)
+
+    // Completed m=1 APC leaves parser Ground with 0 images but pending transmission.
+    ws_test_feed(mut wm, "pending", "\x1b_Ga=t,i=1,f=32,s=1,v=1,m=1;AQID\x1b\\")
+    ws_test_feed(mut wm, "colored", "\x1b]17;#123456\x07\x1b]19;#abcdef\x07hello")
+
+    let _ = wm.focus("active", 2u64)
+    let out: Vec<TabAction> = Vec.new<TabAction>()
+    let rep: WorkspaceTickReport = wm.tick(10u64 * sec, mut out)
+    assert rep.detached_count == 1u64
+    assert wm.is_live("pending")
+    assert !wm.is_live("colored")
+
+    assert wm.focus("colored", 11u64 * sec)
+    let ok: Option<bool> = wm.with_pane("colored", |p: PaneState| -> bool {
+        p.selection_bg_override == .Some(Srgb { r: 0x12u8, g: 0x34u8, b: 0x56u8 })
+            && p.selection_fg_override == .Some(Srgb { r: 0xABu8, g: 0xCDu8, b: 0xEFu8 })
+    })
+    assert ok == .Some(true)
+}
+
+test "WorkspaceManager round-trips custom theme, profile flags, selection overrides, and scrollback policy" {
+    let sec: u64 = 1_000_000_000u64
+    let wm: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: 1u64 * sec,
+        persist_debounce_ns: 5u64 * sec,
+        max_persist_rows: 100u64,
+    })
+    let base: Theme = Theme.dark()
+    let ansi: [Srgb; 16] = base.ansi
+    ansi[0u64] = Srgb { r: 11u8, g: 22u8, b: 33u8 }
+    let custom: Theme = Theme {
+        fg: Srgb { r: 240u8, g: 241u8, b: 242u8 },
+        bg: Srgb { r: 17u8, g: 23u8, b: 31u8 },
+        selection_alpha: 0.27,
+        ansi,
+        ..base
+    }
+    let p: PaneState = PaneState.with_scrollback(4u64, 12u64, .Dark, 42u64, .MacOs)
+    p.set_custom_theme(move custom.clone(), .Dark)
+    p.bg_alpha = 0.72
+    p.dim_alpha = 0.35
+    p.cursor_blink_enabled = false
+    p.copy_on_select = true
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    p.feed("\x1b]17;#123456\x07\x1b]19;#abcdef\x07hello", 10u64, mut acts)
+    assert wm.open("custom", move p, 10u64)
+    assert wm.open("active", PaneState.new(6u64, 20u64, .Dark), 20u64)
+    assert wm.focus("active", 20u64)
+
+    // Detach -> reattach keeps every profile field, the custom theme, and OSC 17/19 overrides.
+    let out: Vec<TabAction> = Vec.new<TabAction>()
+    assert wm.tick(2u64 * sec, mut out).detached_count == 1u64
+    assert !wm.is_live("custom")
+    let .Some(det) = wm.export_snapshot("custom", 2u64 * sec + 1u64) else { assert false; return }
+    assert det.theme == .Some(custom.clone())
+    assert det.profile.scrollback_lines == 42u64
+    assert det.profile.bg_alpha == 0.72
+    assert det.profile.dim_alpha == 0.35
+    assert !det.profile.cursor_blink_enabled
+    assert det.profile.copy_on_select
+    assert wm.focus("custom", 3u64 * sec)
+    let ok: Option<bool> = wm.with_pane("custom", |cp: PaneState| -> bool { wst_custom_pane_ok(cp) })
+    assert ok == .Some(true)
+
+    // Live export_snapshot -> restore_detached -> reattach keeps the same state.
+    let .Some(live_det) = wm.export_snapshot("custom", 4u64 * sec) else { assert false; return }
+    assert live_det.theme == .Some(custom.clone())
+    let wm2: WorkspaceManager = WorkspaceManager.new()
+    assert wm2.restore_detached("restored", move live_det)
+    assert wm2.focus("restored", 5u64 * sec)
+    let ok2: Option<bool> = wm2.with_pane("restored", |cp: PaneState| -> bool { wst_custom_pane_ok(cp) })
+    assert ok2 == .Some(true)
+
+    // scrollback_lines = 0 (disabled) survives detach/reattach and keeps history empty.
+    let wm0: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: 1u64 * sec,
+        persist_debounce_ns: 5u64 * sec,
+        max_persist_rows: 100u64,
+    })
+    let z: PaneState = PaneState.with_scrollback(4u64, 12u64, .Dark, 0u64, .MacOs)
+    assert wm0.open("zero", move z, 0u64)
+    assert wm0.open("active0", PaneState.new(6u64, 20u64, .Dark), 0u64)
+    assert wm0.focus("active0", 1u64)
+    let out0: Vec<TabAction> = Vec.new<TabAction>()
+    assert wm0.tick(2u64 * sec, mut out0).detached_count == 1u64
+    let .Some(det0) = wm0.export_snapshot("zero", 2u64 * sec + 1u64) else { assert false; return }
+    assert det0.profile.scrollback_lines == 0u64
+    assert wm0.focus("zero", 3u64 * sec)
+    let sb_ok: Option<bool> = wm0.with_pane_mut("zero", |mut zp: PaneState| -> bool {
+        let feed_acts: Vec<PaneAction> = Vec.new<PaneAction>()
+        zp.feed("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n", 4u64 * sec, mut feed_acts)
+        zp.scrollback_lines == 0u64
+            && zp.term.scrollback_len() == 0u64
+            && zp.snap.scroll.scrollback_len == 0u64
+    })
+    assert sb_ok == .Some(true)
+
+    // Built-in default theme stays implicit (.None) through detach/export and reattaches as built-in.
+    let wm3: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: 1u64 * sec,
+        persist_debounce_ns: 5u64 * sec,
+        max_persist_rows: 100u64,
+    })
+    assert wm3.open("plain", PaneState.new(6u64, 20u64, .Dark), 0u64)
+    assert wm3.open("active3", PaneState.new(6u64, 20u64, .Dark), 0u64)
+    assert wm3.focus("active3", 1u64)
+    let out3: Vec<TabAction> = Vec.new<TabAction>()
+    assert wm3.tick(2u64 * sec, mut out3).detached_count == 1u64
+    let .Some(det_plain) = wm3.export_snapshot("plain", 2u64 * sec + 1u64) else { assert false; return }
+    assert det_plain.theme is .None
+    assert wm3.focus("plain", 3u64 * sec)
+    let plain_ok: Option<bool> = wm3.with_pane("plain", |pp: PaneState| -> bool {
+        pp.theme == Theme.for_kind(ThemeKind.Dark) && pp.theme_kind() == ThemeKind.Dark
+    })
+    assert plain_ok == .Some(true)
+    let .Some(live_plain) = wm3.export_snapshot("plain", 4u64 * sec) else { assert false; return }
+    assert live_plain.theme is .None
+}
+
+test "detach and reattach preserves bidi profile fields and ECMA-48 BDSM explicit mode" {
+    let sec: u64 = 1_000_000_000u64
+    let wm: WorkspaceManager = WorkspaceManager.with_config(WorkspaceConfig {
+        max_warm_background: 0u64,
+        detach_after_ns: 1u64 * sec,
+        persist_debounce_ns: 5u64 * sec,
+        max_persist_rows: 100u64,
+    })
+    let pane: PaneState = wst_make_pane(4u64, 16u64, .Dark, "\x1b[8l", 0u64)
+    pane.bidi_enabled = true
+    pane.bidi_direction = vt.BidiDirection.Auto
+    assert !pane.term.modes().bidi_implicit
+    assert wm.open("bidi", move pane, 0u64)
+    assert wm.open("other", PaneState.new(4u64, 16u64, .Dark), 0u64)
+    assert wm.focus("other", 1u64)
+    let out: Vec<TabAction> = Vec.new<TabAction>()
+    assert wm.tick(2u64 * sec, mut out).detached_count == 1u64
+    let .Some(det) = wm.export_snapshot("bidi", 2u64 * sec + 1u64) else { assert false; return }
+    assert det.profile.bidi_enabled && (det.profile.bidi_direction is vt.BidiDirection.Auto)
+    assert det.mode_restore_vt.contains("\x1b[8l")
+    assert wm.focus("bidi", 3u64 * sec)
+    let ok: Option<bool> = wm.with_pane("bidi", |pp: PaneState| -> bool {
+        pp.bidi_enabled
+            && (pp.bidi_direction is vt.BidiDirection.Auto)
+            && !pp.term.modes().bidi_implicit
+            && !pp.snap_bidi_implicit
+    })
+    assert ok == .Some(true)
+}
+
+priv fn make_uploaded_pane(raw_id: u32) -> PaneState {
+    let p: PaneState = PaneState.new(4u64, 16u64, .Dark)
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    p.feed("\x1b_Ga=T,i=1,f=32,s=1,v=1,C=1,q=2;AQID/w==\x1b\\", 1u64, mut acts)
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    p.plan_media_sync(mut ops)
+    assert ops.len() == 1u64
+    if ops[0u64] is .Upload { slot_key, .. } {
+        let res: Vec<MediaUploadResult> = [MediaUploadResult { slot_key, image_id: ui.ImageId { raw: raw_id } }]
+        p.commit_media_sync(res.view_of())
+    } else {
+        assert false
+    }
+    p
+}
+
+test "WorkspaceManager.open queues Release ops when rejecting a duplicate id" {
+    let wm: WorkspaceManager = WorkspaceManager.new()
+    assert wm.open("dup", make_uploaded_pane(77u32), 1u64)
+    assert !wm.open("dup", make_uploaded_pane(88u32), 2u64)
+
+    let rels: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    wm.drain_media_releases(mut rels)
+    assert rels.len() == 1u64
+    if rels[0u64] is .Release { image_id } {
+        assert image_id == ui.ImageId { raw: 88u32 }
+    } else {
+        assert false
+    }
+
+    // Existing tab's uploaded texture stays live until closed.
+    assert wm.close("dup")
+    rels.clear()
+    wm.drain_media_releases(mut rels)
+    assert rels.len() == 1u64
+    if rels[0u64] is .Release { image_id } {
+        assert image_id == ui.ImageId { raw: 77u32 }
+    } else {
+        assert false
+    }
+}

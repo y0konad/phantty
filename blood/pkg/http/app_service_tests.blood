@@ -1,0 +1,585 @@
+/// Tests for `http.App` and its service-based serving entry points (`app_service.blood`):
+/// verifies handlers can declare `needs` (`std.sys.Clock`, `std.sys.Fs`), hold scoped mutable
+/// `Shared<Mutex<...>>` state and linear `defer` cleanup, satisfy pure-trait isolation, preserve
+/// `CONNECT` 501 / `TRACE` body guards and pipelined `c.at > 0` span shifting, integrate with
+/// `BodyIO.Buffered`, and work end-to-end across `response_service`, `received_service`,
+/// `Reactor.dispatch_service`, `serve`, `serve_with`, `serve_on`, and `serve_on_signals`.
+namespace http
+
+priv fn must_compile_app() -> Router needs { App } {
+    match (try compile_app()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            empty_router()
+        },
+    }
+}
+
+priv struct SvcAppState {
+    prefix: str,
+    hits: u64,
+    last_ts: u64,
+}
+
+priv service SvcAppCtrl {
+    fn hits() -> u64;
+    fn last_ts() -> u64;
+}
+
+priv fn svc_app_store_new(move prefix: str) -> std.sync.Shared<std.sync.Mutex<SvcAppState>> {
+    std.sync.Shared.new_mutex<SvcAppState>(SvcAppState { prefix, hits: 0, last_ts: 0 })
+}
+
+priv fn svc_read_all_body(mut out: std.bytes.Bytes) -> u64 needs { BodyIO } fails { std.sys.IoError } {
+    let reader: BodyReader = BodyReader.new()
+    errdefer BodyIO.abort(move reader)
+    let total: u64 = 0u64
+    loop {
+        let n: u64 = BodyIO.read(mut reader, mut out, 4u64)?
+        if n == 0u64 { break }
+        total += n
+    }
+    BodyIO.finish(move reader)
+    total
+}
+
+priv layer SvcStatefulApp(move prefix: str): App, SvcAppCtrl needs { std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<SvcAppState>> = svc_app_store_new(move prefix)
+
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/", 0u32)?
+        b.add(Method.Get, "/items/{id}", 1u32)?
+        b.add(Method.Post, "/echo", 2u32)?
+        b.add(Method.Trace, "/trace", 3u32)?
+        b.add(Method.Post, "/stream-body", 4u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let ts: u64 = std.sys.Clock.now()
+        let (label, count): (str, u64) = std.sync.Shared.with_mutex<SvcAppState, (str, u64)>(store, |mut st: SvcAppState| -> (str, u64) {
+            st.hits += 1
+            st.last_ts = ts
+            (st.prefix.clone(), st.hits)
+        })
+        let rid: u32 = req.route_id()
+        if rid == 0u32 {
+            Response.text(200, move "$label:$count@$ts\n")
+        } else if rid == 1u32 {
+            let raw_id: str = req.param(0u64) ?? ""
+            let q: str = std.bytes.to_str(req.query()) ?? ""
+            let hit: Hit = Hit { index: 1, params: [Param { name: "id", value: raw_id }], query: q }
+            try {
+                let id: u64 = path_u64(hit, "id")?
+                let tag: str = query_str(hit, "tag")?
+                Response.text(200, move "$label:$id:$tag\n")
+            } catch {
+                Answered { answer } => answer,
+            }
+        } else if rid == 2u32 {
+            let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+            Response.text(200, move "$label:$count:$body")
+        } else if rid == 3u32 {
+            Response.text(200, move "trace:$count\n")
+        } else {
+            let raw_body: [u8] = req.body_bytes()
+            let copy_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_body.len())
+            copy_buf.push_bytes(raw_body)
+            let drained: std.bytes.Bytes = std.bytes.Bytes.new()
+            let n: u64 = provide { http.BodyIO.Buffered(move copy_buf) } {
+                try {
+                    svc_read_all_body(mut drained)?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+            }
+            let text_out: str = std.bytes.to_str(drained.view_of()) ?? ""
+            Response.text(200, move "$n:$text_out")
+        }
+    }
+
+    fn hits() -> u64 {
+        std.sync.Shared.with_mutex<SvcAppState, u64>(store, |mut st: SvcAppState| -> u64 { st.hits })
+    }
+
+    fn last_ts() -> u64 {
+        std.sync.Shared.with_mutex<SvcAppState, u64>(store, |mut st: SvcAppState| -> u64 { st.last_ts })
+    }
+}
+
+priv layer SvcConnectApp: App, SvcAppCtrl {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Connect, "/", 0u32)?
+    }
+
+    fn handle(mut _req: Request) -> Response {
+        let _ = count.fetch_add(1, std.sync.Ordering.AcqRel)
+        Response.text(200, move "unreachable")
+    }
+
+    fn hits() -> u64 { std.sync.Atomic.load(count, std.sync.Ordering.Acquire) }
+    fn last_ts() -> u64 { 0u64 }
+}
+
+priv layer SvcMutateRxApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/clear", 0u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        req.rx.clear()
+        Response.text(200, move "cleared\n")
+    }
+}
+
+priv layer SvcConstClock(ns: u64): std.sys.Clock {
+    fn now() -> u64 { ns }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns.to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer SvcFsApp: App needs { std.sys.Fs } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/files/{name}", 0u32)?
+        b.add(Method.Put, "/files/{name}", 1u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let raw_name: str = req.param(0u64) ?? ""
+        let hit: Hit = Hit { index: req.route_id().to_u64(), params: [Param { name: "name", value: raw_name }], query: "" }
+        if req.route_id() == 0u32 {
+            try {
+                let name: str = path_str(hit, "name")?
+                let data: Vec<u8> = std.sys.Fs.read("/files/$name")?
+                let body: str = std.bytes.to_str(data) ?? ""
+                Response.text(200, move body)
+            } catch {
+                Answered { answer } => answer,
+                std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound {
+                    Response.status(404)
+                } else {
+                    Response.status(500)
+                },
+            }
+        } else {
+            try {
+                let name: str = path_str(hit, "name")?
+                let body_bytes: [u8] = req.body_bytes()
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_bytes.len())
+                buf.push_bytes(body_bytes)
+                std.sys.Fs.write("/files/$name", buf.into_vec())?
+                Response.text(201, move "saved\n")
+            } catch {
+                Answered { answer } => answer,
+                std.sys.IoError { .. } => Response.status(500),
+            }
+        }
+    }
+}
+
+priv linear struct SvcGuard {
+    id: u64,
+}
+
+priv service SvcCleanupLog {
+    fn record(id: u64);
+    fn last() -> u64;
+}
+
+priv layer SvcCleanupLogMem: SvcCleanupLog {
+    let cell: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn record(id: u64) { std.sync.Atomic.store(cell, id, std.sync.Ordering.Release) }
+    fn last() -> u64 { std.sync.Atomic.load(cell, std.sync.Ordering.Acquire) }
+}
+
+priv fn svc_guard_open(id: u64) -> SvcGuard {
+    SvcGuard { id }
+}
+
+priv fn svc_guard_close(move guard: SvcGuard) needs { SvcCleanupLog } {
+    let SvcGuard { id } = move guard
+    SvcCleanupLog.record(id)
+}
+
+priv layer SvcScopedApp(guard_id: u64): App needs { SvcCleanupLog } {
+    let guard: SvcGuard = svc_guard_open(guard_id)
+    defer svc_guard_close(move guard)
+
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/", 0u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        Response.text(200, move "guard:${guard.id}\n")
+    }
+}
+
+priv layer SvcZeroApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/", 0u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if req.route_id() == 0u32 {
+            Response.ok("ok")
+        } else {
+            Response.status(404u16)
+        }
+    }
+}
+
+priv fn svc_answer_raw(router: Router, raw: str) -> (str, bool) needs { App } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let scan: u64 = 0
+    let date: [u8; 0] = b""
+    let parsed: Parsed = next_request(rx.view_of(), mut scan, 1024)
+    let close: bool = match parsed {
+        Parsed.Whole { req } => {
+            let app_req: Request = Request.from_wire(req, move rx)
+            response_service(router, mut app_req, date, mut tx)
+        },
+        _ => true,
+    }
+    (std.bytes.to_str(tx.view_of()) ?? "", close)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svc_incomplete_head_zero_alloc(mut c: Conn, router: Router, now: Now) -> bool needs { App } {
+    received_service(mut c, router, Config {}, now)
+    c.phase() is Phase.Reading { .. }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svc_keepalive_zero_alloc(mut c: Conn, router: Router, now: Now) -> bool needs { App } {
+    received_service(mut c, router, Config {}, now)
+    c.phase() is Phase.Writing { keep: true, .. }
+}
+
+test "response_service routes requests to a stateful App layer using Clock, params, query, 404, 405, HEAD, TRACE, BodyIO, and close" {
+    provide { SvcConstClock(42_000_000), SvcStatefulApp(move "api") } {
+        let router: Router = must_compile_app()
+
+        let (ok, close_ok) = svc_answer_raw(router, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert !close_ok && ok.starts_with("HTTP/1.1 200 OK\r\n") && ok.ends_with("\r\n\r\napi:1@42000000\n")
+        assert SvcAppCtrl.hits() == 1 && SvcAppCtrl.last_ts() == 42_000_000
+
+        let (param, _) = svc_answer_raw(router, "GET /items/9?tag=blue HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert param.ends_with("\r\n\r\napi:9:blue\n")
+        assert SvcAppCtrl.hits() == 2
+
+        let (miss, close_miss) = svc_answer_raw(router, "GET /missing HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert !close_miss && miss.starts_with("HTTP/1.1 404 Not Found\r\n")
+        assert SvcAppCtrl.hits() == 2
+
+        let (wrong, close_wrong) = svc_answer_raw(router, "DELETE / HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert !close_wrong && wrong.starts_with("HTTP/1.1 405 Method Not Allowed\r\n") && wrong.contains("Allow: GET, HEAD\r\n")
+        assert SvcAppCtrl.hits() == 2
+
+        let (head, _) = svc_answer_raw(router, "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert head.starts_with("HTTP/1.1 200 OK\r\n") && head.contains("Content-Length:") && head.ends_with("\r\n\r\n")
+        assert SvcAppCtrl.hits() == 3
+
+        let (closed, close_flag) = svc_answer_raw(router, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        assert close_flag && closed.contains("Connection: close\r\n")
+
+        let (trace_ok, trace_close) = svc_answer_raw(router, "TRACE /trace HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert !trace_close && trace_ok.starts_with("HTTP/1.1 200 OK\r\n") && trace_ok.ends_with("\r\n\r\ntrace:5\n")
+
+        let (bio, bio_close) = svc_answer_raw(router, "POST /stream-body HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nabcdefghi")
+        assert !bio_close && bio.starts_with("HTTP/1.1 200 OK\r\n") && bio.ends_with("\r\n\r\n9:abcdefghi")
+    }
+
+    // CONNECT is refused with 501 + close before invoking App.handle even when registered.
+    provide { SvcConnectApp } {
+        let conn_router: Router = must_compile_app()
+        let (conn_out, conn_close) = svc_answer_raw(conn_router, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        assert conn_close && conn_out.starts_with("HTTP/1.1 501 Not Implemented\r\n") && conn_out.contains("Connection: close\r\n")
+        assert SvcAppCtrl.hits() == 0
+    }
+}
+
+test "received_service handles chunked bodies, pipelining, refusals, Expect 100-continue, and forced drain close" {
+    provide { SvcConstClock(7_000_000), SvcStatefulApp(move "svc") } {
+        let router: Router = must_compile_app()
+        let c: Conn = Conn.open(Config { max_requests: 5 }, 0)
+        // Pipelined: chunked POST -> param+query GET -> 405 DELETE -> 200 GET (verifies c.at > 0 span shifting and stale allow/param clearing).
+        c.rx.push_str(
+            "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\nGET /items/42?tag=pipe HTTP/1.1\r\nHost: x\r\n\r\nDELETE / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        )
+        received_service(mut c, router, Config { max_requests: 5 }, clock(10))
+        let out: str = std.bytes.to_str(c.tx.view_of()) ?? ""
+        assert out.split("HTTP/1.1 ").len() == 5
+        assert out.contains("\r\n\r\nsvc:1:hello world")
+        assert out.contains("\r\n\r\nsvc:42:pipe\n")
+        assert out.contains("HTTP/1.1 405 Method Not Allowed\r\n") && out.contains("Allow: GET, HEAD\r\n")
+        assert out.ends_with("\r\n\r\nsvc:3@7000000\n")
+        assert SvcAppCtrl.hits() == 3
+        assert c.phase() is Phase.Writing { keep: true, .. }
+
+        // Fifth request hits max_requests = 5 and closes after writing.
+        wrote(mut c, c.tx.len(), Config { max_requests: 5 }, 11)
+        c.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        received_service(mut c, router, Config { max_requests: 5 }, clock(12))
+        let out3: str = std.bytes.to_str(c.tx.view_of()) ?? ""
+        assert out3.contains("Connection: close\r\n") && c.phase() is Phase.Writing { keep: false, .. }
+        assert SvcAppCtrl.hits() == 4
+
+        // Forced close during drain emits Connection: close even on keep-alive HTTP/1.1.
+        let cd: Conn = Conn.open(Config {}, 0)
+        cd.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        received_service_closing(mut cd, router, Config {}, clock(15))
+        let out_d: str = std.bytes.to_str(cd.tx.view_of()) ?? ""
+        assert out_d.contains("Connection: close\r\n") && cd.phase() is Phase.Writing { keep: false, .. }
+        assert SvcAppCtrl.hits() == 5
+
+        // Malformed head is refused without invoking App.
+        let bad: Conn = Conn.open(Config {}, 0)
+        bad.rx.push_str("PURGE / HTTP/1.1\r\nHost: x\r\n\r\n")
+        received_service(mut bad, router, Config {}, clock(20))
+        let out_bad: str = std.bytes.to_str(bad.tx.view_of()) ?? ""
+        assert out_bad.starts_with("HTTP/1.1 501 Not Implemented\r\n") && SvcAppCtrl.hits() == 5
+
+        // TRACE with a body (Content-Length or chunked) is refused 400 without invoking App.
+        let tr: Conn = Conn.open(Config {}, 0)
+        tr.rx.push_str("TRACE /trace HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi")
+        received_service(mut tr, router, Config {}, clock(21))
+        let out_tr: str = std.bytes.to_str(tr.tx.view_of()) ?? ""
+        assert out_tr.starts_with("HTTP/1.1 400 Bad Request\r\n") && out_tr.contains("Connection: close\r\n") && SvcAppCtrl.hits() == 5
+
+        let trc: Conn = Conn.open(Config {}, 0)
+        trc.rx.push_str("TRACE /trace HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        received_service(mut trc, router, Config {}, clock(21))
+        let out_trc: str = std.bytes.to_str(trc.tx.view_of()) ?? ""
+        assert out_trc.starts_with("HTTP/1.1 400 Bad Request\r\n") && SvcAppCtrl.hits() == 5
+
+        // Incomplete Expect: 100-continue body sends interim 100 without invoking App.
+        let exp: Conn = Conn.open(Config {}, 0)
+        exp.rx.push_str("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
+        received_service(mut exp, router, Config {}, clock(25))
+        let out_exp: str = std.bytes.to_str(exp.tx.view_of()) ?? ""
+        assert out_exp == "HTTP/1.1 100 Continue\r\n\r\n" && SvcAppCtrl.hits() == 5
+
+        // Incomplete head takes zero heap allocations.
+        let inc: Conn = Conn.open(Config {}, 0)
+        inc.rx.push_str("GET / HTTP/1.1\r\n")
+        assert svc_incomplete_head_zero_alloc(mut inc, router, clock(30))
+        assert SvcAppCtrl.hits() == 5
+    }
+
+    // CONNECT is refused with 501 + close without invoking App even when registered.
+    provide { SvcConnectApp } {
+        let conn_router: Router = must_compile_app()
+        let ct: Conn = Conn.open(Config {}, 0)
+        ct.rx.push_str("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        received_service(mut ct, conn_router, Config {}, clock(22))
+        let out_ct: str = std.bytes.to_str(ct.tx.view_of()) ?? ""
+        assert out_ct.starts_with("HTTP/1.1 501 Not Implemented\r\n") && out_ct.contains("Connection: close\r\n")
+        assert ct.phase() is Phase.Writing { keep: false, .. } && SvcAppCtrl.hits() == 0
+    }
+
+    // Handler mutating req.rx safely closes the connection instead of trapping on advance_after.
+    provide { SvcMutateRxApp } {
+        let mr: Router = must_compile_app()
+        let cm: Conn = Conn.open(Config {}, 0)
+        cm.rx.push_str("GET /clear HTTP/1.1\r\nHost: x\r\n\r\nGET /clear HTTP/1.1\r\nHost: x\r\n\r\n")
+        received_service(mut cm, mr, Config {}, clock(35))
+        let out_m: str = std.bytes.to_str(cm.tx.view_of()) ?? ""
+        assert out_m.starts_with("HTTP/1.1 200 OK\r\n") && out_m.ends_with("\r\n\r\ncleared\n")
+        assert cm.phase() is Phase.Writing { keep: false, .. } && cm.rx.len() == 0 && cm.at == 0
+    }
+
+    // Complete keep-alive GET with pre-allocated rx/tx runs with zero heap allocations.
+    provide { SvcZeroApp } {
+        let zr: Router = must_compile_app()
+        let cz: Conn = Conn.open(Config {}, 0)
+        cz.rx.reserve(256u64)
+        cz.tx.reserve(256u64)
+        cz.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert svc_keepalive_zero_alloc(mut cz, zr, clock(40))
+        let out_z: str = std.bytes.to_str(cz.tx.view_of()) ?? ""
+        assert out_z.starts_with("HTTP/1.1 200 OK\r\n") && out_z.ends_with("\r\n\r\nok")
+    }
+}
+
+test "App layer using std.sys.Fs (MemFs) serves read and write requests through Reactor.dispatch_service" {
+    provide { std.sys.MemFs, std.sys.Poll.Test, SvcFsApp } {
+        std.sys.Fs.make_dir_all("/files")?
+        let router: Router = must_compile_app()
+        let t: MemNet = mem_net(1, 1 << 20)
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 8)?
+        defer r.close(mut t)
+
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(0)?
+        r.dispatch_service(mut t, router, clock(0))?
+        assert r.open == 1
+
+        t.peers[0].inbox = "PUT /files/note.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(1)?
+        r.dispatch_service(mut t, router, clock(1))?
+        assert t.peers[0].got.starts_with("HTTP/1.1 201 Created\r\n") && t.peers[0].got.ends_with("\r\n\r\nsaved\n")
+
+        t.peers[0].got = ""
+        t.peers[0].inbox = "GET /files/missing.txt HTTP/1.1\r\nHost: x\r\n\r\n"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(2)?
+        r.dispatch_service(mut t, router, clock(2))?
+        assert t.peers[0].got.starts_with("HTTP/1.1 404 Not Found\r\n") && !t.peers[0].got.contains("Connection: close")
+
+        // Partial request mid-drain stays open until complete, then receives forced Connection: close.
+        t.peers[0].got = ""
+        t.peers[0].inbox = "GET /files/note.txt HTTP/1.1\r\nHost: x\r\n"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(3)?
+        r.dispatch_service(mut t, router, clock(3))?
+        r.begin_drain(mut t, 3, 500)
+        assert r.is_draining() && r.open == 1
+
+        t.peers[0].inbox = "\r\n"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(4)?
+        r.dispatch_service(mut t, router, clock(4))?
+        assert t.peers[0].got.starts_with("HTTP/1.1 200 OK\r\n")
+        assert t.peers[0].got.contains("Connection: close\r\n")
+        assert t.peers[0].got.ends_with("\r\n\r\nhello")
+    }
+}
+
+test "App layer linear resource runs defer cleanup when provide exits" {
+    provide { SvcCleanupLogMem } {
+        assert SvcCleanupLog.last() == 0
+        provide { SvcScopedApp(77) } {
+            let router: Router = must_compile_app()
+            let (resp, _) = svc_answer_raw(router, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert resp.ends_with("\r\n\r\nguard:77\n")
+            assert SvcCleanupLog.last() == 0
+        }
+        assert SvcCleanupLog.last() == 77
+    }
+}
+
+test "serve_on_signals, serve_on, serve_with, and serve drive a stateful App over loopback TCP and propagate errors" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Signals.Test,
+        std.tasks.PoolTasks,
+    } {
+        // 1. serve_on_signals answers real loopback requests from a layer needing Clock + Mutex, then drains on stop flag.
+        let listener: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let sig: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { std.sys.Signals.close(move sig) ?? () }
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let client_ok: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let failed: Option<std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                    if ask(port, b"GET /items/3?tag=ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 200, "live:3:ok\n")? {
+                        let _ = client_ok.fetch_add(1, std.sync.Ordering.AcqRel)
+                    }
+                    if ask(port, b"GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 404, "Not Found\n")? {
+                        let _ = client_ok.fetch_add(1, std.sync.Ordering.AcqRel)
+                    }
+                }
+                let served: Option<std.sys.IoError> = provide { SvcStatefulApp(move "live") } {
+                    let res: Option<std.sys.IoError> = try {
+                        serve_on_signals(
+                            listener,
+                            sig,
+                            ServeOptions { tick_ms: .Some(2), drain_ms: 200 },
+                            |_ms: u64| -> TickAction {
+                                if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
+                            },
+                        )?
+                        .None
+                    } catch {
+                        std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+                        RouteConflict.Duplicate { .. }
+                            | RouteConflict.AmbiguousParam { .. }
+                            | RouteConflict.AmbiguousAffix { .. }
+                            | RouteConflict.DuplicateRouteId { .. }
+                            | RouteConflict.InvalidPattern { .. }
+                            | RouteConflict.BacktrackLimitExceeded { .. } => {
+                            assert false
+                            .None
+                        },
+                    }
+                    assert SvcAppCtrl.hits() == 1
+                    assert SvcAppCtrl.last_ts() > 0
+                    res
+                }
+                let joined: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if served is .Some(err) { fail err }
+                if joined is .Err(err) { fail err }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        let oks: u64 = std.sync.Atomic.into_inner<u64>(move client_ok)
+        let _ = std.sync.Atomic.into_inner<bool>(move done)
+        if failed is .Some(err) { fail err }
+        assert oks == 2
+
+        // 2. serve_on_signals drains immediately when a signal is already queued.
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let ticked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        provide { SvcStatefulApp(move "sig") } {
+            serve_on_signals(
+                listener,
+                sig,
+                ServeOptions { tick_ms: .Some(60_000), drain_ms: 100 },
+                |_ms: u64| -> TickAction {
+                    let _ = ticked.fetch_add(1, std.sync.Ordering.AcqRel)
+                    TickAction.Continue
+                },
+            )?
+        }
+        assert std.sync.Atomic.into_inner<u64>(move ticked) == 0
+
+        // 3. serve_on stops cleanly on on_tick without a signal watcher (trailing labeled ServeOptions + trailing closure).
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        provide { SvcStatefulApp(move "tick") } {
+            (serve_on(listener, tick_ms: .Some(1), drain_ms: 100) |_ms: u64| -> TickAction {
+                let n: u64 = ticks.fetch_add(1, std.sync.Ordering.AcqRel) + 1
+                if n >= 2 { TickAction.Stop } else { TickAction.Continue }
+            })?
+        }
+        assert std.sync.Atomic.into_inner<u64>(move ticks) >= 2
+
+        // 4. serve, serve_with, serve_on, and serve_on_signals propagate RouteConflict cleanly before serving.
+        provide { ConflictApp } {
+            let c1: bool = try { serve(0)?; false } catch { RouteConflict.Duplicate { .. } => true, _ => ? }
+            let c2: bool = try { serve_with(0, ServeOptions { addr: LOOPBACK }, |_ms: u64| -> TickAction { TickAction.Continue })?; false } catch { RouteConflict.Duplicate { .. } => true, _ => ? }
+            let c3: bool = try { serve_on(listener, ServeOptions {}, |_ms: u64| -> TickAction { TickAction.Continue })?; false } catch { RouteConflict.Duplicate { .. } => true, _ => ? }
+            let c4: bool = try { serve_on_signals(listener, sig, ServeOptions {}, |_ms: u64| -> TickAction { TickAction.Continue })?; false } catch { RouteConflict.Duplicate { .. } => true, _ => ? }
+            assert c1 && c2 && c3 && c4
+        }
+    }
+
+    // 5. serve / serve_with propagate Poll failure and close listener.
+    provide { std.sys.Net.Live, FailWaitPoll, std.sys.Clock.Live, SvcStatefulApp(move "err") } {
+        let e1: bool = try { serve(0)?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+        let e2: bool = try { serve_with(0, ServeOptions { addr: LOOPBACK }, |_ms: u64| -> TickAction { TickAction.Continue })?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+        let e3: bool = try { serve_with(0, ServeOptions {}, |_ms: u64| -> TickAction { TickAction.Continue })?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+        assert e1 && e2 && e3
+    }
+}

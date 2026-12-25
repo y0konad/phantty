@@ -1,0 +1,364 @@
+/// `html` over plain text: what a document holds after escaping, and that a nested fragment is
+/// escaped once. No socket and no layer.
+namespace http
+
+/// `s` escaped as document text and read back.
+priv fn escaped(s: str) -> str {
+    let b: HtmlBuf = HtmlBuf.with_capacity(32)
+    b.text(s)
+    let doc: SafeHtml = b.finish()
+    doc.into_str()
+}
+
+test "text escapes the five specials and leaves every other byte alone" {
+    assert escaped("<script>alert(\"x & 'y'</script>") == "&lt;script&gt;alert(&quot;x &amp; &#39;y&#39;&lt;/script&gt;"
+    assert escaped("a &amp; b") == "a &amp;amp; b"
+    assert escaped("héllo → 世界 🜁 & <ok>") == "héllo → 世界 🜁 &amp; &lt;ok&gt;"
+    assert escaped("") == "" && escaped("<>&\"'") == "&lt;&gt;&amp;&quot;&#39;"
+    assert escaped("plain text with no special in it at all, long past one word") == "plain text with no special in it at all, long past one word"
+}
+
+test "an attribute value cannot leave its quotes" {
+    let b: HtmlBuf = HtmlBuf.new()
+    assert b.attr("title", "a\" onclick=\"alert(1)")
+    assert b.attr("data-x", "1 & 2 > 0")
+    let doc: SafeHtml = b.finish()
+    assert doc.as_str() == " title=\"a&quot; onclick=&quot;alert(1)\" data-x=\"1 &amp; 2 &gt; 0\""
+}
+
+/// A name is written as markup, so it must be a token: one quote in it would end the tag and start
+/// an attribute of the page's attacker's choosing.
+test "an attribute name that is not a token is refused" {
+    let b: HtmlBuf = HtmlBuf.new()
+    b.raw("<p")
+    assert !b.attr("a\" onclick=\"alert(1)", "x")
+    assert !b.attr("", "x") && !b.attr("a b", "x") && !b.attr("a\n", "x")
+    assert b.attr("a-b_2", "x")
+    b.raw(">")
+    assert b.finish().into_str() == "<p a-b_2=\"x\">"
+}
+
+test "a fragment is escaped once, however deep it is nested" {
+    let inner: HtmlBuf = HtmlBuf.new()
+    inner.raw("<b>")
+    inner.text("a & b")
+    inner.raw("</b>")
+    let frag: SafeHtml = inner.finish()
+    let page: HtmlBuf = HtmlBuf.with_capacity(64)
+    page.raw("<p>")
+    page.safe(frag)
+    page.raw("</p>")
+    page.safe(frag)
+    assert frag.as_str() == "<b>a &amp; b</b>"
+    assert page.finish().into_str() == "<p><b>a &amp; b</b></p><b>a &amp; b</b>"
+}
+
+test "numbers are written in decimal straight into the buffer" {
+    let b: HtmlBuf = HtmlBuf.new()
+    b.raw("<n>")
+    b.u64(std.u64.MAX)
+    b.raw(" ")
+    b.i64(std.i64.MIN)
+    b.raw(" ")
+    b.i64(7)
+    b.raw("</n>")
+    assert b.finish().into_str() == "<n>18446744073709551615 -9223372036854775808 7</n>"
+}
+
+test "open, close, elem, and void_elem write element markup in order" {
+    let b: HtmlBuf = HtmlBuf.with_capacity(64)
+    b.open("div", [("class", "row"), ("data-target", "#board")])
+    b.void_elem("input", [("type", "text"), ("name", "title")])
+    b.close("div")
+    b.elem("p", [("title", "hi")], "a & b")
+    b.void_elem("br", [])
+    b.void_elem("meta", [("charset", "utf-8")])
+    assert b.finish().into_str() == "<div class=\"row\" data-target=\"#board\"><input type=\"text\" name=\"title\"></div><p title=\"hi\">a &amp; b</p><br><meta charset=\"utf-8\">"
+}
+
+test "element helpers escape attribute values and refuse on* and non-token names" {
+    let b: HtmlBuf = HtmlBuf.new()
+    b.open("a", [("title", "a\" onclick=\"alert(1)"), ("data-x", "1 & 2 > 0"), ("onclick", "alert(1)"), ("ONMOUSEOVER", "x"), ("bad name", "x")])
+    b.close("a")
+    b.elem("p", [("onerror", "alert(1)")], "safe")
+    assert b.finish().into_str() == "<a title=\"a&quot; onclick=&quot;alert(1)\" data-x=\"1 &amp; 2 &gt; 0\"></a><p>safe</p>"
+}
+
+test "srcdoc is refused in every case so nested HTML is never written as text" {
+    let names: [str; 3] = ["srcdoc", "SRCDOC", "SrcDoc"]
+    for i in 0..names.len {
+        let b: HtmlBuf = HtmlBuf.new()
+        assert !b.attr(names[i], "<p>x</p>")
+        b.open("iframe", [(names[i].clone(), "<p>x</p>")])
+        b.close("iframe")
+        b.elem("iframe", [(names[i].clone(), "<p>x</p>")], "fallback")
+        b.void_elem("iframe", [(names[i].clone(), "<p>x</p>")])
+        assert b.finish().into_str() == "<iframe></iframe><iframe>fallback</iframe><iframe>"
+    }
+}
+
+test "srcset is refused in every case across single and multi-candidate values" {
+    let names: [str; 3] = ["srcset", "SRCSET", "SrcSet"]
+    let vals: [str; 3] = [
+        "https://ok.example/a.png 1x",
+        "javascript:alert(1)",
+        "https://ok.example/a.png 1x, javascript:alert(1) 2x",
+    ]
+    for i in 0..names.len {
+        for j in 0..vals.len {
+            let b: HtmlBuf = HtmlBuf.new()
+            assert !b.attr(names[i], vals[j])
+            assert !b.attr_url(names[i], vals[j])
+            b.open("source", [(names[i].clone(), vals[j].clone())])
+            b.close("source")
+            b.elem("source", [(names[i].clone(), vals[j].clone())], "")
+            b.void_elem("img", [(names[i].clone(), vals[j].clone())])
+            assert b.finish().into_str() == "<source></source><source></source><img>"
+        }
+    }
+    let b: HtmlBuf = HtmlBuf.new()
+    assert !b.attr(" srcset", "https://ok.example/a.png 1x")
+    assert !b.attr("SRCSET ", "https://ok.example/a.png 1x")
+    b.void_elem("img", [
+        ("src", "https://ok.example/a.png"),
+        ("srcset", "https://ok.example/a.png 1x, javascript:alert(1) 2x"),
+        ("SRCSET", "https://ok.example/b.png 2x"),
+    ])
+    assert b.finish().into_str() == "<img src=\"https://ok.example/a.png\">"
+}
+
+test "imagesrcset is refused in every case across single and multi-candidate values" {
+    let names: [str; 3] = ["imagesrcset", "IMAGESRCSET", "ImageSrcSet"]
+    let vals: [str; 3] = [
+        "https://ok.example/a.png 1x",
+        "javascript:alert(1)",
+        "https://ok.example/a.png 1x, javascript:alert(1) 2x",
+    ]
+    for i in 0..names.len {
+        for j in 0..vals.len {
+            let b: HtmlBuf = HtmlBuf.new()
+            assert !b.attr(names[i], vals[j])
+            assert !b.attr_url(names[i], vals[j])
+            b.open("link", [(names[i].clone(), vals[j].clone())])
+            b.close("link")
+            b.elem("link", [(names[i].clone(), vals[j].clone())], "")
+            b.void_elem("link", [(names[i].clone(), vals[j].clone())])
+            assert b.finish().into_str() == "<link></link><link></link><link>"
+        }
+    }
+    let b: HtmlBuf = HtmlBuf.new()
+    assert !b.attr(" imagesrcset", "https://ok.example/a.png 1x")
+    assert !b.attr("IMAGESRCSET ", "https://ok.example/a.png 1x")
+    b.void_elem("link", [
+        ("rel", "preload"),
+        ("as", "image"),
+        ("imagesrcset", "https://ok.example/a.png 1x, javascript:alert(1) 2x"),
+        ("IMAGESRCSET", "https://ok.example/b.png 2x"),
+    ])
+    b.open("link", [
+        ("rel", "preload"),
+        ("imagesrcset", "https://ok.example/a.png 1x, javascript:alert(1) 2x"),
+        ("IMAGESRCSET", "https://ok.example/b.png 2x"),
+    ])
+    assert b.finish().into_str() == "<link rel=\"preload\" as=\"image\"><link rel=\"preload\">"
+}
+
+test "elem escapes text so markup cannot open a script element" {
+    let b: HtmlBuf = HtmlBuf.new()
+    b.elem("p", [], "<script>alert(1)</script>")
+    b.elem("p", [("class", "x\"y")], "a < b & 'c'")
+    assert b.finish().into_str() == "<p>&lt;script&gt;alert(1)&lt;/script&gt;</p><p class=\"x&quot;y\">a &lt; b &amp; &#39;c&#39;</p>"
+}
+
+test "element helpers reject script URLs in every URL-bearing attribute" {
+    let names: [str; 7] = ["href", "src", "action", "formaction", "poster", "cite", "data"]
+    for i in 0..names.len {
+        let b: HtmlBuf = HtmlBuf.new()
+        b.open("a", [(names[i].clone(), "javascript:alert(1)")])
+        b.close("a")
+        b.elem("a", [(names[i].clone(), "  JaVaScRiPt:alert(1)")], "x")
+        b.void_elem("img", [(names[i].clone(), "java\nscript:alert(1)")])
+        assert b.finish().into_str() == "<a></a><a>x</a><img>"
+    }
+    let mixed: [str; 4] = ["HREF", "Src", "AcTiOn", "FORMACTION"]
+    for i in 0..mixed.len {
+        let b: HtmlBuf = HtmlBuf.new()
+        b.elem("a", [(mixed[i].clone(), " \tjavascript:alert(1)")], "x")
+        assert b.finish().into_str() == "<a>x</a>"
+    }
+    let b: HtmlBuf = HtmlBuf.new()
+    b.open("a", [("HREF", " \t javascript:alert(1)"), ("src", "https://example.com/ok.png"), ("data", "/relative")])
+    b.close("a")
+    assert b.finish().into_str() == "<a src=\"https://example.com/ok.png\" data=\"/relative\"></a>"
+}
+
+test "element helpers write nothing for an invalid or raw-text tag" {
+    let bads: [str; 12] = ["", "div><x", "1a", "script", "SCRIPT", "ScRiPt", "style", "STYLE", "a b", "a\"b", "-a", "div/"]
+    for i in 0..bads.len {
+        let b: HtmlBuf = HtmlBuf.new()
+        b.open(bads[i], [("id", "x")])
+        b.close(bads[i])
+        b.void_elem(bads[i], [("id", "x")])
+        b.elem(bads[i], [("id", "x")], "text")
+        assert b.finish().into_str() == ""
+    }
+    let b: HtmlBuf = HtmlBuf.new()
+    b.open("my-tag2", [("data-target", "#board")])
+    b.close("my-tag2")
+    assert b.finish().into_str() == "<my-tag2 data-target=\"#board\"></my-tag2>"
+}
+
+test "Response.html is a text/html answer in UTF-8" {
+    let a: Response = Response.html(200, SafeHtml.raw_trusted("<p>hi</p>"))
+    assert a.status == 200 && a.content_type == "text/html; charset=utf-8"
+    assert a.headers == "" && a.body == Body.Text("<p>hi</p>")
+}
+
+
+test "attr_url blocks embedded C0 control bytes in script schemes" {
+    let b: HtmlBuf = HtmlBuf.new()
+    assert !b.attr_url("href", "java\0script:alert(1)")
+    assert !b.attr_url("href", "da\x01ta:text/html,<script>")
+    assert !b.attr_url("href", "vb\x0bscript:msgbox(1)")
+    assert b.attr_url("href", "https://example.com/ok")
+    assert b.finish().into_str() == " href=\"https://example.com/ok\""
+}
+
+test "attr_url allows only http, https, mailto and relative references" {
+    let bads: [str; 16] = [
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        " \tJaVaScRiPt:alert(1)",
+        "\0\r\nDaTa:text/plain,hi",
+        "vBsc\rRiPt:msgbox(1)",
+        "java\nscript:alert(1)",
+        "https ://example.com",
+        "mailtOevil:a@example.com",
+        "vbscript:msgbox(1)",
+        "data:image/svg+xml,<svg/>",
+        "blob:https://example.com/id",
+        "file:///etc/passwd",
+        "ftp://example.com/file",
+        ":leading-colon",
+        "ht\ttp://example.com",
+        "java script:alert(1)",
+    ]
+    for i in 0..bads.len() {
+        let b: HtmlBuf = HtmlBuf.new()
+        assert !b.attr_url("href", bads[i])
+        assert b.finish().into_str() == ""
+    }
+    let goods: [str; 13] = [
+        "http://example.com",
+        "https://example.com/a:b",
+        "HTTPS://example.com",
+        "  mailto:a@example.com",
+        "MaIlTo:a@example.com",
+        "/docs/guide",
+        "/path:with:colon",
+        "#section:1",
+        "?next=http://example.com",
+        "./local:file",
+        "../up/page.html",
+        "page.html",
+        "",
+    ]
+    for i in 0..goods.len() {
+        let b: HtmlBuf = HtmlBuf.new()
+        assert b.attr_url("href", goods[i])
+    }
+}
+
+/// `s` escaped one byte at a time: the reference `escaped` is held to at every length.
+priv fn ref_escaped(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 16)
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\'' { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `n` bytes of plain `a..z`, with `b` at `at` when `at < n`.
+priv fn probe_text(n: u64, at: u64, b: u8) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(if i == at { b } else { 97u8 + (i % 26u64).to_u8() })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Every length from 0 to 130 bytes, plain and with one special at every offset: the vector mask
+/// rereads its last 16 bytes, so the byte before a boundary and the byte after it are the cases
+/// that a wrong shift drops or repeats.
+test "escaped text matches a byte-at-a-time reference at every length from 0 to 130" {
+    for n in 0..130u64 {
+        let plain: str = probe_text(n, n, 0u8)
+        assert escaped(plain) == ref_escaped(plain)
+        for k in 0..5u64 {
+            let b: u8 = if k == 0u64 { 38u8 } else if k == 1u64 { 60u8 } else if k == 2u64 { 62u8 } else if k == 3u64 { 34u8 } else { 39u8 }
+            for at in 0..n {
+                let s: str = probe_text(n, at, b)
+                assert escaped(s) == ref_escaped(s)
+            }
+        }
+    }
+}
+
+test "text escaping leaves every non-special ASCII byte, UTF-8 and a control alone" {
+    let all: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    for v in 0..128u64 {
+        let b: u8 = v.to_u8()
+        if b != 38u8 && b != 60u8 && b != 62u8 && b != '"' && b != '\'' { all.push_byte(b) }
+    }
+    let s: str = all.to_str()?
+    assert escaped(s) == s
+    assert escaped("héllo → 世界 🜁 \t\u{7f}\u{1} nothing special") == "héllo → 世界 🜁 \t\u{7f}\u{1} nothing special"
+    assert escaped("\u{0}") == "\u{0}"
+}
+
+/// A special placed either side of every 16- and 64-byte boundary the scanner steps over.
+test "a special on either side of a 16- and 64-byte boundary is escaped once, in place" {
+    let edges: [u64; 10] = [0u64, 1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 63u64, 64u64, 129u64]
+    for n in 0..130u64 {
+        for e in 0..10u64 {
+            let at: u64 = edges[e]
+            if at >= n { continue }
+            let s: str = probe_text(n, at, 38u8)
+            let want: str = ref_escaped(s)
+            assert escaped(s) == want
+            assert want.len == n + 4u64
+        }
+    }
+}
+
+test "attr rejects unsafe URL schemes on URL-bearing names regardless of case" {
+    let bad_names: [str; 10] = ["href", "HREF", "Href", "src", "Src", "action", "formaction", "poster", "cite", "data"]
+    let bad_urls: [str; 5] = [
+        "javascript:alert(1)",
+        "  JaVaScRiPt:alert(1)",
+        "java\nscript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+    ]
+    let b: HtmlBuf = HtmlBuf.new()
+    for name in bad_names {
+        for url in bad_urls {
+            assert !b.attr(name, url)
+        }
+    }
+    assert b.finish().into_str() == ""
+
+    let ok: HtmlBuf = HtmlBuf.new()
+    assert ok.attr("href", "https://example.com")
+    assert ok.attr("HREF", "/relative/path")
+    assert ok.attr("src", "http://example.com/a.png")
+    assert ok.attr("action", "mailto:ops@example.com")
+    assert ok.attr("data-x", "javascript:literal")
+    assert ok.finish().into_str() == " href=\"https://example.com\" HREF=\"/relative/path\" src=\"http://example.com/a.png\" action=\"mailto:ops@example.com\" data-x=\"javascript:literal\""
+}

@@ -1,0 +1,630 @@
+/// Pure in-memory tests for the HTTP v2 testkit (`testkit.blood`).
+namespace http
+
+@derive(Copy)
+priv struct TestkitCounts {
+    checks: u64 = 0,
+    handles: u64 = 0,
+}
+
+priv layer TestkitApp(counts: std.sync.Shared<std.sync.Mutex<TestkitCounts>>): App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/hello", 0)?
+        b.add(.Get, "/orgs/{org}/items/{id}", 1)?
+        b.add(.Post, "/echo", 2)?
+        b.add(.Get, "/empty", 3)?
+        b.add(.Get, "/not-modified", 4)?
+        b.add(.Get, "/binary", 5)?
+        b.add(.Get, "/users/42", 6)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        std.sync.Shared.with_mutex(counts, |mut st: TestkitCounts| { st.handles += 1 })
+        if req.method() is .Options && std.bytes.eq(req.path(), b"*") {
+            return Response.empty(204).with_added_header("Allow", "GET, HEAD, POST, OPTIONS")
+        }
+        if unmatched_response(req) is .Some(res) {
+            return res
+        }
+        match req.route_id() {
+            0 => Response.ok("hello world"),
+            1 => {
+                let org: str = req.param(0) ?? ""
+                let id: str = req.param(1) ?? ""
+                let query: str = std.bytes.to_str(req.query()) ?? ""
+                let pat: str = match req.route_pattern() {
+                    .Some(p) => p.to_owned(),
+                    .None => "",
+                }
+                let host: str = req.header("host") ?? ""
+                Response.ok(move "$org|$id|$query|$pat|$host")
+                    .with_added_header("X-Custom", "alpha")
+            },
+            2 => {
+                let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+                let ct: str = req.header("content-type") ?? ""
+                Response.text(201, move body)
+                    .with_content_type("application/json")
+                    .with_added_header("X-Saw-CT", ct)
+                    .with_added_header("Set-Cookie", "a=1; Path=/")
+                    .with_added_header("Set-Cookie", "b=2; HttpOnly")
+            },
+            3 => Response.text(204, "must-not-appear"),
+            4 => Response.text(304, "must-not-appear").with_added_header("ETag", "\"v1\""),
+            5 => {
+                let raw: Vec<u8> = [0xff, 0x00, 0xfe]
+                Response.bytes(200, move raw)
+            },
+            6 => Response.ok("user-42"),
+            _ => Response.status(404),
+        }
+    }
+}
+
+priv layer TestkitGate(counts: std.sync.Shared<std.sync.Mutex<TestkitCounts>>): HeadGate {
+    fn check_head(req: Request) -> HeadVerdict {
+        std.sync.Shared.with_mutex(counts, |mut st: TestkitCounts| { st.checks += 1 })
+        let mode: str = req.header("X-Gate") ?? "continue"
+        if mode == "continue" {
+            .ContinueThenProceed
+        } else if mode == "proceed" {
+            .Proceed
+        } else if mode == "401" {
+            .Reply(Response.text(401, "nope"))
+        } else if mode == "413" {
+            .Reply(Response.status(413))
+        } else if mode == "101" {
+            .Reply(Response.empty(101))
+        } else {
+            HeadVerdict.for_head(req.head)
+        }
+    }
+}
+
+priv layer TestkitDupApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/dup", 0)?
+        b.add(.Get, "/dup", 1)?
+    }
+
+    fn handle(mut _req: Request) -> Response {
+        Response.ok("never")
+    }
+}
+
+priv layer TestkitStreamApp(counts: std.sync.Shared<std.sync.Mutex<TestkitCounts>>): StreamApp {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Post, "/upload", 0)?
+        b.add(.Get, "/chunked", 1)?
+        b.add_stream(.Get, "/events", 2)?
+        b.add_stream(.Get, "/ws", 3)?
+        b.add(.Get, "/close-body", 4)?
+        b.add(.Get, "/head-only", 5)?
+        b.add(.Get, "/truncated", 6)?
+        b.add(.Get, "/bad-chunk", 7)?
+    }
+
+    fn check_head(req: Request) -> HeadVerdict {
+        std.sync.Shared.with_mutex(counts, |mut st: TestkitCounts| { st.checks += 1 })
+        if req.header("X-Deny") is .Some(_) {
+            .Reply(Response.text(401, "denied"))
+        } else {
+            HeadVerdict.for_head(req.head)
+        }
+    }
+
+    fn handle(_id: ConnId, mut req: Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> StreamAction {
+        std.sync.Shared.with_mutex(counts, |mut st: TestkitCounts| { st.handles += 1 })
+        match req.route_id() {
+            0 => {
+                let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+                write_response(mut tx, Response.ok(move body), date, close, .Full)
+                .Respond
+            },
+            1 => {
+                tx.push_str("HTTP/1.1 200 OK\r\n")
+                tx.push_bytes(date)
+                tx.push_str("Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n")
+                tx.push_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+                .Respond
+            },
+            2 => .StartSse { config: SseConfig {} },
+            3 => {
+                let key: str = req.header("Sec-WebSocket-Key") ?? ""
+                let _ = write_websocket_upgrade(mut tx, key, "", date)
+                .UpgradeDetach
+            },
+            4 => {
+                tx.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil-eof")
+                .Respond
+            },
+            5 => {
+                write_response(mut tx, Response.ok("hidden"), date, close, .Full)
+                .Respond
+            },
+            6 => {
+                tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+                .Respond
+            },
+            7 => {
+                tx.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n")
+                .Respond
+            },
+            _ => {
+                write_response(mut tx, unmatched_response(req) ?? Response.status(404), date, close, .Full)
+                .Respond
+            },
+        }
+    }
+
+    fn on_stream_close(_id: ConnId, _reason: StreamCloseReason) {}
+
+    fn on_upgrade_detach(move detached: DetachedConn) { let _ = DetachedConn.into_raw(move detached) }
+}
+
+priv fn wire_str(req: TestReq) -> str {
+    match (try req.to_http1_bytes()) {
+        .Ok(bytes) => std.bytes.to_str(bytes.view_of()) ?? "",
+        .Err(_) => {
+            assert false
+            ""
+        },
+    }
+}
+
+test "testkit: TestReq serializes constructors, Host, SNI, Content-Length, and body helpers" {
+    assert wire_str(TestReq.get("/a")) == "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    assert wire_str(TestReq.head("/a")) == "HEAD /a HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    assert wire_str(TestReq.delete("/a")) == "DELETE /a HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    assert wire_str(TestReq.options("*")) == "OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    assert wire_str(TestReq.post("/p")) == "POST /p HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+    assert wire_str(TestReq.put("/p")) == "PUT /p HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+    assert wire_str(TestReq.patch("/p")) == "PATCH /p HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+    assert wire_str(TestReq.new(.Trace, "/t")) == "TRACE /t HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+    // Caller-supplied Host suppresses default Host: localhost; .host replaces prior Host.
+    let via_hdr: str = wire_str(TestReq.get("/").header("Host", "a.test"))
+    assert !via_hdr.contains("localhost")
+    assert via_hdr.contains("Host: a.test\r\n")
+
+    let via_host: TestReq = TestReq.get("/")
+        .header("host", "old.test")
+        .host("api.example:8443")
+        .sni("api.example")
+    assert via_host.req_method() is Method.Get
+    assert via_host.req_target() == "/"
+    assert via_host.host_header() == .Some("api.example:8443")
+    assert via_host.tls_sni() == .Some("api.example")
+    let host_wire: str = wire_str(via_host)
+    assert !host_wire.contains("old.test")
+    assert !host_wire.contains("localhost")
+    assert host_wire.contains("Host: api.example:8443\r\n")
+
+    // body_json replaces prior Content-Type and emits exact Content-Length.
+    let json_wire: str = wire_str(
+        TestReq.post("/j").header("Content-Type", "text/plain").body_json("{\"k\":1}")
+    )
+    assert !json_wire.contains("text/plain")
+    assert json_wire.contains("Content-Type: application/json\r\n")
+    assert json_wire.ends_with("Content-Length: 7\r\n\r\n{\"k\":1}")
+
+    // Non-empty body on GET/DELETE gets Content-Length; Transfer-Encoding suppresses it.
+    assert wire_str(TestReq.delete("/d").body_text("why")).ends_with("Content-Length: 3\r\n\r\nwhy")
+    let chunked_wire: str = wire_str(
+        TestReq.post("/c").header("Transfer-Encoding", "chunked").body_text("2\r\nhi\r\n0\r\n\r\n")
+    )
+    assert !chunked_wire.contains("Content-Length")
+
+    // Binary body preserves NUL bytes.
+    let bin_req: TestReq = TestReq.post("/b").body_bytes(b"a\0b")
+    assert std.bytes.eq(bin_req.body_view(), b"a\0b")
+    assert (try bin_req.to_http1_bytes()) is .Ok(_)
+
+    // Bracketed IPv6 host with port and single-label SNI are accepted.
+    assert wire_str(TestReq.get("/").host("[::1]:8080").sni("localhost")).contains("Host: [::1]:8080\r\n")
+
+    // expect_continue replaces any prior Expect header without duplicating it.
+    let ec_wire: str = wire_str(TestReq.post("/u").header("Expect", "other").expect_continue().expect_continue())
+    assert ec_wire == "POST /u HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n"
+}
+
+test "testkit: TestReq rejects CR/LF/NUL injection in target, headers, host, and SNI" {
+    assert (try TestReq.get("").to_http1_bytes()) is .Err(.EmptyTarget)
+    assert (try TestReq.get("/a\r\nEvil: 1").to_http1_bytes()) is .Err(.BadTargetByte { byte: '\r', .. })
+    assert (try TestReq.get("/a\nb").to_http1_bytes()) is .Err(.BadTargetByte { byte: '\n', .. })
+    assert (try TestReq.get("/a\0b").to_http1_bytes()) is .Err(.BadTargetByte { byte: 0, .. })
+    assert (try TestReq.get("/a b").to_http1_bytes()) is .Err(.BadTargetByte { byte: ' ', .. })
+
+    assert (try TestReq.get("/").header("", "1").to_http1_bytes()) is .Err(.BadHeader(.EmptyName))
+    assert (try TestReq.get("/").header("Bad Name", "1").to_http1_bytes()) is .Err(.BadHeader(.BadNameByte { .. }))
+    assert (try TestReq.get("/").header("X\r\nY", "1").to_http1_bytes()) is .Err(.BadHeader(.BadNameByte { .. }))
+    assert (try TestReq.get("/").header("X-Ok", "a\r\nEvil: 1").to_http1_bytes()) is .Err(.BadHeader(.BadValueByte { .. }))
+    assert (try TestReq.get("/").header("X-Ok", "a\nb").to_http1_bytes()) is .Err(.BadHeader(.BadValueByte { .. }))
+    assert (try TestReq.get("/").header("X-Ok", "a\0b").to_http1_bytes()) is .Err(.BadHeader(.BadValueByte { .. }))
+    assert (try TestReq.get("/").header("X-Ok", "a\x7fb").to_http1_bytes()) is .Err(.BadHeader(.BadValueByte { .. }))
+
+    assert (try TestReq.get("/").host("").to_http1_bytes()) is .Err(.EmptyHost)
+    assert (try TestReq.get("/").host("bad\r\nhost").to_http1_bytes()) is .Err(.BadHost)
+    assert (try TestReq.get("/").sni("").to_http1_bytes()) is .Err(.EmptySni)
+    assert (try TestReq.get("/").sni("bad\nsni").to_http1_bytes()) is .Err(.BadSni)
+
+    let counts = std.sync.Shared.new_mutex(TestkitCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    provide { TestkitApp(counts) } {
+        let res: TestRes = call_req(TestReq.get("/hello").header("X-Bad", "1\r\nX-Inject: 2"))
+        assert res.status == 400
+        assert !res.is_ok()
+        assert res.closed
+        assert res.error is .Some(.InvalidRequest(.BadHeader(_)))
+        let handles: u64 = std.sync.Shared.with_mutex(counts, |mut st: TestkitCounts| -> u64 { st.handles })
+        assert handles == 0
+    }
+}
+
+test "testkit: call_req dispatches GET, POST JSON, repeated headers, status codes, HEAD, and 204" {
+    let counts = std.sync.Shared.new_mutex(TestkitCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    provide { TestkitApp(counts) } {
+        // GET with route params, query string, route_pattern(), Host, and case-insensitive header lookup.
+        let r_get: TestRes = call_req(
+            TestReq.get("/orgs/acme/items/77?tab=open&p=2").host("shop.test")
+        )
+        assert r_get.status == 200
+        assert r_get.is_ok()
+        assert !r_get.saw_continue
+        assert !r_get.closed
+        assert r_get.error is .None
+        assert r_get.body_text()? == "acme|77|tab=open&p=2|/orgs/{org}/items/{id}|shop.test"
+        assert r_get.header("x-custom") == .Some("alpha")
+        assert r_get.header("X-CUSTOM") == .Some("alpha")
+        assert r_get.has_header("x-custom")
+        assert !r_get.has_header("x-missing")
+        assert r_get.content_type() == .Some("text/plain")
+
+        // POST JSON + Content-Length + repeated Set-Cookie via headers_all.
+        let r_post: TestRes = call_req(TestReq.post("/echo").body_json("{\"ok\":true}"))
+        assert r_post.status == 201
+        assert r_post.is_ok()
+        assert r_post.content_type() == .Some("application/json")
+        assert r_post.header("x-saw-ct") == .Some("application/json")
+        assert r_post.header("content-length") == .Some("11")
+        assert r_post.body_text()? == "{\"ok\":true}"
+        let cookies: Vec<str> = r_post.headers_all("set-cookie")
+        assert cookies.len() == 2
+        assert cookies[0] == "a=1; Path=/"
+        assert cookies[1] == "b=2; HttpOnly"
+
+        // Binary body makes body_text() fail with Malformed.
+        let r_bin: TestRes = call_req(TestReq.get("/binary"))
+        assert r_bin.status == 200
+        assert r_bin.body.len() == 3
+        assert (try r_bin.body_text()) is .Err(_)
+
+        // 404 Not Found.
+        let r_404: TestRes = call_req(TestReq.get("/missing"))
+        assert r_404.status == 404
+        assert !r_404.is_ok()
+
+        // 405 Method Not Allowed with Allow header.
+        let r_405: TestRes = call_req(TestReq.delete("/hello"))
+        assert r_405.status == 405
+        assert r_405.header("allow") == .Some("GET, HEAD")
+
+        // HEAD omits body while preserving Content-Length.
+        let r_head: TestRes = call_req(TestReq.head("/hello"))
+        assert r_head.status == 200
+        assert r_head.body.len() == 0
+        assert r_head.header("content-length") == .Some("11")
+
+        // 204 No Content and 304 Not Modified omit body and Content-Length.
+        let r_204: TestRes = call_req(TestReq.get("/empty"))
+        assert r_204.status == 204
+        assert r_204.body.len() == 0
+        assert !r_204.has_header("content-length")
+
+        let r_304: TestRes = call_req(TestReq.get("/not-modified"))
+        assert r_304.status == 304
+        assert r_304.body.len() == 0
+        assert r_304.header("etag") == .Some("\"v1\"")
+
+        // Connection: close and call_req max_body enforcement.
+        let r_close: TestRes = call_req(TestReq.get("/hello").header("Connection", "close"))
+        assert r_close.status == 200
+        assert r_close.closed
+
+        let r_big: TestRes = call_req(TestReq.post("/echo").body_text("123456"), Config { max_body: 4 })
+        assert r_big.status == 413
+        assert r_big.closed
+
+        // Ungated call_req emits 100 Continue and preserves Connection: close after the body.
+        let r_ec: TestRes = call_req(
+            TestReq.post("/echo").header("Connection", "close").expect_continue().body_text("hi")
+        )
+        assert r_ec.status == 201
+        assert r_ec.saw_continue
+        assert r_ec.closed
+        assert r_ec.body_text()? == "hi"
+    }
+
+    // RouteConflict surfaces as 500 with TestCallError.RouteConflict.
+    provide { TestkitDupApp } {
+        let r_dup: TestRes = call_req(TestReq.get("/dup"))
+        assert r_dup.status == 500
+        assert r_dup.closed
+        assert r_dup.error is .Some(.RouteConflict(_))
+    }
+}
+
+test "testkit: call_gated handles Expect 100-continue continue, proceed, and early reply" {
+    let counts = std.sync.Shared.new_mutex(TestkitCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    let cfg: Config = Config { max_body: 16 }
+
+    provide { TestkitApp(counts), TestkitGate(counts) } {
+        // ContinueThenProceed emits 100 Continue, then delivers body to App.handle.
+        let r_ok: TestRes = call_gated(
+            TestReq.post("/echo").header("X-Gate", "continue").expect_continue().body_text("payload"),
+            cfg,
+        )
+        assert r_ok.status == 201
+        assert r_ok.saw_continue
+        assert !r_ok.closed
+        assert r_ok.body_text()? == "payload"
+
+        // Manual Expect: 100-continue header also runs the two-phase handshake.
+        let r_hdr: TestRes = call_gated(
+            TestReq.post("/echo").header("X-Gate", "continue").header("Expect", "100-continue").body_text("ok"),
+            cfg,
+        )
+        assert r_hdr.status == 201
+        assert r_hdr.saw_continue
+        assert r_hdr.body_text()? == "ok"
+
+        // Proceed suppresses 100 Continue, then delivers body.
+        let r_proc: TestRes = call_gated(
+            TestReq.post("/echo").header("X-Gate", "proceed").expect_continue().body_text("go"),
+            cfg,
+        )
+        assert r_proc.status == 201
+        assert !r_proc.saw_continue
+        assert r_proc.body_text()? == "go"
+
+        // Early Reply(401) and Reply(413) withhold body and close connection without 100 Continue.
+        let r_401: TestRes = call_gated(
+            TestReq.post("/echo").header("X-Gate", "401").expect_continue().body_text("secret"),
+            cfg,
+        )
+        assert r_401.status == 401
+        assert !r_401.saw_continue
+        assert r_401.closed
+        assert r_401.body_text()? == "nope"
+
+        let r_413: TestRes = call_gated(
+            TestReq.post("/echo").header("X-Gate", "413").expect_continue().body_text("secret"),
+            cfg,
+        )
+        assert r_413.status == 413
+        assert !r_413.saw_continue
+        assert r_413.closed
+
+        // Oversized Content-Length refuses with 413 before sending body or 100 Continue.
+        let r_cap: TestRes = call_gated(
+            TestReq.post("/echo").header("X-Gate", "continue").expect_continue().body_text("01234567890123456789"),
+            cfg,
+        )
+        assert r_cap.status == 413
+        assert !r_cap.saw_continue
+        assert r_cap.closed
+
+        // Interim 101 Reply is dropped by Conn and closes with IncompleteResponse (no body sent).
+        let r_101: TestRes = call_gated(
+            TestReq.post("/echo").header("X-Gate", "101").expect_continue().body_text("secret"),
+            cfg,
+        )
+        assert r_101.status == 0
+        assert !r_101.saw_continue
+        assert r_101.closed
+        assert r_101.error is .Some(.IncompleteResponse)
+
+        let (checks, handles): (u64, u64) = std.sync.Shared.with_mutex(counts, |mut st: TestkitCounts| -> (u64, u64) {
+            (st.checks, st.handles)
+        })
+        assert checks == 7
+        assert handles == 3
+    }
+}
+
+test "testkit: call_stream drives StreamApp check_head, chunked, SSE, upgrade, HEAD, and errors" {
+    let counts = std.sync.Shared.new_mutex(TestkitCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+
+    provide { TestkitStreamApp(counts) } {
+        let r_up: TestRes = call_stream(
+            TestReq.post("/upload").expect_continue().body_text("streamed"),
+            Config {},
+        )
+        assert r_up.status == 200
+        assert r_up.saw_continue
+        assert !r_up.closed
+        assert r_up.body_text()? == "streamed"
+
+        let r_deny: TestRes = call_stream(
+            TestReq.post("/upload").header("X-Deny", "1").expect_continue().body_text("secret"),
+            Config {},
+        )
+        assert r_deny.status == 401
+        assert !r_deny.saw_continue
+        assert r_deny.closed
+
+        let r_chunk: TestRes = call_stream(TestReq.get("/chunked"), Config {})
+        assert r_chunk.status == 200
+        assert r_chunk.body_text()? == "hello world"
+        assert !r_chunk.closed
+
+        let r_sse: TestRes = call_stream(TestReq.get("/events"), Config {})
+        assert r_sse.status == 200
+        assert r_sse.content_type() == .Some("text/event-stream")
+        assert r_sse.error is .None
+
+        let r_ws: TestRes = call_stream(
+            TestReq.get("/ws")
+                .header("Upgrade", "websocket")
+                .header("Connection", "Upgrade")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("Sec-WebSocket-Version", "13"),
+            Config {},
+        )
+        assert r_ws.status == 101
+        assert r_ws.header("upgrade") == .Some("websocket")
+        assert r_ws.error is .None
+
+        let r_close: TestRes = call_stream(TestReq.get("/close-body"), Config {})
+        assert r_close.status == 200
+        assert r_close.closed
+        assert r_close.body_text()? == "until-eof"
+
+        let r_head: TestRes = call_stream(TestReq.head("/head-only"), Config {})
+        assert r_head.status == 200
+        assert r_head.body.len() == 0
+
+        let r_trunc: TestRes = call_stream(TestReq.get("/truncated"), Config {})
+        assert r_trunc.status == 0
+        assert r_trunc.error is .Some(.IncompleteResponse)
+
+        let r_bad: TestRes = call_stream(TestReq.get("/bad-chunk"), Config {})
+        assert r_bad.status == 0
+        assert r_bad.error is .Some(.BadResponse { .. })
+
+        let (checks, handles): (u64, u64) = std.sync.Shared.with_mutex(counts, |mut st: TestkitCounts| -> (u64, u64) {
+            (st.checks, st.handles)
+        })
+        assert checks == 9
+        assert handles == 8
+    }
+}
+
+test "testkit: call_raw handles malformed requests, OPTIONS *, raw %2F, HEAD, HTTP/1.0, and truncation" {
+    let counts = std.sync.Shared.new_mutex(TestkitCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+
+    provide { TestkitApp(counts) } {
+        let r_bad: TestRes = call_raw(b"NOT_HTTP\r\n\r\n", Config {})
+        assert r_bad.status == 400
+        assert r_bad.closed
+        assert r_bad.error is .None
+
+        // Raw `%2F` without an opt-in Encoded param is rejected as BadTarget (400 + close).
+        let r_enc: TestRes = call_raw(b"GET /users/a%2Fb HTTP/1.1\r\nHost: localhost\r\n\r\n", Config {})
+        assert r_enc.status == 400
+        assert r_enc.closed
+        assert r_enc.error is .None
+
+        let r_head: TestRes = call_raw(b"HEAD /hello HTTP/1.1\r\nHost: localhost\r\n\r\n", Config {})
+        assert r_head.status == 200
+        assert r_head.body.len() == 0
+        assert r_head.header("content-length") == .Some("11")
+
+        let r_10: TestRes = call_raw(b"GET /hello HTTP/1.0\r\n\r\n", Config {})
+        assert r_10.status == 200
+        assert r_10.closed
+        assert r_10.body_text()? == "hello world"
+
+        let r_opt: TestRes = call_raw(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n", Config {})
+        assert r_opt.error is .None
+        assert r_opt.status == 204
+        assert r_opt.header("allow") == .Some("GET, HEAD, POST, OPTIONS")
+
+        let r_bad_star: TestRes = call_raw(b"GET * HTTP/1.1\r\nHost: localhost\r\n\r\n", Config {})
+        assert r_bad_star.status == 400
+        assert r_bad_star.closed
+
+        // Pipelined requests return the first complete response.
+        let r_pipe: TestRes = call_raw(
+            b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\nGET /users/42 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            Config {},
+        )
+        assert r_pipe.status == 200
+        assert r_pipe.body_text()? == "hello world"
+
+        let r_trunc: TestRes = call_raw(b"GET /hello HTTP/1.1\r\nHost: localhost\r\n", Config {})
+        assert r_trunc.status == 0
+        assert r_trunc.error is .Some(.IncompleteResponse)
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TestkitPayload {
+    name: str,
+    count: u64,
+}
+
+test "testkit: TestReq.bearer replaces Authorization and rejects invalid tokens" {
+    let wire: str = wire_str(
+        TestReq.get("/me")
+            .header("authorization", "Basic old")
+            .bearer("tok_123.abc-XYZ")
+    )
+    assert !wire.contains("Basic old")
+    assert wire.contains("Authorization: Bearer tok_123.abc-XYZ\r\n")
+
+    // Empty, whitespace, CR/LF, and non-ASCII tokens fail with parity to ClientRequest.with_bearer.
+    assert (try TestReq.get("/").bearer("").to_http1_bytes()) is .Err(.BadHeader(.EmptyBearerToken))
+    assert (try TestReq.get("/").bearer("a b").to_http1_bytes())
+        is .Err(.BadHeader(.BadValueByte { at: 8u64, byte: ' ', .. }))
+    assert (try TestReq.get("/").bearer("a\tb").to_http1_bytes())
+        is .Err(.BadHeader(.BadValueByte { at: 8u64, byte: '\t', .. }))
+    assert (try TestReq.get("/").bearer("a\r\nX: 1").to_http1_bytes())
+        is .Err(.BadHeader(.BadValueByte { at: 8u64, byte: '\r', .. }))
+    assert (try TestReq.get("/").bearer("toké").to_http1_bytes())
+        is .Err(.BadHeader(.BadValueByte { at: 10u64, byte: 0xc3u8, .. }))
+
+    // Long token (>= 24 bytes) exercises the ByteSet path.
+    let long_ok: str = "abcdefghijklmnopqrstuvwxyz012345"
+    assert wire_str(TestReq.get("/").bearer(long_ok)).contains("Authorization: Bearer ${long_ok}\r\n")
+    let long_bad: str = "abcdefghijklmnopqrstuvwxyz012345 bad"
+    assert (try TestReq.get("/").bearer(long_bad).to_http1_bytes())
+        is .Err(.BadHeader(.BadValueByte { at: 39u64, byte: ' ', .. }))
+
+    // First recorded error wins, and invalid bearer leaves request rejected.
+    let dup_wire: str = wire_str(TestReq.get("/").bearer("first").bearer("second"))
+    assert !dup_wire.contains("first")
+    assert dup_wire.contains("Authorization: Bearer second\r\n")
+}
+
+test "testkit: TestReq.json and TestRes.json round-trip and report Malformed or Bad errors" {
+    let counts = std.sync.Shared.new_mutex(TestkitCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+
+    let sent: TestkitPayload = TestkitPayload { name: "café", count: 7u64 }
+    provide { TestkitApp(counts) } {
+        let res: TestRes = call_req(
+            TestReq.post("/echo")
+                .header("Content-Type", "text/plain")
+                .json(sent)
+        )
+        assert res.is_ok()
+        assert res.header("x-saw-ct") == .Some("application/json")
+        let got: TestkitPayload = res.json<TestkitPayload>()?
+        assert got.name == "café" && got.count == 7u64
+
+        let bin: TestRes = call_req(TestReq.get("/binary"))
+        let is_malformed: bool = try {
+            let _ = bin.json<TestkitPayload>()?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            std.json.Bad { .. } => false,
+        }
+        assert is_malformed
+
+        let plain: TestRes = call_req(TestReq.get("/hello"))
+        let is_bad_json: bool = try {
+            let _ = plain.json<TestkitPayload>()?
+            false
+        } catch {
+            std.Malformed { .. } => false,
+            std.json.Bad { .. } => true,
+        }
+        assert is_bad_json
+    }
+}

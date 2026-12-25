@@ -1,0 +1,1151 @@
+/// Pure offline tests for `http.Client.Decompress`, `http.Client.DecompressWith`,
+/// `http.decode_content`, `http.ContentEncodings`, and `http.DecompressConfig`.
+namespace http
+
+priv fn dec_test_headers(encoding: str, extra: [(str, str)]) -> ClientHeaders {
+    let h: ClientHeaders = ClientHeaders.new()
+    if encoding.len() > 0u64 {
+        h.set("Content-Encoding", encoding) ?? ()
+    }
+    for i in 0u64..extra.len() {
+        h.append(extra[i].0, extra[i].1) ?? ()
+    }
+    h
+}
+
+priv fn dec_test_pattern(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    for i in 0u64..len {
+        out.push(((i * 31u64 + 17u64) % 251u64).to_u8())
+    }
+    out
+}
+
+priv fn dec_test_read_all_step(mut body: BodyHandle, step: u64) -> Vec<u8> needs { Client } fails { ClientError } {
+    let out: Vec<u8> = []
+    loop {
+        let chunk: ClientBodyChunk = Client.read_body(mut body, step)?
+        assert chunk.data.len() <= step
+        if !chunk.done {
+            assert chunk.data.len() > 0u64
+        }
+        out.push_bytes(chunk.data.view_of())
+        if chunk.done {
+            break
+        }
+    }
+    out
+}
+
+/// Minimal valid RFC 8878 empty zstd frame declaring a 128 MiB window (`window_log = 27`,
+/// `wd = (27 - 10) << 3 = 0x88`) with no `Frame_Content_Size` and one empty final raw block.
+priv fn dec_test_zstd_128m_window_frame() -> Vec<u8> {
+    [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8, 0x88u8, 0x01u8, 0x00u8, 0x00u8]
+}
+
+test "decode_content round-trips gzip, zstd, deflate, identity, and empty bodies" {
+    let payload: Vec<u8> = dec_test_pattern(4_096u64)
+    let gz: Vec<u8> = std.compress.gzip.compress(payload.view_of())
+    let zs: Vec<u8> = std.compress.zstd.compress(payload.view_of())
+    let df: Vec<u8> = std.compress.deflate.deflate_zlib(payload.view_of())
+
+    assert decode_content("gzip", gz.view_of(), 8_192u64)? == payload
+    assert decode_content("  GZip \t", gz.view_of(), 8_192u64)? == payload
+    assert decode_content("identity, gzip", gz.view_of(), 8_192u64)? == payload
+    assert decode_content("zstd", zs.view_of(), 8_192u64)? == payload
+    assert decode_content("deflate", df.view_of(), 8_192u64)? == payload
+    assert decode_content("identity", payload.view_of(), 8_192u64)? == payload
+    assert decode_content("", payload.view_of(), 8_192u64)? == payload
+
+    // Empty payloads never fail as corrupt headers for supported codings.
+    assert decode_content("gzip", b"", 0u64)? == []
+    assert decode_content("zstd", b"", 0u64)? == []
+    assert decode_content("deflate", b"", 0u64)? == []
+    assert decode_content("identity", b"", 0u64)? == []
+
+    // Compressed empty payload with max_bytes == 0 succeeds.
+    let gz_empty: Vec<u8> = std.compress.gzip.compress(b"")
+    let zs_empty: Vec<u8> = std.compress.zstd.compress(b"")
+    let df_empty: Vec<u8> = std.compress.deflate.deflate_zlib(b"")
+    assert decode_content("gzip", gz_empty.view_of(), 0u64)? == []
+    assert decode_content("zstd", zs_empty.view_of(), 0u64)? == []
+    assert decode_content("deflate", df_empty.view_of(), 0u64)? == []
+
+    // Unsupported and stacked encodings fail Decode (even on empty input).
+    let br_res: Result<Vec<u8>, ResponseError> = try decode_content("br", b"", 1_024u64)
+    assert br_res is .Err(ResponseError.Decode { .. })
+    let stacked_res: Result<Vec<u8>, ResponseError> = try decode_content("gzip, deflate", gz.view_of(), 8_192u64)
+    assert stacked_res is .Err(ResponseError.Decode { .. })
+    let dup_res: Result<Vec<u8>, ResponseError> = try decode_content("gzip, gzip", gz.view_of(), 8_192u64)
+    assert dup_res is .Err(ResponseError.Decode { .. })
+}
+
+test "Client.Decompress round-trips gzip, zstd, and deflate across execute and tiny streaming chunks" {
+    let payload: Vec<u8> = dec_test_pattern(3_000u64)
+    let gz: Vec<u8> = std.compress.gzip.compress(payload.view_of())
+    let zs: Vec<u8> = std.compress.zstd.compress(payload.view_of())
+    let df: Vec<u8> = std.compress.deflate.deflate_zlib(payload.view_of())
+
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        let gz_h: ClientHeaders = dec_test_headers("gzip", [("Content-Length", "${gz.len()}"), ("ETag", "\"v1\""), ("X-Keep", "yes")])
+        let zs_h: ClientHeaders = dec_test_headers("ZSTD", [("Content-Length", "${zs.len()}"), ("ETag", "W/\"weak1\"")])
+        let df_h: ClientHeaders = dec_test_headers("deflate", [("Content-Length", "${df.len()}"), ("ETag", "\"v2\"")])
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gz" }, 200u16, move gz_h, gz.clone()))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zs" }, 200u16, move zs_h, zs.clone()))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/df" }, 200u16, move df_h, df.clone()))
+
+        provide { Client.Decompress(65_536u64) } {
+            // Client.execute round-trips + header stripping + ETag weakening.
+            let r_gz: ClientResponse = Client.get("https://example.test/gz")?
+            assert r_gz.body == payload
+            assert r_gz.header("Content-Encoding").is_none()
+            assert r_gz.header("Content-Length").is_none()
+            assert r_gz.header("ETag") == .Some("W/\"v1\"")
+            assert r_gz.header("X-Keep") == .Some("yes")
+
+            let r_zs: ClientResponse = Client.get("https://example.test/zs")?
+            assert r_zs.body == payload
+            assert r_zs.header("Content-Encoding").is_none()
+            assert r_zs.header("Content-Length").is_none()
+            assert r_zs.header("ETag") == .Some("W/\"weak1\"")
+
+            let r_df: ClientResponse = Client.get("https://example.test/df")?
+            assert r_df.body == payload
+            assert r_df.header("Content-Encoding").is_none()
+            assert r_df.header("Content-Length").is_none()
+            assert r_df.header("ETag") == .Some("W/\"v2\"")
+
+            // Client.open streaming with tiny 7-byte and 1-byte reads AND chunked upstream.
+            ClientStubCtrl.set_chunk_size(5u64)
+            let paths: [str] = ["https://example.test/gz", "https://example.test/zs", "https://example.test/df"]
+            for i in 0u64..paths.len() {
+                let opened7: OpenedResponse = Client.open(ClientRequest.get(paths[i]))?
+                let (_, _, body7): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened7)
+                let got7_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body7, 7u64)
+                Client.close_body(move body7)?
+                let got7: Vec<u8> = got7_res?
+                assert got7 == payload
+                assert ClientStubCtrl.open_body_count() == 0u64
+            }
+
+            ClientStubCtrl.set_chunk_size(1u64)
+            for i in 0u64..paths.len() {
+                let opened1: OpenedResponse = Client.open(ClientRequest.get(paths[i]))?
+                let (_, _, body1): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened1)
+                let got1_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body1, 1u64)
+                Client.close_body(move body1)?
+                let got1: Vec<u8> = got1_res?
+                assert got1 == payload
+                assert ClientStubCtrl.open_body_count() == 0u64
+            }
+        }
+        let sent: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert sent[0u64].headers.get("Accept-Encoding") == .Some("zstd, gzip, deflate")
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Decompress passes through caller Accept-Encoding, Range, HEAD, disabled, and unrequested encodings" {
+    let raw_gz: Vec<u8> = std.compress.gzip.compress(b"hello world")
+    let raw_br: Vec<u8> = [0x8bu8, 0x05u8, 0x80u8, 0x68u8, 0x65u8, 0x6cu8, 0x6cu8, 0x6fu8, 0x03u8]
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        let stub_issuer: u64 = ClientStubCtrl.issuer_id()
+        ClientStubCtrl.add_route(StubRoute.ok(
+            Method.Get,
+            StubMatch.Exact { path: "/gz" },
+            200u16,
+            dec_test_headers("gzip", [("Content-Length", "${raw_gz.len()}"), ("ETag", "\"s\"")]),
+            raw_gz.clone(),
+        ))
+        ClientStubCtrl.add_route(StubRoute.ok(
+            Method.Head,
+            StubMatch.Exact { path: "/gz" },
+            200u16,
+            dec_test_headers("gzip", [("Content-Length", "${raw_gz.len()}"), ("ETag", "\"s\"")]),
+            [],
+        ))
+        ClientStubCtrl.add_route(StubRoute.ok(
+            Method.Get,
+            StubMatch.Exact { path: "/br" },
+            200u16,
+            dec_test_headers("br", [("ETag", "\"b\"")]),
+            raw_br.clone(),
+        ))
+        ClientStubCtrl.add_route(StubRoute.ok(
+            Method.Get,
+            StubMatch.Exact { path: "/id" },
+            200u16,
+            dec_test_headers("identity", []),
+            raw_gz.clone(),
+        ))
+        ClientStubCtrl.add_route(StubRoute.ok(
+            Method.Get,
+            StubMatch.Exact { path: "/204" },
+            204u16,
+            dec_test_headers("gzip", []),
+            [],
+        ))
+        ClientStubCtrl.add_route(StubRoute.ok(
+            Method.Get,
+            StubMatch.Exact { path: "/304" },
+            304u16,
+            dec_test_headers("gzip", [("ETag", "\"s\"")]),
+            [],
+        ))
+        ClientStubCtrl.add_route(StubRoute.ok(
+            Method.Get,
+            StubMatch.Exact { path: "/zero" },
+            200u16,
+            dec_test_headers("gzip", [("Content-Length", "0")]),
+            [],
+        ))
+        ClientStubCtrl.add_route(StubRoute.ok(
+            Method.Get,
+            StubMatch.Exact { path: "/empty-chunked" },
+            200u16,
+            dec_test_headers("gzip", []),
+            [],
+        ))
+
+        provide { Client.Decompress(65_536u64) } {
+            // Caller Accept-Encoding: identity -> untouched (not modified, not decoded).
+            let req_id: ClientRequest = ClientRequest.get("https://example.test/gz")
+                .with_header("Accept-Encoding", "identity")?
+            let opened_id: OpenedResponse = Client.open(req_id)?
+            let (_, hdr_id, body_id): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened_id)
+            assert hdr_id.get("Content-Encoding") == .Some("gzip")
+            assert hdr_id.get("ETag") == .Some("\"s\"")
+            let bytes_id_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body_id, 64u64)
+            Client.close_body(move body_id)?
+            let bytes_id: Vec<u8> = bytes_id_res?
+            assert bytes_id == raw_gz
+            assert ClientStubCtrl.open_body_count() == 0u64
+
+            // Caller Accept-Encoding: gzip -> untouched.
+            let req_cg: ClientRequest = ClientRequest.get("https://example.test/gz")
+                .with_header("accept-encoding", "gzip")?
+            let r_cg: ClientResponse = Client.execute(req_cg)?
+            assert r_cg.body == raw_gz
+            assert r_cg.header("Content-Encoding") == .Some("gzip")
+
+            // Caller Range -> untouched.
+            let req_rng: ClientRequest = ClientRequest.get("https://example.test/gz")
+                .with_header("Range", "bytes=0-3")?
+            let r_rng: ClientResponse = Client.execute(req_rng)?
+            assert r_rng.body == raw_gz
+            assert r_rng.header("Content-Encoding") == .Some("gzip")
+
+            // HEAD -> untouched.
+            let r_head: ClientResponse = Client.head("https://example.test/gz")?
+            assert r_head.body == []
+            assert r_head.header("Content-Encoding") == .Some("gzip")
+            assert r_head.header("ETag") == .Some("\"s\"")
+
+            // Unrequested single coding `br` -> passthrough untouched.
+            let r_br: ClientResponse = Client.get("https://example.test/br")?
+            assert r_br.body == raw_br
+            assert r_br.header("Content-Encoding") == .Some("br")
+            assert r_br.header("ETag") == .Some("\"b\"")
+
+            // `identity` response -> passthrough untouched.
+            let r_id: ClientResponse = Client.get("https://example.test/id")?
+            assert r_id.body == raw_gz
+
+            // 204, 304, Content-Length: 0 -> passthrough untouched without error.
+            let r_204: ClientResponse = Client.get("https://example.test/204")?
+            assert r_204.status == 204u16
+            assert r_204.body == []
+            assert r_204.header("Content-Encoding") == .Some("gzip")
+
+            let r_304: ClientResponse = Client.get("https://example.test/304")?
+            assert r_304.status == 304u16
+            assert r_304.body == []
+            assert r_304.header("ETag") == .Some("\"s\"")
+
+            let r_zero: ClientResponse = Client.get("https://example.test/zero")?
+            assert r_zero.status == 200u16
+            assert r_zero.body == []
+            assert r_zero.header("Content-Encoding") == .Some("gzip")
+
+            // 0-byte body with Content-Encoding: gzip and no Content-Length -> empty chunk, no error.
+            let r_empty: ClientResponse = Client.get("https://example.test/empty-chunked")?
+            assert r_empty.body == []
+            assert r_empty.header("Content-Encoding").is_none()
+        }
+
+        // All encodings disabled -> passthrough untouched (no Accept-Encoding added).
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                encodings: ContentEncodings { gzip: false, zstd: false, deflate: false },
+            }),
+        } {
+            let r_off: ClientResponse = Client.get("https://example.test/gz")?
+            assert r_off.body == raw_gz
+            assert r_off.header("Content-Encoding") == .Some("gzip")
+        }
+
+        // gzip_only -> advertises only gzip; zstd/deflate/br pass through; gzip decodes.
+        let sent: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert sent[0u64].headers.get("Accept-Encoding") == .Some("identity")
+        assert sent[1u64].headers.get("Accept-Encoding") == .Some("gzip")
+        assert sent[2u64].headers.get("Accept-Encoding").is_none()
+        assert sent[3u64].headers.get("Accept-Encoding").is_none()
+        assert sent[sent.len() - 1u64].headers.get("Accept-Encoding").is_none()
+        assert stub_issuer != 0u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.DecompressWith enforces ContentEncodings.gzip_only and exact deflate boundary" {
+    let zs: Vec<u8> = std.compress.zstd.compress(b"keep-compressed")
+    let short_df: Vec<u8> = std.compress.deflate.deflate_zlib(b"hello")
+    assert short_df.len() > 5u64
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zs" }, 200u16, dec_test_headers("zstd", []), zs.clone()))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gz" }, 200u16, dec_test_headers("gzip", []), std.compress.gzip.compress(b"ok")))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/df5" }, 200u16, dec_test_headers("deflate", []), short_df.clone()))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/df6" }, 200u16, dec_test_headers("deflate", []), std.compress.deflate.deflate_zlib(b"hello!")))
+
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 5u64,
+                encodings: ContentEncodings.gzip_only(),
+            }),
+        } {
+            let r_gz: ClientResponse = Client.get("https://example.test/gz")?
+            assert r_gz.text()? == "ok"
+            let r_zs: ClientResponse = Client.get("https://example.test/zs")?
+            assert r_zs.body == zs
+            assert r_zs.header("Content-Encoding") == .Some("zstd")
+        }
+        let sent: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert sent[0u64].headers.get("Accept-Encoding") == .Some("gzip")
+
+        // Exact max_bytes=5 for deflate "hello" (wire > 5 due to zlib framing) succeeds; 6 fails BodyTooLarge.
+        provide { Client.Decompress(5u64) } {
+            let r_ok: ClientResponse = Client.get("https://example.test/df5")?
+            assert r_ok.text()? == "hello"
+            let r_big: Result<ClientResponse, ClientError> = try Client.get("https://example.test/df6")
+            assert r_big is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { max: 5u64, .. }, .. })
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Decompress rejects zip bombs, zstd window bombs, and stacked encodings with zero handle leaks" {
+    let zeros: Vec<u8> = Vec.filled(2_097_152u64, 0u8)
+    let gz_bomb: Vec<u8> = std.compress.gzip.compress(zeros.view_of())
+    let zs_bomb: Vec<u8> = std.compress.zstd.compress(zeros.view_of())
+    let df_bomb: Vec<u8> = std.compress.deflate.deflate_zlib(zeros.view_of())
+    let zs_win: Vec<u8> = dec_test_zstd_128m_window_frame()
+    let gz_ok: Vec<u8> = std.compress.gzip.compress(b"ok")
+
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gz-bomb" }, 200u16, dec_test_headers("gzip", []), gz_bomb))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zs-bomb" }, 200u16, dec_test_headers("zstd", []), zs_bomb))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/df-bomb" }, 200u16, dec_test_headers("deflate", []), df_bomb))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zs-win" }, 200u16, dec_test_headers("zstd", []), zs_win))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/stack-same" }, 200u16, dec_test_headers("gzip, gzip", []), gz_ok.clone()))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/stack-diff" }, 200u16, dec_test_headers("gzip, deflate", []), gz_ok.clone()))
+        let two_lines: ClientHeaders = ClientHeaders.new()
+        two_lines.append("Content-Encoding", "gzip")?
+        two_lines.append("Content-Encoding", "zstd")?
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/stack-lines" }, 200u16, move two_lines, gz_ok.clone()))
+
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 65_536u64,
+                max_zstd_window: 1_048_576u64,
+            }),
+        } {
+            let e_gz: Result<ClientResponse, ClientError> = try Client.get("https://example.test/gz-bomb")
+            assert e_gz is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 65_537u64, max: 65_536u64 }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+
+            let e_zs: Result<ClientResponse, ClientError> = try Client.get("https://example.test/zs-bomb")
+            assert e_zs is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 65_537u64, max: 65_536u64 }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+
+            let e_df: Result<ClientResponse, ClientError> = try Client.get("https://example.test/df-bomb")
+            assert e_df is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 65_537u64, max: 65_536u64 }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+
+            let e_win: Result<ClientResponse, ClientError> = try Client.get("https://example.test/zs-win")
+            assert e_win is .Err(ClientError.Response { kind: ResponseError.Decode { .. }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+
+            // Stacked encodings fail in open and close the inner handle immediately.
+            let e_s1: Result<ClientResponse, ClientError> = try Client.get("https://example.test/stack-same")
+            assert e_s1 is .Err(ClientError.Response { kind: ResponseError.Decode { .. }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+
+            let e_s2: Result<ClientResponse, ClientError> = try Client.get("https://example.test/stack-diff")
+            assert e_s2 is .Err(ClientError.Response { kind: ResponseError.Decode { .. }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+
+            let e_s3: Result<ClientResponse, ClientError> = try Client.get("https://example.test/stack-lines")
+            assert e_s3 is .Err(ClientError.Response { kind: ResponseError.Decode { .. }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Decompress rejects corrupt and truncated gzip, zstd, and deflate and closes inner handle immediately" {
+    let gz: Vec<u8> = std.compress.gzip.compress(b"hello world from blood http client")
+    let zs: Vec<u8> = std.compress.zstd.compress(b"hello world from blood http client")
+    let df: Vec<u8> = std.compress.deflate.deflate_zlib(b"hello world from blood http client")
+
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gz-bad" }, 200u16, dec_test_headers("gzip", []), [0x00u8, 0x01u8, 0x02u8]))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gz-trunc" }, 200u16, dec_test_headers("gzip", []), gz.slice(0u64, gz.len() - 4u64)))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zs-bad" }, 200u16, dec_test_headers("zstd", []), [0x00u8, 0x01u8, 0x02u8, 0x03u8]))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zs-trunc" }, 200u16, dec_test_headers("zstd", []), zs.slice(0u64, zs.len() - 3u64)))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/df-bad" }, 200u16, dec_test_headers("deflate", []), [0x78u8, 0x9cu8, 0xffu8, 0xffu8]))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/df-trunc" }, 200u16, dec_test_headers("deflate", []), df.slice(0u64, df.len() - 2u64)))
+
+        provide { Client.Decompress(65_536u64) } {
+            let paths: [str] = [
+                "https://example.test/gz-bad",
+                "https://example.test/gz-trunc",
+                "https://example.test/zs-bad",
+                "https://example.test/zs-trunc",
+                "https://example.test/df-bad",
+                "https://example.test/df-trunc",
+            ]
+            for i in 0u64..paths.len() {
+                let opened: OpenedResponse = Client.open(ClientRequest.get(paths[i]))?
+                let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+                let res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+                assert res is .Err(ClientError.Response { kind: ResponseError.Decode { .. }, .. })
+                // Inner handle is already closed before the caller calls close_body on the outer handle.
+                assert ClientStubCtrl.open_body_count() == 0u64
+                // Repeated read after fatal error continues to report failure cleanly.
+                let again: Result<ClientBodyChunk, ClientError> = try Client.read_body(mut body, 64u64)
+                assert again is .Err(ClientError.Response { kind: ResponseError.Decode { .. }, .. })
+                Client.close_body(move body)?
+                assert ClientStubCtrl.open_body_count() == 0u64
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Decompress handles max_bytes=0, read_body(0), and deflate wire caps" {
+    let gz_a: Vec<u8> = std.compress.gzip.compress(b"a")
+    let gz_empty: Vec<u8> = std.compress.gzip.compress(b"")
+    let df_big_wire: Vec<u8> = Vec.filled(4_096u64, 0x41u8)
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/a" }, 200u16, dec_test_headers("gzip", []), gz_a))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/empty" }, 200u16, dec_test_headers("gzip", []), gz_empty))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/df-wire" }, 200u16, dec_test_headers("deflate", []), df_big_wire))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/df-empty" }, 200u16, dec_test_headers("deflate", []), []))
+
+        provide { Client.Decompress(0u64) } {
+            let r_empty: ClientResponse = Client.get("https://example.test/empty")?
+            assert r_empty.body == []
+            let r_a: Result<ClientResponse, ClientError> = try Client.get("https://example.test/a")
+            assert r_a is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 1u64, max: 0u64 }, .. })
+        }
+
+        // read_body(mut body, 0) returns empty chunk without treating 0 as unbounded.
+        provide { Client.Decompress(65_536u64) } {
+            let opened: OpenedResponse = Client.open(ClientRequest.get("https://example.test/a"))?
+            let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let c0_res: Result<ClientBodyChunk, ClientError> = try Client.read_body(mut body, 0u64)
+            let rest_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 16u64)
+            Client.close_body(move body)?
+            let c0: ClientBodyChunk = c0_res?
+            assert c0.data == []
+            assert !c0.done
+            assert rest_res? == [97u8]
+        }
+
+        // Default req.max_response_bytes bounds deflate wire buffering by config.max_bytes.
+        provide { Client.Decompress(128u64) } {
+            let opened: OpenedResponse = Client.open(ClientRequest.get("https://example.test/df-wire"))?
+            let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+            assert res is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 140u64, max: 128u64 }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+            Client.close_body(move body)?
+        }
+
+        // deflate with req.max_response_bytes == 0 is a hard zero-byte wire cap.
+        provide { Client.Decompress(128u64) } {
+            let req: ClientRequest = ClientRequest.get("https://example.test/df-wire")
+                .with_max_response_bytes(0u64)
+            let opened: OpenedResponse = Client.open(req)?
+            let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+            assert res is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 1u64, max: 0u64 }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+            Client.close_body(move body)?
+        }
+
+        // Empty 0-byte deflate body still succeeds with req.max_response_bytes == 0.
+        provide { Client.Decompress(128u64) } {
+            let req: ClientRequest = ClientRequest.get("https://example.test/df-empty")
+                .with_max_response_bytes(0u64)
+            let opened: OpenedResponse = Client.open(req)?
+            let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let got_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+            Client.close_body(move body)?
+            assert got_res? == []
+            assert ClientStubCtrl.open_body_count() == 0u64
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Decompress execute_all handles mixed batches, passthroughs, errors, and caps" {
+    let gz_hello: Vec<u8> = std.compress.gzip.compress(b"hello-gzip")
+    let zs_hello: Vec<u8> = std.compress.zstd.compress(b"hello-zstd")
+    let df_hello: Vec<u8> = std.compress.deflate.deflate_zlib(b"hello-deflate")
+    let gz_bomb: Vec<u8> = std.compress.gzip.compress(Vec.filled(131_072u64, 0u8).view_of())
+
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gz" }, 200u16, dec_test_headers("gzip", [("ETag", "\"e1\"")]), gz_hello.clone()))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zs" }, 200u16, dec_test_headers("zstd", []), zs_hello))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/df" }, 200u16, dec_test_headers("deflate", []), df_hello))
+        ClientStubCtrl.on_get("/plain", 200u16, "plain-text")
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/bomb" }, 200u16, dec_test_headers("gzip", []), gz_bomb))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/stack" }, 200u16, dec_test_headers("gzip, gzip", []), gz_hello.clone()))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/empty" }, 200u16, dec_test_headers("gzip", []), []))
+
+        provide { Client.Decompress(4_096u64) } {
+            let reqs: Vec<ClientRequest> = [
+                ClientRequest.get("https://example.test/gz"),
+                ClientRequest.get("https://example.test/zs"),
+                ClientRequest.get("https://example.test/df"),
+                ClientRequest.get("https://example.test/plain"),
+                ClientRequest.get("https://example.test/gz").with_header("Accept-Encoding", "identity")?,
+                ClientRequest.get("https://example.test/gz").with_header("Range", "bytes=0-4")?,
+                ClientRequest.get("https://example.test/bomb"),
+                ClientRequest.get("https://example.test/stack"),
+                ClientRequest.get("https://example.test/empty"),
+                ClientRequest.get("https://example.test/gz").with_max_response_bytes(4u64),
+            ]
+            let results: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(reqs.view_of(), 4u64)
+            assert results.len() == 10u64
+
+            match results[0u64] {
+                .Ok(r) => {
+                    assert r.text()? == "hello-gzip"
+                    assert r.header("Content-Encoding").is_none()
+                    assert r.header("ETag") == .Some("W/\"e1\"")
+                },
+                .Err(_) => assert false,
+            }
+            match results[1u64] { .Ok(r) => assert r.text()? == "hello-zstd", .Err(_) => assert false }
+            match results[2u64] { .Ok(r) => assert r.text()? == "hello-deflate", .Err(_) => assert false }
+            match results[3u64] { .Ok(r) => assert r.text()? == "plain-text", .Err(_) => assert false }
+            match results[4u64] {
+                .Ok(r) => {
+                    assert r.body == gz_hello
+                    assert r.header("Content-Encoding") == .Some("gzip")
+                },
+                .Err(_) => assert false,
+            }
+            match results[5u64] {
+                .Ok(r) => {
+                    assert r.body == gz_hello
+                    assert r.header("Content-Encoding") == .Some("gzip")
+                },
+                .Err(_) => assert false,
+            }
+            assert results[6u64] is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 4_097u64, max: 4_096u64 }, .. })
+            assert results[7u64] is .Err(ClientError.Response { kind: ResponseError.Decode { .. }, .. })
+            match results[8u64] {
+                .Ok(r) => {
+                    assert r.body == []
+                    assert r.header("Content-Encoding").is_none()
+                },
+                .Err(_) => assert false,
+            }
+            // req.max_response_bytes = 4 is enforced even when config.max_bytes = 4096.
+            assert results[9u64] is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { max: 4u64, .. }, .. })
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Decompress execute_all rejects per-request req.max_response_bytes when decoded body exceeds it" {
+    // 256 zeros compress to ~23 bytes gzip, fitting req.max_response_bytes=64 on the wire but not decoded.
+    let gz: Vec<u8> = std.compress.gzip.compress(Vec.filled(256u64, 0u8).view_of())
+    assert gz.len() < 64u64
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/z" }, 200u16, dec_test_headers("gzip", []), gz))
+        provide { Client.Decompress(65_536u64) } {
+            let reqs: Vec<ClientRequest> = [
+                ClientRequest.get("https://example.test/z").with_max_response_bytes(64u64),
+            ]
+            let results: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(reqs.view_of(), 1u64)
+            assert results[0u64] is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 65u64, max: 64u64 }, .. })
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Decompress propagates upstream read errors and closes inner handle" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.add_route(StubRoute {
+            method: Option.Some(Method.Get),
+            matcher: StubMatch.Exact { path: "/mid-err" },
+            reply: StubReply.BodyErr {
+                status: 200u16,
+                headers: dec_test_headers("gzip", []),
+                prefix: [0x1fu8, 0x8bu8, 0x08u8],
+                kind: RequestError.BodyRead { detail: "connection reset" },
+            },
+        })
+        provide { Client.Decompress(65_536u64) } {
+            let res: Result<ClientResponse, ClientError> = try Client.get("https://example.test/mid-err")
+            assert res is .Err(ClientError.Request { kind: RequestError.BodyRead { .. }, .. })
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+/// Test wrapper that always returns `{ data: [], done: false }` on `read_body` for a given stream.
+priv layer DecTestEmptyChunkClient: Client needs { Client } {
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        Client.open(req)?
+    }
+
+    fn read_body(mut _handle: BodyHandle, _max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        ClientBodyChunk { data: [], done: false }
+    }
+
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "Client.Decompress handles edge headers, 0-byte zstd/deflate, interleaving, redirects, and empty-chunk stalls" {
+    let gz_ok: Vec<u8> = std.compress.gzip.compress(b"edge-ok")
+    let gz_trailing: Vec<u8> = gz_ok.clone()
+    gz_trailing.push(0xdeu8)
+    gz_trailing.push(0xadu8)
+    let gz_256: Vec<u8> = std.compress.gzip.compress(Vec.filled(256u64, 0x5au8).view_of())
+    let zs_win: Vec<u8> = dec_test_zstd_128m_window_frame()
+
+    // Direct decode_content checks for zstd window bomb and identity overflow.
+    assert (try decode_content("zstd", zs_win.view_of(), 65_536u64, 1_048_576u64)) is .Err(ResponseError.Decode { .. })
+    assert (try decode_content("identity", b"abcdef", 3u64)) is .Err(ResponseError.BodyTooLarge { seen: 6u64, max: 3u64 })
+
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        // Multi-segment Content-Encoding with empty items and identity.
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/id-gz" }, 200u16, dec_test_headers(" , identity , GZIP , ", []), gz_ok.clone()))
+        // Two Content-Encoding lines: empty then gzip.
+        let h_blank_gz: ClientHeaders = ClientHeaders.new()
+        h_blank_gz.append("Content-Encoding", "")?
+        h_blank_gz.append("Content-Encoding", "gzip")?
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/blank-gz" }, 200u16, move h_blank_gz, gz_ok.clone()))
+        // Stacked br, gzip -> Decode.
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/br-gz" }, 200u16, dec_test_headers("br, gzip", []), gz_ok.clone()))
+        // Non-ASCII Content-Encoding byte -> Decode.
+        let h_bad_ce: ClientHeaders = ClientHeaders.new()
+        h_bad_ce.append_bytes("Content-Encoding", [0x67u8, 0x7au8, 0x69u8, 0x70u8, 0xffu8])?
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/bad-ce" }, 200u16, move h_bad_ce, gz_ok.clone()))
+        // Content-Length: 000 with OWS -> passthrough; conflicting 0 and 10 -> does NOT bypass.
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/cl-zero" }, 200u16, dec_test_headers("gzip", [("Content-Length", " 000\t")]), []))
+        let h_cl_mix: ClientHeaders = dec_test_headers("gzip", [])
+        h_cl_mix.append("Content-Length", "0")?
+        h_cl_mix.append("Content-Length", "${gz_ok.len()}")?
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/cl-mix" }, 200u16, move h_cl_mix, gz_ok.clone()))
+        // Informational 103 -> passthrough.
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/103" }, 103u16, dec_test_headers("gzip", []), []))
+        // 0-byte bodies for zstd and deflate without Content-Length.
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/empty-zs" }, 200u16, dec_test_headers("zstd", []), []))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/empty-df" }, 200u16, dec_test_headers("deflate", []), []))
+        // Trailing non-zero garbage after gzip.
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gz-trail" }, 200u16, dec_test_headers("gzip", []), gz_trailing))
+        // ETag with whitespace, obs-text, and multiple ETag headers.
+        let h_etag_obs: ClientHeaders = dec_test_headers("gzip", [])
+        h_etag_obs.append_bytes("etag", [0x20u8, 0x22u8, 0x61u8, 0x80u8, 0x62u8, 0x22u8])?
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/etag-obs" }, 200u16, move h_etag_obs, gz_ok.clone()))
+        let h_etag_multi: ClientHeaders = dec_test_headers("gzip", [])
+        h_etag_multi.append("ETag", "\"one\"")?
+        h_etag_multi.append("ETag", "W/\"two\"")?
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/etag-multi" }, 200u16, move h_etag_multi, gz_ok.clone()))
+        // 256-byte gzip payload for req.max_response_bytes < config.max_bytes.
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gz-256" }, 200u16, dec_test_headers("gzip", []), gz_256))
+        // Deflate req.max_response_bytes tighter than config.max_bytes.
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/df-big" }, 200u16, dec_test_headers("deflate", []), Vec.filled(512u64, 0x42u8)))
+        // Redirect 302 (with gzip body) -> 200 gzip.
+        let h_redir: ClientHeaders = dec_test_headers("gzip", [("Location", "/id-gz")])
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/redir" }, 302u16, move h_redir, gz_ok.clone()))
+
+        provide { Client.Decompress(65_536u64), Client.Redirects(RedirectConfig {}) } {
+            assert Client.get("https://example.test/id-gz")?.text()? == "edge-ok"
+            assert Client.get("https://example.test/blank-gz")?.text()? == "edge-ok"
+            assert (try Client.get("https://example.test/br-gz")) is .Err(ClientError.Response { kind: ResponseError.Decode { .. }, .. })
+            assert (try Client.get("https://example.test/bad-ce")) is .Err(ClientError.Response { kind: ResponseError.Decode { .. }, .. })
+            let r_cl0: ClientResponse = Client.get("https://example.test/cl-zero")?
+            assert r_cl0.body == []
+            assert r_cl0.header("Content-Encoding") == .Some("gzip")
+            assert Client.get("https://example.test/cl-mix")?.text()? == "edge-ok"
+            let r_103: ClientResponse = Client.get("https://example.test/103")?
+            assert r_103.status == 103u16
+            assert r_103.header("Content-Encoding") == .Some("gzip")
+            assert Client.get("https://example.test/empty-zs")?.body == []
+            assert Client.get("https://example.test/empty-df")?.body == []
+            assert (try Client.get("https://example.test/gz-trail")) is .Err(ClientError.Response { kind: ResponseError.Decode { .. }, .. })
+
+            let r_obs: ClientResponse = Client.get("https://example.test/etag-obs")?
+            assert r_obs.headers.get_bytes("ETag") == .Some([0x57u8, 0x2fu8, 0x22u8, 0x61u8, 0x80u8, 0x62u8, 0x22u8])
+            let r_multi: ClientResponse = Client.get("https://example.test/etag-multi")?
+            let etags: Vec<str> = r_multi.headers.get_all("ETag")
+            assert etags.len() == 2u64
+            assert etags[0u64] == "W/\"one\""
+            assert etags[1u64] == "W/\"two\""
+
+            // req.max_response_bytes = 64 < config.max_bytes = 65_536 on Client.execute.
+            let req_small: ClientRequest = ClientRequest.get("https://example.test/gz-256").with_max_response_bytes(64u64)
+            assert (try Client.execute(req_small)) is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 65u64, max: 64u64 }, .. })
+
+            // Redirect 302 -> 200 gzip decodes cleanly without leaking intermediate body.
+            assert Client.get("https://example.test/redir")?.text()? == "edge-ok"
+            assert ClientStubCtrl.open_body_count() == 0u64
+
+            // Deflate req.max_response_bytes = 50 caps wire buffering below config.max_bytes.
+            let req_df: ClientRequest = ClientRequest.get("https://example.test/df-big").with_max_response_bytes(50u64)
+            let op_df: OpenedResponse = Client.open(req_df)?
+            let (_, _, b_df): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move op_df)
+            let df_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut b_df, 32u64)
+            Client.close_body(move b_df)?
+            assert df_res is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 51u64, max: 50u64 }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+
+            // Interleaved open streams + slot reuse + repeat read after EOF.
+            let oa: OpenedResponse = Client.open(ClientRequest.get("https://example.test/id-gz"))?
+            let (_, _, ba): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move oa)
+            let ob_res: Result<OpenedResponse, ClientError> = try Client.open(ClientRequest.get("https://example.test/id-gz"))
+            let ob: OpenedResponse = match move ob_res {
+                .Ok(v) => move v,
+                .Err(e) => {
+                    Client.close_body_quiet(move ba)
+                    fail e
+                },
+            }
+            let (_, _, bb): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move ob)
+            assert ClientStubCtrl.open_body_count() == 2u64
+            let ca_res: Result<ClientBodyChunk, ClientError> = try Client.read_body(mut ba, 3u64)
+            let cb_res: Result<ClientBodyChunk, ClientError> = try Client.read_body(mut bb, 4u64)
+            let rest_a_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut ba, 16u64)
+            let eof_again_res: Result<ClientBodyChunk, ClientError> = try Client.read_body(mut ba, 16u64)
+            Client.close_body_quiet(move ba)
+            assert ClientStubCtrl.open_body_count() == 1u64
+            let oc_res: Result<OpenedResponse, ClientError> = try Client.open(ClientRequest.get("https://example.test/id-gz"))
+            match move oc_res {
+                .Ok(oc) => {
+                    let (_, _, bc): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move oc)
+                    assert ClientStubCtrl.open_body_count() == 2u64
+                    Client.close_body_quiet(move bc)
+                },
+                .Err(e) => {
+                    Client.close_body_quiet(move bb)
+                    fail e
+                },
+            }
+            Client.close_body(move bb)?
+            assert ca_res?.data == [101u8, 100u8, 103u8]
+            assert cb_res?.data == [101u8, 100u8, 103u8, 101u8]
+            assert rest_a_res? == [101u8, 45u8, 111u8, 107u8]
+            let eof_again: ClientBodyChunk = eof_again_res?
+            assert eof_again.data == []
+            assert eof_again.done
+            assert ClientStubCtrl.open_body_count() == 0u64
+
+            // execute_all fast path when every request is pass-through.
+            let pt_reqs: Vec<ClientRequest> = [
+                ClientRequest.get("https://example.test/id-gz").with_header("Accept-Encoding", "identity")?,
+                ClientRequest.head("https://example.test/id-gz"),
+            ]
+            let pt_res: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(pt_reqs.view_of(), 2u64)
+            assert pt_res.len() == 2u64
+            match pt_res[0u64] { .Ok(r) => assert r.body == gz_ok, .Err(_) => assert false }
+        }
+
+        // Upstream returning repeated empty non-EOF chunks fails BodyRead without stalling.
+        provide { DecTestEmptyChunkClient, Client.Decompress(65_536u64) } {
+            let stall_res: Result<ClientResponse, ClientError> = try Client.get("https://example.test/id-gz")
+            assert stall_res is .Err(ClientError.Request { kind: RequestError.BodyRead { .. }, .. })
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Decompress matches streaming and batch on deflate wire cap, gzip padding, multi-block zstd, and ETag grammar" {
+    // 17-byte valid zlib stream: empty non-final stored block + final stored block "a" (1 byte decoded).
+    // With config.max_bytes=1, wire_cap is 1 + 1*5 + 6 = 12, so both streaming and execute_all reject.
+    let zlib_over_wire: Vec<u8> = [
+        0x78u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xffu8, 0xffu8,
+        0x01u8, 0x01u8, 0x00u8, 0xfeu8, 0xffu8, 0x61u8, 0x00u8, 0x62u8, 0x00u8, 0x62u8,
+    ]
+    assert decode_content("deflate", zlib_over_wire.view_of(), 1u64)? == [0x61u8]
+
+    // Gzip with trailing zero padding and concatenated multi-member gzip match across all entry points.
+    let gz_a: Vec<u8> = std.compress.gzip.compress(b"part-one-")
+    let gz_b: Vec<u8> = std.compress.gzip.compress(b"part-two")
+    let gz_padded: Vec<u8> = gz_a.clone()
+    gz_padded.push(0x00u8)
+    gz_padded.push(0x00u8)
+    gz_padded.push(0x00u8)
+    let gz_concat: Vec<u8> = gz_a.clone()
+    gz_concat.push_bytes(gz_b.view_of())
+    assert decode_content("gzip", gz_padded.view_of(), 64u64)? == std.bytes.of_str("part-one-")
+    assert decode_content("gzip", gz_concat.view_of(), 64u64)? == std.bytes.of_str("part-one-part-two")
+
+    // Multi-block zstd payload (262,144 bytes = two full 128 KiB blocks) delivered in one EOF chunk
+    // and read in tiny 13-byte steps.
+    let big_zstd_plain: Vec<u8> = Vec.filled(262_144u64, 0x33u8)
+    big_zstd_plain.set(0u64, 0x01u8) ?? ()
+    big_zstd_plain.set(131_072u64, 0x02u8) ?? ()
+    big_zstd_plain.set(262_143u64, 0x03u8) ?? ()
+    let big_zstd: Vec<u8> = std.compress.zstd.compress(big_zstd_plain.view_of())
+
+    // Unit-check batch decode error rewrite boundary (room < item_limit vs room == item_limit).
+    let cap: u64 = CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES
+    assert decompress_batch_map_decode_error(cap - 40u64, 40u64, 100u64, ResponseError.BodyTooLarge { seen: 41u64, max: 40u64 })
+        == ResponseError.BodyTooLarge { seen: cap + 1u64, max: cap }
+    assert decompress_batch_map_decode_error(cap - 100u64, 100u64, 100u64, ResponseError.BodyTooLarge { seen: 101u64, max: 100u64 })
+        == ResponseError.BodyTooLarge { seen: 101u64, max: 100u64 }
+    assert decompress_batch_map_decode_error(cap - 10u64, 10u64, 100u64, ResponseError.Decode { detail: "bad" })
+        == ResponseError.Decode { detail: "bad" }
+
+    // RFC 9110 etagc weakening checks.
+    assert decompress_weaken_etag_bytes(b"\"\"") == .Some(std.bytes.of_str("W/\"\""))
+    assert decompress_weaken_etag_bytes(b"\"abc\"") == .Some(std.bytes.of_str("W/\"abc\""))
+    assert decompress_weaken_etag_bytes(b"W/\"abc\"").is_none()
+    assert decompress_weaken_etag_bytes(b"w/\"abc\"").is_none()
+    assert decompress_weaken_etag_bytes(b"\"one\", \"two\"").is_none()
+    assert decompress_weaken_etag_bytes(b"\"has space\"").is_none()
+    assert decompress_weaken_etag_bytes(b"\"inner\"quote\"").is_none()
+
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zover" }, 200u16, dec_test_headers("deflate", []), zlib_over_wire))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gz-pad" }, 200u16, dec_test_headers("gzip", []), gz_padded))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gz-cat" }, 200u16, dec_test_headers("gzip", []), gz_concat))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zs-big" }, 200u16, dec_test_headers("zstd", []), big_zstd))
+
+        // Deflate over-wire parity: both streaming (open/execute) and execute_all reject with max: 1.
+        provide { Client.Decompress(1u64) } {
+            let req: ClientRequest = ClientRequest.get("https://example.test/zover").with_max_response_bytes(1_024u64)
+            assert (try Client.execute(req)) is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { max: 1u64, .. }, .. })
+            let batch: Vec<Result<ClientResponse, ClientError>> = Client.execute_all([req], 1u64)
+            assert batch[0u64] is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 17u64, max: 1u64 }, .. })
+        }
+
+        // Gzip padded + concatenated parity across execute, 1-byte streaming, and execute_all.
+        provide { Client.Decompress(524_288u64) } {
+            ClientStubCtrl.set_chunk_size(1u64)
+            let op_pad: OpenedResponse = Client.open(ClientRequest.get("https://example.test/gz-pad"))?
+            let (_, _, b_pad): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move op_pad)
+            let r_pad_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut b_pad, 2u64)
+            Client.close_body(move b_pad)?
+            assert r_pad_res? == std.bytes.of_str("part-one-")
+
+            let op_cat: OpenedResponse = Client.open(ClientRequest.get("https://example.test/gz-cat"))?
+            let (_, _, b_cat): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move op_cat)
+            let r_cat_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut b_cat, 3u64)
+            Client.close_body(move b_cat)?
+            assert r_cat_res? == std.bytes.of_str("part-one-part-two")
+
+            // Multi-block zstd delivered in one chunk with EOF, read in 13-byte steps.
+            ClientStubCtrl.set_chunk_size(0u64)
+            let op_zs: OpenedResponse = Client.open(ClientRequest.get("https://example.test/zs-big"))?
+            let (_, _, b_zs): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move op_zs)
+            let r_zs_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut b_zs, 13u64)
+            Client.close_body(move b_zs)?
+            assert r_zs_res? == big_zstd_plain
+
+            let bres: Vec<Result<ClientResponse, ClientError>> = Client.execute_all([
+                ClientRequest.get("https://example.test/gz-pad"),
+                ClientRequest.get("https://example.test/gz-cat"),
+            ], 2u64)
+            match bres[0u64] { .Ok(r) => assert r.text()? == "part-one-", .Err(_) => assert false }
+            match bres[1u64] { .Ok(r) => assert r.text()? == "part-one-part-two", .Err(_) => assert false }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Decompress bounds streaming gzip and zstd wire bytes" {
+    let gz_empty: Vec<u8> = std.compress.gzip.compress(b"")
+    let gz_pad_big: Vec<u8> = Vec.filled(66_000u64, 0u8)
+    let gz_big: Vec<u8> = gz_empty.clone()
+    gz_big.push_bytes(gz_pad_big.view_of())
+    assert gz_big.len() > 65_623u64
+    let gz_pad_small: Vec<u8> = Vec.filled(160u64 - gz_empty.len(), 0u8)
+    let gz_small: Vec<u8> = gz_empty.clone()
+    gz_small.push_bytes(gz_pad_small.view_of())
+    assert gz_small.len() == 160u64
+
+    // RFC 8878 skippable frames with 66_000 and 152 zero payload bytes (160 wire bytes).
+    let zs_big_payload: Vec<u8> = Vec.filled(66_000u64, 0u8)
+    let zs_big: Vec<u8> = [0x50u8, 0x2au8, 0x4du8, 0x18u8, 0xd0u8, 0x01u8, 0x01u8, 0x00u8]
+    zs_big.push_bytes(zs_big_payload.view_of())
+    assert zs_big.len() == 66_008u64
+    let zs_small_payload: Vec<u8> = Vec.filled(152u64, 0u8)
+    let zs_small: Vec<u8> = [0x50u8, 0x2au8, 0x4du8, 0x18u8, 0x98u8, 0x00u8, 0x00u8, 0x00u8]
+    zs_small.push_bytes(zs_small_payload.view_of())
+    assert zs_small.len() == 160u64
+
+    let gz_a: Vec<u8> = std.compress.gzip.compress(b"a")
+    let gz_ok: Vec<u8> = std.compress.gzip.compress(b"ok")
+    let zs_ok: Vec<u8> = std.compress.zstd.compress(b"ok")
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gzip-big" }, 200u16, dec_test_headers("gzip", []), gz_big))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gzip-small" }, 200u16, dec_test_headers("gzip", []), gz_small))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zstd-big" }, 200u16, dec_test_headers("zstd", []), zs_big))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zstd-small" }, 200u16, dec_test_headers("zstd", []), zs_small))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/empty" }, 200u16, dec_test_headers("gzip", []), []))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gzip-a" }, 200u16, dec_test_headers("gzip", []), gz_a))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gzip-empty" }, 200u16, dec_test_headers("gzip", []), []))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zstd-empty" }, 200u16, dec_test_headers("zstd", []), []))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/gzip-ok" }, 200u16, dec_test_headers("gzip", []), gz_ok.clone()))
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/zstd-ok" }, 200u16, dec_test_headers("zstd", []), zs_ok.clone()))
+
+        // Default max_wire_bytes for max_bytes=64 is 64 + 5 + 18 + 65_536 = 65_623 bytes.
+        provide { Client.Decompress(64u64) } {
+            let paths: [str] = ["https://example.test/gzip-big", "https://example.test/zstd-big"]
+            for i in 0u64..paths.len() {
+                let opened: OpenedResponse = Client.open(ClientRequest.get(paths[i]))?
+                let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+                let res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+                assert res is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 65_624u64, max: 65_623u64 }, .. })
+                assert ClientStubCtrl.open_body_count() == 0u64
+                Client.close_body(move body)?
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // Explicit max_wire_bytes caps both gzip and zstd and is clamped by req.max_response_bytes.
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 65_536u64,
+                max_wire_bytes: Option.Some(64u64),
+            }),
+        } {
+            let paths: [str] = ["https://example.test/gzip-small", "https://example.test/zstd-small"]
+            for i in 0u64..paths.len() {
+                let opened: OpenedResponse = Client.open(ClientRequest.get(paths[i]))?
+                let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+                let res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+                assert res is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 65u64, max: 64u64 }, .. })
+                assert ClientStubCtrl.open_body_count() == 0u64
+                Client.close_body(move body)?
+
+                let clamped_req: ClientRequest = ClientRequest.get(paths[i]).with_max_response_bytes(40u64)
+                let opened_c: OpenedResponse = Client.open(clamped_req)?
+                let (_, _, body_c): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened_c)
+                let res_c: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body_c, 64u64)
+                assert res_c is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 41u64, max: 40u64 }, .. })
+                assert ClientStubCtrl.open_body_count() == 0u64
+                Client.close_body(move body_c)?
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // execute_all enforces the same wire cap for gzip and zstd.
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 65_536u64,
+                max_wire_bytes: Option.Some(64u64),
+            }),
+        } {
+            let reqs: [ClientRequest] = [
+                ClientRequest.get("https://example.test/gzip-small"),
+                ClientRequest.get("https://example.test/zstd-small"),
+            ]
+            let results: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(reqs, 2u64)
+            assert results[0u64] is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 160u64, max: 64u64 }, .. })
+            assert results[1u64] is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 160u64, max: 64u64 }, .. })
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // max_wire_bytes == 0 admits only an empty wire body.
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 65_536u64,
+                max_wire_bytes: Option.Some(0u64),
+            }),
+        } {
+            let reqs: [ClientRequest] = [
+                ClientRequest.get("https://example.test/empty"),
+                ClientRequest.get("https://example.test/gzip-small"),
+            ]
+            let results: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(reqs, 2u64)
+            match results[0u64] {
+                .Ok(r) => {
+                    assert r.body == []
+                    assert r.header("Content-Encoding").is_none()
+                },
+                .Err(_) => assert false,
+            }
+            assert results[1u64] is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 160u64, max: 0u64 }, .. })
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // req.max_response_bytes == 0 is a hard zero-byte wire cap for streaming gzip.
+        provide { Client.Decompress(65_536u64) } {
+            let req: ClientRequest = ClientRequest.get("https://example.test/gzip-a")
+                .with_max_response_bytes(0u64)
+            let opened: OpenedResponse = Client.open(req)?
+            let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+            assert res is .Err(ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 1u64, max: 0u64 }, .. })
+            assert ClientStubCtrl.open_body_count() == 0u64
+            Client.close_body(move body)?
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // Exact wire cap accepts streaming gzip and zstd bodies; one byte less rejects.
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 65_536u64,
+                max_wire_bytes: Option.Some(160u64),
+            }),
+        } {
+            let opened: OpenedResponse = Client.open(ClientRequest.get("https://example.test/gzip-small"))?
+            let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let got_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+            Client.close_body(move body)?
+            assert got_res? == []
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 65_536u64,
+                max_wire_bytes: Option.Some(zs_ok.len()),
+            }),
+        } {
+            let opened: OpenedResponse = Client.open(ClientRequest.get("https://example.test/zstd-ok"))?
+            let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let got_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+            Client.close_body(move body)?
+            assert got_res? == std.bytes.of_str("ok")
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 65_536u64,
+                max_wire_bytes: Option.Some(zs_ok.len() - 1u64),
+            }),
+        } {
+            let opened: OpenedResponse = Client.open(ClientRequest.get("https://example.test/zstd-ok"))?
+            let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+            Client.close_body(move body)?
+            match res {
+                .Err(err) => match err {
+                    ClientError.Response { kind: ResponseError.BodyTooLarge { seen, max }, .. } => {
+                        assert seen == zs_ok.len()
+                        assert max == zs_ok.len() - 1u64
+                    },
+                    _ => assert false,
+                },
+                .Ok(_) => assert false,
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 65_536u64,
+                max_wire_bytes: Option.Some(gz_ok.len()),
+            }),
+        } {
+            let opened: OpenedResponse = Client.open(ClientRequest.get("https://example.test/gzip-ok"))?
+            let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let got_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+            Client.close_body(move body)?
+            assert got_res? == std.bytes.of_str("ok")
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 65_536u64,
+                max_wire_bytes: Option.Some(gz_ok.len() - 1u64),
+            }),
+        } {
+            let opened: OpenedResponse = Client.open(ClientRequest.get("https://example.test/gzip-ok"))?
+            let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+            Client.close_body(move body)?
+            match res {
+                .Err(err) => match err {
+                    ClientError.Response { kind: ResponseError.BodyTooLarge { seen, max }, .. } => {
+                        assert seen == gz_ok.len()
+                        assert max == gz_ok.len() - 1u64
+                    },
+                    _ => assert false,
+                },
+                .Ok(_) => assert false,
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // Streaming empty gzip and zstd bodies succeed at a zero-byte wire cap.
+        provide { Client.Decompress(65_536u64) } {
+            let empty_paths: [str] = ["https://example.test/gzip-empty", "https://example.test/zstd-empty"]
+            for i in 0u64..empty_paths.len() {
+                let req: ClientRequest = ClientRequest.get(empty_paths[i]).with_max_response_bytes(0u64)
+                let opened: OpenedResponse = Client.open(req)?
+                let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+                let got_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+                Client.close_body(move body)?
+                assert got_res? == []
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        provide {
+            Client.DecompressWith(DecompressConfig {
+                max_bytes: 65_536u64,
+                max_wire_bytes: Option.Some(0u64),
+            }),
+        } {
+            let empty_paths: [str] = ["https://example.test/gzip-empty", "https://example.test/zstd-empty"]
+            for i in 0u64..empty_paths.len() {
+                let opened: OpenedResponse = Client.open(ClientRequest.get(empty_paths[i]))?
+                let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+                let got_res: Result<Vec<u8>, ClientError> = try dec_test_read_all_step(mut body, 64u64)
+                Client.close_body(move body)?
+                assert got_res? == []
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // decompress_wire_cap exact boundaries at extreme max_bytes and explicit wire caps.
+    let cfg_zero: DecompressConfig = DecompressConfig { max_bytes: 0u64 }
+    assert decompress_wire_cap(ContentCoding.Deflate, std.u64.MAX, cfg_zero) == (11u64, 0u64)
+    assert decompress_wire_cap(ContentCoding.Gzip, std.u64.MAX, cfg_zero) == (65_559u64, 65_559u64)
+    assert decompress_wire_cap(ContentCoding.Zstd, std.u64.MAX, cfg_zero) == (65_559u64, 65_559u64)
+
+    let cfg_max: DecompressConfig = DecompressConfig { max_bytes: std.u64.MAX }
+    assert decompress_wire_cap(ContentCoding.Deflate, std.u64.MAX, cfg_max) == (std.u64.MAX, std.u64.MAX)
+    assert decompress_wire_cap(ContentCoding.Gzip, std.u64.MAX, cfg_max) == (std.u64.MAX, std.u64.MAX)
+    assert decompress_wire_cap(ContentCoding.Zstd, std.u64.MAX, cfg_max) == (std.u64.MAX, std.u64.MAX)
+    assert decompress_wire_cap(ContentCoding.Deflate, 0u64, cfg_max) == (0u64, 0u64)
+    assert decompress_wire_cap(ContentCoding.Gzip, 0u64, cfg_max) == (0u64, 0u64)
+    assert decompress_wire_cap(ContentCoding.Zstd, 0u64, cfg_max) == (0u64, 0u64)
+
+    let cfg_100: DecompressConfig = DecompressConfig {
+        max_bytes: 65_536u64,
+        max_wire_bytes: Option.Some(100u64),
+    }
+    assert decompress_wire_cap(ContentCoding.Deflate, std.u64.MAX, cfg_100) == (100u64, 100u64)
+    assert decompress_wire_cap(ContentCoding.Gzip, std.u64.MAX, cfg_100) == (100u64, 100u64)
+    assert decompress_wire_cap(ContentCoding.Zstd, std.u64.MAX, cfg_100) == (100u64, 100u64)
+}

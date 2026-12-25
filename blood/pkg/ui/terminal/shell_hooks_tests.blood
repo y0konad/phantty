@@ -1,0 +1,77 @@
+/// Unit tests for `shell_hooks.blood`: verifies all 5 shell integration scripts and confirms
+/// representative `OSC 133` + `OSC 7` / `OSC 9;9` streams record expected marks and `cwd` in `vt`.
+namespace ui.terminal
+
+priv fn sht_check_common(script: str) {
+    assert script.len() > 40u64
+    assert script.contains("__BLOOD_TERM_INTEGRATION")
+    assert script.contains("133;A")
+    assert script.contains("133;B")
+    assert script.contains("133;C")
+    assert script.contains("133;D")
+}
+
+test "shell_integration_script covers all 5 shells with idempotency guards and OSC markers" {
+    let zsh: str = shell_integration_script(.Zsh)
+    sht_check_common(zsh)
+    assert zsh.contains("7;file://") && zsh.contains("add-zsh-hook")
+
+    let bash: str = shell_integration_script(.Bash)
+    sht_check_common(bash)
+    assert bash.contains("7;file://") && bash.contains("PROMPT_COMMAND")
+    assert bash.contains("__blood_term_arm")
+    assert bash.contains("__bt_b + 256")
+    assert bash.contains("trap -p DEBUG")
+    assert bash.contains("__bt_extract_trap")
+    assert bash.contains("__blood_term_record_prev")
+    assert bash.contains("__blood_term_run_prev")
+    assert bash.contains(r#"return "$__bt_st""#)
+    assert bash.contains(r#"return "$__bt_rc""#)
+    assert !bash.contains("sed -e")
+    let preexec_idx: u64 = std.text.find(bash, "__blood_term_preexec()")?
+    let sync_idx: u64 = std.text.find(bash, "__blood_term_trap_sync=1")?
+    let preexec_body: str = bash[preexec_idx..sync_idx].clone()
+    assert !preexec_body.contains(r#"return "$__bt_st""#)
+
+    let fish: str = shell_integration_script(.Fish)
+    sht_check_common(fish)
+    assert fish.contains("7;file://") && fish.contains("fish_preexec") && fish.contains("fish_postexec")
+
+    let ps: str = shell_integration_script(.PowerShell)
+    sht_check_common(ps)
+    assert ps.contains("9;9;") && ps.contains("__blood_term_orig_prompt")
+    assert ps.contains(r#"$script:__BLOOD_TERM_INTEGRATION"#)
+    assert !ps.contains(r#"$env:__BLOOD_TERM_INTEGRATION"#)
+    assert ps.contains("Get-PSReadLineKeyHandler -Key Enter")
+    assert ps.contains(r#"$null -ne $btCode -and $btCode -ne 0"#)
+    assert ps.contains(r#"$btPath -notmatch '[\x00-\x1f\x7f]'"#)
+    assert ps.contains(r#"$btWrapEnter = $false"#)
+    assert ps.contains("'ValidateAndAcceptLine'")
+    let prompt_idx: u64 = std.text.find(ps, "function global:prompt")?
+    let prompt_body: str = ps[prompt_idx..ps.len()].clone()
+    assert !prompt_body.contains(r#"$script:__blood_term_cmd_ran = $true"#)
+
+    let cmd: str = shell_integration_script(.Cmd)
+    sht_check_common(cmd)
+    assert cmd.contains("9;9;") && cmd.contains("PROMPT")
+}
+
+test "representative OSC 133, OSC 7, and OSC 9;9 hook output records PromptMarks and cwd in vt.Terminal" {
+    let t: vt.Terminal = vt.Terminal.new(10u64, 60u64)
+    t.feed_str("\x1b]7;file://localhost/work/my%20repo\x07\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07fail\r\n\x1b]133;D;7\x07")
+    assert t.cwd() == "file://localhost/work/my%20repo"
+    assert strip_file_uri_cwd(t.cwd()) == "/work/my repo"
+    assert t.prompt_marks_len() == 4u64
+    let .Some(m0) = t.prompt_mark_at(0u64) else { assert false; return }
+    let .Some(m1) = t.prompt_mark_at(1u64) else { assert false; return }
+    let .Some(m2) = t.prompt_mark_at(2u64) else { assert false; return }
+    let .Some(m3) = t.prompt_mark_at(3u64) else { assert false; return }
+    assert m0.phase is vt.PromptPhase.Prompt
+    assert m1.phase is vt.PromptPhase.Input
+    assert m2.phase is vt.PromptPhase.Output { exit_code: .None }
+    assert m3.phase is vt.PromptPhase.Output { exit_code: .Some(7i32) }
+
+    // PowerShell / Cmd OSC 9;9 updates cwd directly.
+    t.feed_str("\x1b]9;9;C:\\work\\project\x07")
+    assert t.cwd() == "C:\\work\\project"
+}

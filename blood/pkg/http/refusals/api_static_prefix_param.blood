@@ -1,0 +1,9 @@
+/// @derive(http.Api) must refuse path captures inside @http.api(prefix: ...): derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+@http.api(prefix: "/{org}")
+pub service DynamicPrefix {
+    @http.get(path: "/")
+    fn index() -> str
+}

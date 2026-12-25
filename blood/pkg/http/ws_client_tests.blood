@@ -1,0 +1,1852 @@
+/// Deterministic unit, split-byte, rejection, and loopback tests for `WsClient` and `WsConn`.
+namespace http
+
+// RFC 6455 §1.3 example nonce ("the sample nonce") -> base64 "dGhlIHNhbXBsZSBub25jZQ==".
+priv const TEST_WS_NONCE: [u8; 16] = [
+    116u8, 104u8, 101u8, 32u8, 115u8, 97u8, 109u8, 112u8,
+    108u8, 101u8, 32u8, 110u8, 111u8, 110u8, 99u8, 101u8,
+]
+priv const TEST_WS_ACCEPT: str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+priv const TEST_WS_MASK: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+priv const TEST_WS_MASK_A: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+priv const TEST_WS_MASK_B: [u8; 4] = [0x55u8, 0x66u8, 0x77u8, 0x88u8]
+priv const TEST_WS_MASK_C: [u8; 4] = [0x99u8, 0xaau8, 0xbbu8, 0xccu8]
+
+priv fn test_ws_ok_reply() -> str {
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+}
+
+priv fn test_ws_open_client(cfg: WsClientConfig) -> WsClient fails { WsError } {
+    let c: WsClient = WsClient.connect("example.com", "/chat", TEST_WS_NONCE, [], Option.None, cfg)?
+    c.consume_tx(c.tx_view().len())
+    let events: Vec<WsEvent> = []
+    c.receive(test_ws_ok_reply(), mut events)?
+    assert events.len() == 1u64
+    assert events[0] is WsEvent.Opened { protocol: Option.None }
+    assert c.phase() is WsPhase.Open
+    c
+}
+
+priv fn test_ws_recv_err(mut c: WsClient, data: [u8]) -> Option<WsError> {
+    let events: Vec<WsEvent> = []
+    try {
+        c.receive(data, mut events)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+priv fn test_ws_encode_all_replies(mut c: WsClient, seed: u8) -> u64 {
+    let count: u64 = 0u64
+    while c.has_pending_reply() {
+        let base: u8 = seed.wrapping_add((count * 4u64).to_u8())
+        let mask: [u8; 4] = [base, base.wrapping_add(1u8), base.wrapping_add(2u8), base.wrapping_add(3u8)]
+        assert c.encode_next_reply(mask)
+        count += 1u64
+    }
+    count
+}
+
+priv struct TestWsWireFrame {
+    frame: WsFrame,
+    mask: Option<[u8; 4]>,
+}
+
+priv fn test_ws_parse_wire_frames(raw: [u8]) -> Vec<TestWsWireFrame> {
+    let out: Vec<TestWsWireFrame> = []
+    let at: u64 = 0u64
+    while at < raw.len() {
+        let slice: [u8] = raw[at..raw.len()]
+        if slice.len() < 2u64 { break }
+        let b1: u8 = slice[1]
+        let masked: bool = (b1 & 0x80u8) != 0u8
+        let len7: u8 = b1 & 0x7fu8
+        let hdr: u64 = if len7 < 126u8 { 2u64 } else if len7 == 126u8 { 4u64 } else { 10u64 }
+        match http.ws_decode_frame(slice, 1_048_576u64) {
+            WsDecoded.Frame { frame, consumed } => {
+                let mask: Option<[u8; 4]> = if masked {
+                    Option.Some([slice[hdr], slice[hdr + 1u64], slice[hdr + 2u64], slice[hdr + 3u64]])
+                } else {
+                    Option.None
+                }
+                out.push(TestWsWireFrame { frame, mask })
+                at += consumed
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+priv fn test_ws_assert_pending_close(mut c: WsClient, expected_code: u16) {
+    assert c.phase() is WsPhase.Closed
+    assert c.has_pending_reply()
+    assert c.encode_next_reply(TEST_WS_MASK_A)
+    assert !c.has_pending_reply()
+    let frames: Vec<WsFrame> = test_ws_drain_frames(mut c)
+    assert frames.len() == 1u64
+    assert frames[0].masked && frames[0].opcode == WS_OPCODE_CLOSE
+    let p: [u8] = frames[0].payload.view_of()
+    assert p.len() == 2u64
+    let code: u16 = (p[0].to_u16() << 8u16) | p[1].to_u16()
+    assert code == expected_code
+}
+
+priv fn test_ws_connect_err(
+    host: str,
+    target: str,
+    extra: [(str, str)],
+    protocol: Option<str>,
+) -> Option<WsError> {
+    try {
+        let _ = WsClient.connect(host, target, TEST_WS_NONCE, extra, protocol, WsClientConfig {})?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+priv fn test_ws_drain_frames(mut c: WsClient) -> Vec<WsFrame> {
+    let out: Vec<WsFrame> = []
+    let raw: [u8] = c.tx_view()
+    let at: u64 = 0u64
+    while at < raw.len() {
+        match http.ws_decode_frame(raw[at..raw.len()], 1_048_576u64) {
+            WsDecoded.Frame { frame, consumed } => {
+                out.push(move frame)
+                at += consumed
+            },
+            _ => break,
+        }
+    }
+    c.consume_tx(at)
+    out
+}
+
+priv fn test_ws_accept_before(listener: std.os.Fd, dl: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll: std.sys.Poller = prepare_poller(listener.borrow(), std.sys.Interest.of(.Readable))?
+    defer fetch_close_poll(mut poll)
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        match socket_wait_fd(listener.borrow(), mut poll, mut events, std.sys.Interest.of(.Readable), dl)? {
+            .Ready => (),
+            .TimedOut => fail std.sys.io(std.sys.IoKind.TimedOut, "accept timed out"),
+            .Cancelled => fail std.sys.io(std.sys.IoKind.Other { code: std.os.EINTR }, "accept cancelled"),
+        }
+        let accepted: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            err => if socket_is_retryable(err) { Option.None } else { fail err },
+        }
+        match move accepted {
+            .Some(fd) => break fd,
+            .None => (),
+        }
+    }
+}
+
+priv fn test_ws_echo_server_inner(listener: std.os.Fd, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let s_fd: std.os.Fd = test_ws_accept_before(listener, dl)?
+    let sock: Socket = Socket.from_fd(move s_fd)?
+    defer sock.close_before(dl)
+    let client_key: str = ""
+    let got_proto: str = ""
+    let got_auth: str = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4096u64, dl)? else { return "eof before upgrade head" }
+        if line.len() == 0u64 { break }
+        if line.starts_with("Sec-WebSocket-Key: ") {
+            client_key = line[19u64..line.len()].clone()
+        } else if line.starts_with("Sec-WebSocket-Protocol: ") {
+            got_proto = line[24u64..line.len()].clone()
+        } else if line.starts_with("X-Token: ") {
+            got_auth = line[9u64..line.len()].clone()
+        }
+    }
+    if client_key.len() == 0u64 { return "missing Sec-WebSocket-Key" }
+    if got_proto != "pty.v1" { return "bad protocol: $got_proto" }
+    if got_auth != "secret" { return "bad token: $got_auth" }
+    let accept: str = http.websocket_accept_key(client_key)
+    let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    resp.push_str(accept)
+    resp.push_str("\r\nSec-WebSocket-Protocol: pty.v1\r\n\r\n")
+    // Coalesce a greeting and a ping right behind the 101 response.
+    http.ws_encode_frame_into(mut resp, true, WS_OPCODE_TEXT, b"welcome", Option.None)
+    http.ws_encode_frame_into(mut resp, true, WS_OPCODE_PING, b"hb", Option.None)
+    sock.write_all(resp.view_of(), dl)?
+    // Read frames from client until Close: verify client frames are masked, expect Pong("hb"),
+    // echo Text and Binary back (unmasked), then echo Close.
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let saw_pong: bool = false
+    let echoed: u64 = 0u64
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096u64, dl)?
+        if n == 0u64 { break }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let dec: WsDecoded = http.ws_decode_frame(rx.view_of(), 65536u64)
+            match move dec {
+                WsDecoded.Incomplete => break,
+                WsDecoded.Malformed | WsDecoded.TooLarge { .. } => return "bad client frame",
+                WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if !frame.masked { return "unmasked client frame" }
+                    if frame.opcode == WS_OPCODE_PONG {
+                        if std.bytes.eq(frame.payload.view_of(), b"hb") { saw_pong = true }
+                    } else if frame.opcode == WS_OPCODE_TEXT || frame.opcode == WS_OPCODE_BINARY {
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, frame.opcode, frame.payload.view_of(), Option.None)
+                        sock.write_all(out.view_of(), dl)?
+                        echoed += 1u64
+                    } else if frame.opcode == WS_OPCODE_CLOSE {
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_CLOSE, frame.payload.view_of(), Option.None)
+                        let _: Option<()> = try sock.write_all(out.view_of(), dl)
+                        if !saw_pong { return "missing auto-pong" }
+                        if echoed != 2u64 { return "expected 2 echoed frames" }
+                        return ""
+                    }
+                },
+            }
+        }
+    }
+    "client closed without close frame"
+}
+
+priv fn test_ws_echo_server(listener: std.os.Fd, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try { test_ws_echo_server_inner(listener, dl)? } catch {
+        std.sys.IoError { kind, path } => {
+            let msg: str = "server io error: "
+            let io: std.sys.IoError = std.sys.IoError { kind, path }
+            io.show(mut msg)
+            msg
+        },
+        std.io.TooLong { .. } => "server header line too long",
+        std.Malformed { .. } => "server malformed header",
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => "server tls error",
+    }
+}
+
+test "completes handshake and decodes coalesced frames in one packet" {
+    let extras: [(str, str)] = [("Origin", "https://app.example"), ("X-Custom", "v1")]
+    let c: WsClient = WsClient.connect(
+        "127.0.0.1:4096",
+        "/api/pty?id=1",
+        TEST_WS_NONCE,
+        extras,
+        Option.Some("chat"),
+        WsClientConfig {},
+    )?
+    assert c.phase() is WsPhase.Handshaking
+    assert c.has_tx()
+    let req: str = std.text.from_utf8_slice(c.tx_view())?
+    assert req.starts_with("GET /api/pty?id=1 HTTP/1.1\r\n")
+    assert req.contains("Host: 127.0.0.1:4096\r\n")
+    assert req.contains("Upgrade: websocket\r\n")
+    assert req.contains("Connection: Upgrade\r\n")
+    assert req.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+    assert req.contains("Sec-WebSocket-Version: 13\r\n")
+    assert req.contains("Sec-WebSocket-Protocol: chat\r\n")
+    assert req.contains("Origin: https://app.example\r\n")
+    assert req.contains("X-Custom: v1\r\n")
+    assert req.ends_with("\r\n\r\n")
+
+    // Consume tx in two partial slices to exercise cursor compaction.
+    let half: u64 = c.tx_view().len() / 2u64
+    c.consume_tx(half)
+    assert c.has_tx()
+    c.consume_tx(c.tx_view().len() + 99u64)
+    assert !c.has_tx()
+
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    wire.push_str(TEST_WS_ACCEPT)
+    wire.push_str("\r\nSec-WebSocket-Protocol: chat\r\n\r\n")
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_TEXT, b"hello", Option.None)
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_BINARY, b"\x01\x02\x03", Option.None)
+
+    let events: Vec<WsEvent> = []
+    c.receive(wire.view_of(), mut events)?
+    assert c.phase() is WsPhase.Open
+    assert events.len() == 3u64
+    assert events[0] == WsEvent.Opened { protocol: Option.Some("chat") }
+    assert events[1] == WsEvent.Message(WsMessage.Text("hello"))
+    assert events[2] == WsEvent.Message(WsMessage.Binary([1u8, 2u8, 3u8]))
+}
+
+test "matches whole-buffer events when fed one byte at a time" {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str(test_ws_ok_reply())
+    // Multi-byte UTF-8 "caf\xc3\xa9 \xf0\x9f\xa6\x80" split across fragments with interleaved Ping.
+    http.ws_encode_frame_into(mut wire, false, WS_OPCODE_TEXT, b"caf\xc3", Option.None)
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_PING, b"mid", Option.None)
+    http.ws_encode_frame_into(mut wire, false, WS_OPCODE_CONTINUATION, b"\xa9 \xf0\x9f", Option.None)
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_PONG, b"ack", Option.None)
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_CONTINUATION, b"\xa6\x80", Option.None)
+    // Fragmented binary message.
+    http.ws_encode_frame_into(mut wire, false, WS_OPCODE_BINARY, b"\xaa\xbb", Option.None)
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_CONTINUATION, b"\xcc", Option.None)
+    // Peer-initiated Close(1000, "bye").
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_CLOSE, b"\x03\xe8bye", Option.None)
+
+    let bulk: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], Option.None, WsClientConfig {})?
+    bulk.consume_tx(bulk.tx_view().len())
+    let bulk_events: Vec<WsEvent> = []
+    bulk.receive(wire.view_of(), mut bulk_events)?
+
+    let bytewise: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], Option.None, WsClientConfig {})?
+    bytewise.consume_tx(bytewise.tx_view().len())
+    let byte_events: Vec<WsEvent> = []
+    let raw: [u8] = wire.view_of()
+    for i in 0u64..raw.len() {
+        bytewise.receive(raw[i..i + 1u64], mut byte_events)?
+    }
+
+    assert bulk_events.len() == 6u64
+    assert bulk_events == byte_events
+    assert bulk_events[0] == WsEvent.Opened { protocol: Option.None }
+    assert bulk_events[1] == WsEvent.Ping([109u8, 105u8, 100u8])
+    assert bulk_events[2] == WsEvent.Pong([97u8, 99u8, 107u8])
+    assert bulk_events[3] == WsEvent.Message(WsMessage.Text("caf\u{00e9} \u{1f980}"))
+    assert bulk_events[4] == WsEvent.Message(WsMessage.Binary([0xaau8, 0xbbu8, 0xccu8]))
+    assert bulk_events[5] == WsEvent.Closed(WsClosed.Clean(WsClose.Status { code: WS_CLOSE_NORMAL, reason: "bye" }))
+    assert bulk.phase() is WsPhase.Closed
+    assert bytewise.phase() is WsPhase.Closed
+
+    // Verify identical masked auto-pong + masked Close(1000) replies with distinct masks.
+    assert !bulk.has_tx() && !bytewise.has_tx()
+    assert test_ws_encode_all_replies(mut bulk, 0x10u8) == 2u64
+    assert test_ws_encode_all_replies(mut bytewise, 0x10u8) == 2u64
+    assert std.bytes.eq(bulk.tx_view(), bytewise.tx_view())
+    let wire_sent: Vec<TestWsWireFrame> = test_ws_parse_wire_frames(bulk.tx_view())
+    bulk.consume_tx(bulk.tx_view().len())
+    assert wire_sent.len() == 2u64
+    assert wire_sent[0].frame.masked && wire_sent[0].frame.opcode == WS_OPCODE_PONG && std.bytes.eq(wire_sent[0].frame.payload.view_of(), b"mid")
+    assert wire_sent[1].frame.masked && wire_sent[1].frame.opcode == WS_OPCODE_CLOSE && std.bytes.eq(wire_sent[1].frame.payload.view_of(), b"\x03\xe8")
+    assert wire_sent[0].mask != wire_sent[1].mask
+}
+
+test "rejects header injection and invalid connect arguments" {
+    assert test_ws_connect_err("example.com\r\nEvil: 1", "/", [], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com\0", "/", [], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("", "/", [], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com:0", "/", [], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/ws\r\nX: 1", [], Option.None) is Option.Some(WsError.BadUrl { .. })
+    assert test_ws_connect_err("example.com", "/ws\0", [], Option.None) is Option.Some(WsError.BadUrl { .. })
+    assert test_ws_connect_err("example.com", "/ws HTTP/1.1", [], Option.None) is Option.Some(WsError.BadUrl { .. })
+    assert test_ws_connect_err("example.com", "no-leading-slash", [], Option.None) is Option.Some(WsError.BadUrl { .. })
+    assert test_ws_connect_err("example.com", "/ws#frag", [], Option.None) is Option.Some(WsError.BadUrl { .. })
+    assert test_ws_connect_err("example.com", "/", [("Bad\r\nName", "v")], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/", [("X-Ok", "bad\r\nEvil: 1")], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/", [("X-Ok", "bad\0val")], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/", [("Host", "other")], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/", [("Sec-WebSocket-Key", "abc")], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/", [], Option.Some("chat\r\nX: 1")) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/", [], Option.Some("")) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/", [], Option.Some("a b")) is Option.Some(WsError.BadHeader { .. })
+    // Bracketed IPv6 Host is accepted.
+    assert test_ws_connect_err("[::1]:8080", "/ws", [], Option.None) is Option.None
+    assert test_ws_connect_err("[::1]", "/ws", [], Option.None) is Option.None
+}
+
+test "rejects malformed and non-compliant upgrade responses" {
+    let cases: Vec<(str, Option<str>, u8)> = [
+        ("HTTP/1.1 200 OK\r\n\r\n", Option.None, 1u8),
+        ("HTTP/1.1 403 Forbidden\r\n\r\n", Option.None, 2u8),
+        ("HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", Option.None, 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong==\r\n\r\n", Option.None, 4u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", Option.None, 4u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", Option.None, 4u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", Option.None, 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", Option.None, 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", Option.None, 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: close, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", Option.None, 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade, CLOSE\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", Option.None, 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nConnection: close\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", Option.None, 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade, Transfer-Encoding\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", Option.None, 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", Option.None, 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n", Option.None, 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: other\r\n\r\n", Option.Some("chat"), 3u8),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n", Option.None, 3u8),
+    ]
+    for i in 0u64..cases.len() {
+        let (reply, proto, kind): (str, Option<str>, u8) = cases[i]
+        let c: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], proto, WsClientConfig {})?
+        let err: Option<WsError> = test_ws_recv_err(mut c, reply)
+        if kind == 1u8 {
+            assert err is Option.Some(WsError.BadUpgrade { status: 200u16, .. })
+        } else if kind == 2u8 {
+            assert err is Option.Some(WsError.BadUpgrade { status: 403u16, .. })
+        } else if kind == 3u8 {
+            assert err is Option.Some(WsError.BadUpgrade { status: 101u16, .. })
+        } else {
+            assert err == Option.Some(WsError.BadAcceptKey)
+        }
+        assert c.phase() is WsPhase.Closed
+    }
+
+    // Oversized header rejected.
+    let small: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], Option.None, WsClientConfig { max_header_bytes: 32u64 })?
+    assert test_ws_recv_err(mut small, test_ws_ok_reply()) is Option.Some(WsError.HeaderTooLarge { max: 32u64, .. })
+
+    // Coalesced frame larger than max_header_bytes still succeeds when the head fits.
+    let reply_len: u64 = test_ws_ok_reply().len()
+    let tight: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], Option.None, WsClientConfig { max_header_bytes: reply_len })?
+    let big_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    big_wire.push_str(test_ws_ok_reply())
+    let body: Vec<u8> = Vec.filled(64u64, 65u8)
+    http.ws_encode_frame_into(mut big_wire, true, WS_OPCODE_BINARY, body.view_of(), Option.None)
+    let evs: Vec<WsEvent> = []
+    tight.receive(big_wire.view_of(), mut evs)?
+    assert evs.len() == 2u64
+}
+
+test "rejects protocol violations in incoming frames" {
+    // Masked server frame -> Close(1002).
+    let c1: WsClient = test_ws_open_client(WsClientConfig {})?
+    let masked: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"hi", Option.Some(TEST_WS_MASK))
+    assert test_ws_recv_err(mut c1, masked.view_of()) == Option.Some(WsError.MaskedServerFrame)
+    test_ws_assert_pending_close(mut c1, WS_CLOSE_PROTOCOL_ERROR)
+
+    // Unexpected continuation -> Close(1002).
+    let c2: WsClient = test_ws_open_client(WsClientConfig {})?
+    let cont: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_CONTINUATION, b"hi", Option.None)
+    assert test_ws_recv_err(mut c2, cont.view_of()) == Option.Some(WsError.UnexpectedContinuation)
+    test_ws_assert_pending_close(mut c2, WS_CLOSE_PROTOCOL_ERROR)
+
+    // Interleaved data frame mid-fragment -> Close(1002).
+    let c3: WsClient = test_ws_open_client(WsClientConfig {})?
+    let w3: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut w3, false, WS_OPCODE_TEXT, b"a", Option.None)
+    http.ws_encode_frame_into(mut w3, true, WS_OPCODE_BINARY, b"b", Option.None)
+    assert test_ws_recv_err(mut c3, w3.view_of()) == Option.Some(WsError.InterleavedDataFrame)
+    test_ws_assert_pending_close(mut c3, WS_CLOSE_PROTOCOL_ERROR)
+
+    // Invalid UTF-8 split across fragments -> Close(1007).
+    let c4: WsClient = test_ws_open_client(WsClientConfig {})?
+    let w4: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut w4, false, WS_OPCODE_TEXT, b"\xc3", Option.None)
+    http.ws_encode_frame_into(mut w4, true, WS_OPCODE_CONTINUATION, b"\x28", Option.None)
+    assert test_ws_recv_err(mut c4, w4.view_of()) == Option.Some(WsError.InvalidUtf8)
+    test_ws_assert_pending_close(mut c4, WS_CLOSE_INVALID_PAYLOAD)
+
+    // Invalid UTF-8 in unfragmented text frame -> Close(1007).
+    let c4b: WsClient = test_ws_open_client(WsClientConfig {})?
+    let w4b: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"\xff\xfe", Option.None)
+    assert test_ws_recv_err(mut c4b, w4b.view_of()) == Option.Some(WsError.InvalidUtf8)
+    test_ws_assert_pending_close(mut c4b, WS_CLOSE_INVALID_PAYLOAD)
+
+    // Invalid UTF-8 in Close reason -> Close(1007).
+    let c4c: WsClient = test_ws_open_client(WsClientConfig {})?
+    let w4c: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_CLOSE, b"\x03\xe8\xff", Option.None)
+    assert test_ws_recv_err(mut c4c, w4c.view_of()) == Option.Some(WsError.InvalidUtf8)
+    test_ws_assert_pending_close(mut c4c, WS_CLOSE_INVALID_PAYLOAD)
+
+    // Oversized single frame -> Close(1009).
+    let c5: WsClient = test_ws_open_client(WsClientConfig { max_frame_bytes: 4u64 })?
+    let big_f: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_BINARY, b"12345", Option.None)
+    assert test_ws_recv_err(mut c5, big_f.view_of()) == Option.Some(WsError.TooLarge { len: 5u64, max: 4u64 })
+    test_ws_assert_pending_close(mut c5, WS_CLOSE_MESSAGE_TOO_BIG)
+
+    // Oversized reassembled message (each fragment fits max_frame_bytes) -> Close(1009).
+    let c6: WsClient = test_ws_open_client(WsClientConfig { max_frame_bytes: 4u64, max_message_bytes: 6u64 })?
+    let w6: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut w6, false, WS_OPCODE_BINARY, b"1234", Option.None)
+    http.ws_encode_frame_into(mut w6, true, WS_OPCODE_CONTINUATION, b"567", Option.None)
+    assert test_ws_recv_err(mut c6, w6.view_of()) == Option.Some(WsError.TooLarge { len: 7u64, max: 6u64 })
+    test_ws_assert_pending_close(mut c6, WS_CLOSE_MESSAGE_TOO_BIG)
+
+    // Fragmented control frame -> Close(1002).
+    let c7: WsClient = test_ws_open_client(WsClientConfig {})?
+    let fping: std.bytes.Bytes = http.ws_encode_frame(false, WS_OPCODE_PING, b"x", Option.None)
+    assert test_ws_recv_err(mut c7, fping.view_of()) == Option.Some(WsError.FragmentedControl)
+    test_ws_assert_pending_close(mut c7, WS_CLOSE_PROTOCOL_ERROR)
+
+    // Control frame > 125 bytes -> Close(1002).
+    let c8: WsClient = test_ws_open_client(WsClientConfig {})?
+    let big_ctrl: Vec<u8> = Vec.filled(126u64, 0x41u8)
+    let bping: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_PING, big_ctrl.view_of(), Option.None)
+    assert test_ws_recv_err(mut c8, bping.view_of()) == Option.Some(WsError.ControlTooLarge { len: 126u64 })
+    test_ws_assert_pending_close(mut c8, WS_CLOSE_PROTOCOL_ERROR)
+
+    // Invalid close codes from peer.
+    let bad_codes: Vec<u16> = [999u16, 1004u16, 1005u16, 1006u16, 1015u16, 2999u16, 5000u16]
+    for i in 0u64..bad_codes.len() {
+        let code: u16 = bad_codes[i]
+        assert !WsClose.is_valid_send_code(code)
+        let cc: WsClient = test_ws_open_client(WsClientConfig {})?
+        let p: std.bytes.Bytes = std.bytes.Bytes.new()
+        p.push_u16_be(code)
+        let cf: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_CLOSE, p.view_of(), Option.None)
+        assert test_ws_recv_err(mut cc, cf.view_of()) == Option.Some(WsError.MalformedFrame)
+    }
+    assert WsClose.is_valid_send_code(WS_CLOSE_NORMAL)
+    assert WsClose.is_valid_send_code(WS_CLOSE_GOING_AWAY)
+    assert WsClose.is_valid_send_code(WS_CLOSE_PROTOCOL_ERROR)
+    assert WsClose.is_valid_send_code(WS_CLOSE_UNSUPPORTED_DATA)
+    assert WsClose.is_valid_send_code(WS_CLOSE_INVALID_PAYLOAD)
+    assert WsClose.is_valid_send_code(WS_CLOSE_POLICY_VIOLATION)
+    assert WsClose.is_valid_send_code(WS_CLOSE_MESSAGE_TOO_BIG)
+    assert WsClose.is_valid_send_code(WS_CLOSE_INTERNAL_ERROR)
+    assert WsClose.is_valid_send_code(3000u16)
+    assert WsClose.is_valid_send_code(4999u16)
+}
+
+test "enforces close handshake, auto_pong off, send limits, and EOF" {
+    // auto_pong: false suppresses automatic Pong.
+    let quiet: WsClient = test_ws_open_client(WsClientConfig { auto_pong: false })?
+    let ping: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_PING, b"q", Option.None)
+    let evs: Vec<WsEvent> = []
+    quiet.receive(ping.view_of(), mut evs)?
+    assert evs.len() == 1u64 && evs[0] == WsEvent.Ping([113u8])
+    assert !quiet.has_pending_reply() && !quiet.has_tx()
+
+    // Control frame > 125 rejected on outbound send_ping / send_pong / close.
+    let too_big: Vec<u8> = Vec.filled(126u64, 1u8)
+    let ping_err: Option<WsError> = try { quiet.send_ping(too_big.view_of(), TEST_WS_MASK)?; Option.None } catch { e => Option.Some(e) }
+    assert ping_err == Option.Some(WsError.ControlTooLarge { len: 126u64 })
+    let pong_err: Option<WsError> = try { quiet.send_pong(too_big.view_of(), TEST_WS_MASK)?; Option.None } catch { e => Option.Some(e) }
+    assert pong_err == Option.Some(WsError.ControlTooLarge { len: 126u64 })
+    let long_reason: str = std.text.from_utf8_slice(Vec.filled(124u64, 97u8).view_of())?
+    let close_big: Option<WsError> = try {
+        quiet.close(WsClose.Status { code: WS_CLOSE_NORMAL, reason: long_reason }, TEST_WS_MASK)?
+        Option.None
+    } catch { e => Option.Some(e) }
+    assert close_big == Option.Some(WsError.ControlTooLarge { len: 126u64 })
+    let close_bad: Option<WsError> = try {
+        quiet.close(WsClose.Status { code: 1005u16, reason: "" }, TEST_WS_MASK)?
+        Option.None
+    } catch { e => Option.Some(e) }
+    assert close_bad == Option.Some(WsError.MalformedFrame)
+
+    // Client-initiated close handshake: emits Close once, blocks further sends, accepts peer Close without double-reply.
+    quiet.close(WsClose.normal(), TEST_WS_MASK)?
+    assert quiet.phase() is WsPhase.Closing
+    let out1: Vec<WsFrame> = test_ws_drain_frames(mut quiet)
+    assert out1.len() == 1u64 && out1[0].masked && out1[0].opcode == WS_OPCODE_CLOSE
+    assert std.bytes.eq(out1[0].payload.view_of(), b"\x03\xe8")
+
+    let send_after: Option<WsError> = try { quiet.send_text("nope", TEST_WS_MASK)?; Option.None } catch { e => Option.Some(e) }
+    assert send_after == Option.Some(WsError.InvalidState)
+    let close_twice: Option<WsError> = try { quiet.close(WsClose.normal(), TEST_WS_MASK)?; Option.None } catch { e => Option.Some(e) }
+    assert close_twice == Option.Some(WsError.InvalidState)
+
+    // In-flight data frame still delivered while Closing; peer Close completes without echoing another Close.
+    let peer_close: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut peer_close, true, WS_OPCODE_TEXT, b"last", Option.None)
+    http.ws_encode_frame_into(mut peer_close, true, WS_OPCODE_CLOSE, b"\x03\xe8", Option.None)
+    let evs2: Vec<WsEvent> = []
+    quiet.receive(peer_close.view_of(), mut evs2)?
+    assert evs2.len() == 2u64
+    assert evs2[0] == WsEvent.Message(WsMessage.Text("last"))
+    assert evs2[1] == WsEvent.Closed(WsClosed.Clean(WsClose.normal()))
+    assert quiet.phase() is WsPhase.Closed
+    assert !quiet.has_pending_reply() && !quiet.has_tx()
+
+    // on_eof is a no-op once Closed, and emits Closed(Abnormal) once when Open.
+    let eof_ev: Vec<WsEvent> = []
+    quiet.on_eof(mut eof_ev)
+    assert eof_ev.len() == 0u64
+
+    let abrupt: WsClient = test_ws_open_client(WsClientConfig {})?
+    abrupt.on_eof(mut eof_ev)
+    assert abrupt.phase() is WsPhase.Closed
+    assert eof_ev.len() == 1u64 && eof_ev[0] == WsEvent.Closed(WsClosed.Abnormal)
+    abrupt.on_eof(mut eof_ev)
+    assert eof_ev.len() == 1u64
+}
+
+test "parses ws and wss URLs and enforces fail-closed dial policy" {
+    let u1: Url = http.ws_parse_url("ws://127.0.0.1:4096/api/pty?cols=80")?
+    assert u1.scheme is Scheme.Http && u1.host == "127.0.0.1" && u1.port == 4096u16 && u1.target == "/api/pty?cols=80"
+    let u2: Url = http.ws_parse_url("wss://example.com")?
+    assert u2.scheme is Scheme.Https && u2.host == "example.com" && u2.port == 443u16 && u2.target == "/"
+
+    let bad_urls: Vec<str> = [
+        "http://example.com/ws",
+        "https://example.com/ws",
+        "ws://user:pass@example.com/ws",
+        "ws://example.com/ws#frag",
+        "ws://example.com:0/ws",
+        "ws:///ws",
+    ]
+    for i in 0u64..bad_urls.len() {
+        let err: Option<WsError> = try {
+            let _ = http.ws_parse_url(bad_urls[i])?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert err is Option.Some(WsError.BadUrl { .. })
+    }
+
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        // Default config refuses cleartext ws://.
+        let insecure_err: Option<WsConnError> = try {
+            let conn: WsConn = WsConn.connect("ws://127.0.0.1:4096/ws", [], Option.None, WsDialConfig {})?
+            conn.abort()
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert insecure_err is Option.Some(WsConnError.Transport(FetchError.Insecure { .. }))
+
+        // allow_insecure without allow_private_ips refuses 127.0.0.1.
+        let private_err: Option<WsConnError> = try {
+            let cfg: WsDialConfig = WsDialConfig { allow_insecure: true, allow_private_ips: false }
+            let conn: WsConn = WsConn.connect("ws://127.0.0.1:4096/ws", [], Option.None, cfg)?
+            conn.abort()
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert private_err is Option.Some(WsConnError.Transport(FetchError.PrivateAddress { .. }))
+    }
+}
+
+test "round-trips WsConn against a loopback server under PoolTasks" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+        let url: str = "ws://127.0.0.1:${port}/api/pty"
+
+        let (cli_err, srv_err): (str, str) = scope {
+            let srv: std.tasks.Task<str, std.tasks.NoError> = fork {
+                test_ws_echo_server(listener, dl)
+            }
+            let cfg: WsDialConfig = WsDialConfig {
+                allow_insecure: true,
+                allow_private_ips: true,
+                connect_timeout_ms: 5_000u64,
+            }
+            let ce: str = try {
+                let conn: WsConn = WsConn.connect(
+                    url,
+                    [("X-Token", "secret")],
+                    Option.Some("pty.v1"),
+                    cfg,
+                )?
+                defer conn.close(WsClose.normal(), 5_000u64)
+                assert !conn.is_tls()
+                assert conn.protocol_cloned() == Option.Some("pty.v1")
+                assert conn.phase() is WsPhase.Open
+
+                // Coalesced greeting + ping (auto-pong flushed during handshake/receive).
+                assert conn.next_event(dl)? == Option.Some(WsEvent.Message(WsMessage.Text("welcome")))
+                assert conn.next_event(dl)? == Option.Some(WsEvent.Ping([104u8, 98u8]))
+
+                // Echo text and binary.
+                conn.send_text("hello loopback", dl)?
+                assert conn.next_event(dl)? == Option.Some(WsEvent.Message(WsMessage.Text("hello loopback")))
+                conn.send_binary(b"\xde\xad\xbe\xef", dl)?
+                assert conn.next_event(dl)? == Option.Some(WsEvent.Message(WsMessage.Binary([0xdeu8, 0xadu8, 0xbeu8, 0xefu8])))
+                ""
+            } catch {
+                err => {
+                    let msg: str = ""
+                    err.show(mut msg)
+                    msg
+                },
+            }
+            let se: str = match std.tasks.Task.join<str, std.tasks.NoError>(move srv) {
+                .Ok(msg) => msg,
+                .Err { .. } => "server task failed",
+            }
+            (ce, se)
+        }
+        assert cli_err == ""
+        assert srv_err == ""
+    }
+}
+test "covers reserved extensions, duplicate upgrade, framing edge cases, and closed states" {
+    // Sec-WebSocket-Extensions is reserved in extra_headers.
+    assert test_ws_connect_err("example.com", "/", [("Sec-WebSocket-Extensions", "permessage-deflate")], Option.None) is Option.Some(WsError.BadHeader { .. })
+
+    // Sending before Open fails with InvalidState.
+    let hs: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], Option.Some("chat"), WsClientConfig {})?
+    let early: Option<WsError> = try { hs.send_text("hi", TEST_WS_MASK)?; Option.None } catch { e => Option.Some(e) }
+    assert early == Option.Some(WsError.InvalidState)
+
+    // Server omitting Sec-WebSocket-Protocol when client offered one opens with protocol = None.
+    let evs: Vec<WsEvent> = []
+    hs.receive(test_ws_ok_reply(), mut evs)?
+    assert evs.len() == 1u64 && evs[0] == WsEvent.Opened { protocol: Option.None }
+
+    // Duplicate Upgrade header, duplicate Sec-WebSocket-Protocol, and Content-Length on 101 rejected.
+    let dup_up: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], Option.None, WsClientConfig {})?
+    assert test_ws_recv_err(mut dup_up, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n") is Option.Some(WsError.BadUpgrade { status: 101u16, .. })
+
+    let dup_proto: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], Option.Some("chat"), WsClientConfig {})?
+    assert test_ws_recv_err(mut dup_proto, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: chat\r\n\r\n") is Option.Some(WsError.BadUpgrade { status: 101u16, .. })
+
+    let cl_101: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], Option.None, WsClientConfig {})?
+    assert test_ws_recv_err(mut cl_101, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nContent-Length: 0\r\n\r\n") is Option.Some(WsError.BadUpgrade { .. })
+
+    // Reserved bits, reserved opcode, non-minimal length, and 1-byte Close rejected as MalformedFrame.
+    let bad_frames: Vec<Vec<u8>> = [
+        [0x91u8, 0x00u8],
+        [0x83u8, 0x00u8],
+        [0x82u8, 0x7eu8, 0x00u8, 0x7du8],
+        [0x88u8, 0x01u8, 0x03u8],
+    ]
+    for i in 0u64..bad_frames.len() {
+        let cc: WsClient = test_ws_open_client(WsClientConfig {})?
+        assert test_ws_recv_err(mut cc, bad_frames[i].view_of()) == Option.Some(WsError.MalformedFrame)
+    }
+
+    // Receive non-empty bytes after Closed fails with InvalidState; empty is a no-op.
+    let closed: WsClient = test_ws_open_client(WsClientConfig {})?
+    let cevs: Vec<WsEvent> = []
+    closed.on_eof(mut cevs)
+    closed.receive(b"", mut cevs)?
+    assert test_ws_recv_err(mut closed, b"\x81\x00") == Option.Some(WsError.InvalidState)
+
+    // Rx cursor compaction across many sequential frames stays accurate.
+    let stream: WsClient = test_ws_open_client(WsClientConfig {})?
+    let sevs: Vec<WsEvent> = []
+    for i in 0u64..64u64 {
+        let f: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"tick", Option.None)
+        let fv: [u8] = f.view_of()
+        stream.receive(fv[0u64..3u64], mut sevs)?
+        stream.receive(fv[3u64..fv.len()], mut sevs)?
+        let _ = i
+    }
+    assert sevs.len() == 64u64
+}
+
+test "coalesces auto-pongs to latest payload and uses fresh masks per reply" {
+    let c: WsClient = test_ws_open_client(WsClientConfig {})?
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_PING, b"p1", Option.None)
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_PING, b"p2", Option.None)
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_PING, b"p3", Option.None)
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_CLOSE, b"\x03\xe8", Option.None)
+
+    let evs: Vec<WsEvent> = []
+    c.receive(wire.view_of(), mut evs)?
+    assert evs.len() == 4u64
+    assert evs[0] == WsEvent.Ping([112u8, 49u8])
+    assert evs[1] == WsEvent.Ping([112u8, 50u8])
+    assert evs[2] == WsEvent.Ping([112u8, 51u8])
+    assert evs[3] == WsEvent.Closed(WsClosed.Clean(WsClose.normal()))
+    assert c.phase() is WsPhase.Closed
+    assert !c.has_tx()
+    assert c.has_pending_reply()
+
+    assert c.encode_next_reply(TEST_WS_MASK_A)
+    assert c.has_pending_reply()
+    assert c.encode_next_reply(TEST_WS_MASK_B)
+    assert !c.has_pending_reply()
+    assert !c.encode_next_reply(TEST_WS_MASK_C)
+
+    let frames: Vec<TestWsWireFrame> = test_ws_parse_wire_frames(c.tx_view())
+    c.consume_tx(c.tx_view().len())
+    assert frames.len() == 2u64
+    assert frames[0].frame.opcode == WS_OPCODE_PONG && std.bytes.eq(frames[0].frame.payload.view_of(), b"p3")
+    assert frames[0].mask == Option.Some(TEST_WS_MASK_A)
+    assert frames[1].frame.opcode == WS_OPCODE_CLOSE && std.bytes.eq(frames[1].frame.payload.view_of(), b"\x03\xe8")
+    assert frames[1].mask == Option.Some(TEST_WS_MASK_B)
+    assert frames[0].mask != frames[1].mask
+}
+
+test "allows auto and manual Pong while Closing until peer Close arrives" {
+    // Auto-pong while Closing.
+    let auto_c: WsClient = test_ws_open_client(WsClientConfig { auto_pong: true })?
+    auto_c.close(WsClose.normal(), TEST_WS_MASK)?
+    assert auto_c.phase() is WsPhase.Closing
+    let _ = test_ws_drain_frames(mut auto_c)
+    let ping: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_PING, b"alive", Option.None)
+    let evs: Vec<WsEvent> = []
+    auto_c.receive(ping.view_of(), mut evs)?
+    assert evs.len() == 1u64 && evs[0] == WsEvent.Ping([97u8, 108u8, 105u8, 118u8, 101u8])
+    assert auto_c.has_pending_reply()
+    assert auto_c.encode_next_reply(TEST_WS_MASK_A)
+    assert !auto_c.has_pending_reply()
+    let pongs: Vec<WsFrame> = test_ws_drain_frames(mut auto_c)
+    assert pongs.len() == 1u64 && pongs[0].opcode == WS_OPCODE_PONG && std.bytes.eq(pongs[0].payload.view_of(), b"alive")
+
+    // Manual send_pong while Closing; data frames and send_ping still blocked.
+    let man_c: WsClient = test_ws_open_client(WsClientConfig { auto_pong: false })?
+    man_c.close(WsClose.normal(), TEST_WS_MASK)?
+    let _ = test_ws_drain_frames(mut man_c)
+    man_c.send_pong(b"manual", TEST_WS_MASK_B)?
+    let mpongs: Vec<WsFrame> = test_ws_drain_frames(mut man_c)
+    assert mpongs.len() == 1u64 && mpongs[0].opcode == WS_OPCODE_PONG && std.bytes.eq(mpongs[0].payload.view_of(), b"manual")
+    let bin_err: Option<WsError> = try { man_c.send_binary(b"x", TEST_WS_MASK)?; Option.None } catch { e => Option.Some(e) }
+    assert bin_err == Option.Some(WsError.InvalidState)
+    let ping_err: Option<WsError> = try { man_c.send_ping(b"x", TEST_WS_MASK)?; Option.None } catch { e => Option.Some(e) }
+    assert ping_err == Option.Some(WsError.InvalidState)
+
+    // After peer Close completes handshake, send_pong fails InvalidState.
+    let peer_close: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_CLOSE, b"\x03\xe8", Option.None)
+    let cevs: Vec<WsEvent> = []
+    man_c.receive(peer_close.view_of(), mut cevs)?
+    assert man_c.phase() is WsPhase.Closed
+    let after_err: Option<WsError> = try { man_c.send_pong(b"late", TEST_WS_MASK)?; Option.None } catch { e => Option.Some(e) }
+    assert after_err == Option.Some(WsError.InvalidState)
+}
+
+test "distinguishes empty Close frame (Clean NoStatus) from EOF (Abnormal) and validates WsClose.try_new" {
+    // Empty peer Close -> Clean(NoStatus) and echoes empty masked Close.
+    let c: WsClient = test_ws_open_client(WsClientConfig {})?
+    let empty_close: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_CLOSE, b"", Option.None)
+    let evs: Vec<WsEvent> = []
+    c.receive(empty_close.view_of(), mut evs)?
+    assert evs.len() == 1u64 && evs[0] == WsEvent.Closed(WsClosed.Clean(WsClose.NoStatus))
+    assert c.phase() is WsPhase.Closed
+    assert c.encode_next_reply(TEST_WS_MASK_A)
+    let reply: Vec<WsFrame> = test_ws_drain_frames(mut c)
+    assert reply.len() == 1u64 && reply[0].masked && reply[0].opcode == WS_OPCODE_CLOSE && reply[0].payload.len() == 0u64
+
+    // EOF while Closing (no peer Close received) -> Abnormal.
+    let closing: WsClient = test_ws_open_client(WsClientConfig {})?
+    closing.close(WsClose.normal(), TEST_WS_MASK)?
+    let eevs: Vec<WsEvent> = []
+    closing.on_eof(mut eevs)
+    assert eevs.len() == 1u64 && eevs[0] == WsEvent.Closed(WsClosed.Abnormal)
+    assert closing.phase() is WsPhase.Closed
+
+    // WsClose.try_new accepts valid codes/reasons and rejects pseudo-codes or >123B reasons.
+    let ok_reason: str = std.text.from_utf8_slice(Vec.filled(123u64, 120u8).view_of())?
+    let ok_close: WsClose = WsClose.try_new(WS_CLOSE_GOING_AWAY, ok_reason)?
+    assert ok_close == WsClose.Status { code: WS_CLOSE_GOING_AWAY, reason: ok_reason }
+    let too_long: str = std.text.from_utf8_slice(Vec.filled(124u64, 120u8).view_of())?
+    let len_err: Option<WsError> = try { let _ = WsClose.try_new(WS_CLOSE_NORMAL, too_long)?; Option.None } catch { e => Option.Some(e) }
+    assert len_err == Option.Some(WsError.ControlTooLarge { len: 126u64 })
+    let bad_1005: Option<WsError> = try { let _ = WsClose.try_new(1005u16, "")?; Option.None } catch { e => Option.Some(e) }
+    assert bad_1005 == Option.Some(WsError.MalformedFrame)
+    let bad_1006: Option<WsError> = try { let _ = WsClose.try_new(1006u16, "")?; Option.None } catch { e => Option.Some(e) }
+    assert bad_1006 == Option.Some(WsError.MalformedFrame)
+    let bad_1015: Option<WsError> = try { let _ = WsClose.try_new(1015u16, "")?; Option.None } catch { e => Option.Some(e) }
+    assert bad_1015 == Option.Some(WsError.MalformedFrame)
+}
+
+test "rejects empty Sec-WebSocket-Extensions, framing/accept extra headers, and keeps control frames under small max_frame_bytes" {
+    // Empty and whitespace-only Sec-WebSocket-Extensions on 101 rejected (RFC 6455 §9.1).
+    let ext_empty: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], Option.None, WsClientConfig {})?
+    assert test_ws_recv_err(mut ext_empty, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Extensions:\r\n\r\n") is Option.Some(WsError.BadUpgrade { status: 101u16, .. })
+    assert !ext_empty.has_pending_reply()
+
+    let ext_ws: WsClient = WsClient.connect("example.com", "/", TEST_WS_NONCE, [], Option.None, WsClientConfig {})?
+    assert test_ws_recv_err(mut ext_ws, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Extensions:   \t \r\n\r\n") is Option.Some(WsError.BadUpgrade { status: 101u16, .. })
+    assert !ext_ws.has_pending_reply()
+
+    // Reserved framing and accept headers in caller-supplied extra_headers rejected.
+    assert test_ws_connect_err("example.com", "/", [("Content-Length", "0")], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/", [("content-length", "42")], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/", [("Transfer-Encoding", "chunked")], Option.None) is Option.Some(WsError.BadHeader { .. })
+    assert test_ws_connect_err("example.com", "/", [("Sec-WebSocket-Accept", TEST_WS_ACCEPT)], Option.None) is Option.Some(WsError.BadHeader { .. })
+
+    // max_frame_bytes < 125 still allows 125-byte Ping/Close control frames.
+    let small_cfg: WsClientConfig = WsClientConfig { max_frame_bytes: 4u64 }
+    let c_ctrl: WsClient = test_ws_open_client(small_cfg)?
+    let ping_125: Vec<u8> = Vec.filled(125u64, 0x50u8)
+    let ping_wire: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_PING, ping_125.view_of(), Option.None)
+    let evs: Vec<WsEvent> = []
+    c_ctrl.receive(ping_wire.view_of(), mut evs)?
+    assert evs.len() == 1u64
+    assert c_ctrl.has_pending_reply()
+    let _ = test_ws_encode_all_replies(mut c_ctrl, 0x20u8)
+    let _ = test_ws_drain_frames(mut c_ctrl)
+
+    // 125-byte Close frame also succeeds under max_frame_bytes = 4.
+    let close_125: std.bytes.Bytes = std.bytes.Bytes.with_capacity(125u64)
+    close_125.push_u16_be(WS_CLOSE_NORMAL)
+    close_125.push_bytes(Vec.filled(123u64, 0x61u8).view_of())
+    let close_wire: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_CLOSE, close_125.view_of(), Option.None)
+    c_ctrl.receive(close_wire.view_of(), mut evs)?
+    assert c_ctrl.phase() is WsPhase.Closed
+
+    // Data frames exceeding max_frame_bytes (both <125 and >125) still report max = 4.
+    let c_big: WsClient = test_ws_open_client(small_cfg)?
+    let big_200: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_BINARY, Vec.filled(200u64, 1u8).view_of(), Option.None)
+    assert test_ws_recv_err(mut c_big, big_200.view_of()) == Option.Some(WsError.TooLarge { len: 200u64, max: 4u64 })
+    test_ws_assert_pending_close(mut c_big, WS_CLOSE_MESSAGE_TOO_BIG)
+
+    // Protocol violation drops stale queued auto-pong and queues only the error Close.
+    let c_drop: WsClient = test_ws_open_client(WsClientConfig {})?
+    let bad_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut bad_chunk, true, WS_OPCODE_PING, b"stale", Option.None)
+    bad_chunk.push_bytes(b"\x91\x00")
+    let devs: Vec<WsEvent> = []
+    let derr: Option<WsError> = try { c_drop.receive(bad_chunk.view_of(), mut devs)?; Option.None } catch { e => Option.Some(e) }
+    assert derr == Option.Some(WsError.MalformedFrame)
+    assert devs.len() == 1u64
+    test_ws_assert_pending_close(mut c_drop, WS_CLOSE_PROTOCOL_ERROR)
+
+    // Protocol violation while Closing transitions to Closed without queueing a second Close.
+    let c_closing: WsClient = test_ws_open_client(WsClientConfig {})?
+    c_closing.close(WsClose.normal(), TEST_WS_MASK)?
+    let _ = test_ws_drain_frames(mut c_closing)
+    let masked: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"bad", Option.Some(TEST_WS_MASK))
+    assert test_ws_recv_err(mut c_closing, masked.view_of()) == Option.Some(WsError.MaskedServerFrame)
+    assert c_closing.phase() is WsPhase.Closed
+    assert !c_closing.has_pending_reply()
+    assert !c_closing.has_tx()
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic mock transport layers for WsConn integration tests
+// ---------------------------------------------------------------------------
+
+priv enum WsMockRecv {
+    Data { bytes: Vec<u8>, advance_ns: u64 },
+    WouldBlock { advance_ns: u64 },
+    Eof,
+}
+
+@derive(Copy)
+priv enum WsMockSend {
+    Wrote { n: u64, advance_ns: u64 },
+    BrokenPipe,
+}
+
+priv struct WsMockState {
+    now_ns: u64 = 1_000_000u64,
+    recv_steps: Vec<WsMockRecv> = [],
+    recv_at: u64 = 0u64,
+    recv_calls: u64 = 0u64,
+    send_steps: Vec<WsMockSend> = [],
+    send_at: u64 = 0u64,
+    send_calls: u64 = 0u64,
+    sent: Vec<u8> = [],
+    fd_close_calls: u64 = 0u64,
+    rand_seq: u8 = 0x10u8,
+    rand_fail: bool = false,
+}
+
+priv shareable service WsMockCtl {
+    fn reset();
+    fn push_recv(move step: WsMockRecv);
+    fn push_send(step: WsMockSend);
+    fn set_rand_fail(fail_on: bool);
+    fn now() -> u64;
+    fn on_recv(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+    fn on_send(tx: [u8]) -> u64 fails { std.sys.IoError };
+    fn on_close();
+    fn on_random(n: u64) -> Vec<u8> fails { std.os.Errno };
+    fn recv_calls() -> u64;
+    fn send_calls() -> u64;
+    fn fd_close_calls() -> u64;
+    fn sent_bytes() -> Vec<u8>;
+}
+
+priv fn ws_mock_release(move s: std.sync.Shared<std.sync.Mutex<WsMockState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer WsMockCtlMem: WsMockCtl {
+    let state: std.sync.Shared<std.sync.Mutex<WsMockState>> = std.sync.Shared.new_mutex<WsMockState>(WsMockState {})
+    defer ws_mock_release(state)
+
+    fn reset() {
+        std.sync.Shared.with_mutex<WsMockState, ()>(state, |mut st: WsMockState| {
+            st.now_ns = 1_000_000u64
+            st.recv_steps.clear()
+            st.recv_at = 0u64
+            st.recv_calls = 0u64
+            st.send_steps.clear()
+            st.send_at = 0u64
+            st.send_calls = 0u64
+            st.sent.clear()
+            st.fd_close_calls = 0u64
+            st.rand_seq = 0x10u8
+            st.rand_fail = false
+        })
+    }
+    fn push_recv(move step: WsMockRecv) {
+        std.sync.Shared.with_mutex<WsMockState, ()>(state, |mut st: WsMockState| { st.recv_steps.push(move step) })
+    }
+    fn push_send(step: WsMockSend) {
+        std.sync.Shared.with_mutex<WsMockState, ()>(state, |mut st: WsMockState| { st.send_steps.push(step) })
+    }
+    fn set_rand_fail(fail_on: bool) {
+        std.sync.Shared.with_mutex<WsMockState, ()>(state, |mut st: WsMockState| { st.rand_fail = fail_on })
+    }
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex<WsMockState, u64>(state, |mut st: WsMockState| -> u64 { st.now_ns })
+    }
+    fn on_recv(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let step: WsMockRecv = std.sync.Shared.with_mutex<WsMockState, WsMockRecv>(state, |mut st: WsMockState| {
+            st.recv_calls += 1u64
+            if st.recv_at < st.recv_steps.len() {
+                let idx: u64 = st.recv_at
+                st.recv_at += 1u64
+                std.mem.replace(mut st.recv_steps[idx], WsMockRecv.Eof)
+            } else {
+                WsMockRecv.Eof
+            }
+        })
+        match move step {
+            .Data { bytes, advance_ns } => {
+                if advance_ns > 0u64 {
+                    std.sync.Shared.with_mutex<WsMockState, ()>(state, |mut st: WsMockState| {
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                into.push_bytes(bytes.view_of())
+                bytes.len()
+            },
+            .WouldBlock { advance_ns } => {
+                if advance_ns > 0u64 {
+                    std.sync.Shared.with_mutex<WsMockState, ()>(state, |mut st: WsMockState| {
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                fail std.sys.io(std.sys.IoKind.WouldBlock, "ws mock wouldblock")
+            },
+            .Eof => 0u64,
+        }
+    }
+    fn on_send(tx: [u8]) -> u64 fails { std.sys.IoError } {
+        let step: WsMockSend = std.sync.Shared.with_mutex<WsMockState, WsMockSend>(state, |mut st: WsMockState| {
+            st.send_calls += 1u64
+            if st.send_at < st.send_steps.len() {
+                let s: WsMockSend = st.send_steps[st.send_at]
+                st.send_at += 1u64
+                s
+            } else {
+                WsMockSend.Wrote { n: tx.len(), advance_ns: 0u64 }
+            }
+        })
+        match step {
+            .Wrote { n, advance_ns } => {
+                let take: u64 = std.num.min<u64>(n, tx.len())
+                std.sync.Shared.with_mutex<WsMockState, ()>(state, |mut st: WsMockState| {
+                    if take > 0u64 { st.sent.push_bytes(tx[0u64..take]) }
+                    if advance_ns > 0u64 { st.now_ns = sat_add_u64(st.now_ns, advance_ns) }
+                })
+                take
+            },
+            .BrokenPipe => fail std.sys.io(std.sys.IoKind.BrokenPipe, "ws mock epipe"),
+        }
+    }
+    fn on_close() {
+        std.sync.Shared.with_mutex<WsMockState, ()>(state, |mut st: WsMockState| { st.fd_close_calls += 1u64 })
+    }
+    fn on_random(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let (should_fail, start): (bool, u8) = std.sync.Shared.with_mutex<WsMockState, (bool, u8)>(state, |mut st: WsMockState| {
+            let f: bool = st.rand_fail
+            let s: u8 = st.rand_seq
+            if !f { st.rand_seq = st.rand_seq.wrapping_add(n.to_u8()) }
+            (f, s)
+        })
+        if should_fail { fail std.os.Errno { code: std.os.EIO } }
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for i in 0u64..n { out.push(start.wrapping_add(i.to_u8())) }
+        out
+    }
+    fn recv_calls() -> u64 { std.sync.Shared.with_mutex<WsMockState, u64>(state, |mut st: WsMockState| -> u64 { st.recv_calls }) }
+    fn send_calls() -> u64 { std.sync.Shared.with_mutex<WsMockState, u64>(state, |mut st: WsMockState| -> u64 { st.send_calls }) }
+    fn fd_close_calls() -> u64 { std.sync.Shared.with_mutex<WsMockState, u64>(state, |mut st: WsMockState| -> u64 { st.fd_close_calls }) }
+    fn sent_bytes() -> Vec<u8> { std.sync.Shared.with_mutex<WsMockState, Vec<u8>>(state, |mut st: WsMockState| -> Vec<u8> { st.sent.clone() }) }
+}
+
+priv layer WsMockClock: std.sys.Clock needs { WsMockCtl } {
+    fn now() -> u64 { WsMockCtl.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer WsMockPoll: std.sys.Poll needs { WsMockCtl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } { () }
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { 1u64 }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
+}
+
+priv layer WsMockNet: std.sys.Net needs { WsMockCtl } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(42) }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { () }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        WsMockCtl.on_send(tx.view_range(from, tx.len()))?
+    }
+    fn send_vectored2(_fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { a.len + b.len }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, _spare: u64) -> u64 fails { std.sys.IoError } {
+        WsMockCtl.on_recv(mut into)?
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        WsMockCtl.on_close()
+    }
+}
+
+priv layer WsMockRandom: std.sys.Random needs { WsMockCtl } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        WsMockCtl.on_random(n)?
+    }
+}
+
+priv fn ws_mock_open_conn(cfg: WsClientConfig, dl: u64) -> (WsConn, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WsMockCtl }
+    fails { std.sys.IoError, WsError, WsConnError } {
+    WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(test_ws_ok_reply()), advance_ns: 0u64 })
+    let client: WsClient = WsClient.connect("example.com", "/ws", TEST_WS_NONCE, [], Option.None, cfg)?
+    let req_len: u64 = client.tx_view().len()
+    let sock: Socket = Socket.from_fd(std.os.from_raw(42))?
+    let conn: WsConn = WsConn.from_socket(move sock, move client, dl)?
+    (conn, req_len)
+}
+
+test "WsConn preserves decoded events before deferred malformed-frame error and flushes Close(1002)" {
+    provide { WsMockCtlMem } {
+        provide { WsMockClock, WsMockPoll, WsMockNet, WsMockRandom } {
+            WsMockCtl.reset()
+            let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn, req_len): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl)?
+            defer conn.abort()
+
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+            http.ws_encode_frame_into(mut chunk, true, WS_OPCODE_TEXT, b"before", Option.None)
+            http.ws_encode_frame_into(mut chunk, true, WS_OPCODE_PING, b"hb", Option.None)
+            chunk.push_bytes(b"\x91\x00")
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(chunk.view_of()), advance_ns: 0u64 })
+
+            assert conn.next_event(dl)? == Option.Some(WsEvent.Message(WsMessage.Text("before")))
+            assert conn.next_event(dl)? == Option.Some(WsEvent.Ping([104u8, 98u8]))
+            let err: Option<WsConnError> = try { let _ = conn.next_event(dl)?; Option.None } catch { e => Option.Some(e) }
+            assert err is Option.Some(WsConnError.Protocol(WsError.MalformedFrame))
+            assert conn.next_event(dl)? is Option.None
+
+            // Best-effort Close(1002) was flushed on the wire after the handshake request.
+            let sent: Vec<u8> = WsMockCtl.sent_bytes()
+            let sv: [u8] = sent.view_of()
+            let frames: Vec<TestWsWireFrame> = test_ws_parse_wire_frames(sv[req_len..sv.len()])
+            assert frames.len() == 1u64
+            assert frames[0].frame.masked && frames[0].frame.opcode == WS_OPCODE_CLOSE
+            assert std.bytes.eq(frames[0].frame.payload.view_of(), b"\x03\xea")
+        }
+    }
+}
+
+test "WsConn preserves decoded Text + Close on Random failure and poisons without dropping bytes" {
+    provide { WsMockCtlMem } {
+        provide { WsMockClock, WsMockPoll, WsMockNet, WsMockRandom } {
+            // 1. Random failure while encoding Close echo after Text + Close in one read.
+            WsMockCtl.reset()
+            let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let sent_before_close: u64 = {
+                let (conn, _req_len): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl)?
+                defer conn.close(WsClose.normal(), 500u64)
+
+                let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+                http.ws_encode_frame_into(mut chunk, true, WS_OPCODE_TEXT, b"final", Option.None)
+                http.ws_encode_frame_into(mut chunk, true, WS_OPCODE_CLOSE, b"\x03\xe8", Option.None)
+                WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(chunk.view_of()), advance_ns: 0u64 })
+                WsMockCtl.set_rand_fail(true)
+
+                assert conn.next_event(dl)? == Option.Some(WsEvent.Message(WsMessage.Text("final")))
+                assert conn.next_event(dl)? == Option.Some(WsEvent.Closed(WsClosed.Clean(WsClose.normal())))
+                let rerr: Option<WsConnError> = try { let _ = conn.next_event(dl)?; Option.None } catch { e => Option.Some(e) }
+                assert rerr is Option.Some(WsConnError.Transport(FetchError.Network { .. }))
+                // Poisoned: further next_event refuses with InvalidState without reading.
+                let reads_before: u64 = WsMockCtl.recv_calls()
+                let perr: Option<WsConnError> = try { let _ = conn.next_event(dl)?; Option.None } catch { e => Option.Some(e) }
+                assert perr is Option.Some(WsConnError.Protocol(WsError.InvalidState))
+                assert WsMockCtl.recv_calls() == reads_before
+                WsMockCtl.sent_bytes().len()
+            }
+            assert WsMockCtl.sent_bytes().len() == sent_before_close
+            assert WsMockCtl.fd_close_calls() == 1u64
+
+            // 2. Flush failure while writing Close echo after Text + Close in one read.
+            WsMockCtl.reset()
+            let dl2: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn2, _req_len2): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl2)?
+            defer conn2.close(WsClose.normal(), 500u64)
+            let chunk2: std.bytes.Bytes = std.bytes.Bytes.new()
+            http.ws_encode_frame_into(mut chunk2, true, WS_OPCODE_TEXT, b"ok", Option.None)
+            http.ws_encode_frame_into(mut chunk2, true, WS_OPCODE_CLOSE, b"\x03\xe8", Option.None)
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(chunk2.view_of()), advance_ns: 0u64 })
+            WsMockCtl.push_send(WsMockSend.BrokenPipe)
+            assert conn2.next_event(dl2)? == Option.Some(WsEvent.Message(WsMessage.Text("ok")))
+            assert conn2.next_event(dl2)? == Option.Some(WsEvent.Closed(WsClosed.Clean(WsClose.normal())))
+            let ferr: Option<WsConnError> = try { let _ = conn2.next_event(dl2)?; Option.None } catch { e => Option.Some(e) }
+            assert ferr is Option.Some(WsConnError.Transport(FetchError.Network { .. }))
+
+            // 3. Coalesced 101 + Text + MalformedFrame in from_socket preserves Text and defers error.
+            WsMockCtl.reset()
+            let dl3: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let hs_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+            hs_chunk.push_str(test_ws_ok_reply())
+            http.ws_encode_frame_into(mut hs_chunk, true, WS_OPCODE_TEXT, b"hi", Option.None)
+            hs_chunk.push_bytes(b"\x91\x00")
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(hs_chunk.view_of()), advance_ns: 0u64 })
+            let client3: WsClient = WsClient.connect("example.com", "/ws", TEST_WS_NONCE, [], Option.None, WsClientConfig {})?
+            let sock3: Socket = Socket.from_fd(std.os.from_raw(42))?
+            let conn3: WsConn = WsConn.from_socket(move sock3, move client3, dl3)?
+            defer conn3.abort()
+            assert conn3.next_event(dl3)? == Option.Some(WsEvent.Message(WsMessage.Text("hi")))
+            let herr: Option<WsConnError> = try { let _ = conn3.next_event(dl3)?; Option.None } catch { e => Option.Some(e) }
+            assert herr is Option.Some(WsConnError.Protocol(WsError.MalformedFrame))
+        }
+    }
+}
+
+test "WsConn flush failure poisons connection and prevents retransmitting from byte 0" {
+    provide { WsMockCtlMem } {
+        provide { WsMockClock, WsMockPoll, WsMockNet, WsMockRandom } {
+            WsMockCtl.reset()
+            let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn, _req_len): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl)?
+
+            // Next send_text writes only 2 bytes of the masked frame, then hits BrokenPipe.
+            WsMockCtl.push_send(WsMockSend.Wrote { n: 2u64, advance_ns: 0u64 })
+            WsMockCtl.push_send(WsMockSend.BrokenPipe)
+            let serr: Option<WsConnError> = try { conn.send_text("secret-payload", dl)?; Option.None } catch { e => Option.Some(e) }
+            assert serr is Option.Some(WsConnError.Transport(FetchError.Network { .. }))
+            assert conn.phase() is WsPhase.Closed
+
+            let sent_len: u64 = WsMockCtl.sent_bytes().len()
+            let send_calls: u64 = WsMockCtl.send_calls()
+            let recv_calls: u64 = WsMockCtl.recv_calls()
+
+            // Subsequent send, receive, and close must refuse I/O and never retransmit tx or send Close.
+            let s2: Option<WsConnError> = try { conn.send_text("again", dl)?; Option.None } catch { e => Option.Some(e) }
+            assert s2 is Option.Some(WsConnError.Protocol(WsError.InvalidState))
+            let r2: Option<WsConnError> = try { let _ = conn.next_event(dl)?; Option.None } catch { e => Option.Some(e) }
+            assert r2 is Option.Some(WsConnError.Protocol(WsError.InvalidState))
+            conn.close(WsClose.normal(), 500u64)
+
+            assert WsMockCtl.sent_bytes().len() == sent_len
+            assert WsMockCtl.send_calls() == send_calls
+            assert WsMockCtl.recv_calls() == recv_calls
+            assert WsMockCtl.fd_close_calls() == 1u64
+        }
+    }
+}
+
+test "WsConn graceful close awaits peer Close echo, replies to Ping with fresh mask, falls back on invalid code, and bounds timeout" {
+    provide { WsMockCtlMem } {
+        provide { WsMockClock, WsMockPoll, WsMockNet, WsMockRandom } {
+            // 1. Graceful close with in-flight Ping + peer Close echo + invalid WsClose fallback to 1000.
+            WsMockCtl.reset()
+            let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn, req_len): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl)?
+            let peer_resp: std.bytes.Bytes = std.bytes.Bytes.new()
+            http.ws_encode_frame_into(mut peer_resp, true, WS_OPCODE_PING, b"bye", Option.None)
+            http.ws_encode_frame_into(mut peer_resp, true, WS_OPCODE_CLOSE, b"\x03\xe8", Option.None)
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(peer_resp.view_of()), advance_ns: 0u64 })
+            let reads_before: u64 = WsMockCtl.recv_calls()
+
+            conn.close(WsClose.Status { code: 1005u16, reason: "" }, 500u64)
+            assert WsMockCtl.recv_calls() == reads_before + 1u64
+            assert WsMockCtl.fd_close_calls() == 1u64
+            let sent: Vec<u8> = WsMockCtl.sent_bytes()
+            let sv: [u8] = sent.view_of()
+            let frames: Vec<TestWsWireFrame> = test_ws_parse_wire_frames(sv[req_len..sv.len()])
+            assert frames.len() == 2u64
+            assert frames[0].frame.opcode == WS_OPCODE_CLOSE && std.bytes.eq(frames[0].frame.payload.view_of(), b"\x03\xe8")
+            assert frames[1].frame.opcode == WS_OPCODE_PONG && std.bytes.eq(frames[1].frame.payload.view_of(), b"bye")
+            assert frames[0].mask != frames[1].mask
+
+            // 2. Timeout expires when peer never replies with Close.
+            WsMockCtl.reset()
+            let dl2: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn2, _r2): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl2)?
+            WsMockCtl.push_recv(move WsMockRecv.WouldBlock { advance_ns: 100_000_000u64 })
+            conn2.close(WsClose.normal(), 50u64)
+            assert WsMockCtl.fd_close_calls() == 1u64
+
+            // 3. abort() closes immediately without sending Close or reading.
+            WsMockCtl.reset()
+            let dl3: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn3, req_len3): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl3)?
+            let reads3: u64 = WsMockCtl.recv_calls()
+            conn3.abort()
+            assert WsMockCtl.sent_bytes().len() == req_len3
+            assert WsMockCtl.recv_calls() == reads3
+            assert WsMockCtl.fd_close_calls() == 1u64
+        }
+    }
+}
+
+test "WsConn reports Abnormal on EOF mid-message and uses distinct masks for coalesced replies" {
+    provide { WsMockCtlMem } {
+        provide { WsMockClock, WsMockPoll, WsMockNet, WsMockRandom } {
+            // 1. EOF mid-fragmented message -> Abnormal (not Clean), then None.
+            WsMockCtl.reset()
+            let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn, _req_len): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl)?
+            defer conn.abort()
+            let partial: std.bytes.Bytes = http.ws_encode_frame(false, WS_OPCODE_TEXT, b"half", Option.None)
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(partial.view_of()), advance_ns: 0u64 })
+            WsMockCtl.push_recv(move WsMockRecv.Eof)
+            assert conn.next_event(dl)? == Option.Some(WsEvent.Closed(WsClosed.Abnormal))
+            assert conn.next_event(dl)? is Option.None
+
+            // 2. Coalesced Ping + Ping + Close sends Pong(latest) + Close with distinct masks.
+            WsMockCtl.reset()
+            let dl2: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn2, req_len2): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl2)?
+            defer conn2.abort()
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+            http.ws_encode_frame_into(mut chunk, true, WS_OPCODE_PING, b"one", Option.None)
+            http.ws_encode_frame_into(mut chunk, true, WS_OPCODE_PING, b"two", Option.None)
+            http.ws_encode_frame_into(mut chunk, true, WS_OPCODE_CLOSE, b"\x03\xe8", Option.None)
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(chunk.view_of()), advance_ns: 0u64 })
+            assert conn2.next_event(dl2)? is Option.Some(WsEvent.Ping(_))
+            assert conn2.next_event(dl2)? is Option.Some(WsEvent.Ping(_))
+            assert conn2.next_event(dl2)? == Option.Some(WsEvent.Closed(WsClosed.Clean(WsClose.normal())))
+            let sent2: Vec<u8> = WsMockCtl.sent_bytes()
+            let sv2: [u8] = sent2.view_of()
+            let frames2: Vec<TestWsWireFrame> = test_ws_parse_wire_frames(sv2[req_len2..sv2.len()])
+            assert frames2.len() == 2u64
+            assert frames2[0].frame.opcode == WS_OPCODE_PONG && std.bytes.eq(frames2[0].frame.payload.view_of(), b"two")
+            assert frames2[1].frame.opcode == WS_OPCODE_CLOSE && std.bytes.eq(frames2[1].frame.payload.view_of(), b"\x03\xe8")
+            assert frames2[0].mask != frames2[1].mask
+        }
+    }
+}
+
+priv fn test_ws_assert_closing_err_no_close(cfg: WsClientConfig, wire: [u8], expected: WsError) fails { WsError } {
+    let c: WsClient = test_ws_open_client(cfg)?
+    c.close(WsClose.normal(), TEST_WS_MASK)?
+    assert c.phase() is WsPhase.Closing
+    let _ = test_ws_drain_frames(mut c)
+    assert test_ws_recv_err(mut c, wire) is Option.Some(err) && err == expected
+    assert c.phase() is WsPhase.Closed
+    assert !c.has_pending_reply()
+    assert !c.encode_next_reply(TEST_WS_MASK_A)
+    assert !c.has_tx()
+}
+
+test "protocol error while Closing emits no second Close frame across WsClient and WsConn" {
+    let default_cfg: WsClientConfig = WsClientConfig {}
+    let small_cfg: WsClientConfig = WsClientConfig { max_frame_bytes: 4u64 }
+
+    // Preflight masked server frame, oversized data frame (both >125 and <=125), non-minimal length,
+    // invalid 1-byte Close payload, and invalid UTF-8 text frame while Closing.
+    let masked: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"bad", Option.Some(TEST_WS_MASK))
+    test_ws_assert_closing_err_no_close(default_cfg, masked.view_of(), WsError.MaskedServerFrame)?
+    let big_200: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_BINARY, Vec.filled(200u64, 1u8).view_of(), Option.None)
+    test_ws_assert_closing_err_no_close(small_cfg, big_200.view_of(), WsError.TooLarge { len: 200u64, max: 4u64 })?
+    let big_8: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_BINARY, b"12345678", Option.None)
+    test_ws_assert_closing_err_no_close(small_cfg, big_8.view_of(), WsError.TooLarge { len: 8u64, max: 4u64 })?
+    test_ws_assert_closing_err_no_close(default_cfg, b"\x82\x7e\x00\x05hello", WsError.MalformedFrame)?
+    test_ws_assert_closing_err_no_close(default_cfg, b"\x88\x01\x03", WsError.MalformedFrame)?
+    test_ws_assert_closing_err_no_close(default_cfg, b"\x81\x01\xff", WsError.InvalidUtf8)?
+
+    // Coalesced Ping + malformed frame while Closing drops pending auto-pong and queues no Close.
+    let ping_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut ping_bad, true, WS_OPCODE_PING, b"stale", Option.None)
+    ping_bad.push_bytes(b"\x91\x00")
+    test_ws_assert_closing_err_no_close(WsClientConfig { auto_pong: true }, ping_bad.view_of(), WsError.MalformedFrame)?
+
+    // If the initial Close frame is still buffered in tx, keep only that single Close frame.
+    let buffered: WsClient = test_ws_open_client(default_cfg)?
+    buffered.close(WsClose.normal(), TEST_WS_MASK)?
+    assert test_ws_recv_err(mut buffered, masked.view_of()) == Option.Some(WsError.MaskedServerFrame)
+    assert buffered.phase() is WsPhase.Closed
+    assert !buffered.has_pending_reply()
+    let kept: Vec<WsFrame> = test_ws_drain_frames(mut buffered)
+    assert kept.len() == 1u64
+    assert kept[0].opcode == WS_OPCODE_CLOSE && std.bytes.eq(kept[0].payload.view_of(), b"\x03\xe8")
+
+    // WsConn.close drain loop receiving Ping + protocol error writes only the single initial Close.
+    provide { WsMockCtlMem } {
+        provide { WsMockClock, WsMockPoll, WsMockNet, WsMockRandom } {
+            WsMockCtl.reset()
+            let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn, req_len): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl)?
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(ping_bad.view_of()), advance_ns: 0u64 })
+            conn.close(WsClose.normal(), 500u64)
+            assert WsMockCtl.fd_close_calls() == 1u64
+            let sent: Vec<u8> = WsMockCtl.sent_bytes()
+            let sv: [u8] = sent.view_of()
+            let frames: Vec<TestWsWireFrame> = test_ws_parse_wire_frames(sv[req_len..sv.len()])
+            assert frames.len() == 1u64
+            assert frames[0].frame.opcode == WS_OPCODE_CLOSE
+            assert std.bytes.eq(frames[0].frame.payload.view_of(), b"\x03\xe8")
+        }
+    }
+}
+
+test "maps SocketFault.Cancelled to FetchError.Cancelled across ws_map_io and WsConn" {
+    // Direct ws_map_io classification matches raise_socket_fault without misclassifying other EINTR.
+    assert ws_map_io(std.sys.io(std.sys.IoKind.Other { code: std.os.EINTR }, "http socket cancelled"))
+        is WsConnError.Transport(FetchError.Cancelled {})
+    assert ws_map_io(std.sys.io(std.sys.IoKind.Other { code: std.os.EINTR }, "recv"))
+        is WsConnError.Transport(FetchError.Network { .. })
+    assert ws_map_io(std.sys.io(std.sys.IoKind.TimedOut, "http socket timed out"))
+        is WsConnError.Transport(FetchError.Timeout {})
+    assert ws_map_io(std.sys.io(std.sys.IoKind.BrokenPipe, "ws mock epipe"))
+        is WsConnError.Transport(FetchError.Network { .. })
+
+    // Native task-scope cancellation is inactive under the BIR VM (`std.rt` is sealed).
+    if std.perf.steps() != 0u64 { return }
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, WsMockCtlMem } {
+        provide { WsMockClock, WsMockPoll, WsMockNet, WsMockRandom } {
+            // 1. Pre-cancelled WsConn.from_socket fails Cancelled without writing or reading.
+            WsMockCtl.reset()
+            let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let client: WsClient = WsClient.connect("example.com", "/ws", TEST_WS_NONCE, [], Option.None, WsClientConfig {})?
+            let sock: Socket = Socket.from_fd(std.os.from_raw(42))?
+            let from_ok: bool = scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                tok.cancel()
+                assert ws_map_io(std.sys.io(std.sys.IoKind.TimedOut, "http socket timed out"))
+                    is WsConnError.Transport(FetchError.Cancelled {})
+                let err: Option<WsConnError> = try {
+                    let c: WsConn = WsConn.from_socket(move sock, move client, dl)?
+                    c.abort()
+                    Option.None
+                } catch { e => Option.Some(e) }
+                err is Option.Some(WsConnError.Transport(FetchError.Cancelled {}))
+            }
+            assert from_ok
+            assert WsMockCtl.send_calls() == 0u64 && WsMockCtl.recv_calls() == 0u64 && WsMockCtl.fd_close_calls() == 1u64
+
+            // 2. Cancelled WsConn.next_event fails Cancelled without calling recv_upto.
+            WsMockCtl.reset()
+            let dl2: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn_r, _req_r): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl2)?
+            let recv_before: u64 = WsMockCtl.recv_calls()
+            let recv_ok: bool = scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                tok.cancel()
+                let err: Option<WsConnError> = try {
+                    let _ = conn_r.next_event(dl2)?
+                    Option.None
+                } catch { e => Option.Some(e) }
+                err is Option.Some(WsConnError.Transport(FetchError.Cancelled {}))
+            }
+            conn_r.abort()
+            assert recv_ok && WsMockCtl.recv_calls() == recv_before && WsMockCtl.fd_close_calls() == 1u64
+
+            // 3. Cancelled WsConn.send_text and send_binary fail Cancelled and poison the conn.
+            WsMockCtl.reset()
+            let dl3: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn_t, _req_t): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl3)?
+            let send_before_t: u64 = WsMockCtl.send_calls()
+            let text_ok: bool = scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                tok.cancel()
+                let err: Option<WsConnError> = try {
+                    conn_t.send_text("hi", dl3)?
+                    Option.None
+                } catch { e => Option.Some(e) }
+                err is Option.Some(WsConnError.Transport(FetchError.Cancelled {}))
+            }
+            assert text_ok && (conn_t.phase() is WsPhase.Closed)
+            conn_t.abort()
+            assert WsMockCtl.send_calls() == send_before_t && WsMockCtl.fd_close_calls() == 1u64
+
+            WsMockCtl.reset()
+            let dl4: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn_b, _req_b): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, dl4)?
+            let send_before_b: u64 = WsMockCtl.send_calls()
+            let bin_ok: bool = scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                tok.cancel()
+                let err: Option<WsConnError> = try {
+                    conn_b.send_binary(b"x", dl4)?
+                    Option.None
+                } catch { e => Option.Some(e) }
+                err is Option.Some(WsConnError.Transport(FetchError.Cancelled {}))
+            }
+            assert bin_ok && (conn_b.phase() is WsPhase.Closed)
+            conn_b.abort()
+            assert WsMockCtl.send_calls() == send_before_b && WsMockCtl.fd_close_calls() == 1u64
+        }
+    }
+}
+test "ws_reply_flush_deadline enforces 5s floor without overflow" {
+    let now: u64 = 1_000_000_000u64
+    let floor: u64 = now + WS_MIN_REPLY_FLUSH_NS
+
+    assert ws_reply_flush_deadline(0u64, now) == floor
+    assert ws_reply_flush_deadline(now - 1u64, now) == floor
+    assert ws_reply_flush_deadline(now, now) == floor
+    assert ws_reply_flush_deadline(now + 1_000_000u64, now) == floor
+    assert ws_reply_flush_deadline(floor, now) == floor
+    assert ws_reply_flush_deadline(floor + 1u64, now) == floor + 1u64
+    assert ws_reply_flush_deadline(now + 30_000_000_000u64, now) == now + 30_000_000_000u64
+    assert ws_reply_flush_deadline(std.u64.MAX, now) == std.u64.MAX
+
+    let edge: u64 = std.u64.MAX - WS_MIN_REPLY_FLUSH_NS
+    assert ws_reply_flush_deadline(0u64, edge - 1u64) == std.u64.MAX - 1u64
+    assert ws_reply_flush_deadline(0u64, edge) == std.u64.MAX
+    assert ws_reply_flush_deadline(0u64, edge + 1u64) == std.u64.MAX
+    assert ws_reply_flush_deadline(0u64, std.u64.MAX - 10u64) == std.u64.MAX
+    assert ws_reply_flush_deadline(0u64, std.u64.MAX) == std.u64.MAX
+    assert ws_reply_flush_deadline(std.u64.MAX - 5u64, std.u64.MAX - 10u64) == std.u64.MAX
+    assert ws_reply_flush_deadline(std.u64.MAX, std.u64.MAX) == std.u64.MAX
+}
+
+test "WsConn.next_event decouples auto-reply flush deadline from short read deadline" {
+    let ping: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut ping, true, WS_OPCODE_PING, b"hb", Option.None)
+    let ok_msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut ok_msg, true, WS_OPCODE_TEXT, b"ok", Option.None)
+
+    provide { WsMockCtlMem } {
+        provide { WsMockClock, WsMockPoll, WsMockNet, WsMockRandom } {
+            // 1. Ping arriving as a 1 ms read deadline expires still flushes its auto-Pong within the 5 s floor.
+            WsMockCtl.reset()
+            let open_dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn, req_len): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, open_dl)?
+            defer conn.abort()
+            let short_dl: u64 = std.sys.Clock.now() + 1_000_000u64
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(ping.view_of()), advance_ns: 2_000_000u64 })
+            WsMockCtl.push_send(WsMockSend.Wrote { n: 2u64, advance_ns: 1_000_000_000u64 })
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(ok_msg.view_of()), advance_ns: 0u64 })
+            assert conn.next_event(short_dl)? == Option.Some(WsEvent.Ping([104u8, 98u8]))
+            assert conn.phase() is WsPhase.Open
+            let sent: Vec<u8> = WsMockCtl.sent_bytes()
+            let sv: [u8] = sent.view_of()
+            let frames: Vec<TestWsWireFrame> = test_ws_parse_wire_frames(sv[req_len..sv.len()])
+            assert frames.len() == 1u64
+            assert frames[0].frame.masked && frames[0].frame.opcode == WS_OPCODE_PONG
+            assert std.bytes.eq(frames[0].frame.payload.view_of(), b"hb")
+            let next_dl: u64 = http.read_deadline(std.sys.Clock.now(), 1_000u64)
+            assert conn.next_event(next_dl)? == Option.Some(WsEvent.Message(WsMessage.Text("ok")))
+
+            // 2. When no bytes arrive, next_event still times out on the caller's read deadline.
+            WsMockCtl.reset()
+            let open_dl2: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn2, _req_len2): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, open_dl2)?
+            defer conn2.abort()
+            let short_dl2: u64 = std.sys.Clock.now() + 1_000_000u64
+            WsMockCtl.push_recv(move WsMockRecv.WouldBlock { advance_ns: 2_000_000u64 })
+            let terr: Option<WsConnError> = try { let _ = conn2.next_event(short_dl2)?; Option.None } catch { e => Option.Some(e) }
+            assert terr is Option.Some(WsConnError.Transport(FetchError.Timeout {}))
+            assert conn2.phase() is WsPhase.Open
+
+            // 3. Stalling a Pong flush past the 5 s floor still fails Timeout and poisons the connection.
+            WsMockCtl.reset()
+            let open_dl3: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn3, _req_len3): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, open_dl3)?
+            defer conn3.abort()
+            let short_dl3: u64 = std.sys.Clock.now() + 1_000_000u64
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(ping.view_of()), advance_ns: 2_000_000u64 })
+            WsMockCtl.push_send(WsMockSend.Wrote { n: 2u64, advance_ns: WS_MIN_REPLY_FLUSH_NS })
+            assert conn3.next_event(short_dl3)? == Option.Some(WsEvent.Ping([104u8, 98u8]))
+            assert conn3.phase() is WsPhase.Closed
+            let ferr_dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let ferr: Option<WsConnError> = try { let _ = conn3.next_event(ferr_dl)?; Option.None } catch { e => Option.Some(e) }
+            assert ferr is Option.Some(WsConnError.Transport(FetchError.Timeout {}))
+
+            // 4. A longer caller read deadline (30 s) is preserved past the 5 s floor.
+            WsMockCtl.reset()
+            let open_dl4: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let (conn4, req_len4): (WsConn, u64) = ws_mock_open_conn(WsClientConfig {}, open_dl4)?
+            defer conn4.abort()
+            let long_dl: u64 = http.read_deadline(std.sys.Clock.now(), 30_000u64)
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(ping.view_of()), advance_ns: 0u64 })
+            WsMockCtl.push_send(WsMockSend.Wrote { n: 2u64, advance_ns: 10_000_000_000u64 })
+            WsMockCtl.push_recv(move WsMockRecv.Data { bytes: std.slice.to_vec(ok_msg.view_of()), advance_ns: 0u64 })
+            assert conn4.next_event(long_dl)? == Option.Some(WsEvent.Ping([104u8, 98u8]))
+            assert conn4.phase() is WsPhase.Open
+            let sent4: Vec<u8> = WsMockCtl.sent_bytes()
+            let sv4: [u8] = sent4.view_of()
+            let frames4: Vec<TestWsWireFrame> = test_ws_parse_wire_frames(sv4[req_len4..sv4.len()])
+            assert frames4.len() == 1u64
+            assert frames4[0].frame.masked && frames4[0].frame.opcode == WS_OPCODE_PONG
+            assert std.bytes.eq(frames4[0].frame.payload.view_of(), b"hb")
+            assert conn4.next_event(long_dl)? == Option.Some(WsEvent.Message(WsMessage.Text("ok")))
+        }
+    }
+}
+
+test "WsClient releases rx and tx capacity when drained" {
+    let c: WsClient = WsClient.connect(
+        "example.com",
+        "/chat",
+        TEST_WS_NONCE,
+        [],
+        Option.None,
+        WsClientConfig {},
+    )?
+    assert c.tx.cap() > 0u64
+    assert c.rx.cap() == 0u64
+
+    // Partial tx drain retains the buffer; draining the rest releases it and resets tx_at.
+    c.consume_tx(1u64)
+    assert c.has_tx()
+    assert c.tx.cap() > 0u64
+    assert c.tx_at == 1u32
+    c.consume_tx(c.tx_view().len())
+    assert !c.has_tx()
+    assert c.tx.len() == 0u64
+    assert c.tx.cap() == 0u64
+    assert c.tx_at == 0u32
+
+    // Completing the handshake with no trailing bytes releases rx (step_handshake).
+    let events: Vec<WsEvent> = []
+    c.receive(test_ws_ok_reply(), mut events)?
+    assert c.phase() is WsPhase.Open
+    assert events.len() == 1u64
+    assert c.rx.len() == 0u64
+    assert c.rx.cap() == 0u64
+    assert c.rx_at == 0u32
+    assert c.cold.len() == 0u64 && c.cold.cap() == 0u64
+
+    // Large send grows tx, then full drain releases it (consume_tx).
+    let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(16_384u64)
+    c.send_binary(big.view_of(), TEST_WS_MASK_A)?
+    assert c.tx.cap() >= 16_384u64
+    let sent: Vec<WsFrame> = test_ws_drain_frames(mut c)
+    assert sent.len() == 1u64
+    assert sent[0].opcode == WS_OPCODE_BINARY
+    assert sent[0].payload.len() == 16_384u64
+    assert !c.has_tx()
+    assert c.tx.len() == 0u64
+    assert c.tx.cap() == 0u64
+    assert c.tx_at == 0u32
+
+    // Large receive grows rx while incomplete, then full decode releases it (step_frame).
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_BINARY, big.view_of(), Option.None)
+    events.clear()
+    c.receive(wire.view_range(0u64, wire.len() - 1u64), mut events)?
+    assert events.len() == 0u64
+    assert c.rx.cap() >= 16_384u64
+    c.receive(wire.view_range(wire.len() - 1u64, wire.len()), mut events)?
+    assert events.len() == 1u64
+    assert events[0] == WsEvent.Message(WsMessage.Binary(std.slice.to_vec(big.view_of())))
+    assert c.rx.len() == 0u64
+    assert c.rx.cap() == 0u64
+    assert c.rx_at == 0u32
+
+    // Coalesced frame + partial trailing frame keeps tail until completed, then releases rx.
+    let pair: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut pair, true, WS_OPCODE_TEXT, b"first", Option.None)
+    http.ws_encode_frame_into(mut pair, true, WS_OPCODE_TEXT, b"second", Option.None)
+    events.clear()
+    c.receive(pair.view_range(0u64, pair.len() - 2u64), mut events)?
+    assert events.len() == 1u64
+    assert events[0] == WsEvent.Message(WsMessage.Text("first"))
+    assert c.rx.len() > c.rx_at.to_u64()
+    assert c.rx.cap() > 0u64
+    c.receive(pair.view_range(pair.len() - 2u64, pair.len()), mut events)?
+    assert events.len() == 2u64
+    assert events[1] == WsEvent.Message(WsMessage.Text("second"))
+    assert c.rx.len() == 0u64
+    assert c.rx.cap() == 0u64
+    assert c.rx_at == 0u32
+
+    // Reuse after release works cleanly and releases again once drained.
+    c.send_text("ok", TEST_WS_MASK_B)?
+    let sent2: Vec<WsFrame> = test_ws_drain_frames(mut c)
+    assert sent2.len() == 1u64
+    assert std.bytes.eq(sent2[0].payload.view_of(), b"ok")
+    assert c.tx.len() == 0u64
+    assert c.tx.cap() == 0u64
+    assert c.tx_at == 0u32
+}
+
+test "WsClient inline layout is compact and cold storage drops when idle" {
+    assert std.mem.size_of<WsClient>() <= 112u64
+
+    let idle: WsClient = WsClient.closed()
+    assert idle.phase() is WsPhase.Closed
+    assert !idle.has_tx() && !idle.has_pending_reply()
+    assert idle.rx.cap() == 0u64 && idle.tx.cap() == 0u64 && idle.cold.cap() == 0u64
+    assert test_ws_recv_err(mut idle, b"\x81\x00") == Option.Some(WsError.InvalidState)
+    assert (try idle.send_text("x", TEST_WS_MASK)) is .Err(WsError.InvalidState)
+    assert (try idle.close(WsClose.normal(), TEST_WS_MASK)) is .Err(WsError.InvalidState)
+
+    let c: WsClient = WsClient.connect("example.com", "/chat", TEST_WS_NONCE, [], Option.None, WsClientConfig {})?
+    assert c.cold.len() == 1u64
+    c.consume_tx(c.tx_view().len())
+    let events: Vec<WsEvent> = []
+    c.receive(test_ws_ok_reply(), mut events)?
+    assert c.phase() is WsPhase.Open
+    assert c.cold.len() == 0u64 && c.cold.cap() == 0u64
+
+    // Fragmented message allocates cold only while collecting, then drops it.
+    let f1: std.bytes.Bytes = http.ws_encode_frame(false, WS_OPCODE_TEXT, b"hel", Option.None)
+    let f2: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_CONTINUATION, b"lo", Option.None)
+    events.clear()
+    c.receive(f1.view_of(), mut events)?
+    assert events.len() == 0u64 && c.cold.len() == 1u64
+    c.receive(f2.view_of(), mut events)?
+    assert events.len() == 1u64 && events[0] == WsEvent.Message(WsMessage.Text("hello"))
+    assert c.cold.len() == 0u64 && c.cold.cap() == 0u64
+
+    // Auto-pong allocates cold until encoded, then drops it.
+    let ping: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_PING, b"p", Option.None)
+    events.clear()
+    c.receive(ping.view_of(), mut events)?
+    assert c.has_pending_reply() && c.cold.len() == 1u64
+    assert c.encode_next_reply(TEST_WS_MASK_A)
+    assert !c.has_pending_reply() && c.cold.len() == 0u64 && c.cold.cap() == 0u64
+}
+
+test "WsClient preserves wide u64 limits above u32::MAX" {
+    let w_frame: u64 = std.u32.MAX_U64 + 1u64
+    let w_msg: u64 = std.u32.MAX_U64 + 2u64
+    let w_head: u64 = std.u32.MAX_U64 + 3u64
+    let c: WsClient = test_ws_open_client(WsClientConfig {
+        max_frame_bytes: w_frame,
+        max_message_bytes: w_msg,
+        max_header_bytes: w_head,
+    })?
+    assert c.cold.len() == 1u64
+    assert c.cold[0].max_frame == w_frame
+    assert c.cold[0].max_message == w_msg
+    assert c.cold[0].max_header == w_head
+    // A 126-byte frame succeeds and does not drop wide limits.
+    let payload: std.bytes.Bytes = std.bytes.Bytes.zeroed(126u64)
+    let wire: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_BINARY, payload.view_of(), Option.None)
+    let events: Vec<WsEvent> = []
+    c.receive(wire.view_of(), mut events)?
+    assert events.len() == 1u64 && c.cold.len() == 1u64
+    // Header exceeding wide frame limit fails TooLarge with exact 64-bit max.
+    let huge_hdr: [u8; 10] = [0x82u8, 0x7fu8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert test_ws_recv_err(mut c, huge_hdr) == Option.Some(WsError.TooLarge { len: 0x2_0000_0000u64, max: w_frame })
+    assert c.cold.len() == 0u64
+
+    // Mixed config: only max_message_bytes > u32::MAX still enforces small max_frame_bytes.
+    let c2: WsClient = test_ws_open_client(WsClientConfig {
+        max_frame_bytes: 4u64,
+        max_message_bytes: w_msg,
+    })?
+    let five: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"hello", Option.None)
+    assert test_ws_recv_err(mut c2, five.view_of()) == Option.Some(WsError.TooLarge { len: 5u64, max: 4u64 })
+}
+
+test "WsClient unfragmented text fast path handles SSO, 16-bit len, masked, and invalid UTF-8" {
+    let c: WsClient = test_ws_open_client(WsClientConfig { max_frame_bytes: 512u64, max_message_bytes: 512u64 })?
+    let events: Vec<WsEvent> = []
+    // Empty, short (<= 23 B SSO), exact 23 B, 24 B, and 130 B (16-bit extended length).
+    let s23: str = "12345678901234567890123"
+    let s24: str = "123456789012345678901234"
+    let s130: str = std.text.with_capacity(130u64)
+    for _ in 0u64..130u64 { s130.push_byte(97u8) }
+    let batch: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut batch, true, WS_OPCODE_TEXT, b"", Option.None)
+    http.ws_encode_frame_into(mut batch, true, WS_OPCODE_TEXT, b"p-42-1", Option.None)
+    http.ws_encode_frame_into(mut batch, true, WS_OPCODE_TEXT, s23, Option.None)
+    http.ws_encode_frame_into(mut batch, true, WS_OPCODE_TEXT, s24, Option.None)
+    http.ws_encode_frame_into(mut batch, true, WS_OPCODE_TEXT, s130, Option.None)
+    c.receive(batch.view_of(), mut events)?
+    assert c.rx.cap() == 0u64
+    assert events.len() == 5u64
+    assert events[0] == WsEvent.Message(WsMessage.Text(""))
+    assert events[1] == WsEvent.Message(WsMessage.Text("p-42-1"))
+    assert events[2] == WsEvent.Message(WsMessage.Text(s23))
+    assert events[3] == WsEvent.Message(WsMessage.Text(s24))
+    assert events[4] == WsEvent.Message(WsMessage.Text(s130))
+
+    // Masked server text frame is rejected.
+    let masked: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"no", Option.Some(TEST_WS_MASK))
+    assert test_ws_recv_err(mut c, masked.view_of()) == Option.Some(WsError.MaskedServerFrame)
+    test_ws_assert_pending_close(mut c, WS_CLOSE_PROTOCOL_ERROR)
+
+    // Invalid UTF-8 on unfragmented text fast path is rejected with 1007.
+    let c_utf: WsClient = test_ws_open_client(WsClientConfig {})?
+    assert test_ws_recv_err(mut c_utf, b"\x81\x02\xff\xfe") == Option.Some(WsError.InvalidUtf8)
+    test_ws_assert_pending_close(mut c_utf, WS_CLOSE_INVALID_PAYLOAD)
+
+    // Invalid UTF-8 takes precedence even when plen > max_message_bytes (matching ws_decode_frame).
+    let c_both: WsClient = test_ws_open_client(WsClientConfig { max_frame_bytes: 16u64, max_message_bytes: 1u64 })?
+    assert test_ws_recv_err(mut c_both, b"\x81\x02\xff\xfe") == Option.Some(WsError.InvalidUtf8)
+
+    // Non-minimal 16-bit and 64-bit lengths on fast path are rejected as MalformedFrame.
+    let c_nm1: WsClient = test_ws_open_client(WsClientConfig {})?
+    assert test_ws_recv_err(mut c_nm1, b"\x81\x7e\x00\x05hello") == Option.Some(WsError.MalformedFrame)
+    let c_nm2: WsClient = test_ws_open_client(WsClientConfig {})?
+    assert test_ws_recv_err(mut c_nm2, b"\x81\x7f\x00\x00\x00\x00\x00\x00\x01\x00") == Option.Some(WsError.MalformedFrame)
+}
+
+test "WsClient scratch send helpers, close paths, and partial-send tail spill" {
+    // Validation error leaves scratch untouched.
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    assert (try WsClient.connect_into("bad host", "/ws", TEST_WS_NONCE, [], Option.None, WsClientConfig {}, mut scratch)) is .Err(WsError.BadHeader { .. })
+    assert scratch.len() == 0u64
+
+    // connect_into matches connect byte-for-byte without allocating c.tx.
+    let ref_c: WsClient = WsClient.connect("example.com", "/ws", TEST_WS_NONCE, [("X-A", "1")], Option.Some("chat"), WsClientConfig {})?
+    let c: WsClient = WsClient.connect_into("example.com", "/ws", TEST_WS_NONCE, [("X-A", "1")], Option.Some("chat"), WsClientConfig {}, mut scratch)?
+    assert !c.has_tx() && c.tx.cap() == 0u64
+    assert std.bytes.eq(scratch.view_of(), ref_c.tx_view())
+
+    // Simulate partial send of the upgrade request by spilling tail into c.tx.
+    let split: u64 = 12u64
+    c.push_unsent_tx(scratch.view_range(split, scratch.len()))
+    assert c.has_tx()
+    assert std.bytes.eq(c.tx_view(), ref_c.tx_view()[split..ref_c.tx_view().len()])
+    c.consume_tx(c.tx_view().len())
+    assert !c.has_tx() && c.tx.cap() == 0u64
+
+    // Complete handshake with negotiated protocol and verify cold/rx stay empty.
+    let reply: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n"
+    let events: Vec<WsEvent> = []
+    c.receive(reply, mut events)?
+    assert events.len() == 1u64 && events[0] == WsEvent.Opened { protocol: Option.Some("chat") }
+    assert c.rx.cap() == 0u64 && c.cold.len() == 0u64
+
+    // send_text_into matches send_text and leaves c.tx empty.
+    scratch.clear()
+    c.send_text_into("hello", TEST_WS_MASK_A, mut scratch)?
+    assert !c.has_tx() && c.tx.cap() == 0u64
+    let ref_wire: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"hello", Option.Some(TEST_WS_MASK_A))
+    assert std.bytes.eq(scratch.view_of(), ref_wire.view_of())
+
+    // Empty-reason close_into (stack [u8; 2] path) matches normal close and transitions to Closing.
+    scratch.clear()
+    c.close_into(WsClose.normal(), TEST_WS_MASK_B, mut scratch)?
+    assert c.phase() is WsPhase.Closing && !c.has_tx() && c.tx.cap() == 0u64
+    let ref_close: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], Option.Some(TEST_WS_MASK_B))
+    assert std.bytes.eq(scratch.view_of(), ref_close.view_of())
+
+    // Non-empty close reason and NoStatus close paths, plus invalid close preserving tx & phase.
+    let c2: WsClient = test_ws_open_client(WsClientConfig {})?
+    c2.send_text("keep", TEST_WS_MASK_A)?
+    let before_len: u64 = c2.tx_view().len()
+    assert (try c2.close(WsClose.Status { code: 1005u16, reason: "" }, TEST_WS_MASK_B)) is .Err(WsError.MalformedFrame)
+    assert c2.phase() is WsPhase.Open && c2.tx_view().len() == before_len
+    let reason_close: WsClose = WsClose.try_new(WS_CLOSE_GOING_AWAY, "bye")?
+    c2.close(reason_close, TEST_WS_MASK_B)?
+    assert c2.phase() is WsPhase.Closing
+    let drained: Vec<WsFrame> = test_ws_drain_frames(mut c2)
+    assert drained.len() == 2u64
+    assert std.bytes.eq(drained[1].payload.view_of(), b"\x03\xe9bye")
+
+    let c3: WsClient = test_ws_open_client(WsClientConfig {})?
+    scratch.clear()
+    c3.close_into(WsClose.NoStatus, TEST_WS_MASK_C, mut scratch)?
+    let ref_empty: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_CLOSE, b"", Option.Some(TEST_WS_MASK_C))
+    assert std.bytes.eq(scratch.view_of(), ref_empty.view_of())
+}

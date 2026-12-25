@@ -1,0 +1,304 @@
+/// X.509 issuance tests. OpenSSL is an external oracle when available; chain and key checks always
+/// use the existing strict parser and verifier. All keys and certificates are synthetic.
+namespace tls
+
+priv const XWT_NOW: std.time.Timestamp = std.time.Timestamp { ns: 1800000000i64 * 1000000000 };
+priv const XWT_LATER: std.time.Timestamp = std.time.Timestamp { ns: 1800003600i64 * 1000000000 };
+priv const XWT_VALIDITY: CertValidity = CertValidity { not_before: XWT_NOW, not_after: XWT_LATER };
+priv const XWT_CA_SERIAL: [u8; 16] = [0x80, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+priv const XWT_LEAF_SERIAL: [u8; 16] = [0x81, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+priv const XWT_OTHER_SERIAL: [u8; 16] = [0x82, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+priv const XWT_CA_KEY: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+priv const XWT_LEAF_KEY: [u8; 32] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+priv const XWT_CA_NAME: str = "tls test root";
+
+priv fn xwt_root() -> Vec<u8> fails { CertWriteError } {
+    cert_ca_p256(CertAuthority { common_name: XWT_CA_NAME, key: XWT_CA_KEY, serial: XWT_CA_SERIAL, validity: XWT_VALIDITY })?
+}
+
+priv fn xwt_leaf_serial(root: [u8], host: str, serial: [u8; 16]) -> Vec<u8> fails { CertWriteError } {
+    cert_leaf_p256(host, XWT_VALIDITY, root, XWT_CA_KEY, XWT_LEAF_KEY, serial)?
+}
+
+priv fn xwt_leaf(root: [u8], host: str) -> Vec<u8> fails { CertWriteError } {
+    xwt_leaf_serial(root, host, XWT_LEAF_SERIAL)?
+}
+
+priv fn xwt_verify(root: Vec<u8>, leaf: Vec<u8>, host: str) -> u8 fails { CertRejected, BadServerName } {
+    let roots = TrustStore.new()
+    roots.insert_der(root.view_of())?
+    let spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: leaf.len().to_u32() }]
+    verify_server_chain(roots, leaf.view_of(), spans, ServerName.parse(host)?, XWT_NOW)?.chain_len
+}
+
+@derive(Copy)
+priv struct XwtCaMods {
+    priv ski: Option<[u8; 20]> = Option.None
+    priv empty_subject: bool = false
+    priv signing_usage: bool = true
+    priv client_eku_only: bool = false
+    priv padding: u64 = 0
+}
+
+/// A test CA with a configurable profile or a large unrecognized non-critical extension.
+priv fn xwt_custom_ca(mods: XwtCaMods) -> Vec<u8> fails { CertWriteError } {
+    xw_check_name(XWT_CA_NAME)?
+    let ser_at = xw_serial_start(XWT_CA_SERIAL)?
+    let pub_pt: [u8; 65] = [0; 65]
+    p256_public_into(XWT_CA_KEY, mut pub_pt)
+    let key_id = match mods.ski { .Some(v) => v, .None => xw_key_id_from_point(pub_pt) }
+    let out = std.bytes.Bytes.with_capacity(512 + mods.padding)
+    let cert_body = xw_open(mut out, DER_SEQUENCE)
+    let tbs_body = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_V3)
+    xw_push_serial(mut out, XWT_CA_SERIAL, ser_at)
+    out.push_bytes(XW_SIG_ALG)
+    xw_push_name(mut out, XWT_CA_NAME)
+    xw_push_validity(mut out, XWT_VALIDITY)
+    if mods.empty_subject { out.push_bytes(XW_EMPTY_SEQ) } else { xw_push_name(mut out, XWT_CA_NAME) }
+    xw_push_spki(mut out, pub_pt)
+    let wrap = xw_open(mut out, X509_EXTENSIONS)
+    let list = xw_open(mut out, DER_SEQUENCE)
+    xw_push_ski(mut out, key_id)
+    out.push_bytes(XW_BC_CA)
+    out.push_bytes(if mods.signing_usage { XW_KU_CA } else { XW_KU_EE })
+    if mods.client_eku_only {
+        let m = xw_push_ext_header(mut out, [0x55, 0x1d, 0x25], false)
+        let seq = xw_open(mut out, DER_SEQUENCE)
+        xw_push(mut out, DER_OID, [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02])
+        xw_close(mut out, seq)
+        xw_push_ext_close(mut out, m)
+    }
+    if mods.padding > 0 {
+        let padding = Vec.filled(mods.padding, 0u8)
+        let m = xw_push_ext_header(mut out, [0x2a, 0x03, 0x04], false)
+        xw_push(mut out, DER_OCTET_STRING, padding.view_of())
+        xw_push_ext_close(mut out, m)
+    }
+    xw_close(mut out, list)
+    xw_close(mut out, wrap)
+    xw_finish_signed(mut out, cert_body, tbs_body, XWT_CA_KEY)
+    out.into_vec()
+}
+
+priv fn xwt_composed_pkcs8() -> Vec<u8> fails { CertWriteError } {
+    let out = std.bytes.Bytes.new()
+    let top = xw_open(mut out, DER_SEQUENCE)
+    xw_push(mut out, DER_INTEGER, [0])
+    out.push_bytes(XW_KEY_ALG)
+    let oct = xw_open(mut out, DER_OCTET_STRING)
+    let sec1 = xw_open(mut out, DER_SEQUENCE)
+    xw_push(mut out, DER_INTEGER, [1])
+    xw_push(mut out, DER_OCTET_STRING, XWT_LEAF_KEY)
+    let ctx = xw_open(mut out, der_context(1, true))
+    let pt: [u8; 65] = [0; 65]
+    p256_public_into(XWT_LEAF_KEY, mut pt)
+    out.push_bytes([DER_BIT_STRING, 66, 0])
+    out.push_bytes(pt)
+    xw_close(mut out, ctx)
+    assert out.len() - sec1 == 107
+    xw_close(mut out, sec1)
+    xw_close(mut out, oct)
+    xw_close(mut out, top)
+    out.into_vec()
+}
+
+test "fixed-layout and composed PKCS8 DER are identical" {
+    let composed = xwt_composed_pkcs8()?
+    let direct = p256_pkcs8(XWT_LEAF_KEY)?
+    assert composed.len() == direct.len()
+    for i in 0..composed.len() { assert composed[i] == direct[i] }
+}
+
+test "an issued DNS leaf verifies its identifiers SAN key usage and TLS identity" {
+    let root: Vec<u8> = xwt_root()?
+    let leaf: Vec<u8> = xwt_leaf(root.view_of(), "API.Example.COM.")?
+    let ca: Cert = Cert.parse_anchor(root.view_of())?
+    assert ca.ca
+    assert ca.key_usage is Option.Some { value: KeyUsage { digital_signature: false, key_cert_sign: true } }
+    let cert: Cert = Cert.parse(leaf.view_of())?
+    assert !cert.ca && cert.san is Option.Some(_)
+    assert cert.key_usage is Option.Some { value: KeyUsage { digital_signature: true, key_cert_sign: false } }
+    assert cert.eku is Option.Some { value: Eku { server_auth: true, client_auth: false, any_eku: false } }
+    assert xwt_verify(root, leaf, "api.example.com")? == 1
+
+    let chain = cert_pem(leaf.view_of())
+    let root_pem = cert_pem(root.view_of())
+    chain.push_bytes(root_pem.view_of())
+    let key_pem = p256_pkcs8_pem(XWT_LEAF_KEY)?
+    defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+    let identity: ServerIdentity = try { ServerIdentity.from_pem(chain.view_of(), key_pem.view_of(), ["api.example.com"])? } catch { err => provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(std.text.show(err)); fail err } }
+    let server: TlsServer = TlsServer.from_config(ServerConfig { identities: [identity], alpn: ["http/1.1"] })?
+    server.close()
+}
+
+test "issued IP leaves verify normalized literals and refuse wrong addresses" {
+    let root: Vec<u8> = xwt_root()?
+    let v4: Vec<u8> = xwt_leaf_serial(root.view_of(), "192.0.2.20", XWT_LEAF_SERIAL)?
+    let v6: Vec<u8> = xwt_leaf_serial(root.view_of(), "[2001:db8::20]", XWT_OTHER_SERIAL)?
+    assert xwt_verify(root, v4, "192.0.2.20")? == 1
+    assert xwt_verify(root, v6, "2001:db8::20")? == 1
+    let wrong_v4: bool = try {
+        let _ = xwt_verify(root, v4, "192.0.2.21")?
+        false
+    } catch {
+        CertRejected { fault, .. } => fault == CertError.NameMismatch,
+        BadServerName { .. } => false,
+    }
+    let wrong_v6: bool = try {
+        let _ = xwt_verify(root, v6, "2001:db8::21")?
+        false
+    } catch {
+        CertRejected { fault, .. } => fault == CertError.NameMismatch,
+        BadServerName { .. } => false,
+    }
+    assert wrong_v4 && wrong_v6
+}
+
+test "issuer validation refuses malformed non-CA empty-subject and insufficient-usage authorities" {
+    let root: Vec<u8> = xwt_root()?
+    let empty: Vec<u8> = xwt_custom_ca(XwtCaMods { empty_subject: true })?
+    let usage: Vec<u8> = xwt_custom_ca(XwtCaMods { signing_usage: false })?
+    let eku: Vec<u8> = xwt_custom_ca(XwtCaMods { client_eku_only: true })?
+    let empty_result: bool = try {
+        let _ = xwt_leaf(empty.view_of(), "api.example.com")?
+        false
+    } catch { CertWriteError.BadCa { fault: CertError.BadEncoding } => true, err => provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(std.text.show(err)); fail err } }
+    let usage_result: bool = try {
+        let _ = xwt_leaf(usage.view_of(), "api.example.com")?
+        false
+    } catch { CertWriteError.BadCa { fault: CertError.KeyUsage } => true, err => provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(std.text.show(err)); fail err } }
+    let eku_result: bool = try {
+        let _ = xwt_leaf(eku.view_of(), "api.example.com")?
+        false
+    } catch { CertWriteError.BadCa { fault: CertError.ExtendedKeyUsage } => true, err => provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(std.text.show(err)); fail err } }
+    let non_ca: Vec<u8> = xwt_leaf(root.view_of(), "api.example.com")?
+    let non_ca_result: bool = try {
+        let _ = xwt_leaf(non_ca.view_of(), "api.example.com")?
+        false
+    } catch { CertWriteError.BadCa { fault: CertError.NotCa } => true, err => provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(std.text.show(err)); fail err } }
+    assert empty_result && usage_result && eku_result && non_ca_result
+}
+
+test "issuance rejects invalid names keys serials hosts validity and issuer keys" {
+    let empty_name: bool = try {
+        let _ = cert_ca_p256(CertAuthority { common_name: "", key: XWT_CA_KEY, serial: XWT_CA_SERIAL, validity: XWT_VALIDITY })?
+        false
+    } catch { CertWriteError.EmptyName => true, err => fail err }
+    let zero_serial: bool = try {
+        let _ = cert_ca_p256(CertAuthority { common_name: "root", key: XWT_CA_KEY, serial: [0; 16], validity: XWT_VALIDITY })?
+        false
+    } catch { CertWriteError.InvalidSerial => true, err => fail err }
+    let bad_key: bool = try {
+        let _ = cert_ca_p256(CertAuthority { common_name: "root", key: [0; 32], serial: XWT_CA_SERIAL, validity: XWT_VALIDITY })?
+        false
+    } catch { CertWriteError.BadKey => true, err => fail err }
+    let root: Vec<u8> = xwt_root()?
+    let bad_host: bool = try {
+        let _ = xwt_leaf(root.view_of(), "*.example.com")?
+        false
+    } catch { CertWriteError.BadHost => true, err => fail err }
+    let mismatch: bool = try {
+        let _ = cert_leaf_p256("api.example.com", XWT_VALIDITY, root.view_of(), XWT_LEAF_KEY, XWT_CA_KEY, XWT_LEAF_SERIAL)?
+        false
+    } catch { CertWriteError.CaKeyMismatch => true, err => fail err }
+    let reversed: bool = try {
+        let _ = cert_leaf_p256("api.example.com", CertValidity { not_before: XWT_LATER, not_after: XWT_NOW }, root.view_of(), XWT_CA_KEY, XWT_LEAF_KEY, XWT_LEAF_SERIAL)?
+        false
+    } catch { CertWriteError.InvalidValidity => true, err => fail err }
+    assert empty_name && zero_serial && bad_key && bad_host && mismatch && reversed
+}
+
+test "certificate times use UTC through 2049 and generalized time outside it" {
+    for text in ["1949-12-31T23:59:59Z", "2049-12-31T23:59:59Z", "2050-01-01T00:00:00Z"] {
+        let at = std.time.parse_rfc3339(text)?
+        let der = cert_ca_p256(CertAuthority {
+            common_name: "time test root", key: XWT_CA_KEY, serial: XWT_CA_SERIAL,
+            validity: CertValidity { not_before: at, not_after: at },
+        })?
+        let cert = Cert.parse_anchor(der.view_of())?
+        assert cert.not_before == at.ns / 1000000000 && cert.not_after == at.ns / 1000000000
+    }
+}
+
+test "OpenSSL strictly verifies an issued chain and checks its PKCS8 key" {
+    let root: Vec<u8> = xwt_root()?
+    let leaf: Vec<u8> = xwt_leaf(root.view_of(), "api.example.com")?
+    assert (try Cert.parse(root.view_of())) is .Ok(_) && (try Cert.parse(leaf.view_of())) is .Ok(_)
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let Option.Some(openssl) = std.sys.which("openssl", std.sys.WhichMode.BinaryOnly) else { return }
+        let version_cmd: std.sys.Command = std.sys.argv_command([openssl.clone(), "version"])
+        version_cmd.timeout_ns = 10000000000u64
+        let version: std.sys.Output = std.sys.Process.run_status(version_cmd)?
+        let openssl3: bool = version.status is std.sys.Exit.Code { code: 0 } && version.stdout.starts_with("OpenSSL ")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tls-x509-write")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let ca_path: str = td.join("ca.pem")?
+        let leaf_path: str = td.join("leaf.pem")?
+        let key_path: str = td.join("leaf-key.pem")?
+        std.sys.Fs.write(ca_path, cert_pem(root.view_of()))?
+        std.sys.Fs.write(leaf_path, cert_pem(leaf.view_of()))?
+        let key_pem = p256_pkcs8_pem(XWT_LEAF_KEY)?
+        defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+        std.sys.Fs.write(key_path, key_pem)?
+        let verify_args: Vec<str> = [
+            openssl.clone(), "verify", "-x509_strict", "-purpose", "sslserver",
+            "-attime", "1800000000", "-CAfile", ca_path, leaf_path,
+        ]
+        if openssl3 { verify_args.insert(verify_args.len() - 4, "-verify_hostname")?
+            verify_args.insert(verify_args.len() - 4, "api.example.com")? }
+        let verify: std.sys.Command = std.sys.argv_command(verify_args)
+        verify.timeout_ns = 10000000000u64
+        let verified: std.sys.Output = std.sys.Process.run_status(verify)?
+        if !(verified.status is std.sys.Exit.Code { code: 0 }) { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(verified.stderr) } }
+        assert verified.status is std.sys.Exit.Code { code: 0 }
+        let pkey: std.sys.Command = if openssl3 {
+            std.sys.argv_command([openssl.clone(), "pkey", "-in", key_path, "-check", "-noout"])
+        } else {
+            std.sys.argv_command([openssl.clone(), "pkey", "-in", key_path, "-noout"])
+        }
+        pkey.timeout_ns = 10000000000u64
+        let checked: std.sys.Output = std.sys.Process.run_status(pkey)?
+        if !(checked.status is std.sys.Exit.Code { code: 0 }) { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(checked.stderr) } }
+        assert checked.status is std.sys.Exit.Code { code: 0 }
+
+        let external_ca = xwt_custom_ca(XwtCaMods { ski: Option.Some([0x42; 20]) })?
+        let external_leaf = xwt_leaf(external_ca.view_of(), "api.example.com")?
+        let external_ca_path: str = td.join("external-ca.pem")?
+        let external_leaf_path: str = td.join("external-leaf.pem")?
+        std.sys.Fs.write(external_ca_path, cert_pem(external_ca.view_of()))?
+        std.sys.Fs.write(external_leaf_path, cert_pem(external_leaf.view_of()))?
+        let external_args: Vec<str> = [
+            openssl, "verify", "-x509_strict", "-purpose", "sslserver",
+            "-attime", "1800000000", "-CAfile", external_ca_path, external_leaf_path,
+        ]
+        if openssl3 { external_args.insert(external_args.len() - 4, "-verify_hostname")?
+            external_args.insert(external_args.len() - 4, "api.example.com")? }
+        let external_cmd: std.sys.Command = std.sys.argv_command(external_args)
+        external_cmd.timeout_ns = 10000000000u64
+        let external: std.sys.Output = std.sys.Process.run_status(external_cmd)?
+        if !(external.status is std.sys.Exit.Code { code: 0 }) { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(external.stderr) } }
+        assert external.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "p256_pkcs8 writes its 138-byte DER into a single heap allocation and xw_close handles length boundaries" {
+    let before = std.perf.heap_allocs()
+    let der = p256_pkcs8(XWT_LEAF_KEY)?
+    let used = std.perf.heap_allocs() - before
+    assert der.len() == 138 && used == 1
+    std.crypto.Wipe.wipe_in_place(mut der)
+    for n in [0u64, 1u64, 127u64, 128u64, 255u64, 256u64, 300u64] {
+        let b = std.bytes.Bytes.new()
+        let mark = xw_open(mut b, DER_OCTET_STRING)
+        for i in 0u64..n { b.push_byte((i & 0xff).to_u8()) }
+        xw_close(mut b, mark)
+        let r = DerReader.new(b.view_of())
+        let item = r.expect(b.view_of(), DER_OCTET_STRING)?
+        r.finish()?
+        let body = span_bytes(b.view_of(), item.body)
+        assert body.len == n
+        for i in 0u64..n { assert body[i] == (i & 0xff).to_u8() }
+    }
+}

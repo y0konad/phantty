@@ -1,0 +1,512 @@
+/// Unit tests for the vector cell-art engine: full Box Drawing, Block Elements, Braille,
+/// Powerline, underline styles, and zero heap allocations.
+namespace ui.terminal
+
+priv fn ca_test_prim_finite(p: ArtPrim) -> bool {
+    match p {
+        .Rect { x, y, w, h, alpha } => std.f32.is_finite(x) && std.f32.is_finite(y)
+            && std.f32.is_finite(w) && std.f32.is_finite(h) && std.f32.is_finite(alpha)
+            && w > 0.0 && h > 0.0 && alpha > 0.0 && alpha <= 1.0,
+        .Line { x0, y0, x1, y1, thickness } => std.f32.is_finite(x0) && std.f32.is_finite(y0)
+            && std.f32.is_finite(x1) && std.f32.is_finite(y1)
+            && std.f32.is_finite(thickness) && thickness > 0.0,
+        .Quad { x0, y0, cx, cy, x1, y1, thickness } => std.f32.is_finite(x0) && std.f32.is_finite(y0)
+            && std.f32.is_finite(cx) && std.f32.is_finite(cy)
+            && std.f32.is_finite(x1) && std.f32.is_finite(y1)
+            && std.f32.is_finite(thickness) && thickness > 0.0,
+        .Tri { x0, y0, x1, y1, x2, y2, flags: _ } => std.f32.is_finite(x0) && std.f32.is_finite(y0)
+            && std.f32.is_finite(x1) && std.f32.is_finite(y1)
+            && std.f32.is_finite(x2) && std.f32.is_finite(y2),
+    }
+}
+
+priv fn ca_test_list_ok(cp: u32, cw: f32, ch: f32) -> bool {
+    let list: ArtList = cell_art_prims(cp, cw, ch)
+    let n: u64 = list.len()
+    if n == 0u64 || n > 12u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if list.get(i) is .Some(p) {
+            if !ca_test_prim_finite(p) { return false }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    list.get(n) is .None
+}
+
+priv fn ca_test_underline_ok(style: UnderlineStyle, cols: u64, expect: u64, cw: f32, ch: f32) -> bool {
+    let out: Vec<ArtPrim> = Vec.new<ArtPrim>()
+    underline_prims(style, cols, cw, ch, 0.85, mut out)
+    if out.len() != expect { return false }
+    for p in move out {
+        if !ca_test_prim_finite(p) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_test_zero_alloc_scan() -> bool {
+    let cp: u32 = 0x2500u32
+    while cp <= 0x259fu32 {
+        let list: ArtList = cell_art_prims(cp, 8.0, 16.0)
+        if list.is_empty() || list.len() > 12u64 { return false }
+        cp += 1u32
+    }
+    cp = 0x2801u32
+    while cp <= 0x28ffu32 {
+        let list: ArtList = cell_art_prims(cp, 8.0, 16.0)
+        if list.is_empty() || list.len() > 12u64 { return false }
+        cp += 1u32
+    }
+    cp = 0xe0b0u32
+    while cp <= 0xe0b7u32 {
+        let list: ArtList = cell_art_prims(cp, 8.0, 16.0)
+        if list.is_empty() || list.len() > 12u64 { return false }
+        cp += 1u32
+    }
+    true
+}
+
+priv fn ca_test_rect_is(p: ArtPrim) -> bool {
+    match p {
+        .Rect { .. } => true,
+        _ => false,
+    }
+}
+
+test "cell art range classification and blank codepoints" {
+    assert is_cell_art(0x2500u32) && is_cell_art(0x259fu32)
+    assert is_cell_art(0x2800u32) && is_cell_art(0x28ffu32)
+    assert is_cell_art(0xe0b0u32) && is_cell_art(0xe0b7u32)
+    assert !is_cell_art(0x24ffu32) && !is_cell_art(0x25a0u32) && !is_cell_art(0x2900u32)
+    assert !is_cell_art(0xe0afu32) && !is_cell_art(0xe0b8u32)
+    assert !is_cell_art(0x20u32) && !is_cell_art(0x41u32) && !is_cell_art(0x7fu32)
+    assert cell_art_prims(0x2800u32, 8.0, 16.0).is_empty()
+    assert cell_art_prims(0x41u32, 8.0, 16.0).is_empty()
+    assert cell_art_prims(0x20u32, 8.0, 16.0).is_empty()
+    assert cell_art_prims(0x2500u32, 0.0, 16.0).is_empty()
+}
+
+test "every box element braille and powerline codepoint yields 1..=12 finite prims" {
+    let cw: f32 = 8.0
+    let ch: f32 = 16.0
+    let checked: u64 = 0u64
+    let cp: u32 = 0x2500u32
+    while cp <= 0x259fu32 {
+        assert ca_test_list_ok(cp, cw, ch)
+        checked += 1u64
+        cp += 1u32
+    }
+    cp = 0x2801u32
+    while cp <= 0x28ffu32 {
+        assert ca_test_list_ok(cp, cw, ch)
+        checked += 1u64
+        cp += 1u32
+    }
+    cp = 0xe0b0u32
+    while cp <= 0xe0b7u32 {
+        assert ca_test_list_ok(cp, cw, ch)
+        checked += 1u64
+        cp += 1u32
+    }
+    assert checked == 423u64
+}
+
+test "box drawing spot checks" {
+    let cw: f32 = 8.0
+    let ch: f32 = 16.0
+    let horiz: ArtList = cell_art_prims(0x2500u32, cw, ch)
+    assert horiz.len() == 1u64
+    if horiz.get(0u64) is .Some(hp) {
+        match hp {
+            .Rect { x, y, w, h, alpha } => assert x == 0.0 && y == 7.5 && w == 8.0 && h == 1.0 && alpha == 1.0,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let vert: ArtList = cell_art_prims(0x2502u32, cw, ch)
+    assert vert.len() == 1u64
+    if vert.get(0u64) is .Some(vp) {
+        match vp {
+            .Rect { x, y, w, h, alpha } => assert x == 3.5 && y == 0.0 && w == 1.0 && h == 16.0 && alpha == 1.0,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let corner: ArtList = cell_art_prims(0x250cu32, cw, ch)
+    assert corner.len() == 2u64
+    if corner.get(0u64) is .Some(c0) {
+        assert ca_test_rect_is(c0)
+    } else {
+        assert false
+    }
+    if corner.get(1u64) is .Some(c1) {
+        assert ca_test_rect_is(c1)
+    } else {
+        assert false
+    }
+    let dbl: ArtList = cell_art_prims(0x2550u32, cw, ch)
+    assert dbl.len() == 2u64
+    if dbl.get(0u64) is .Some(d0) {
+        match d0 {
+            .Rect { w, .. } => assert w == 8.0,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let arc: ArtList = cell_art_prims(0x256du32, cw, ch)
+    assert arc.len() == 1u64
+    if arc.get(0u64) is .Some(ap) {
+        match ap {
+            .Quad { thickness, .. } => assert thickness == 1.0,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let diag: ArtList = cell_art_prims(0x2571u32, cw, ch)
+    assert diag.len() == 1u64
+    if diag.get(0u64) is .Some(dp) {
+        match dp {
+            .Line { thickness, .. } => assert thickness == 1.0,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let cross: ArtList = cell_art_prims(0x2573u32, cw, ch)
+    assert cross.len() == 2u64
+}
+
+test "block element braille and powerline spot checks" {
+    let cw: f32 = 8.0
+    let ch: f32 = 16.0
+    let full: ArtList = cell_art_prims(0x2588u32, cw, ch)
+    assert full.len() == 1u64
+    if full.get(0u64) is .Some(fp) {
+        match fp {
+            .Rect { x, y, w, h, alpha } => assert x == 0.0 && y == 0.0 && w == 8.0 && h == 16.0 && alpha == 1.0,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let med: ArtList = cell_art_prims(0x2592u32, cw, ch)
+    assert med.len() == 1u64
+    if med.get(0u64) is .Some(mp) {
+        match mp {
+            .Rect { alpha, w, h, .. } => assert alpha == 0.5 && w == 8.0 && h == 16.0,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let shade_light: ArtList = cell_art_prims(0x2591u32, cw, ch)
+    let shade_dark: ArtList = cell_art_prims(0x2593u32, cw, ch)
+    if shade_light.get(0u64) is .Some(lp) {
+        match lp {
+            .Rect { alpha, .. } => assert alpha == 0.25,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    if shade_dark.get(0u64) is .Some(dkp) {
+        match dkp {
+            .Rect { alpha, .. } => assert alpha == 0.75,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let braille: ArtList = cell_art_prims(0x28ffu32, cw, ch)
+    assert braille.len() == 8u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if braille.get(i) is .Some(bp) {
+            match bp {
+                .Rect { w, h, .. } => assert w > 0.0 && h > 0.0,
+                _ => assert false,
+            }
+        } else {
+            assert false
+        }
+        i += 1u64
+    }
+    let pw: ArtList = cell_art_prims(0xe0b0u32, cw, ch)
+    assert pw.len() == 1u64
+    if pw.get(0u64) is .Some(tp) {
+        match tp {
+            .Tri { x2, y2, flags, .. } => assert x2 == 8.0 && y2 == 8.0 && flags == 0u32,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let pwr: ArtList = cell_art_prims(0xe0b4u32, cw, ch)
+    assert pwr.len() == 8u64
+    let want_spokes: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
+    let ri: u64 = 0u64
+    while ri < pwr.len() {
+        if pwr.get(ri) is .Some(tp) {
+            match tp {
+                .Tri { x0, y0, flags, .. } => assert x0 == 0.0 && y0 == 8.0 && flags == want_spokes,
+                _ => assert false,
+            }
+        } else {
+            assert false
+        }
+        ri += 1u64
+    }
+    let pwl: ArtList = cell_art_prims(0xe0b6u32, cw, ch)
+    assert pwl.len() == 8u64
+    if pwl.get(0u64) is .Some(tp) {
+        match tp {
+            .Tri { x0, y0, flags, .. } => assert x0 == 8.0 && y0 == 8.0 && flags == want_spokes,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let pwol: ArtList = cell_art_prims(0xe0b1u32, cw, ch)
+    assert pwol.len() == 2u64
+    let pwor: ArtList = cell_art_prims(0xe0b3u32, cw, ch)
+    assert pwor.len() == 2u64
+}
+
+test "rounded box corners connect to exact y-down cell edges" {
+    let cw: f32 = 8.0
+    let ch: f32 = 16.0
+    // U+256D ╭: bottom (4, 16) -> right (8, 8)
+    let tl: ArtList = cell_art_prims(0x256du32, cw, ch)
+    assert tl.len() == 1u64
+    assert tl.get(0u64) == .Some(ArtPrim.Quad { x0: 4.0, y0: 16.0, cx: 4.0, cy: 8.0, x1: 8.0, y1: 8.0, thickness: 1.0 })
+    // U+256E ╮: bottom (4, 16) -> left (0, 8)
+    let tr: ArtList = cell_art_prims(0x256eu32, cw, ch)
+    assert tr.len() == 1u64
+    assert tr.get(0u64) == .Some(ArtPrim.Quad { x0: 4.0, y0: 16.0, cx: 4.0, cy: 8.0, x1: 0.0, y1: 8.0, thickness: 1.0 })
+    // U+256F ╯: top (4, 0) -> left (0, 8)
+    let br: ArtList = cell_art_prims(0x256fu32, cw, ch)
+    assert br.len() == 1u64
+    assert br.get(0u64) == .Some(ArtPrim.Quad { x0: 4.0, y0: 0.0, cx: 4.0, cy: 8.0, x1: 0.0, y1: 8.0, thickness: 1.0 })
+    // U+2570 ╰: top (4, 0) -> right (8, 8)
+    let bl: ArtList = cell_art_prims(0x2570u32, cw, ch)
+    assert bl.len() == 1u64
+    assert bl.get(0u64) == .Some(ArtPrim.Quad { x0: 4.0, y0: 0.0, cx: 4.0, cy: 8.0, x1: 8.0, y1: 8.0, thickness: 1.0 })
+}
+
+test "cell art and underlines reject non-finite non-positive overflow cols and clamp thin cells" {
+    let nan: f32 = 0.0 / 0.0
+    let inf: f32 = 1.0 / 0.0
+    let ninf: f32 = -1.0 / 0.0
+    assert cell_art_prims(0x2500u32, nan, 16.0).is_empty()
+    assert cell_art_prims(0x2500u32, inf, 16.0).is_empty()
+    assert cell_art_prims(0x2500u32, 8.0, ninf).is_empty()
+    assert cell_art_prims(0x2500u32, -8.0, 16.0).is_empty()
+
+    let out: Vec<ArtPrim> = Vec.new<ArtPrim>()
+    underline_prims(.Curly, 0u64, 8.0, 16.0, 0.85, mut out)
+    underline_prims(.Curly, 65_536u64, 8.0, 16.0, 0.85, mut out)
+    underline_prims(.Dotted, std.u64.MAX, 8.0, 16.0, 0.85, mut out)
+    underline_prims(.Single, 1u64, nan, 16.0, 0.85, mut out)
+    underline_prims(.Single, 1u64, inf, 16.0, 0.85, mut out)
+    underline_prims(.Single, 1u64, 8.0, ninf, 0.85, mut out)
+    underline_prims(.Single, 1u64, 8.0, 16.0, 0.0, mut out)
+    underline_prims(.Single, 1u64, 8.0, 16.0, -0.5, mut out)
+    underline_prims(.Single, 1u64, 8.0, 16.0, nan, mut out)
+    underline_prims(.Single, 1u64, 8.0, 16.0, inf, mut out)
+    assert out.len() == 0u64
+
+    // Thin cell double-line offsets stay >= 0.0.
+    let thin_h: ArtList = cell_art_prims(0x2550u32, 1.0, 1.0)
+    assert thin_h.len() == 2u64
+    if thin_h.get(0u64) is .Some(ArtPrim.Rect { y, .. }) { assert y >= 0.0 } else { assert false }
+    let thin_v: ArtList = cell_art_prims(0x2551u32, 1.0, 1.0)
+    assert thin_v.len() == 2u64
+    if thin_v.get(0u64) is .Some(ArtPrim.Rect { x, .. }) { assert x >= 0.0 } else { assert false }
+    // Thin cell heavy dashed box drawing (U+2505 / U+2507) also clamps x/y >= 0.0.
+    let dash_h: ArtList = cell_art_prims(0x2505u32, 1.0, 1.0)
+    assert dash_h.len() == 3u64
+    let dhi: u64 = 0u64
+    while dhi < dash_h.len() {
+        if dash_h.get(dhi) is .Some(ArtPrim.Rect { x, y, .. }) { assert x >= 0.0 && y >= 0.0 } else { assert false }
+        dhi += 1u64
+    }
+    let dash_v: ArtList = cell_art_prims(0x2507u32, 1.0, 1.0)
+    assert dash_v.len() == 3u64
+    let dvi: u64 = 0u64
+    while dvi < dash_v.len() {
+        if dash_v.get(dvi) is .Some(ArtPrim.Rect { x, y, .. }) { assert x >= 0.0 && y >= 0.0 } else { assert false }
+        dvi += 1u64
+    }
+    underline_prims(.Double, 2u64, 1.0, 1.0, 0.1, mut out)
+    assert out.len() == 2u64
+    for p in move out {
+        match p {
+            .Rect { x, y, .. } => assert x >= 0.0 && y >= 0.0,
+            _ => assert false,
+        }
+    }
+}
+
+test "art list push get and bounds" {
+    let list: ArtList = ArtList.empty()
+    assert list.is_empty() && list.len() == 0u64 && list.get(0u64) is .None
+    let p: ArtPrim = ArtPrim.Tri { x0: 0.0, y0: 0.0, x1: 1.0, y1: 0.0, x2: 0.0, y2: 1.0 }
+    let i: u64 = 0u64
+    while i < 15u64 {
+        list.push(p)
+        i += 1u64
+    }
+    assert list.len() == 12u64
+    if list.get(11u64) is .Some(v) {
+        assert v == p
+    } else {
+        assert false
+    }
+    assert list.get(12u64) is .None
+
+    // Defense in depth: an out-of-range internal len never indexes past the 12-slot array.
+    let over: ArtList = ArtList { prims: [p; 12], len: 13u8 }
+    assert over.get(11u64) == .Some(p)
+    assert over.get(12u64) is .None
+    assert over.get(255u64) is .None
+}
+
+test "all underline styles across one and five columns" {
+    assert ca_test_underline_ok(UnderlineStyle.None, 1u64, 0u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.None, 5u64, 0u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.Single, 1u64, 1u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.Single, 5u64, 1u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.Double, 1u64, 2u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.Double, 5u64, 2u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.Curly, 1u64, 2u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.Curly, 5u64, 10u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.Dotted, 1u64, 2u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.Dotted, 5u64, 10u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.Dashed, 1u64, 1u64, 8.0, 16.0)
+    assert ca_test_underline_ok(UnderlineStyle.Dashed, 5u64, 5u64, 8.0, 16.0)
+    let out: Vec<ArtPrim> = Vec.new<ArtPrim>()
+    underline_prims(UnderlineStyle.Single, 5u64, 8.0, 16.0, 0.85, mut out)
+    assert out.len() == 1u64
+    match out[0u64] {
+        .Rect { x, w, .. } => assert x == 0.0 && w == 40.0,
+        _ => assert false,
+    }
+    let curly: Vec<ArtPrim> = Vec.new<ArtPrim>()
+    underline_prims(UnderlineStyle.Curly, 3u64, 8.0, 16.0, 0.85, mut curly)
+    assert curly.len() == 6u64
+    match curly[0u64] {
+        .Quad { x1, .. } => assert x1 == 4.0,
+        _ => assert false,
+    }
+    match curly[1u64] {
+        .Quad { x0, .. } => assert x0 == 4.0,
+        _ => assert false,
+    }
+}
+
+test "underline_prims caps cell dimensions and never emits non-finite coordinates" {
+    let out: Vec<ArtPrim> = Vec.new<ArtPrim>()
+    let huge: f32 = 3.4e38
+    let just_over: f32 = ca_MAX_CELL_DIM + 1.0
+    underline_prims(.Curly, 1u64, huge, huge, 0.85, mut out)
+    underline_prims(.Curly, 1u64, just_over, 16.0, 0.85, mut out)
+    underline_prims(.Curly, 1u64, 8.0, just_over, 0.85, mut out)
+    underline_prims(.Single, 1u64, just_over, 16.0, 0.85, mut out)
+    underline_prims(.Double, 1u64, 8.0, just_over, 0.85, mut out)
+    underline_prims(.Dotted, 1u64, huge, 16.0, 0.85, mut out)
+    underline_prims(.Dashed, 1u64, 8.0, huge, 0.85, mut out)
+    assert out.len() == 0u64
+
+    underline_prims(.Curly, 2u64, ca_MAX_CELL_DIM, ca_MAX_CELL_DIM, 0.85, mut out)
+    assert out.len() == 4u64
+    for p in out {
+        match p {
+            .Quad { x0, y0, cx, cy, x1, y1, thickness } => {
+                assert std.f32.is_finite(x0) && std.f32.is_finite(y0)
+                    && std.f32.is_finite(cx) && std.f32.is_finite(cy)
+                    && std.f32.is_finite(x1) && std.f32.is_finite(y1)
+                    && std.f32.is_finite(thickness)
+            }
+            _ => assert false,
+        }
+    }
+
+    let extreme_base: Vec<ArtPrim> = Vec.new<ArtPrim>()
+    underline_prims(.Curly, 1u64, 8.0, 16.0, 3.4e38, mut extreme_base)
+    underline_prims(.Double, 1u64, 8.0, 16.0, 3.4e38, mut extreme_base)
+    assert extreme_base.len() == 0u64
+}
+
+test "cell art primitives allocate zero heap memory" {
+    assert ca_test_zero_alloc_scan()
+}
+
+test "underline_prims keeps Single Double and Curly inside cell_h minus 0.5" {
+    let ch: f32 = 16.95
+    let cw: f32 = 7.83
+    let out: Vec<ArtPrim> = Vec.new<ArtPrim>()
+    underline_prims(.Single, 3u64, cw, ch, 0.99, mut out)
+    match out[0u64] {
+        .Rect { y, h, .. } => assert y + h <= ch - 0.49,
+        _ => assert false,
+    }
+    out.clear()
+    underline_prims(.Double, 3u64, cw, ch, 0.99, mut out)
+    match out[1u64] {
+        .Rect { y, h, .. } => assert y + h <= ch - 0.49,
+        _ => assert false,
+    }
+    out.clear()
+    underline_prims(.Curly, 2u64, cw, ch, 0.99, mut out)
+    let amp: f32 = ch * 0.08
+    match out[1u64] {
+        .Quad { y0, .. } => assert y0 + amp <= ch - 0.49,
+        _ => assert false,
+    }
+}
+
+test "underline_prims preserves double gap and curly tangent symmetry near top edge" {
+    let dbl: Vec<ArtPrim> = Vec.new()
+    underline_prims(.Double, 1, 10.0, 16.0, 0.01, mut dbl)
+    assert dbl.len() == 2
+    match (dbl[0], dbl[1]) {
+        (.Rect { y: y0, h: h0, .. }, .Rect { y: y1, h: h1, .. }) => {
+            assert y0 == 0.0 && h0 == 1.0 && y1 == 2.0 && h1 == 1.0
+        }
+        _ => assert false,
+    }
+
+    let curly: Vec<ArtPrim> = Vec.new()
+    underline_prims(.Curly, 1, 10.0, 16.0, 0.1, mut curly)
+    assert curly.len() == 2
+    match (curly[0], curly[1]) {
+        (.Quad { y0: by0, cy: cy0, .. }, .Quad { y0: by1, cy: cy1, .. }) => {
+            assert by0 == by1 && by0 > 2.559 && by0 < 2.561 && cy0 == 0.0
+            let up = by0 - cy0
+            let down = cy1 - by1
+            assert (up - down) >= -0.001 && (up - down) <= 0.001
+        }
+        _ => assert false,
+    }
+
+    // Tiny cell where bottom_pad exceeds cell_h shrinks both halves symmetrically around cy.
+    let tiny: Vec<ArtPrim> = Vec.new()
+    underline_prims(.Curly, 1, 10.0, 0.5, 0.1, mut tiny)
+    assert tiny.len() == 2
+    match (tiny[0], tiny[1]) {
+        (.Quad { y0: by0, cy: cy0, .. }, .Quad { y0: by1, cy: cy1, .. }) => {
+            assert by0 == by1 && by0 > 0.049 && by0 < 0.051
+            assert cy0 == 0.0 && cy1 > 0.099 && cy1 < 0.101
+            let diff = (by0 - cy0) - (cy1 - by1)
+            assert diff >= -0.001 && diff <= 0.001
+        }
+        _ => assert false,
+    }
+}

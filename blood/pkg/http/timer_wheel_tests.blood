@@ -1,0 +1,535 @@
+/// Unit, boundary, cascade, differential, and zero-allocation budget tests for [[TimerWheel]].
+namespace http
+
+priv fn tw_sort_u64(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: u64 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = key
+        i = i + 1u64
+    }
+}
+
+priv fn tw_drain(mut w: TimerWheel, now_ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while w.pop_due(now_ms) is .Some(slot) {
+        out.push(slot)
+    }
+    tw_sort_u64(mut out)
+    out
+}
+
+priv fn tw_oracle_next(oracle: Vec<Option<u64>>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0u64..oracle.len() {
+        if oracle[i] is .Some(d) {
+            best = match best {
+                .None => .Some(d),
+                .Some(cur) => .Some(if d < cur { d } else { cur }),
+            }
+        }
+    }
+    best
+}
+
+priv fn tw_oracle_drain(mut oracle: Vec<Option<u64>>, now_ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..oracle.len() {
+        if oracle[i] is .Some(d) && d <= now_ms {
+            out.push(i)
+            oracle[i] = .None
+        }
+    }
+    out
+}
+
+priv fn tw_matches_oracle(mut w: TimerWheel, oracle: Vec<Option<u64>>, mut t: std.Tape, step: u64) -> bool {
+    let want_next: Option<u64> = tw_oracle_next(oracle)
+    if w.next() != want_next {
+        t.show("stage", "next")
+        t.show("step", step)
+        return false
+    }
+    if w.next_cached() != want_next {
+        t.show("stage", "next_cached")
+        t.show("step", step)
+        return false
+    }
+    if w.next() != want_next {
+        t.show("stage", "next_repeat")
+        t.show("step", step)
+        return false
+    }
+    let count: u64 = 0u64
+    for i in 0u64..oracle.len() {
+        if w.due_of(i) != oracle[i] {
+            t.show("stage", "due_of")
+            t.show("step", step)
+            t.show("slot", i)
+            return false
+        }
+        if oracle[i] is .Some(_) { count = count + 1u64 }
+    }
+    if w.len() != count {
+        t.show("stage", "len")
+        t.show("step", step)
+        t.show("got_len", w.len())
+        t.show("want_len", count)
+        return false
+    }
+    if w.is_empty() != (count == 0u64) {
+        t.show("stage", "is_empty")
+        t.show("step", step)
+        t.show("want_len", count)
+        return false
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tw_steady_state_ops(mut w: TimerWheel) -> u64 {
+    let popped: u64 = 0u64
+    w.set(0u64, .Some(100u64))
+    w.set(1u64, .Some(250u64))
+    w.set(2u64, .Some(17_000u64))
+    w.set(3u64, .Some(2_000_000u64))
+    w.set(1u64, .Some(250u64))
+    w.set(2u64, .Some(16_500u64))
+    if w.next() == .Some(100u64) { popped = popped + 1u64 }
+    if w.due_of(2u64) == .Some(16_500u64) { popped = popped + 1u64 }
+    w.set(0u64, .None)
+    if w.next_cached() == .Some(250u64) { popped = popped + 1u64 }
+    while w.pop_due(250u64) is .Some(_) { popped = popped + 1u64 }
+    while w.pop_due(16_500u64) is .Some(_) { popped = popped + 1u64 }
+    while w.pop_due(2_000_000u64) is .Some(_) { popped = popped + 1u64 }
+    if w.pop_due(std.u64.MAX) is .None { popped = popped + 1u64 }
+    popped
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tw_cancel_oob_zero_alloc(mut w: TimerWheel) {
+    w.set(999_999u64, .None)
+}
+
+test "TimerWheel empty behavior and inline slot layout budget" {
+    let w: TimerWheel = TimerWheel.new()
+    assert w.is_empty() && w.len() == 0u64
+    assert w.next() is .None && w.next_cached() is .None
+    assert w.pop_due(0u64) is .None && w.pop_due(std.u64.MAX) is .None
+    assert w.due_of(0u64) is .None && w.due_of(42u64) is .None
+    tw_cancel_oob_zero_alloc(mut w)
+    assert w.is_empty()
+    assert std.mem.size_of<WheelSlot>() == 16u64
+    let per_conn: u64 = std.mem.size_of<ConnSlot>() + std.mem.size_of<WheelSlot>() + 1u64
+    assert per_conn * 10_000u64 <= 1_572_864u64
+}
+
+test "TimerWheel exact millisecond tier boundaries including 0 and u64.MAX" {
+    let w: TimerWheel = TimerWheel.new()
+    let dues: Vec<u64> = [
+        0u64,
+        249u64,
+        250u64,
+        251u64,
+        15_999u64,
+        16_000u64,
+        16_001u64,
+        1_023_999u64,
+        1_024_000u64,
+        1_024_001u64,
+        std.u64.MAX - 1u64,
+        std.u64.MAX,
+    ]
+    for i in 0u64..dues.len() {
+        w.set(i, .Some(dues[i]))
+    }
+    assert w.len() == dues.len()
+    for i in 0u64..dues.len() {
+        let d: u64 = dues[i]
+        assert w.next() == .Some(d)
+        assert w.due_of(i) == .Some(d)
+        if d > 0u64 {
+            assert w.pop_due(d - 1u64) is .None
+        }
+        assert w.pop_due(d) == .Some(i)
+        assert w.due_of(i) is .None
+        assert w.pop_due(d) is .None
+    }
+    assert w.is_empty() && w.next() is .None
+}
+
+test "TimerWheel preserves sub-250ms accuracy within a single L0 bucket" {
+    let w: TimerWheel = TimerWheel.new()
+    w.set(2u64, .Some(210u64))
+    w.set(0u64, .Some(100u64))
+    w.set(1u64, .Some(200u64))
+    assert w.next() == .Some(100u64)
+    assert w.due_of(0u64) == .Some(100u64)
+    assert w.due_of(1u64) == .Some(200u64)
+    assert w.due_of(2u64) == .Some(210u64)
+    assert w.pop_due(99u64) is .None
+    assert w.pop_due(100u64) == .Some(0u64)
+    assert w.next() == .Some(200u64)
+    assert w.pop_due(199u64) is .None
+    assert w.pop_due(200u64) == .Some(1u64)
+    assert w.next() == .Some(210u64)
+    assert w.pop_due(209u64) is .None
+    assert w.pop_due(210u64) == .Some(2u64)
+    assert w.is_empty()
+}
+
+test "TimerWheel handles huge clock jumps and epoch timestamps without overflow" {
+    let w: TimerWheel = TimerWheel.new()
+    w.set(0u64, .Some(0u64))
+    w.set(1u64, .Some(500u64))
+    w.set(2u64, .Some(100_000u64))
+    w.set(3u64, .Some(10_000_000_000u64))
+    w.set(4u64, .Some(std.u64.MAX))
+    assert tw_drain(mut w, 10_000_000_000u64) == [0u64, 1u64, 2u64, 3u64]
+    assert w.len() == 1u64 && w.next() == .Some(std.u64.MAX)
+    assert w.pop_due(std.u64.MAX - 1u64) is .None
+    assert tw_drain(mut w, std.u64.MAX) == [4u64]
+    assert w.is_empty()
+
+    // Re-anchor directly at an epoch-millisecond timestamp.
+    let epoch: u64 = 1_700_000_000_000u64
+    w.set(7u64, .Some(epoch + 150u64))
+    w.set(8u64, .Some(epoch + 20_000u64))
+    assert w.next() == .Some(epoch + 150u64)
+    assert w.pop_due(epoch + 149u64) is .None
+    assert w.pop_due(epoch + 150u64) == .Some(7u64)
+    assert w.next() == .Some(epoch + 20_000u64)
+    assert w.pop_due(epoch + 20_000u64) == .Some(8u64)
+    assert w.is_empty()
+}
+
+test "TimerWheel re-arming, same-bucket cancels, min ties, and dirty-min recovery" {
+    let w: TimerWheel = TimerWheel.new()
+    // All four share L0 bucket 0 (`0..250`).
+    w.set(0u64, .Some(50u64))
+    w.set(1u64, .Some(20u64))
+    w.set(2u64, .Some(20u64))
+    w.set(3u64, .Some(90u64))
+    assert w.next() == .Some(20u64)
+
+    // No-op re-arm does not disturb min_count.
+    w.set(1u64, .Some(20u64))
+    w.set(1u64, .None)
+    assert w.next() == .Some(20u64)
+
+    // Cancelling the second tie marks bucket 0 dirty with lower bound 20.
+    w.set(2u64, .None)
+    assert w.pop_due(20u64) is .None
+    assert w.next() == .Some(50u64)
+
+    // Inserting <= old_min clears dirty immediately; inserting > old_min keeps exact min.
+    w.set(4u64, .Some(15u64))
+    assert w.next() == .Some(15u64)
+    w.set(4u64, .None)
+    w.set(5u64, .Some(60u64))
+    assert w.next_cached() == .Some(50u64)
+
+    // Cancel head (0), middle (3), and tail (5).
+    w.set(0u64, .None)
+    assert w.due_of(0u64) is .None && w.next() == .Some(60u64)
+    w.set(3u64, .None)
+    assert w.due_of(3u64) is .None && w.next() == .Some(60u64)
+    // Single remaining slot re-arms across tiers (L0 -> L1 -> overflow -> earlier L0).
+    w.set(5u64, .Some(40_000u64))
+    assert w.due_of(5u64) == .Some(40_000u64) && w.next() == .Some(40_000u64)
+    w.set(5u64, .Some(5_000_000u64))
+    assert w.due_of(5u64) == .Some(5_000_000u64) && w.next() == .Some(5_000_000u64)
+    w.set(5u64, .Some(10u64))
+    assert w.due_of(5u64) == .Some(10u64) && w.next() == .Some(10u64)
+    assert w.pop_due(10u64) == .Some(5u64) && w.is_empty()
+}
+
+test "TimerWheel cascades L1 into L0 across l1_tick boundary and fast-drains past L1" {
+    let w: TimerWheel = TimerWheel.new()
+    // Anchor at tick 60 (`15_000 ms`, inside L1 tick 0).
+    w.set(0u64, .Some(15_000u64))
+    // L1 tick 1 spans `[16_000, 32_000)`: tick 64 (`16_000`), tick 64 (`16_120`), tick 70 (`17_500`).
+    w.set(1u64, .Some(16_000u64))
+    w.set(2u64, .Some(16_120u64))
+    w.set(3u64, .Some(17_500u64))
+    // L1 tick 3 (`48_000`).
+    w.set(4u64, .Some(48_000u64))
+    assert w.pop_due(15_000u64) == .Some(0u64)
+    assert w.pop_due(15_999u64) is .None
+    assert w.pop_due(16_000u64) == .Some(1u64)
+    assert w.pop_due(16_119u64) is .None
+    assert w.pop_due(16_120u64) == .Some(2u64)
+    assert w.next() == .Some(17_500u64)
+    assert w.pop_due(17_499u64) is .None
+    // Jump past both tick 70 (L1 tick 1) and L1 tick 3 (`48_000`).
+    assert tw_drain(mut w, 80_000u64) == [3u64, 4u64]
+    assert w.is_empty()
+
+    // Jump straight past an entire L1 bucket without straddling it (`b_l1 < now_l1`).
+    w.set(10u64, .Some(100u64))
+    w.set(11u64, .Some(20_000u64))
+    w.set(12u64, .Some(25_000u64))
+    assert tw_drain(mut w, 100_000u64) == [10u64, 11u64, 12u64]
+    assert w.is_empty()
+}
+
+test "TimerWheel cascades overflow across l2_tick boundary and handles dirty overflow min" {
+    let w: TimerWheel = TimerWheel.new()
+    w.set(0u64, .Some(100u64))
+    // L2 epoch 1 starts at `1_024_000`.
+    w.set(1u64, .Some(1_024_050u64))
+    w.set(2u64, .Some(1_024_300u64))
+    w.set(3u64, .Some(1_050_000u64))
+    // L2 epoch 3 starts at `3_072_000`.
+    w.set(4u64, .Some(3_100_000u64))
+    assert w.pop_due(100u64) == .Some(0u64)
+
+    // Cancel overflow min (1) so overflow is dirty with lower bound `1_024_050`.
+    w.set(1u64, .None)
+    assert w.pop_due(1_024_050u64) is .None
+    assert w.pop_due(1_024_299u64) is .None
+    assert w.next() == .Some(1_024_300u64)
+    assert w.pop_due(1_024_300u64) == .Some(2u64)
+    assert w.next() == .Some(1_050_000u64)
+    assert w.pop_due(1_050_000u64) == .Some(3u64)
+    assert w.next() == .Some(3_100_000u64)
+
+    // Jump to an intermediate L2 epoch (2) where overflow min is still in epoch 3.
+    assert w.pop_due(2_050_000u64) is .None
+    // Newly inserted short deadline still lands accurately.
+    w.set(5u64, .Some(2_050_120u64))
+    assert w.next() == .Some(2_050_120u64)
+    assert w.pop_due(2_050_120u64) == .Some(5u64)
+    assert w.pop_due(3_100_000u64) == .Some(4u64)
+    assert w.is_empty()
+}
+
+test "TimerWheel handles non-monotonic earlier deadlines and reverse-ordered straddling drain" {
+    let w: TimerWheel = TimerWheel.new()
+    // Anchor at `50_000 ms` (`cur_tick = 200`), then insert much earlier deadlines.
+    w.set(0u64, .Some(50_000u64))
+    w.set(1u64, .Some(50_100u64))
+    w.set(2u64, .Some(300u64))
+    w.set(3u64, .Some(100u64))
+    assert w.next() == .Some(100u64)
+    assert w.pop_due(99u64) is .None
+    assert w.pop_due(100u64) == .Some(3u64)
+    assert w.pop_due(299u64) is .None
+    assert w.pop_due(300u64) == .Some(2u64)
+    assert w.next() == .Some(50_000u64)
+
+    // Insert reverse-ordered deadlines in one 250ms bucket (`50_000..50_250`) and drain half.
+    w.set(4u64, .Some(50_240u64))
+    w.set(5u64, .Some(50_220u64))
+    w.set(6u64, .Some(50_200u64))
+    w.set(7u64, .Some(50_040u64))
+    w.set(8u64, .Some(50_020u64))
+    assert tw_drain(mut w, 50_100u64) == [0u64, 1u64, 7u64, 8u64]
+    assert w.next() == .Some(50_200u64)
+    assert w.pop_due(50_199u64) is .None
+    assert tw_drain(mut w, 50_250u64) == [4u64, 5u64, 6u64]
+    assert w.is_empty()
+}
+
+priv fn tw_run_differential(mut t: std.Tape, steps: u64, chaotic_clock: bool) -> bool {
+    t.show("mode", if chaotic_clock { "chaotic" } else { "monotonic" })
+    let n_slots: u64 = 48u64
+    let w: TimerWheel = TimerWheel.new()
+    let oracle: Vec<Option<u64>> = []
+    for _ in 0u64..n_slots { oracle.push(.None) }
+    let clock: u64 = if chaotic_clock { 1_700_000_000_000u64 } else { 0u64 }
+    for step in 0u64..steps {
+        if t.draw_limit_hit() { return true }
+        let op: u64 = t.pick(100u64)
+        if op < 45u64 {
+            // Arm or re-arm across all tiers and extremes.
+            let slot: u64 = t.pick(n_slots)
+            let kind: u64 = t.pick(12u64)
+            let due: u64 = match kind {
+                0u64 => 0u64,
+                1u64 => std.u64.MAX,
+                2u64 => std.u64.MAX - 1u64,
+                3u64 => std.u64.MAX - t.pick(512u64),
+                4u64 => clock,
+                5u64 => if oracle[slot] is .Some(prev) { prev } else { std.u64.saturating_add(clock, t.pick(250u64)) },
+                6u64 => std.u64.saturating_add(clock, t.pick(300u64)),
+                7u64 => std.u64.saturating_add(clock, t.pick(20_000u64)),
+                8u64 => std.u64.saturating_add(clock, t.pick(1_500_000u64)),
+                9u64 => std.u64.saturating_add(clock, t.pick(16u64) * 1_024_000u64 + t.pick(2000u64)),
+                10u64 => {
+                    let back: u64 = t.pick(100_000u64)
+                    if clock > back { clock - back } else { 0u64 }
+                },
+                _ => std.u64.saturating_add(clock, t.pick(5_000_000u64)),
+            }
+            w.set(slot, .Some(due))
+            oracle[slot] = .Some(due)
+        } else if op < 65u64 {
+            let slot: u64 = t.pick(n_slots)
+            w.set(slot, .None)
+            oracle[slot] = .None
+        } else {
+            let jump_kind: u64 = t.pick(10u64)
+            let now_ms: u64 = match jump_kind {
+                0u64 => clock,
+                1u64 => std.u64.saturating_add(clock, t.pick(300u64)),
+                2u64 => std.u64.saturating_add(clock, t.pick(25_000u64)),
+                3u64 => std.u64.saturating_add(clock, t.pick(2_000_000u64)),
+                4u64 => std.u64.saturating_add(clock, 1_024_000u64),
+                5u64 => match tw_oracle_next(oracle) {
+                    .Some(d) => if d > 0u64 { d - 1u64 } else { 0u64 },
+                    .None => clock,
+                },
+                6u64 => tw_oracle_next(oracle) ?? clock,
+                7u64 => if chaotic_clock { 0u64 } else { std.u64.saturating_add(clock, 250u64) },
+                8u64 => if chaotic_clock { std.u64.MAX } else { std.u64.saturating_add(clock, 16_000u64) },
+                _ => {
+                    let back: u64 = t.pick(500_000u64)
+                    if clock > back { clock - back } else { 0u64 }
+                },
+            }
+            if !chaotic_clock && now_ms > clock { clock = now_ms }
+            if op < 80u64 {
+                // Single-step pop_due contract.
+                match w.pop_due(now_ms) {
+                    .Some(slot) => {
+                        if slot >= n_slots {
+                            t.show("stage", "pop_due_oob")
+                            t.show("step", step)
+                            t.show("slot", slot)
+                            t.show("now_ms", now_ms)
+                            return false
+                        }
+                        match oracle[slot] {
+                            .Some(d) => {
+                                if d > now_ms {
+                                    t.show("stage", "pop_due_not_due")
+                                    t.show("step", step)
+                                    t.show("slot", slot)
+                                    t.show("due", d)
+                                    t.show("now_ms", now_ms)
+                                    return false
+                                }
+                            },
+                            .None => {
+                                t.show("stage", "pop_due_unarmed")
+                                t.show("step", step)
+                                t.show("slot", slot)
+                                t.show("now_ms", now_ms)
+                                return false
+                            },
+                        }
+                        oracle[slot] = .None
+                    },
+                    .None => {
+                        if tw_oracle_next(oracle) is .Some(d) {
+                            if d <= now_ms {
+                                t.show("stage", "pop_due_missed")
+                                t.show("step", step)
+                                t.show("due", d)
+                                t.show("now_ms", now_ms)
+                                return false
+                            }
+                        }
+                    },
+                }
+            } else {
+                // Full-drain exact set equality.
+                let got: Vec<u64> = tw_drain(mut w, now_ms)
+                let want: Vec<u64> = tw_oracle_drain(mut oracle, now_ms)
+                if got != want {
+                    t.show("stage", "drain")
+                    t.show("step", step)
+                    t.show("now_ms", now_ms)
+                    t.show("got_len", got.len())
+                    t.show("want_len", want.len())
+                    return false
+                }
+            }
+        }
+        if step % 4u64 == 0u64 {
+            if !tw_matches_oracle(mut w, oracle, mut t, step) { return false }
+        }
+    }
+    if !tw_matches_oracle(mut w, oracle, mut t, steps) { return false }
+    let got_final: Vec<u64> = tw_drain(mut w, std.u64.MAX)
+    let want_final: Vec<u64> = tw_oracle_drain(mut oracle, std.u64.MAX)
+    if got_final != want_final {
+        t.show("stage", "final_drain")
+        t.show("got_len", got_final.len())
+        t.show("want_len", want_final.len())
+        return false
+    }
+    if !w.is_empty() || w.next() is .Some {
+        t.show("stage", "final_empty")
+        return false
+    }
+    true
+}
+
+test "TimerWheel matches naive oracle across 1,600 deterministic randomized operations" {
+    let mono_proof: verify.Proof<()> = verify.check(
+        name: "http_timer_wheel_monotonic",
+        seed: 0x9e37_79b9_7f4a_7c15u64,
+        trials: 8u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        tw_run_differential(mut t, 1_000u64, false)
+    }
+    mono_proof.assert_ok()
+    let chaotic_proof: verify.Proof<()> = verify.check(
+        name: "http_timer_wheel_chaotic",
+        seed: 0xd1b5_4a32_d192_ed03u64,
+        trials: 8u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        tw_run_differential(mut t, 600u64, true)
+    }
+    chaotic_proof.assert_ok()
+}
+
+test "TimerWheel steady-state set, cancel, next, and cascade pop_due allocate zero heap" {
+    let w: TimerWheel = TimerWheel.new()
+    // Pre-warm slot table for slots 0..4 and drain back to empty.
+    w.set(3u64, .Some(1u64))
+    w.set(3u64, .None)
+    let score: u64 = tw_steady_state_ops(mut w)
+    assert score == 7u64 && w.is_empty()
+}
+
+test "TimerWheel rebases speculative cur_tick downward and cascades OVF_BUCKET when now_l2 == min_l2" {
+    // 1. Far deadline armed first pins cur_tick speculatively; earlier deadlines must rebase downward on pop_due.
+    let w = TimerWheel.new()
+    w.set(0u64, .Some(3_600_000u64))
+    w.set(1u64, .Some(300u64))
+    w.set(2u64, .Some(900u64))
+    w.set(3u64, .Some(1_500u64))
+    assert w.pop_due(299u64) is .None
+    // After rebasing to tick 1 (250..499 ms), slots 1/2/3 live in distinct L0/L1 buckets rather than all in L0[c0].
+    assert !w.cur_tick_speculative
+    assert w.cur_tick == 1u64
+    assert w.pop_due(300u64) == .Some(1u64)
+    assert w.pop_due(900u64) == .Some(2u64)
+    assert w.pop_due(1_500u64) == .Some(3u64)
+    assert w.pop_due(3_599_999u64) is .None
+    assert w.pop_due(3_600_000u64) == .Some(0u64)
+    assert w.len() == 0u64
+
+    // 2. Overflow cascade when now_l2 == min_l2 even though no entry is due yet.
+    let w2 = TimerWheel.new()
+    w2.set(0u64, .Some(1_000u64))
+    w2.set(1u64, .Some(2_000_000u64))
+    assert w2.pop_due(1_000u64) == .Some(0u64)
+    assert w2.pop_due(1_024_000u64) is .None
+    // cur_tick must have advanced into L2 epoch 1 (1_024_000 / 250 = 4096) and emptied OVF_BUCKET.
+    assert (w2.cur_tick >> 12u64) == 1u64
+    assert w2.heads[128u64] == WHEEL_NONE
+    assert w2.pop_due(2_000_000u64) == .Some(1u64)
+    assert w2.len() == 0u64
+}

@@ -1,0 +1,1315 @@
+/// Tests for `Client.execute_all` on `Client.Stub`, `ClientFetch`, `Client.Reactor`,
+/// `http.Client.Live`, and every middleware layer.
+namespace http
+
+// ---------------------------------------------------------------------------
+// Batches and their outcomes
+// ---------------------------------------------------------------------------
+
+priv fn ea_timeout_name(phase: TimeoutPhase) -> str {
+    match phase {
+        TimeoutPhase.Connect => "connect timeout",
+        TimeoutPhase.Header => "header timeout",
+        TimeoutPhase.Idle => "idle timeout",
+        TimeoutPhase.Total => "total timeout",
+    }
+}
+
+/// `"<status> <body>"` for a response, or a short name for the failure.
+priv fn ea_outcome(res: Result<ClientResponse, ClientError>) -> str {
+    match res {
+        .Ok(resp) => {
+            let text: str = resp.text() ?? "<not utf-8>"
+            "${resp.status} ${text}"
+        },
+        .Err(err) => match err {
+            ClientError.Request { kind, .. } => match kind {
+                RequestError.InvalidUrl { .. } => "invalid url",
+                RequestError.InvalidHeader { .. } => "invalid header",
+                RequestError.Insecure => "insecure",
+                RequestError.TooManyRedirects { .. } => "too many redirects",
+                RequestError.Connect { .. } => "connect",
+                RequestError.Dns { .. } => "dns",
+                RequestError.Timeout { phase } => ea_timeout_name(phase),
+                RequestError.Cancelled => "cancelled",
+                RequestError.BodyRead { .. } => "body read",
+                _ => "other request error",
+            },
+            ClientError.Response { kind, .. } => match kind {
+                ResponseError.BodyTooLarge { max, .. } => "over ${max} bytes",
+                _ => "other response error",
+            },
+        },
+    }
+}
+
+priv fn ea_outcomes(results: [Result<ClientResponse, ClientError>]) -> Vec<str> {
+    let out: Vec<str> = []
+    for res in results {
+        out.push(ea_outcome(res))
+    }
+    out
+}
+
+priv fn ea_batch(reqs: [ClientRequest], max_in_flight: u64) -> Vec<str> needs { Client } {
+    let results: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(reqs, max_in_flight)
+    ea_outcomes(results.view_of())
+}
+
+priv fn ea_gets(base: str, paths: Vec<str>) -> Vec<ClientRequest> {
+    let out: Vec<ClientRequest> = []
+    for path in paths {
+        out.push(ClientRequest.get("${base}${path}"))
+    }
+    out
+}
+
+/// `n` requests for the 2-byte body `ok`.
+priv fn ea_twos(base: str, n: u64) -> Vec<ClientRequest> {
+    let out: Vec<ClientRequest> = []
+    for _ in 0u64..n {
+        out.push(ClientRequest.get("${base}/two"))
+    }
+    out
+}
+
+priv fn ea_times(outcome: str, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0u64..n {
+        out.push(outcome.clone())
+    }
+    out
+}
+
+/// Only `connect_ms` and `total_ms`, where `0` leaves that phase unbounded.
+priv fn ea_timeout(connect_ms: u64, total_ms: u64) -> ClientTimeout {
+    ClientTimeout { connect_ms, headers_ms: 0u64, total_ms, idle_ms: 0u64 }
+}
+
+/// One batch's outcomes, and how many requests and body slots its reactor still held afterwards.
+priv struct EaRun {
+    outcomes: Vec<str>,
+    held: u64,
+}
+
+priv fn ea_run(reqs: [ClientRequest], max_in_flight: u64) -> EaRun needs { Client, ClientReactorCtrl } {
+    let outcomes: Vec<str> = ea_batch(reqs, max_in_flight)
+    EaRun { outcomes, held: ClientReactorCtrl.open_body_count() + ClientReactorCtrl.active_count() }
+}
+
+/// [[ea_run]] straight on `hub`, with an explicit configuration and caps.
+priv fn ea_hub_run(
+    hub: std.sync.Mutex<ReactorHub>,
+    cfg: ClientReactorConfig,
+    reqs: [ClientRequest],
+    max_in_flight: u64,
+    per_host_cap: u64,
+    total_body_cap: u64,
+) -> EaRun
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let results: Vec<Result<ClientResponse, ClientError>> =
+        reactor_execute_all_with_caps(hub, cfg, reqs, max_in_flight, per_host_cap, total_body_cap)
+    let held: u64 = std.sync.Mutex.with<ReactorHub, u64>(hub, |mut h: ReactorHub| -> u64 {
+        h.stat_open_body + h.stat_active
+    })
+    EaRun { outcomes: ea_outcomes(results.view_of()), held }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback servers
+// ---------------------------------------------------------------------------
+
+priv fn ea_listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+}
+
+/// The reply to `head`: `/seven`, `/six`, `/four`, and `/two` name their body sizes, anything else
+/// is a `404`.
+priv fn ea_reply(head: str) -> str {
+    let (status, body): (str, str) = if head.starts_with("GET /seven ") {
+        ("200 OK", "7 bytes")
+    } else if head.starts_with("GET /six ") {
+        ("200 OK", "sixsix")
+    } else if head.starts_with("GET /four ") {
+        ("200 OK", "four")
+    } else if head.starts_with("GET /two ") {
+        ("200 OK", "ok")
+    } else {
+        ("404 Not Found", "none")
+    }
+    "HTTP/1.1 ${status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// Answers one request per connection until `stop` is set.
+priv fn ea_serve_paths(listener: std.os.Fd, stop: std.sync.Atomic<u32>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let lp: std.sys.Poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
+    defer { let _ = try std.sys.Poll.close(mut lp) }
+    try { std.sys.Poll.register_fd(mut lp, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => return }
+    let evs: Vec<std.sys.PollEvent> = []
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 {
+        let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+        if move acc is .Some(p) {
+            let head: str = er_read_req_head(p, 3_000_000_000u64)
+            er_send_str(p, ea_reply(head))
+            std.sys.Net.close_quiet(move p)
+        } else {
+            evs.clear()
+            let _ = try std.sys.Poll.wait(mut lp, mut evs, Option.Some(10_000_000u64))
+        }
+    }
+}
+
+/// One more connection on the nonblocking `listener`, if it arrives within about 50 ms.
+priv fn ea_accept_extra(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    for _ in 0u64..10u64 {
+        let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+        if move acc is .Some(p) {
+            return Option.Some(move p)
+        }
+        er_sleep_ms(5u64)
+    }
+    Option.None
+}
+
+/// Answers `total` requests in groups. Nothing in a group is answered until `group` requests are
+/// waiting at once and one too many has had its chance to show up. Returns the most that waited
+/// together, or `0` when a group never filled.
+priv fn ea_serve_groups(listener: std.os.Fd, total: u64, group: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let peak: u64 = 0u64
+    let served: u64 = 0u64
+    while served < total {
+        let want: u64 = std.num.min<u64>(group, total - served)
+        let waiting: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        while waiting.len_linear() < want {
+            if er_accept_opt(listener) is .Some(p) {
+                let _ = er_read_req_head(p, 3_000_000_000u64)
+                waiting.push_linear(move p)
+            } else {
+                break
+            }
+        }
+        let filled: bool = waiting.len_linear() == want
+        if filled {
+            if ea_accept_extra(listener) is .Some(p) {
+                waiting.push_linear(move p)
+            }
+        }
+        let n: u64 = waiting.len_linear()
+        Vec.drain_with<std.os.Fd>(move waiting, |move p: std.os.Fd| {
+            er_send_str(p, ea_reply("GET /two "))
+            std.sys.Net.close_quiet(move p)
+        })
+        if !filled {
+            return 0u64
+        }
+        peak = std.num.max<u64>(peak, n)
+        served += n
+    }
+    peak
+}
+
+/// Answers one request on a kept-alive connection, hangs up on the next one it carries, and answers
+/// the connection that follows. Returns whether the hung-up request really reused the first.
+priv fn ea_serve_stale(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let reused: bool = false
+    if er_accept_opt(listener) is .Some(p) {
+        defer std.sys.Net.close_quiet(move p)
+        let _ = er_read_req_head(p, 3_000_000_000u64)
+        er_send_str(p, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst")
+        reused = er_read_req_head(p, 3_000_000_000u64).starts_with("GET /again ")
+    }
+    if er_accept_opt(listener) is .Some(p) {
+        defer std.sys.Net.close_quiet(move p)
+        let _ = er_read_req_head(p, 3_000_000_000u64)
+        er_send_str(p, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry")
+    }
+    reused
+}
+
+// ---------------------------------------------------------------------------
+// Base clients: empty, refused, and mixed batches
+// ---------------------------------------------------------------------------
+
+priv fn ea_empty_batches() -> u64 needs { Client } {
+    let none: Vec<ClientRequest> = []
+    let by_default: Vec<str> = ea_batch(none.view_of(), 0u64)
+    let limited: Vec<str> = ea_batch(none.view_of(), 4u64)
+    by_default.len() + limited.len()
+}
+
+test "Client.execute_all answers an empty batch with no results on every base client" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        assert ea_empty_batches() == 0u64
+        assert ClientStubCtrl.request_count() == 0u64
+    }
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+        provide { ClientFetch(ClientFetchConfig.default()) } {
+            assert ea_empty_batches() == 0u64
+        }
+        provide { Client.Reactor(ClientReactorConfig.default()) } {
+            assert ea_empty_batches() == 0u64
+            assert ClientReactorCtrl.dials() == 0u64
+        }
+        provide { http.Client.Live } {
+            assert ea_empty_batches() == 0u64
+        }
+    }
+}
+
+test "Client.execute_all reports each refused request in its own slot without dialing" {
+    let reqs: Vec<ClientRequest> = [
+        ClientRequest.get("http://example.test/"),
+        ClientRequest.get("https://127.0.0.1/"),
+        ClientRequest.get("https://example.test/"),
+        ClientRequest.get("not a url"),
+    ]
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+        provide { http.Client.Live } {
+            assert ea_batch(reqs.view_of(), 0u64) == ["insecure", "connect", "dns", "invalid url"]
+        }
+        provide { Client.Reactor(ClientReactorConfig.default()) } {
+            assert ea_batch(reqs.view_of(), 1u64) == ["insecure", "connect", "dns", "invalid url"]
+            assert ClientReactorCtrl.dials() == 0u64
+
+            ClientReactorCtrl.close()
+            assert ea_batch(reqs.view_of(), 0u64) == ea_times("cancelled", 4u64)
+        }
+    }
+}
+
+test "Client.Stub.execute_all keeps input order across mixed results at any limit" {
+    provide { Client.Stub(ClientStubConfig.empty().with_chunk_size(2u64)) } {
+        ClientStubCtrl.on_get("/a", 200u16, "alpha")
+        ClientStubCtrl.on_error(Method.Get, StubMatch.Exact { path: "/b" }, RequestError.Connect { detail: "refused" })
+        ClientStubCtrl.on_get("/c", 404u16, "gone")
+        let reqs: Vec<ClientRequest> = [
+            ClientRequest.get("https://example.test/a"),
+            ClientRequest.get("https://example.test/b"),
+            ClientRequest.get("https://example.test/a").with_max_response_bytes(3u64),
+            ClientRequest.get("https://example.test/c"),
+        ]
+        let want: Vec<str> = ["200 alpha", "connect", "over 3 bytes", "404 gone"]
+        assert ea_batch(reqs.view_of(), 0u64) == want
+        assert ea_batch(reqs.view_of(), 2u64) == want
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        let sent: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert sent.len() == 8u64
+        assert sent[4u64].url == "https://example.test/a" && sent[7u64].url == "https://example.test/c"
+    }
+}
+
+/// Two successes around every kind of failure a loopback batch can produce.
+priv fn ea_mixed(base: str) -> Vec<ClientRequest> {
+    [
+        ClientRequest.get("${base}/two"),
+        ClientRequest.get("not a url"),
+        ClientRequest.get("${base}/six").with_max_response_bytes(5u64),
+        ClientRequest.get("http://nowhere.test/"),
+        ClientRequest.get("${base}/missing"),
+        ClientRequest.get("${base}/six"),
+    ]
+}
+
+test "Client.Reactor and ClientFetch give the same ordered results for a mixed batch" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let reqs: Vec<ClientRequest> = ea_mixed("http://127.0.0.1:${port}")
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+
+        let (wide, narrow, fetched, fetch_open): (EaRun, EaRun, Vec<str>, u64) = scope {
+            let srv = fork { ea_serve_paths(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            let (wide, narrow): (EaRun, EaRun) = provide { Client.Reactor(er_cfg_local()) } {
+                let all_at_once: EaRun = ea_run(reqs.view_of(), 0u64)
+                let one_at_a_time: EaRun = ea_run(reqs.view_of(), 1u64)
+                (all_at_once, one_at_a_time)
+            }
+            let (fetched, fetch_open): (Vec<str>, u64) = provide { ClientFetch(ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                let outcomes: Vec<str> = ea_batch(reqs.view_of(), 0u64)
+                (outcomes, ClientFetchCtrl.open_body_count())
+            }
+            (wide, narrow, fetched, fetch_open)
+        }
+
+        let want: Vec<str> = ["200 ok", "invalid url", "over 5 bytes", "dns", "404 none", "200 sixsix"]
+        assert wide.outcomes == want
+        assert narrow.outcomes == want
+        assert fetched == want
+        assert wide.held == 0u64 && narrow.held == 0u64 && fetch_open == 0u64
+    }
+}
+
+test "client_batch_overflow refuses a read whose size would only fit by saturating" {
+    let unlimited: BatchBodyBudget = BatchBodyBudget { have: 1u64, limit: std.u64.MAX, others: 0u64, batch_max: std.u64.MAX }
+    assert client_batch_overflow(unlimited, std.u64.MAX - 1u64) is .None
+    assert client_batch_overflow(unlimited, std.u64.MAX) == .Some(ResponseError.BodyTooLarge { seen: std.u64.MAX, max: std.u64.MAX })
+
+    let shared: BatchBodyBudget = BatchBodyBudget { have: 2u64, limit: 100u64, others: 4u64, batch_max: 10u64 }
+    assert client_batch_overflow(shared, 4u64) is .None
+    assert client_batch_overflow(shared, 5u64) == .Some(ResponseError.BodyTooLarge { seen: 11u64, max: 10u64 })
+}
+
+// ---------------------------------------------------------------------------
+// Middleware layers
+// ---------------------------------------------------------------------------
+
+test "Client.BaseUrl, Client.DefaultHeader, and Client.Bearer rewrite each request of a batch" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.on_get("/v1/a", 200u16, "a")
+        ClientStubCtrl.on_get("/v1/b", 200u16, "b")
+        let reqs: Vec<ClientRequest> = [
+            ClientRequest.get("/v1/a"),
+            ClientRequest.get("https://other.test/v1/b").with_header("X-App", "custom")?.with_bearer("override")?,
+        ]
+        provide {
+            Client.BaseUrl("https://api.example.test/"), Client.DefaultHeader("X-App", "blood"),
+            Client.Bearer("secret-tok"),
+        } {
+            assert ea_batch(reqs.view_of(), 2u64) == ["200 a", "200 b"]
+        }
+        let sent: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0u64].url == "https://api.example.test/v1/a"
+        assert sent[0u64].headers.get("X-App") == .Some("blood")
+        assert sent[0u64].headers.get("Authorization") == .Some("Bearer secret-tok")
+        assert sent[1u64].url == "https://other.test/v1/b"
+        assert sent[1u64].headers.get("X-App") == .Some("custom")
+        assert sent[1u64].headers.get("Authorization") == .Some("Bearer override")
+
+        // A header that cannot be set fails only the requests that needed it, and never sends them.
+        provide { Client.DefaultHeader("X-App", "bad\r\nvalue") } {
+            assert ea_batch(reqs.view_of(), 0u64) == ["invalid header", "200 b"]
+        }
+        assert ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+priv fn ea_add_cookie_route(path: str, set_cookie: str) needs { ClientStubCtrl } fails { InvalidHeader } {
+    let hdrs: ClientHeaders = mw_headers_one("Set-Cookie", set_cookie)?
+    ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: path.clone() }, 200u16, move hdrs, b"in".to_vec()))
+}
+
+test "Client.Cookies stores a batch's Set-Cookie headers in input order for the next batch" {
+    let jar: std.sync.Shared<std.sync.Mutex<CookieJar>> =
+        std.sync.Shared.new_mutex<CookieJar>(CookieJar.with_key(std.crypto.SipKey.from_bytes([3u8; 16])))
+    defer std.sync.Shared.release_mutex<CookieJar>(move jar)
+    provide { Client.Stub(ClientStubConfig.empty()), std.sys.Clock.Test } {
+        ea_add_cookie_route("/first", "sid=one; Secure; Path=/")?
+        ea_add_cookie_route("/second", "sid=two; Secure; Path=/")?
+        ClientStubCtrl.on_get("/me", 200u16, "me")
+
+        provide { Client.Cookies(jar) } {
+            let logins: Vec<ClientRequest> = ea_gets("https://example.test", ["/first", "/second"])
+            assert ea_batch(logins.view_of(), 0u64) == ["200 in", "200 in"]
+            let next: Vec<ClientRequest> = [
+                ClientRequest.get("https://example.test/me"),
+                ClientRequest.get("https://other.test/me"),
+            ]
+            assert ea_batch(next.view_of(), 0u64) == ["200 me", "200 me"]
+        }
+        let sent: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert sent.len() == 4u64
+        assert sent[0u64].headers.get("Cookie") is .None && sent[1u64].headers.get("Cookie") is .None
+        assert sent[2u64].headers.get("Cookie") == .Some("sid=two")
+        assert sent[3u64].headers.get("Cookie") is .None
+    }
+}
+
+test "Client.Redirects follows a batch hop by hop and strips Authorization across origins" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Get, "https://a.test/hop1", 302u16, "/hop2")?
+        mw_add_redirect_route(Method.Get, "https://a.test/hop2", 302u16, "https://b.test/end")?
+        mw_add_redirect_route(Method.Get, "https://a.test/loop", 302u16, "/loop")?
+        ClientStubCtrl.on_get("/end", 200u16, "end")
+        ClientStubCtrl.on_get("/plain", 200u16, "plain")
+
+        let reqs: Vec<ClientRequest> = []
+        for path in ["/hop1", "/plain", "/loop", "/hop2"] {
+            reqs.push(ClientRequest.get("https://a.test${path}").with_bearer("tok")?)
+        }
+        provide { Client.Redirects(RedirectConfig { max_redirects: 3u32 }) } {
+            let results: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(reqs.view_of(), 2u64)
+            assert ea_outcomes(results.view_of()) == ["200 end", "200 plain", "too many redirects", "200 end"]
+            assert results[0u64] is .Ok(resp) && resp.url == "https://a.test/hop1"
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // Rounds of 4, 3, 2, and 1 requests, the last of them the loop giving up.
+        let sent: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert sent.len() == 10u64
+        for i in 0u64..sent.len() {
+            assert sent[i].headers.contains("Authorization") == sent[i].url.starts_with("https://a.test/")
+        }
+    }
+}
+
+/// Forwards to the wrapped `Client.Stub`, whose every route answers `200 recovered` once the first
+/// batch is through.
+priv layer EaRecoveringClient: Client needs { Client, ClientStubCtrl } {
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        Client.open(req)?
+    }
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        let out: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(reqs, max_in_flight)
+        ClientStubCtrl.clear_routes()
+        ClientStubCtrl.set_default_reply(Option.Some(mw_reply_text(200u16, "recovered")))
+        out
+    }
+}
+
+test "Client.Retry resends only the retryable failures of a batch, together" {
+    provide { Client.Stub(ClientStubConfig.empty()), std.sys.Clock.Test, EaRecoveringClient } {
+        ClientStubCtrl.on_get("/ok", 200u16, "fine")
+        ClientStubCtrl.on_get("/busy", 503u16, "busy")
+        ClientStubCtrl.on_post("/submit", 503u16, "busy")
+        let reqs: Vec<ClientRequest> = [
+            ClientRequest.get("https://example.test/ok"),
+            ClientRequest.get("https://example.test/busy"),
+            ClientRequest.post("https://example.test/submit"),
+            ClientRequest.get("https://example.test/busy"),
+        ]
+        let cfg: RetryConfig = RetryConfig.backoff(BackoffOptions { attempts: 3u64, base_ms: 100u64, max_delay_ms: 5_000u64, jitter: false })
+        provide { Client.Retry(move cfg) } {
+            assert ea_batch(reqs.view_of(), 0u64) == ["200 fine", "200 recovered", "503 busy", "200 recovered"]
+        }
+        assert ClientStubCtrl.request_count() == 6u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+        // Both retries came due together, so the batch slept through one backoff, not two.
+        assert std.sys.Clock.TestControl.reading() == 100_000_000u64
+    }
+}
+
+priv shareable service EaBatchCtrl {
+    /// How many `execute_all` calls reached the wrapped client.
+    fn batches() -> u64;
+}
+
+/// Forwards everything to the wrapped `Client`, counting its batches.
+priv layer EaCountingClient: Client, EaBatchCtrl needs { Client } {
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        Client.open(req)?
+    }
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        let _ = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        Client.execute_all(reqs, max_in_flight)
+    }
+
+    fn batches() -> u64 { seen.load(std.sync.Ordering.Acquire) }
+}
+
+test "Client.Retry never forwards an empty batch" {
+    provide { Client.Stub(ClientStubConfig.empty()), std.sys.Clock.Test } {
+        provide { EaCountingClient } {
+            let cfg: RetryConfig = RetryConfig.backoff(BackoffOptions { attempts: 3u64, jitter: false })
+            provide { Client.Retry(move cfg) } {
+                assert ea_empty_batches() == 0u64
+            }
+            assert EaBatchCtrl.batches() == 0u64
+        }
+    }
+}
+
+test "Client.Retry does not resend a batch request that failed partway through its body" {
+    provide { Client.Stub(ClientStubConfig.empty()), std.sys.Clock.Test } {
+        ClientStubCtrl.on_error(Method.Get, StubMatch.Exact { path: "/cut" }, RequestError.BodyRead { detail: "closed early" })
+        ClientStubCtrl.on_error(Method.Get, StubMatch.Exact { path: "/idle" }, RequestError.Timeout { phase: TimeoutPhase.Idle })
+        let cfg: RetryConfig = RetryConfig.backoff(BackoffOptions { attempts: 3u64, base_ms: 100u64, jitter: false })
+        provide { Client.Retry(move cfg) } {
+            let stopped: Vec<ClientRequest> = ea_gets("https://example.test", ["/cut", "/idle"])
+            assert ea_batch(stopped.view_of(), 0u64) == ["body read", "idle timeout"]
+            assert ClientStubCtrl.request_count() == 2u64
+            assert std.sys.Clock.TestControl.reading() == 0u64
+
+            // The same layer does resend a request that never connected.
+            ClientStubCtrl.on_error(Method.Get, StubMatch.Exact { path: "/down" }, RequestError.Connect { detail: "refused" })
+            let refused: Vec<ClientRequest> = ea_gets("https://example.test", ["/down"])
+            assert ea_batch(refused.view_of(), 0u64) == ["connect"]
+            assert ClientStubCtrl.request_count() == 5u64
+        }
+    }
+}
+
+test "Client.Retry sends none of a batch in an already cancelled scope" {
+    // A scope never reads as cancelled under the VM.
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, Client.Stub(ClientStubConfig.empty()), std.sys.Clock.Test } {
+        let busy: StubReply = mw_reply_header(503u16, "Retry-After", "60", "busy")?
+        ClientStubCtrl.add_route(StubRoute.any(StubMatch.Exact { path: "/busy" }, move busy))
+        let reqs: Vec<ClientRequest> = ea_gets("https://example.test", ["/busy"])
+        let cfg: RetryConfig = RetryConfig.backoff(BackoffOptions { attempts: 3u64, base_ms: 100u64, jitter: false })
+
+        let outcomes: Vec<str> = provide { Client.Retry(move cfg) } {
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                tok.cancel()
+                ea_batch(reqs.view_of(), 0u64)
+            }
+        }
+
+        assert outcomes == ["cancelled"]
+        assert ClientStubCtrl.request_count() == 0u64
+        assert std.sys.Clock.TestControl.reading() == 0u64
+    }
+}
+
+priv fn ea_deadline_retry(deadline_ms: u64) -> RetryConfig {
+    RetryConfig.backoff(BackoffOptions { attempts: 3u64, base_ms: 100u64, deadline_ms: Option.Some(deadline_ms), jitter: false })
+}
+
+priv shareable service EaHoldCtrl {
+    /// Waits for the first batch to be answered. Returns whether it was within three seconds.
+    fn wait_answered() -> bool;
+    /// Lets that batch, and every later one, return.
+    fn release();
+}
+
+/// Forwards everything to the wrapped `Client`, holding each batch's results until
+/// [[EaHoldCtrl.release]] or for three seconds. A `shareable` layer cannot keep a `CancelToken`, so
+/// this is how a test cancels its scope between a batch being answered and returning.
+priv layer EaHeldClient: Client, EaHoldCtrl needs { Client } {
+    let answered: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let released: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        Client.open(req)?
+    }
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        let out: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(reqs, max_in_flight)
+        answered.notify_all()
+        let _ = er_wait_flag_ms(released, 3000u64)
+        out
+    }
+
+    fn wait_answered() -> bool { er_wait_flag_ms(answered, 3000u64) }
+    fn release() { released.notify_all() }
+}
+
+test "Client.Retry keeps the answer it has and sends nothing more once the scope is cancelled" {
+    // A scope never reads as cancelled under the VM.
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Client.Stub(ClientStubConfig.empty()), std.sys.Clock.Test } {
+        ClientStubCtrl.on_get("/busy", 503u16, "busy")
+        let reqs: Vec<ClientRequest> = ea_gets("https://example.test", ["/busy", "/busy"])
+
+        let outcomes: Vec<str> = provide { EaHeldClient } {
+            provide { Client.Retry(ea_deadline_retry(60_000u64)) } {
+                scope {
+                    let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    let canceler = fork {
+                        let _ = EaHoldCtrl.wait_answered()
+                        tok.cancel()
+                        EaHoldCtrl.release()
+                    }
+                    let got: Vec<str> = ea_batch(reqs.view_of(), 1u64)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+                    got
+                }
+            }
+        }
+
+        assert outcomes == ["503 busy", "cancelled"]
+        assert ClientStubCtrl.request_count() == 1u64
+        assert std.sys.Clock.TestControl.reading() == 0u64
+    }
+}
+
+/// Forwards everything to the wrapped `Client`, each batch taking `cost_ms`.
+priv layer EaSlowClient(cost_ms: u64): Client needs { Client, std.sys.Clock } {
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        Client.open(req)?
+    }
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        let out: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(reqs, max_in_flight)
+        std.sys.Clock.sleep(std.time.nanos(cost_ms * 1_000_000u64))
+        out
+    }
+}
+
+test "Client.Retry neither backs off to nor sends at a batch's deadline" {
+    provide { Client.Stub(ClientStubConfig.empty()), std.sys.Clock.Test } {
+        ClientStubCtrl.on_get("/busy", 503u16, "busy")
+        let reqs: Vec<ClientRequest> = ea_gets("https://example.test", ["/busy", "/busy"])
+
+        // The first backoff would end exactly at the deadline, so both answers stand without a sleep.
+        provide { Client.Retry(ea_deadline_retry(100u64)) } {
+            assert ea_batch(reqs.view_of(), 1u64) == ["503 busy", "503 busy"]
+        }
+        assert ClientStubCtrl.request_count() == 2u64
+        assert std.sys.Clock.TestControl.reading() == 0u64
+
+        // The first request uses up the whole budget, so the second is never sent.
+        provide { EaSlowClient(100u64) } {
+            provide { Client.Retry(ea_deadline_retry(100u64)) } {
+                assert ea_batch(reqs.view_of(), 1u64) == ["503 busy", "total timeout"]
+            }
+        }
+        assert ClientStubCtrl.request_count() == 3u64
+        assert std.sys.Clock.TestControl.reading() == 100_000_000u64
+    }
+}
+
+priv fn ea_response_kind(err: ClientError) -> Option<ResponseError> {
+    match err {
+        ClientError.Response { kind, .. } => Option.Some(kind.clone()),
+        ClientError.Request { .. } => Option.None,
+    }
+}
+
+/// Bytes of body that `res` carries, on a response or on an error.
+priv fn ea_body_len(res: Result<ClientResponse, ClientError>) -> u64 {
+    match res {
+        .Ok(resp) => resp.body.len(),
+        .Err(err) => match err {
+            ClientError.Response { body, .. } => body.len(),
+            ClientError.Request { .. } => 0u64,
+        },
+    }
+}
+
+/// A `503` reported as an error that still carries its body.
+priv fn ea_status_error(body: str) -> ClientError {
+    ClientError.Response {
+        method: Method.Get,
+        url: "https://example.test/",
+        status: 503u16,
+        headers: ClientHeaders.new(),
+        body: std.bytes.of_str(body),
+        kind: ResponseError.Status,
+    }
+}
+
+test "a batch names the limit a body crossed and counts error bodies towards its cap" {
+    let cap: u64 = CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES
+    let req: ClientRequest = ClientRequest.get("https://example.test/").with_max_response_bytes(10u64)
+
+    // Sent with room for only 4 of its 10 bytes. Up to 10, the batch is what ran out of room.
+    let crowded: ClientError =
+        client_batch_room_error(req, 4u64, mw_resp_err(200u16, ResponseError.BodyTooLarge { seen: 10u64, max: 4u64 }))
+    assert ea_response_kind(crowded) == .Some(ResponseError.BodyTooLarge { seen: cap + 6u64, max: cap })
+    // Past 10, the request's own limit would have refused it anyway.
+    let oversized: ClientError =
+        client_batch_room_error(req, 4u64, mw_resp_err(200u16, ResponseError.BodyTooLarge { seen: 11u64, max: 4u64 }))
+    assert ea_response_kind(oversized) == .Some(ResponseError.BodyTooLarge { seen: 11u64, max: 10u64 })
+
+    let reqs: Vec<ClientRequest> = ea_gets("https://example.test", ["/a", "/b", "/c", "/d"])
+    let out: Vec<Result<ClientResponse, ClientError>> = client_batch_slots(reqs.view_of())
+    let kept: u64 = cap - 5u64
+    let room: u64 = client_batch_room(kept)
+    assert room == 5u64
+
+    client_batch_settle(mut out, mut kept, 0u64, reqs[0u64], room, Result.Err(ea_status_error("abc")))
+    assert kept == cap - 2u64
+    // Only 2 bytes are left, so neither of these fits, and neither is counted.
+    client_batch_settle(mut out, mut kept, 1u64, reqs[1u64], room, Result.Err(ea_status_error("def")))
+    client_batch_settle(mut out, mut kept, 2u64, reqs[2u64], room, Result.Ok(ClientResponse { status: 200u16, body: b"ghi".to_vec() }))
+    assert kept == cap - 2u64
+    client_batch_settle(mut out, mut kept, 3u64, reqs[3u64], room, Result.Ok(ClientResponse { status: 200u16, body: b"jk".to_vec() }))
+    assert kept == cap
+
+    assert ea_outcomes(out.view_of()) == ["other response error", "over ${cap} bytes", "over ${cap} bytes", "200 jk"]
+    assert out[1u64] is .Err(err) && ea_response_kind(err) == .Some(ResponseError.BodyTooLarge { seen: cap + 1u64, max: cap })
+    assert ea_body_len(out[0u64]) == 3u64 && ea_body_len(out[1u64]) == 0u64 && ea_body_len(out[2u64]) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Client.Reactor: name lookups
+// ---------------------------------------------------------------------------
+
+priv shareable service EaDnsCtrl {
+    fn calls() -> u64;
+    /// Whether two lookups were running at the same time.
+    fn overlapped() -> bool;
+}
+
+/// Answers every host with loopback, holding each lookup until a second one is running too. A
+/// lookup that waits three seconds alone gives up and clears `overlapped`.
+priv layer EaPairDns: http.HostLookup, EaDnsCtrl {
+    let started: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let alone: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let both: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } {
+        if started.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 == 2u64 {
+            both.notify_all()
+        }
+        if !er_wait_flag_ms(both, 3000u64) {
+            let _ = alone.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+        ["127.0.0.1"]
+    }
+
+    fn calls() -> u64 { started.load(std.sync.Ordering.Acquire) }
+    fn overlapped() -> bool { both.is_set() && alone.load(std.sync.Ordering.Acquire) == 0u64 }
+}
+
+test "Client.Reactor.execute_all looks each hostname up once, and different hostnames in parallel" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, EaPairDns, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let reqs: Vec<ClientRequest> = []
+        for host in ["one.test", "two.test", "one.test", "one.test", "two.test", "two.test"] {
+            reqs.push(ClientRequest.get("http://${host}:${port}/two"))
+        }
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+
+        let run: EaRun = scope {
+            let srv = fork { ea_serve_paths(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            provide { Client.Reactor(er_cfg_local()) } {
+                ea_run(reqs.view_of(), 0u64)
+            }
+        }
+
+        assert run.outcomes == ea_times("200 ok", 6u64)
+        assert run.held == 0u64
+        assert EaDnsCtrl.calls() == 2u64
+        assert EaDnsCtrl.overlapped()
+    }
+}
+
+priv shareable service EaNamesCtrl {
+    /// Every hostname looked up so far, in order.
+    fn asked() -> Vec<str>;
+}
+
+/// Answers every hostname but `broken.test` with loopback after sleeping `cost_ms`. IP literals
+/// answer themselves at once and are not recorded, as with [[DnsLookup]].
+priv layer EaSlowDns(cost_ms: u64): http.HostLookup, EaNamesCtrl needs { std.sys.Clock } {
+    let names: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let bare: str = fetch_unbracket(host)
+        if http.parse_ip(bare) is .Some(_) { return [bare] }
+        std.sync.Shared.with_mutex<Vec<str>, ()>(names, |mut n: Vec<str>| { n.push(host.clone()) })
+        std.sys.Clock.sleep(std.time.nanos(cost_ms * 1_000_000u64))
+        if host == "broken.test" {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+        ["127.0.0.1"]
+    }
+
+    fn asked() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(names, |mut n: Vec<str>| -> Vec<str> { n.clone() })
+    }
+}
+
+test "Client.Reactor.execute_all counts name lookups against connect_ms and total_ms" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, EaSlowDns(60u64), std.sys.TlsRoots.Empty } {
+        provide { Client.Reactor(er_cfg_local()) } {
+            let reqs: Vec<ClientRequest> = [
+                ClientRequest.get("http://api.test/").with_timeout(ea_timeout(40u64, 1_000u64)),
+                ClientRequest.get("http://api.test/").with_timeout(ea_timeout(1_000u64, 50u64)),
+            ]
+            assert ea_batch(reqs.view_of(), 0u64) == ["connect timeout", "total timeout"]
+            assert EaNamesCtrl.asked() == ["api.test"]
+            assert ClientReactorCtrl.dials() == 0u64
+        }
+    }
+}
+
+test "Client.Reactor.execute_all skips looking up a host once every request for it has timed out" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, EaSlowDns(100u64), std.sys.TlsRoots.Empty } {
+        provide { Client.Reactor(er_cfg_local()) } {
+            // The first lookup takes 100 ms, which outlasts the only request for the second host.
+            let expired: Vec<ClientRequest> = [
+                ClientRequest.get("http://one.test/").with_timeout(ea_timeout(80u64, 0u64)),
+                ClientRequest.get("http://two.test/").with_timeout(ea_timeout(0u64, 50u64)),
+            ]
+            assert ea_batch(expired.view_of(), 1u64) == ["connect timeout", "total timeout"]
+            assert EaNamesCtrl.asked() == ["one.test"]
+
+            // One request that can still use the answer is enough to look the second host up.
+            let hopeful: Vec<ClientRequest> = [
+                ClientRequest.get("http://one.test/").with_timeout(ea_timeout(80u64, 0u64)),
+                ClientRequest.get("http://two.test/").with_timeout(ea_timeout(0u64, 50u64)),
+                ClientRequest.get("http://two.test/").with_timeout(ea_timeout(0u64, 150u64)),
+            ]
+            assert ea_batch(hopeful.view_of(), 1u64) == ["connect timeout", "total timeout", "total timeout"]
+            assert EaNamesCtrl.asked() == ["one.test", "one.test", "two.test"]
+            assert ClientReactorCtrl.dials() == 0u64
+        }
+    }
+}
+
+test "Client.Reactor.execute_all looks up only the hostnames it can use, whatever their case" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, EaSlowDns(0u64), std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let unsendable: ClientRequest = ClientRequest.get("http://unsent.test:${port}/two")
+        unsendable.headers.append_bytes("X-Raw", [0xffu8])?
+        let reqs: Vec<ClientRequest> = [
+            ClientRequest.get("http://127.0.0.1:${port}/two"),
+            ClientRequest.get("http://[::1]:${port}/two"),
+            ClientRequest.get("http://API.Test:${port}/two"),
+            ClientRequest.get("http://api.test:${port}/two"),
+            ClientRequest.get("http://broken.test:${port}/two"),
+            move unsendable,
+        ]
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+
+        let run: EaRun = scope {
+            let srv = fork { ea_serve_paths(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            provide { Client.Reactor(er_cfg_local()) } {
+                // One at a time, so the lookups are recorded in input order.
+                ea_run(reqs.view_of(), 1u64)
+            }
+        }
+
+        // The reactor only dials IPv4, so the IPv6 literal is refused without a lookup either.
+        assert run.outcomes == ["200 ok", "connect", "200 ok", "200 ok", "dns", "invalid header"]
+        assert run.held == 0u64
+        assert EaNamesCtrl.asked() == ["api.test", "broken.test"]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client.Reactor: limits
+// ---------------------------------------------------------------------------
+
+test "Client.Reactor.execute_all runs exactly max_in_flight requests at once" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let reqs: Vec<ClientRequest> = ea_twos("http://127.0.0.1:${port}", 6u64)
+
+        let (run, peak): (EaRun, u64) = scope {
+            let srv = fork { ea_serve_groups(listener, 6u64, 2u64) }
+            let got: EaRun = provide { Client.Reactor(er_cfg_local()) } {
+                ea_run(reqs.view_of(), 2u64)
+            }
+            (got, std.tasks.Task.join_ok<u64>(move srv))
+        }
+
+        assert run.outcomes == ea_times("200 ok", 6u64)
+        assert peak == 2u64
+        assert run.held == 0u64
+    }
+}
+
+test "reactor_execute_all_with_caps bounds connections per origin" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let reqs: Vec<ClientRequest> = ea_twos("http://127.0.0.1:${port}", 5u64)
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+
+        let (run, peak): (EaRun, u64) = scope {
+            let srv = fork { ea_serve_groups(listener, 5u64, 2u64) }
+            let got: EaRun = ea_hub_run(hub, er_cfg_local(), reqs.view_of(), 0u64, 2u64, 0u64)
+            (got, std.tasks.Task.join_ok<u64>(move srv))
+        }
+
+        assert run.outcomes == ea_times("200 ok", 5u64)
+        assert peak == 2u64
+        assert run.held == 0u64
+    }
+}
+
+test "reactor_execute_all_with_caps drops bodies past the batch cap and still fits smaller ones" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let reqs: Vec<ClientRequest> = ea_gets("http://127.0.0.1:${port}", ["/six", "/six", "/six", "/two"])
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+
+        let run: EaRun = scope {
+            let srv = fork { ea_serve_paths(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            // One at a time, so the first body is the one that is kept.
+            ea_hub_run(hub, er_cfg_local(), reqs.view_of(), 1u64, 0u64, 10u64)
+        }
+
+        assert run.outcomes == ["200 sixsix", "over 10 bytes", "over 10 bytes", "200 ok"]
+        assert run.held == 0u64
+    }
+}
+
+test "reactor_execute_all_with_caps gives back what a body past the batch cap had buffered" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let reqs: Vec<ClientRequest> = ea_gets("http://127.0.0.1:${port}", ["/six", "/seven", "/four"])
+        // At most 3 bytes a read, so `/seven` always has some buffered when it crosses the cap.
+        let cfg: ClientReactorConfig = er_cfg_local().with_read_chunk_bytes(3u64)
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+
+        let run: EaRun = scope {
+            let srv = fork { ea_serve_paths(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            ea_hub_run(hub, cfg, reqs.view_of(), 1u64, 0u64, 10u64)
+        }
+
+        // `/four` fits beside `/six` only if every byte of `/seven` was given back.
+        assert run.outcomes == ["200 sixsix", "over 10 bytes", "200 four"]
+        assert run.held == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client.Reactor: sharing, stale connections, and cancellation
+// ---------------------------------------------------------------------------
+
+priv fn ea_twos_ok(base: str, n: u64) -> bool needs { Client } {
+    let reqs: Vec<ClientRequest> = ea_twos(base, n)
+    ea_batch(reqs.view_of(), 0u64) == ea_times("200 ok", n)
+}
+
+test "two batches on one Client.Reactor both finish" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let base: str = "http://127.0.0.1:${port}"
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+
+        let (mine_ok, peer_ok, held): (bool, bool, u64) = scope {
+            let srv = fork { ea_serve_paths(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            provide { Client.Reactor(er_cfg_local()) } {
+                let (mine, peer): (bool, bool) = scope {
+                    let other = fork { ea_twos_ok(base, 6u64) }
+                    let own: bool = ea_twos_ok(base, 6u64)
+                    (own, std.tasks.Task.join_ok<bool>(move other))
+                }
+                (mine, peer, ClientReactorCtrl.open_body_count() + ClientReactorCtrl.active_count())
+            }
+        }
+
+        assert mine_ok && peer_ok
+        assert held == 0u64
+    }
+}
+
+test "Client.Reactor.execute_all resends a request whose pooled connection went stale" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let base: str = "http://127.0.0.1:${port}"
+        let warm: Vec<ClientRequest> = ea_gets(base, ["/warm"])
+        let again: Vec<ClientRequest> = ea_gets(base, ["/again"])
+
+        let (first, second, dials, reused): (EaRun, EaRun, u64, bool) = scope {
+            let srv = fork { ea_serve_stale(listener) }
+            let (r1, r2, dialed): (EaRun, EaRun, u64) = provide { Client.Reactor(er_cfg_local()) } {
+                let a: EaRun = ea_run(warm.view_of(), 0u64)
+                let b: EaRun = ea_run(again.view_of(), 0u64)
+                (a, b, ClientReactorCtrl.dials())
+            }
+            (r1, r2, dialed, std.tasks.Task.join_ok<bool>(move srv))
+        }
+
+        assert first.outcomes == ["200 first"]
+        assert second.outcomes == ["200 retry"]
+        assert reused
+        assert dials == 2u64
+        assert first.held == 0u64 && second.held == 0u64
+    }
+}
+
+/// Makes `hub` look as if another caller were still opening it.
+priv fn ea_hold_open(hub: std.sync.Mutex<ReactorHub>) {
+    let old: std.sync.Shared<std.sync.WaitFlag> = std.sync.Mutex.with<ReactorHub, std.sync.Shared<std.sync.WaitFlag>>(hub, |mut h: ReactorHub| -> std.sync.Shared<std.sync.WaitFlag> {
+        h.initializing = true
+        reactor_rotate_init_flag(mut h)
+    })
+    std.sync.Shared.release<std.sync.WaitFlag>(move old)
+}
+
+/// Ends [[ea_hold_open]] `ms` after a batch starts waiting on it. Returns whether one ever did.
+priv fn ea_release_open(hub: std.sync.Mutex<ReactorHub>, ms: u64) -> bool {
+    let waiting: bool = er_wait_init_flag_rc(hub, false, 2u64, 3_000u64)
+    er_sleep_ms(ms)
+    reactor_finish_init_flag(hub)
+    waiting
+}
+
+test "a batch waiting for another caller to open the reactor times out each request on its own" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:${port}/two"
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+
+        // Nothing ends this open until the batch is back, so only its own deadlines can end it.
+        let brief: Vec<ClientRequest> = [
+            ClientRequest.get(url).with_timeout(ea_timeout(0u64, 15u64)),
+            ClientRequest.get(url).with_timeout(ea_timeout(30u64, 5_000u64)),
+        ]
+        ea_hold_open(hub)
+        let stuck: EaRun = ea_hub_run(hub, er_cfg_local(), brief.view_of(), 0u64, 0u64, 0u64)
+        reactor_finish_init_flag(hub)
+
+        // This one ends after the first request's deadline and well before the second's.
+        let mixed: Vec<ClientRequest> = [
+            ClientRequest.get(url).with_timeout(ea_timeout(0u64, 15u64)),
+            ClientRequest.get(url).with_timeout(ea_timeout(0u64, 5_000u64)),
+        ]
+        ea_hold_open(hub)
+        let (run, waited): (EaRun, bool) = scope {
+            let srv = fork { ea_serve_paths(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            let opener = fork { ea_release_open(hub, 30u64) }
+            let got: EaRun = ea_hub_run(hub, er_cfg_local(), mixed.view_of(), 0u64, 0u64, 0u64)
+            (got, std.tasks.Task.join_ok<bool>(move opener))
+        }
+
+        assert stuck.outcomes == ["total timeout", "connect timeout"]
+        assert waited
+        assert run.outcomes == ["total timeout", "200 ok"]
+        assert stuck.held == 0u64 && run.held == 0u64
+    }
+}
+
+/// Runs one half-sent body, three stalled requests, and two that must wait their turn. Returns
+/// whether all six came back cancelled.
+priv fn ea_all_cancelled(base: str) -> bool needs { Client } {
+    let reqs: Vec<ClientRequest> = ea_gets(base, ["/open", "/stall", "/stall", "/stall", "/stall", "/stall"])
+    ea_batch(reqs.view_of(), 4u64) == ea_times("cancelled", 6u64)
+}
+
+priv fn ea_cancel_by_ctrl(base: str, stalled: std.sync.WaitFlag) -> bool
+    needs { Client, ClientReactorCtrl, std.tasks.Tasks } {
+    scope {
+        let batch = fork { ea_all_cancelled(base) }
+        let _ = er_wait_flag_ms(stalled, 3000u64)
+        ClientReactorCtrl.cancel_all()
+        std.tasks.Task.join_ok<bool>(move batch)
+    }
+}
+
+priv fn ea_cancel_by_scope(base: str, stalled: std.sync.WaitFlag) -> bool needs { Client, std.tasks.Tasks } {
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let bridge = fork {
+            let _ = er_wait_flag_ms(stalled, 3000u64)
+            tok.cancel()
+        }
+        let cancelled: bool = ea_all_cancelled(base)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move bridge)
+        cancelled
+    }
+}
+
+/// Cancels a stalled batch on the caller's reactor. Returns whether every item reported it, and how
+/// many requests and body slots the reactor still held.
+priv fn ea_cancel_round(listener: std.os.Fd, base: str, by_scope: bool) -> (bool, u64)
+    needs { Client, ClientReactorCtrl, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } {
+    let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+    let stalled_n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let stalled: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    scope {
+        let srv = fork { er_serve_open_and_stall(listener, stop, stalled_n, stalled) }
+        defer {
+            stop.store(1u32, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+        }
+        let cancelled: bool = if by_scope { ea_cancel_by_scope(base, stalled) } else { ea_cancel_by_ctrl(base, stalled) }
+        (cancelled && stalled.is_set(), ClientReactorCtrl.open_body_count() + ClientReactorCtrl.active_count())
+    }
+}
+
+test "cancel_all and a cancelled scope each fail a whole batch and leave no body open" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let base: str = "http://127.0.0.1:${port}"
+
+        let (ctrl_ok, ctrl_held): (bool, u64) = provide { Client.Reactor(er_cfg_local()) } {
+            ea_cancel_round(listener, base, false)
+        }
+        assert ctrl_ok
+        assert ctrl_held == 0u64
+
+        let (scope_ok, scope_held): (bool, u64) = provide { Client.Reactor(er_cfg_local()) } {
+            ea_cancel_round(listener, base, true)
+        }
+        assert scope_ok
+        assert scope_held == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client.Reactor: keyed map seed failure and multi-origin SecureMap batches
+// ---------------------------------------------------------------------------
+
+priv fn ea_is_random_failed(res: Result<ClientResponse, ClientError>, method: Method, url: str) -> bool {
+    match res {
+        .Err(ClientError.Request { method: m, url: u, kind }) => {
+            if m != method || u != url { return false }
+            match kind {
+                RequestError.Transport { detail } => detail == "random source failed",
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+test "Client.Reactor.execute_all fails every non-empty batch when the random source cannot seed keyed maps" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, EaSlowDns(0u64), std.sys.TlsRoots.Empty } {
+        provide { CjFailRandom } {
+            provide { Client.Reactor(er_cfg_local()) } {
+                let none: Vec<ClientRequest> = []
+                let empty: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(none.view_of(), 0u64)
+                assert empty.len() == 0u64
+
+                let reqs: Vec<ClientRequest> = [
+                    ClientRequest.get("https://example.test/a"),
+                    ClientRequest.post("https://example.test/b"),
+                ]
+                let failed: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(reqs.view_of(), 0u64)
+                assert failed.len() == 2u64
+                for i in 0u64..failed.len() {
+                    assert ea_is_random_failed(failed[i], reqs[i].method, reqs[i].url)
+                }
+                assert ClientReactorCtrl.dials() == 0u64
+                assert ClientReactorCtrl.active_count() == 0u64
+                assert EaNamesCtrl.asked().len() == 0u64
+            }
+        }
+    }
+}
+
+test "Client.Reactor.execute_all keys multi-origin batches and reuses a cached hub key" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, EaSlowDns(0u64), std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = ea_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+        let reqs: Vec<ClientRequest> = []
+        for host in ["one.test", "two.test", "three.test", "four.test", "five.test", "six.test"] {
+            reqs.push(ClientRequest.get("http://${host}:${port}/two"))
+        }
+
+        let (run, failed_ok, key_before_none, live_outcomes, cached_outcomes, key_after_some): (EaRun, bool, bool, Vec<str>, Vec<str>, bool) = scope {
+            let srv = fork { ea_serve_paths(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            let run: EaRun = provide { Client.Reactor(er_cfg_local()) } {
+                ea_run(reqs.view_of(), 0u64)
+            }
+            assert EaNamesCtrl.asked().len() == 6u64
+
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let failed: Vec<Result<ClientResponse, ClientError>> = provide { CjFailRandom } {
+                reactor_execute_all_with_caps(hub, er_cfg_local(), reqs.view_of(), 0u64, 0u64, 0u64)
+            }
+            let failed_ok: bool = failed.len() == 6u64
+            if failed_ok {
+                for i in 0u64..failed.len() {
+                    if !ea_is_random_failed(failed[i], Method.Get, reqs[i].url) {
+                        failed_ok = false
+                    }
+                }
+            }
+            let key_before_none: bool = std.sync.Mutex.with<ReactorHub, bool>(hub, |mut h: ReactorHub| -> bool {
+                h.map_key is .None
+            })
+            let live: Vec<Result<ClientResponse, ClientError>> =
+                reactor_execute_all_with_caps(hub, er_cfg_local(), reqs.view_of(), 0u64, 0u64, 0u64)
+            let live_outcomes: Vec<str> = ea_outcomes(live.view_of())
+            let key_after_some: bool = std.sync.Mutex.with<ReactorHub, bool>(hub, |mut h: ReactorHub| -> bool {
+                h.map_key is .Some(_)
+            })
+            // The cached hub key lets a later batch succeed even though Random now fails.
+            let cached: Vec<Result<ClientResponse, ClientError>> = provide { CjFailRandom } {
+                reactor_execute_all_with_caps(hub, er_cfg_local(), reqs.view_of(), 0u64, 0u64, 0u64)
+            }
+            let cached_outcomes: Vec<str> = ea_outcomes(cached.view_of())
+            (run, failed_ok, key_before_none, live_outcomes, cached_outcomes, key_after_some)
+        }
+
+        assert run.outcomes == ea_times("200 ok", 6u64)
+        assert run.held == 0u64
+        assert failed_ok
+        assert key_before_none
+        assert live_outcomes == ea_times("200 ok", 6u64)
+        assert cached_outcomes == ea_times("200 ok", 6u64)
+        assert key_after_some
+    }
+}

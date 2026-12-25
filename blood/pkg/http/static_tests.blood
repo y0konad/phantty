@@ -1,0 +1,1409 @@
+/// Tests for `pkg/http/server/static.blood`: dates, ETags, byte ranges, `If-Range`, RFC 9110
+/// §13.2.2 preconditions, path/symlink/FIFO containment, redirects, header injection defense,
+/// `StaticReply.write_head`, and `StaticReply.into_response`.
+namespace http
+
+priv fn st_ts(secs: i64, nanos: i64 = 0i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: secs * 1_000_000_000i64 + nanos }
+}
+
+priv fn st_req(raw: str) -> Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65_536u64) {
+        .Whole { req: wire } => Request.from_wire(wire, move rx),
+        _ => {
+            assert false
+            let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let empty_span = std.bytes.Span { off: 0u32, len: 0u32 }
+            let head = RequestHead {
+                method: .Get,
+                target: empty_span,
+                path_len: 0u32,
+                minor: 1u8,
+                headers: empty_span,
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: false,
+            }
+            Request.from_wire(WireRequest { head, body: empty_span }, move empty_rx)
+        },
+    }
+}
+
+priv fn st_get(headers: str = "") -> Request {
+    st_req("GET / HTTP/1.1\r\nHost: example.com\r\n${headers}\r\n")
+}
+
+priv fn st_head(headers: str = "") -> Request {
+    st_req("HEAD / HTTP/1.1\r\nHost: example.com\r\n${headers}\r\n")
+}
+
+priv fn st_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn st_body_str(res: Response) -> str {
+    try {
+        std.text.from_utf8_slice(res.body.as_bytes())?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+priv fn st_root(path: str) -> std.path.OsPath {
+    std.path.OsPath.from_str(path)
+}
+
+priv fn st_wire(move res: Response, date: [u8], close: bool, mode: BodyMode) -> str {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_response(mut tx, move res, date, close, mode)
+    std.bytes.Bytes.into_str_lossy(move tx)
+}
+
+priv layer StNoopExchange: Exchange {
+    fn routes(mut _b: RouterBuilder) fails { RouteConflict } {}
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        Outcome.Reply(Response.empty(204u16))
+    }
+}
+
+priv layer StFlipTo200CloseExchange: Exchange {
+    fn routes(mut _b: RouterBuilder) fails { RouteConflict } {}
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        Outcome.Reply(Response.empty(204u16))
+    }
+    fn on_send(_meta: RequestMeta, mut head: ResponseHead) {
+        head.status = 200u16
+        let _ = try head.headers.set("Connection", "close")
+    }
+}
+
+priv layer StSetCt304Exchange: Exchange {
+    fn routes(mut _b: RouterBuilder) fails { RouteConflict } {}
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        Outcome.Reply(Response.empty(204u16))
+    }
+    fn on_send(meta: RequestMeta, mut head: ResponseHead) {
+        match meta.route_id {
+            1u32 => { let _ = try head.headers.set("Content-Type", "") },
+            2u32 => { let _ = try head.headers.set("Content-Type", "   ") },
+            3u32 => { let _ = try head.headers.set("Content-Type", "\t \t") },
+            4u32 => { let _ = try head.headers.set("Content-Type", "text/javascript") },
+            5u32 => {
+                head.status = 304u16
+                let _ = try head.headers.set("Content-Type", "")
+            },
+            6u32 => {
+                head.status = 304u16
+                let _ = try head.headers.set("Content-Type", "   ")
+            },
+            7u32 => {
+                head.status = 304u16
+                let _ = try head.headers.set("Content-Type", "\t \t")
+            },
+            8u32 => {
+                head.status = 304u16
+                let _ = try head.headers.set("Content-Type", "text/javascript")
+            },
+            9u32 => { head.status = 304u16 },
+            10u32 => {
+                head.headers.remove("Content-Type")
+                let _ = try head.headers.append("Content-Type", "   ")
+                let _ = try head.headers.append("Content-Type", "text/javascript")
+            },
+            11u32 => {
+                head.headers.remove("Content-Type")
+                let _ = try head.headers.append("Content-Type", "   ")
+                let _ = try head.headers.append("Content-Type", "")
+            },
+            12u32 => {
+                let _ = try head.headers.append("Content-Type", "text/javascript")
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn st_ex_wire(meta: RequestMeta, move res: Response) -> str needs { Exchange } {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    exchange_write_reply(meta, move res, b"", false, false, false, mut tx)
+    std.bytes.Bytes.into_str_lossy(move tx)
+}
+
+test "static: format_date and file_etag handle epoch, pre-1970, and i64 bounds" {
+    assert http.format_date(st_ts(0i64)) == "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert http.format_date(st_ts(784_111_777i64)) == "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert http.format_date(st_ts(-1i64)) == "Wed, 31 Dec 1969 23:59:59 GMT"
+    assert http.format_date(std.time.Timestamp { ns: -1i64 }) == "Wed, 31 Dec 1969 23:59:59 GMT"
+    assert http.format_date(std.time.Timestamp { ns: std.i64.MIN }).len() == 29u64
+    assert http.format_date(std.time.Timestamp { ns: std.i64.MAX }).len() == 29u64
+
+    assert http.file_etag(0u64, st_ts(0i64)) == "W/\"0-0-0\""
+    assert http.file_etag(255u64, st_ts(16i64, 15i64)) == "W/\"ff-10-f\""
+    // Pre-1970 negative timestamps use floor seconds and explicit minus prefix (no wrap).
+    let neg_tag: str = http.file_etag(10u64, std.time.Timestamp { ns: -1i64 })
+    assert neg_tag == "W/\"a--1-3b9ac9ff\""
+    assert neg_tag != http.file_etag(10u64, st_ts(1i64, 999_999_999i64))
+    assert http.file_etag(1u64, std.time.Timestamp { ns: std.i64.MIN }).starts_with("W/\"1--")
+    assert http.file_etag(std.u64.MAX, std.time.Timestamp { ns: std.i64.MAX }).starts_with("W/\"ffffffffffffffff-")
+}
+
+test "static: parse_byte_range covers valid, suffix, overflow, inverted, multi-range, and empty" {
+    assert http.parse_byte_range("", 10u64) == .None
+    assert http.parse_byte_range("   \t ", 10u64) == .None
+
+    assert http.parse_byte_range("bytes=0-0", 10u64) == .Satisfied(ByteRange { start: 0u64, end: 1u64 })
+    assert http.parse_byte_range("bytes=0-9", 10u64) == .Satisfied(ByteRange { start: 0u64, end: 10u64 })
+    assert http.parse_byte_range("bytes=5-", 10u64) == .Satisfied(ByteRange { start: 5u64, end: 10u64 })
+    assert http.parse_byte_range("bytes=-5", 10u64) == .Satisfied(ByteRange { start: 5u64, end: 10u64 })
+    assert http.parse_byte_range("bytes=-50", 10u64) == .Satisfied(ByteRange { start: 0u64, end: 10u64 })
+    assert http.parse_byte_range("BYTES=2-4", 10u64) == .Satisfied(ByteRange { start: 2u64, end: 5u64 })
+    assert http.parse_byte_range("  bytes=1-2  ", 10u64) == .Satisfied(ByteRange { start: 1u64, end: 3u64 })
+    assert ByteRange.len(ByteRange { start: 2u64, end: 5u64 }) == 3u64
+    assert ByteRange.len(ByteRange { start: 5u64, end: 2u64 }) == 0u64
+
+    // Unsatisfiable.
+    assert http.parse_byte_range("bytes=-0", 10u64) == .Unsatisfiable
+    assert http.parse_byte_range("bytes=-0", 0u64) == .Unsatisfiable
+    assert http.parse_byte_range("bytes=10-", 10u64) == .Unsatisfiable
+    assert http.parse_byte_range("bytes=10-12", 10u64) == .Unsatisfiable
+    assert http.parse_byte_range("bytes=0-0", 0u64) == .Unsatisfiable
+    assert http.parse_byte_range("bytes=0-", 0u64) == .Unsatisfiable
+    assert http.parse_byte_range("bytes=-5", 0u64) == .Unsatisfiable
+    assert http.parse_byte_range("bytes=-999999999999999999999", 0u64) == .Unsatisfiable
+
+    // Overflow handling (no trap).
+    assert http.parse_byte_range("bytes=999999999999999999999-", 10u64) == .Unsatisfiable
+    assert http.parse_byte_range("bytes=999999999999999999999-999999999999999999999", 10u64) == .Unsatisfiable
+    assert http.parse_byte_range("bytes=999999999999999999999-999999999999999999998", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=999999999999999999999-5", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=0-999999999999999999999", 10u64) == .Satisfied(ByteRange { start: 0u64, end: 10u64 })
+    assert http.parse_byte_range("bytes=-999999999999999999999", 10u64) == .Satisfied(ByteRange { start: 0u64, end: 10u64 })
+    assert http.parse_byte_range("bytes=18446744073709551615-18446744073709551615", std.u64.MAX) == .Unsatisfiable
+    assert http.parse_byte_range("bytes=18446744073709551614-18446744073709551615", std.u64.MAX)
+        == .Satisfied(ByteRange { start: std.u64.MAX - 1u64, end: std.u64.MAX })
+
+    // Ignored (invalid, inverted, unknown unit, multi-range).
+    assert http.parse_byte_range("bytes=5-2", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=5-2", 0u64) == .Ignore
+    assert http.parse_byte_range("bytes=0-1, 2-3", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=0-5, 3-8", 10u64) == .Ignore
+    assert http.parse_byte_range("items=0-5", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes =0-5", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=+0-5", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=0-+5", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=-", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=abc", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=0-0-0", 10u64) == .Ignore
+    assert http.parse_byte_range("bytes=999999999999999999999abc-", 10u64) == .Ignore
+}
+
+test "static: if_range_matches enforces strong ETag and rejects HTTP-dates" {
+    let t: std.time.Timestamp = st_ts(784_111_777i64, 123_000_000i64)
+    let imf: str = "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert http.if_range_matches("\"abc\"", .Some(t), .Some("\"abc\""))
+    assert http.if_range_matches("  \"abc\" \t", .Some(t), .Some("\"abc\""))
+    assert !http.if_range_matches("\"xyz\"", .Some(t), .Some("\"abc\""))
+    assert !http.if_range_matches("W/\"abc\"", .Some(t), .Some("\"abc\""))
+    assert !http.if_range_matches("w/\"abc\"", .Some(t), .Some("\"abc\""))
+    assert !http.if_range_matches("\"abc\"", .Some(t), .Some("W/\"abc\""))
+    assert !http.if_range_matches("W/\"abc\"", .Some(t), .Some("W/\"abc\""))
+    assert !http.if_range_matches("\"abc\" extra", .Some(t), .Some("\"abc\""))
+    assert !http.if_range_matches("\"abc\"", .Some(t), .None)
+    assert !http.if_range_matches("", .Some(t), .Some("\"abc\""))
+
+    // HTTP-date validators are always rejected (filesystem metadata cannot prove RFC 9110 §8.8.2.2).
+    assert !http.if_range_matches(imf, .Some(t), .None)
+    assert !http.if_range_matches(imf, .Some(t), .Some("\"abc\""))
+    assert !http.if_range_matches("Sun, 06 Nov 1994 08:49:38 GMT", .Some(t), .None)
+    assert !http.if_range_matches("Sunday, 06-Nov-94 08:49:37 GMT", .Some(t), .None)
+    assert !http.if_range_matches("Sun Nov  6 08:49:37 1994", .Some(t), .None)
+    assert !http.if_range_matches(imf, .None, .Some("\"abc\""))
+}
+
+test "static: check_conditions follows RFC 9110 section 13.2.2 precedence" {
+    let t: std.time.Timestamp = st_ts(784_111_777i64, 900_000_000i64) // Sun, 06 Nov 1994 08:49:37.9 GMT
+    let same_date: str = "Sun, 06 Nov 1994 08:49:37 GMT"
+    let older_date: str = "Sun, 06 Nov 1994 08:49:36 GMT"
+    let newer_date: str = "Sun, 06 Nov 1994 08:49:38 GMT"
+    let tag: str = "\"v1\""
+
+    // No headers -> Proceed.
+    let r0: Request = st_get()
+    assert http.check_conditions(r0.wire(), r0.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+
+    // Step 1: If-Match (strong comparison, including comma inside opaque-tag, multiple lines, *).
+    let r_im_ok: Request = st_get("If-Match: \"v0\", \"v1\"\r\n")
+    assert http.check_conditions(r_im_ok.wire(), r_im_ok.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+    let r_im_miss: Request = st_get("If-Match: \"v0\"\r\n")
+    assert http.check_conditions(r_im_miss.wire(), r_im_miss.rx.view_of(), .Some(t), .Some(tag.clone())) == .PreconditionFailed
+    let r_im_weak: Request = st_get("If-Match: W/\"v1\"\r\n")
+    assert http.check_conditions(r_im_weak.wire(), r_im_weak.rx.view_of(), .Some(t), .Some(tag.clone())) == .PreconditionFailed
+    let r_im_weak_cur: Request = st_get("If-Match: \"v1\"\r\n")
+    assert http.check_conditions(r_im_weak_cur.wire(), r_im_weak_cur.rx.view_of(), .Some(t), .Some("W/\"v1\"")) == .PreconditionFailed
+    let r_im_star: Request = st_get("If-Match: *\r\n")
+    assert http.check_conditions(r_im_star.wire(), r_im_star.rx.view_of(), .None, .None) == .Proceed
+    let r_im_star_mix: Request = st_get("If-Match: \"v0\"\r\nIf-Match: *\r\n")
+    assert http.check_conditions(r_im_star_mix.wire(), r_im_star_mix.rx.view_of(), .Some(t), .Some(tag.clone())) == .PreconditionFailed
+    let r_im_comma: Request = st_get("If-Match: \"a,b\"\r\n")
+    assert http.check_conditions(r_im_comma.wire(), r_im_comma.rx.view_of(), .Some(t), .Some("\"a,b\"")) == .Proceed
+    let r_im_multi: Request = st_get("If-Match: \"v0\"\r\nIf-Match: \"v1\"\r\n")
+    assert http.check_conditions(r_im_multi.wire(), r_im_multi.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+    // Empty list line does not poison subsequent tags (RFC 9110 §5.6.1.2).
+    let r_im_empty_ok: Request = st_get("If-Match: \r\nIf-Match: \"v1\"\r\n")
+    assert http.check_conditions(r_im_empty_ok.wire(), r_im_empty_ok.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+    let r_im_empty_star: Request = st_get("If-Match: \r\nIf-Match: *\r\n")
+    assert http.check_conditions(r_im_empty_star.wire(), r_im_empty_star.rx.view_of(), .Some(t), .Some(tag.clone())) == .PreconditionFailed
+    let r_im_dup_star: Request = st_get("If-Match: *\r\nIf-Match: *\r\n")
+    assert http.check_conditions(r_im_dup_star.wire(), r_im_dup_star.rx.view_of(), .Some(t), .Some(tag.clone())) == .PreconditionFailed
+    let r_im_star_comma: Request = st_get("If-Match: *\r\nIf-Match: , ,\r\n")
+    assert http.check_conditions(r_im_star_comma.wire(), r_im_star_comma.rx.view_of(), .Some(t), .Some(tag.clone())) == .PreconditionFailed
+    let r_im_junk: Request = st_get("If-Match: \"v1\" trailing\r\n")
+    assert http.check_conditions(r_im_junk.wire(), r_im_junk.rx.view_of(), .Some(t), .Some(tag.clone())) == .PreconditionFailed
+    // If-Match still runs even when header_mask is 0 (no dedicated mask bit).
+    let w_zero: WireRequest = r_im_miss.wire()
+    w_zero.head.header_mask = 0u8
+    assert http.check_conditions(w_zero, r_im_miss.rx.view_of(), .Some(t), .Some(tag.clone())) == .PreconditionFailed
+
+    // If-Match suppresses If-Unmodified-Since.
+    let r_im_over_ius: Request = st_get("If-Match: \"v1\"\r\nIf-Unmodified-Since: ${older_date}\r\n")
+    assert http.check_conditions(r_im_over_ius.wire(), r_im_over_ius.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+
+    // Step 2: If-Unmodified-Since (floor seconds).
+    let r_ius_same: Request = st_get("If-Unmodified-Since: ${same_date}\r\n")
+    assert http.check_conditions(r_ius_same.wire(), r_ius_same.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+    let r_ius_older: Request = st_get("If-Unmodified-Since: ${older_date}\r\n")
+    assert http.check_conditions(r_ius_older.wire(), r_ius_older.rx.view_of(), .Some(t), .Some(tag.clone())) == .PreconditionFailed
+    let r_ius_junk: Request = st_get("If-Unmodified-Since: 9999999999999999999999999999999999999999\r\n")
+    assert http.check_conditions(r_ius_junk.wire(), r_ius_junk.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+    let r_ius_9999: Request = st_get("If-Unmodified-Since: Fri, 31 Dec 9999 23:59:59 GMT\r\n")
+    assert http.check_conditions(r_ius_9999.wire(), r_ius_9999.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+    let r_ius_dup: Request = st_get("If-Unmodified-Since: ${older_date}\r\nIf-Unmodified-Since: ${older_date}\r\n")
+    assert http.check_conditions(r_ius_dup.wire(), r_ius_dup.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+
+    // Step 3: If-None-Match (weak comparison).
+    let r_inm_get: Request = st_get("If-None-Match: W/\"v1\"\r\n")
+    assert http.check_conditions(r_inm_get.wire(), r_inm_get.rx.view_of(), .Some(t), .Some(tag.clone())) == .NotModified
+    let r_inm_head: Request = st_head("If-None-Match: \"v1\"\r\n")
+    assert http.check_conditions(r_inm_head.wire(), r_inm_head.rx.view_of(), .Some(t), .Some("W/\"v1\"")) == .NotModified
+    let r_inm_put: Request = st_req("PUT / HTTP/1.1\r\nHost: example.com\r\nIf-None-Match: *\r\n\r\n")
+    assert http.check_conditions(r_inm_put.wire(), r_inm_put.rx.view_of(), .Some(t), .Some(tag.clone())) == .PreconditionFailed
+    let r_inm_multi: Request = st_get("If-None-Match: \"v0\"\r\nIf-None-Match: \"v1\"\r\n")
+    assert http.check_conditions(r_inm_multi.wire(), r_inm_multi.rx.view_of(), .Some(t), .Some(tag.clone())) == .NotModified
+    let r_inm_empty_ok: Request = st_get("If-None-Match:\r\nIf-None-Match: \"v1\"\r\n")
+    assert http.check_conditions(r_inm_empty_ok.wire(), r_inm_empty_ok.rx.view_of(), .Some(t), .Some(tag.clone())) == .NotModified
+    let r_inm_dup_star: Request = st_get("If-None-Match: *\r\nIf-None-Match: *\r\n")
+    assert http.check_conditions(r_inm_dup_star.wire(), r_inm_dup_star.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+
+    // If-None-Match suppresses If-Modified-Since even when If-None-Match does not match.
+    let r_inm_over_ims: Request = st_get("If-None-Match: \"v0\"\r\nIf-Modified-Since: ${newer_date}\r\n")
+    assert http.check_conditions(r_inm_over_ims.wire(), r_inm_over_ims.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+
+    // Step 4: If-Modified-Since (GET/HEAD only, floor seconds, pre-1970).
+    let r_ims_same: Request = st_get("If-Modified-Since: ${same_date}\r\n")
+    assert http.check_conditions(r_ims_same.wire(), r_ims_same.rx.view_of(), .Some(t), .Some(tag.clone())) == .NotModified
+    let r_ims_older: Request = st_get("If-Modified-Since: ${older_date}\r\n")
+    assert http.check_conditions(r_ims_older.wire(), r_ims_older.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+    let r_ims_post: Request = st_req("POST / HTTP/1.1\r\nHost: example.com\r\nIf-Modified-Since: ${newer_date}\r\n\r\n")
+    assert http.check_conditions(r_ims_post.wire(), r_ims_post.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+    let r_ims_junk: Request = st_get("If-Modified-Since: 9999999999999999999999999999999999999999\r\n")
+    assert http.check_conditions(r_ims_junk.wire(), r_ims_junk.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+    let r_ims_9999: Request = st_get("If-Modified-Since: Fri, 31 Dec 9999 23:59:59 GMT\r\n")
+    assert http.check_conditions(r_ims_9999.wire(), r_ims_9999.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+    let r_ims_dup: Request = st_get("If-Modified-Since: ${newer_date}\r\nIf-Modified-Since: ${newer_date}\r\n")
+    assert http.check_conditions(r_ims_dup.wire(), r_ims_dup.rx.view_of(), .Some(t), .Some(tag.clone())) == .Proceed
+
+    // Pre-1970 negative mtime: -500ms floors to -1s (1969-12-31 23:59:59 GMT), NOT 0s!
+    let pre70: std.time.Timestamp = std.time.Timestamp { ns: -500_000_000i64 }
+    let r_pre70_eq: Request = st_get("If-Modified-Since: Wed, 31 Dec 1969 23:59:59 GMT\r\n")
+    let r_pre70_old: Request = st_get("If-Modified-Since: Wed, 31 Dec 1969 23:59:58 GMT\r\n")
+    assert http.check_conditions(r_pre70_eq.wire(), r_pre70_eq.rx.view_of(), .Some(pre70), .None) == .NotModified
+    assert http.check_conditions(r_pre70_old.wire(), r_pre70_old.rx.view_of(), .Some(pre70), .None) == .Proceed
+}
+
+test "static: MemFs serving, MIME sniffing, percent-decoding, methods, and header safety" {
+    provide { std.sys.MemFs() } {
+        let ok: bool = try {
+            std.sys.Fs.make_dir_all("/www/sub")?
+            st_write("/www/hello.txt", "hello world")?
+            st_write("/www/my file.txt", "spaced")?
+            st_write("/www/a+b.txt", "plus")?
+            st_write("/www/%2e%2e", "literal-dotdot")?
+            st_write("/www/sub/index.html", "<h1>sub</h1>")?
+            st_write("/www/xss_noext", "<script>alert(1)</script>")?
+            std.sys.Fs.write("/www/pic_noext", [0x89u8, 'P', 'N', 'G', '\r', '\n', 0x1Au8, '\n'])?
+            st_write("/www/empty_noext", "")?
+            let split_utf8: std.bytes.Bytes = std.bytes.Bytes.new()
+            split_utf8.resize(511u64, 'a')
+            split_utf8.push_bytes(b"\xc3\xa9")
+            std.sys.Fs.write("/www/utf8_split_noext", std.bytes.Bytes.into_vec(move split_utf8))?
+            std.sys.Fs.write("/www/utf16le_noext", [0xFFu8, 0xFEu8, 0x41u8, 0x00u8])?
+            std.sys.Fs.write("/www/utf16be_noext", [0xFEu8, 0xFFu8, 0x00u8, 0x41u8])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+        let root = st_root("/www")
+
+        // Basic GET & headers.
+        let opts = FileOptions { cache_control: .Some("public, max-age=3600") }
+        let res: Response = http.serve_file(root, "/hello.txt", st_get(), opts)
+        assert res.status == 200u16
+        assert st_body_str(res) == "hello world"
+        assert res.content_type == "text/plain; charset=utf-8"
+        assert res.header("Accept-Ranges") == .Some("bytes")
+        assert res.header("X-Content-Type-Options") == .Some("nosniff")
+        assert res.header("Cache-Control") == .Some("public, max-age=3600")
+        assert res.header("ETag") is .Some(_)
+        assert res.header("Last-Modified") is .Some(_)
+
+        // Percent-decoding once (+ stays +; %252e%252e decodes once to literal %2e%2e).
+        assert st_body_str(http.serve_file(root, "/my%20file.txt", st_get())) == "spaced"
+        assert st_body_str(http.serve_file(root, "/a+b.txt", st_get())) == "plus"
+        assert st_body_str(http.serve_file(root, "/./hello.txt", st_get())) == "hello world"
+        assert st_body_str(http.serve_file(root, "/%252e%252e", st_get())) == "literal-dotdot"
+        // Trailing slash or terminal `.` on regular file -> 404.
+        assert http.serve_file(root, "/hello.txt/", st_get()).status == 404u16
+        assert http.serve_file(root, "/hello.txt/.", st_get()).status == 404u16
+        assert http.serve_file(root, "/hello.txt/%2e", st_get()).status == 404u16
+        assert http.serve_file(root, "/hello.txt/.", st_get(), FileOptions { symlinks: .WithinRoot }).status == 404u16
+
+        // Safe sniffing on unknown extension (scriptable: false).
+        let xss: Response = http.serve_file(root, "/xss_noext", st_get())
+        assert xss.status == 200u16
+        assert xss.content_type == "text/plain; charset=utf-8"
+        let pic: Response = http.serve_file(root, "/pic_noext", st_get())
+        assert pic.status == 200u16
+        assert pic.content_type == "image/png"
+        let nosniff_ct: Response = http.serve_file(root, "/pic_noext", st_get(), FileOptions { sniff_content_type: false, nosniff: false })
+        assert nosniff_ct.content_type == "application/octet-stream"
+        assert nosniff_ct.header("X-Content-Type-Options") is .None
+        assert http.serve_file(root, "/empty_noext", st_get()).content_type == "text/plain; charset=utf-8"
+        // UTF-8 sequence crossing byte 512 preserves truncation signal via 513-byte prefix read.
+        assert http.serve_file(root, "/utf8_split_noext", st_get()).content_type == "text/plain; charset=utf-8"
+        // UTF-16 BOMs do not receive a contradictory `; charset=utf-8` parameter.
+        assert http.serve_file(root, "/utf16le_noext", st_get()).content_type == "text/plain"
+        assert http.serve_file(root, "/utf16be_noext", st_get()).content_type == "text/plain"
+
+        // CRLF / NUL injection in cache_control is dropped.
+        for bad_cc in ["public\r\nX-Evil: 1", "public\nX-Evil: 1", "public\rX-Evil: 1", "public\x00bad"] {
+            let r: Response = http.serve_file(root, "/hello.txt", st_get(), FileOptions { cache_control: .Some(bad_cc.clone()) })
+            assert r.status == 200u16
+            assert r.header("Cache-Control") is .None
+            assert r.header("X-Evil") is .None
+        }
+
+        // OWS-only cache_control is omitted; clean_header_value rejects empty/OWS-only values.
+        for ows_cc in ["   ", "\t  \t"] {
+            let r: Response = http.serve_file(root, "/hello.txt", st_get(), FileOptions { cache_control: .Some(ows_cc.clone()) })
+            assert r.status == 200u16
+            assert r.header("Cache-Control") is .None
+        }
+        assert clean_header_value(.Some("")) is .None
+        assert clean_header_value(.Some("   ")) is .None
+        assert clean_header_value(.Some("\t")) is .None
+        assert clean_header_value(.Some("max-age=60")) == .Some("max-age=60")
+        assert clean_header_value(.Some(" max-age=60 ")) == .Some(" max-age=60 ")
+        assert clean_header_value(.None) is .None
+
+        // Methods.
+        let post_res: Response = http.serve_file(root, "/hello.txt", st_req("POST /hello.txt HTTP/1.1\r\nHost: x\r\n\r\n"))
+        assert post_res.status == 405u16
+        assert post_res.header("Allow") == .Some("GET, HEAD")
+        assert http.serve_file(root, "/hello.txt", st_req("DELETE /hello.txt HTTP/1.1\r\nHost: x\r\n\r\n")).status == 405u16
+    }
+}
+
+test "static: traversal rejection, directories, open-redirect guard, and bad index" {
+    provide { std.sys.MemFs() } {
+        let ok: bool = try {
+            std.sys.Fs.make_dir_all("/www/sub")?
+            std.sys.Fs.make_dir_all("/www/empty")?
+            std.sys.Fs.make_dir_all("/www/evil.com")?
+            std.sys.Fs.make_dir_all("/www/my dir")?
+            st_write("/secret.txt", "TOP-SECRET")?
+            st_write("/www/index.html", "root-index")?
+            st_write("/www/sub/index.html", "sub-index")?
+            st_write("/www/evil.com/index.html", "evil-dir")?
+            st_write("/www/my dir/index.html", "space-dir")?
+            // Seed paths that rejected traversal, encoding, and index inputs would hit if
+            // path or index validation were bypassed, so rejections cannot pass via ENOENT.
+            // MemFs folds `\` to `/` (so /www/a/b, /www/sub/a/b, and /www/C:/win already back
+            // backslash inputs) and rejects NUL bytes.
+            std.sys.Fs.make_dir_all("/www/a")?
+            std.sys.Fs.make_dir_all("/www/sub/a")?
+            std.sys.Fs.make_dir_all("/www/C:")?
+            st_write("/www/secret.txt", "TOP-SECRET")?
+            st_write("/www/a/b", "a-b")?
+            st_write("/www/sub/a/b", "sub-a-b")?
+            st_write("/www/C:foo", "c-foo")?
+            st_write("/www/C:/win", "c-slash-win")?
+            st_write("/www/C:x", "c-x")?
+            st_write("/www/sub/C:x", "sub-c-x")?
+            st_write("/www/hello", "hello")?
+            st_write("/www/hello%00.txt", "hello-pct00")?
+            st_write("/www/hello\n.txt", "hello-nl")?
+            st_write("/www/%ZZ", "pct-zz")?
+            st_write("/www/idx\r\n", "idx-crlf")?
+            st_write("/www/sub/idx\r\n", "sub-idx-crlf")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+        let root = st_root("/www")
+        let posix = std.path.PathFlavor.Posix
+        let win = std.path.PathFlavor.Windows
+
+        // Positive controls: valid backed targets pass both the validator and serve_file.
+        assert parse_rel_segments_in("/index.html", posix) is .Some(_)
+        assert parse_rel_segments_in("/index.html", win) is .Some(_)
+        assert parse_rel_segments_in("/a/b", posix) is .Some(_)
+        assert parse_rel_segments_in("/a/b", win) is .Some(_)
+        assert http.serve_file(root, "/a/b", st_get()).status == 200u16
+        assert http.serve_file(root, "/secret.txt", st_get()).status == 200u16
+
+        let bad_paths: [str; 17] = [
+            "..", "../secret.txt", "/a/../secret.txt", "/sub/../../secret.txt",
+            "%2e%2e", "%2e%2e/secret.txt", "%2E%2e/secret.txt",
+            "a%2fb", "a%2Fb", "a%5cb", "a%5Cb", "a\\b",
+            "hello%00.txt", "hello%0a.txt", "C:\\win", "C:foo", "%ZZ",
+        ]
+        for bp in bad_paths {
+            assert parse_rel_segments_in(bp, posix) is .None
+            assert parse_rel_segments_in(bp, win) is .None
+            assert http.serve_file(root, bp, st_get()).status == 404u16
+        }
+        assert parse_rel_segments_in("/index.html?x=1", posix) is .None
+        assert parse_rel_segments_in("/index.html?x=1", win) is .None
+        assert http.serve_file(root, "/index.html?x=1", st_get()).status == 404u16
+        assert parse_rel_segments_in("/index.html#frag", posix) is .None
+        assert parse_rel_segments_in("/index.html#frag", win) is .None
+        assert http.serve_file(root, "/index.html#frag", st_get()).status == 404u16
+        assert http.serve_file(st_root(""), "/index.html", st_get()).status == 404u16
+        assert http.serve_file(std.path.OsPath.from_bytes(b"/www\x00x"), "/index.html", st_get()).status == 404u16
+
+        // Root directory serves index directly (no redirect).
+        assert st_body_str(http.serve_file(root, "", st_get())) == "root-index"
+        assert st_body_str(http.serve_file(root, "/", st_get())) == "root-index"
+        assert st_body_str(http.serve_file(root, "/sub/", st_get())) == "sub-index"
+
+        // Trailing-slash redirects use single leading slash and percent-encode segments.
+        let red1: Response = http.serve_file(root, "/sub", st_get())
+        assert red1.status == 308u16
+        assert red1.header("Location") == .Some("/sub/")
+        let red2: Response = http.serve_file(root, "//evil.com", st_get())
+        assert red2.status == 308u16
+        assert red2.header("Location") == .Some("/evil.com/")
+        let red3: Response = http.serve_file(root, "///evil.com", st_get())
+        assert red3.status == 308u16
+        assert red3.header("Location") == .Some("/evil.com/")
+        let red4: Response = http.serve_file(root, "/my%20dir", st_get())
+        assert red4.status == 308u16
+        assert red4.header("Location") == .Some("/my%20dir/")
+        // Mounted routes preserve their validated mount prefix without allowing `//evil.com`.
+        let m1: Response = http.serve_file(root, "sub", st_req("GET /assets/sub HTTP/1.1\r\nHost: x\r\n\r\n"))
+        assert m1.status == 308u16 && m1.header("Location") == .Some("/assets/sub/")
+        let m2: Response = http.serve_file(root, "/sub", st_req("GET /assets/sub HTTP/1.1\r\nHost: x\r\n\r\n"))
+        assert m2.status == 308u16 && m2.header("Location") == .Some("/assets/sub/")
+        let m3: Response = http.serve_file(root, "sub", st_req("GET ///evil.com/sub HTTP/1.1\r\nHost: x\r\n\r\n"))
+        assert m3.status == 308u16 && m3.header("Location") == .Some("/evil.com/sub/")
+        let m4: Response = http.serve_file(root, "sub", st_req("GET /my-sub HTTP/1.1\r\nHost: x\r\n\r\n"))
+        assert m4.status == 308u16 && m4.header("Location") == .Some("/sub/")
+        // Colon in URL mount prefix is valid and preserved; query string is preserved.
+        let m5: Response = http.serve_file(root, "sub", st_req("GET /a:b/sub?v=2 HTTP/1.1\r\nHost: x\r\n\r\n"))
+        assert m5.status == 308u16 && m5.header("Location") == .Some("/a%3Ab/sub/?v=2")
+        // Invalid mount prefix fails closed instead of redirecting outside the mount.
+        let m6: Response = http.serve_file(root, "sub", st_req("GET /x/../assets/sub HTTP/1.1\r\nHost: x\r\n\r\n"))
+        assert m6.status == 404u16
+        // Mounted root without trailing slash redirects to `/assets/`.
+        let m7: Response = http.serve_file(root, "", st_req("GET /assets HTTP/1.1\r\nHost: x\r\n\r\n"))
+        assert m7.status == 308u16 && m7.header("Location") == .Some("/assets/")
+        let m8: Response = http.serve_file(root, "", st_req("GET /assets/ HTTP/1.1\r\nHost: x\r\n\r\n"))
+        assert m8.status == 200u16 && st_body_str(m8) == "root-index"
+        let m9: Response = http.serve_file(root, "", st_req("GET /assets HTTP/1.1\r\nHost: x\r\n\r\n"), FileOptions { redirect_trailing_slash: false })
+        assert m9.status == 200u16 && st_body_str(m9) == "root-index"
+        // Verbatim Windows drive root keeps its trailing backslash.
+        assert trim_root_os_in(st_root("\\\\?\\C:\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\C:\\")
+        assert trim_root_os_in(st_root("\\\\?\\C:\\www\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\C:\\www")
+        // Verbatim volume and UNC roots keep their root floor; non-verbatim UNC and drive roots trim to it.
+        assert trim_root_os_in(st_root("\\\\?\\Volume{01234567}\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\Volume{01234567}\\")
+        assert trim_root_os_in(st_root("\\\\?\\Volume{01234567}\\\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\Volume{01234567}\\")
+        assert trim_root_os_in(st_root("\\\\?\\Volume{01234567}\\www\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\Volume{01234567}\\www")
+        assert trim_root_os_in(st_root("\\\\?\\UNC\\srv\\sh\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\UNC\\srv\\sh\\")
+        assert trim_root_os_in(st_root("\\\\?\\UNC\\srv\\sh\\\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\UNC\\srv\\sh\\")
+        assert trim_root_os_in(st_root("\\\\srv\\sh\\"), std.path.PathFlavor.Windows) == st_root("\\\\srv\\sh\\")
+        assert trim_root_os_in(st_root("//srv/sh/"), std.path.PathFlavor.Windows) == st_root("//srv/sh/")
+        assert trim_root_os_in(st_root("//srv/sh/www/"), std.path.PathFlavor.Windows) == st_root("//srv/sh/www")
+        // Win32 verbatim paths keep a literal `.` segment; non-verbatim paths still strip it.
+        assert trim_root_os_in(st_root("\\\\?\\C:\\dir\\."), std.path.PathFlavor.Windows) == st_root("\\\\?\\C:\\dir\\.")
+        assert trim_root_os_in(st_root("\\\\?\\C:\\dir\\.\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\C:\\dir\\.")
+        assert trim_root_os_in(st_root("C:\\dir\\."), std.path.PathFlavor.Windows) == st_root("C:\\dir")
+        assert trim_root_os_in(st_root("C:\\."), std.path.PathFlavor.Windows) == st_root("C:\\")
+        let vol_root: str = "\\\\?\\Volume{01234567}\\"
+        assert win_trimmed_prefix_len(vol_root) == (true, vol_root.len())
+        let unc_verb_root: str = "\\\\?\\UNC\\srv\\sh\\"
+        assert win_trimmed_prefix_len(unc_verb_root) == (true, unc_verb_root.len())
+        let unc_root: str = "\\\\srv\\sh\\"
+        assert win_trimmed_prefix_len(unc_root) == (false, unc_root.len())
+        let unc_fwd_root: str = "//srv/sh/"
+        assert win_trimmed_prefix_len(unc_fwd_root) == (false, unc_fwd_root.len())
+        let drv_www: str = "C:\\www\\"
+        assert win_trimmed_prefix_len(drv_www) == (false, "C:\\www".len())
+        let no_red: Response = http.serve_file(root, "/sub", st_get(), FileOptions { redirect_trailing_slash: false })
+        assert no_red.status == 200u16
+        assert st_body_str(no_red) == "sub-index"
+
+        // Directory without index (or index: .None) -> 404, never listing or 308.
+        assert http.serve_file(root, "/empty", st_get()).status == 404u16
+        assert http.serve_file(root, "/empty/", st_get()).status == 404u16
+        assert http.serve_file(root, "/sub/", st_get(), FileOptions { index: .None }).status == 404u16
+        assert http.serve_file(root, "/sub", st_get(), FileOptions { index: .None }).status == 404u16
+
+        // Malformed options.index rejected.
+        assert valid_single_segment_in("index.html", true, posix)
+        assert valid_single_segment_in("index.html", true, win)
+        for bad_idx in ["", ".", "..", "../index.html", "../secret.txt", "a/b", "a\\b", "C:x", "idx\r\n", "idx\x00"] {
+            assert !valid_single_segment_in(bad_idx, true, posix)
+            assert !valid_single_segment_in(bad_idx, true, win)
+            assert http.serve_file(root, "/sub/", st_get(), FileOptions { index: .Some(bad_idx.clone()) }).status == 404u16
+            assert http.serve_file(root, "/", st_get(), FileOptions { index: .Some(bad_idx.clone()) }).status == 404u16
+        }
+    }
+}
+
+test "static: symlink policies under MemFs" {
+    provide { std.sys.MemFs() } {
+        let ok: bool = try {
+            std.sys.Fs.make_dir_all("/www/real")?
+            std.sys.Fs.make_dir_all("/www/badidx")?
+            std.sys.Fs.make_dir_all("/www2")?
+            std.sys.Fs.make_dir_all("/outside")?
+            st_write("/www/index.html", "root")?
+            st_write("/www/real/ok.txt", "inside-ok")?
+            st_write("/www/real/evil.html", "<b>html</b>")?
+            st_write("/www2/sib.txt", "sibling")?
+            st_write("/outside/secret.txt", "secret")?
+            std.sys.Fs.symlink("/www/real/ok.txt", "/www/in_file")?
+            std.sys.Fs.symlink("/www/real/evil.html", "/www/in_alias.txt")?
+            std.sys.Fs.symlink("/outside/secret.txt", "/www/out_file")?
+            std.sys.Fs.symlink("/www2/sib.txt", "/www/sib_file")?
+            std.sys.Fs.symlink("/www/real", "/www/in_dir")?
+            std.sys.Fs.symlink("/outside", "/www/out_dir")?
+            std.sys.Fs.symlink("/www", "/www/self_dir")?
+            std.sys.Fs.symlink("/outside/secret.txt", "/www/badidx/index.html")?
+            std.sys.Fs.symlink("/www/loop_b", "/www/loop_a")?
+            std.sys.Fs.symlink("/www/loop_a", "/www/loop_b")?
+            std.sys.Fs.symlink("/www", "/www_link")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+        let root = st_root("/www")
+        let forbid = FileOptions { symlinks: .Forbid }
+        let within = FileOptions { symlinks: .WithinRoot }
+
+        // .Forbid rejects every symlink (trailing, intermediate, root, index).
+        assert http.serve_file(root, "/in_file", st_get(), forbid).status == 404u16
+        assert http.serve_file(root, "/out_file", st_get(), forbid).status == 404u16
+        assert http.serve_file(root, "/in_dir/ok.txt", st_get(), forbid).status == 404u16
+        assert http.serve_file(root, "/out_dir/secret.txt", st_get(), forbid).status == 404u16
+        assert http.serve_file(root, "/badidx/", st_get(), forbid).status == 404u16
+        assert http.serve_file(st_root("/www_link"), "/index.html", st_get(), forbid).status == 404u16
+        assert http.serve_file(st_root("/www_link/"), "/index.html", st_get(), forbid).status == 404u16
+        assert http.serve_file(st_root("/www_link/."), "/index.html", st_get(), forbid).status == 404u16
+
+        // .WithinRoot allows targets inside root, forbids escapes, sibling prefix, cycles.
+        assert st_body_str(http.serve_file(root, "/in_file", st_get(), within)) == "inside-ok"
+        assert st_body_str(http.serve_file(root, "/in_dir/ok.txt", st_get(), within)) == "inside-ok"
+        assert st_body_str(http.serve_file(root, "/self_dir/", st_get(), within)) == "root"
+        // Requested filename (.txt) determines MIME type, not resolved target (.html).
+        let alias_res: Response = http.serve_file(root, "/in_alias.txt", st_get(), within)
+        assert alias_res.status == 200u16
+        assert alias_res.content_type == "text/plain; charset=utf-8"
+
+        assert http.serve_file(root, "/out_file", st_get(), within).status == 404u16
+        assert http.serve_file(root, "/sib_file", st_get(), within).status == 404u16
+        assert http.serve_file(root, "/out_dir/secret.txt", st_get(), within).status == 404u16
+        assert http.serve_file(root, "/badidx/", st_get(), within).status == 404u16
+        assert http.serve_file(root, "/loop_a", st_get(), within).status == 404u16
+
+        // Non-UTF-8 root fails closed with 404 under .WithinRoot.
+        assert http.serve_file(std.path.OsPath.from_bytes(b"/www/\xff"), "/index.html", st_get(), within).status == 404u16
+    }
+}
+
+test "static: 304, 412, 206, 416, If-Range, 413, HEAD, write_head, and mid-read shrink" {
+    provide { std.sys.MemFs() } {
+        let mtime: std.time.Timestamp = st_ts(784_111_777i64, 500u64.to_i64())
+        let ok: bool = try {
+            std.sys.Fs.make_dir_all("/www")?
+            st_write("/www/data.txt", "0123456789")?
+            std.sys.Fs.set_times("/www/data.txt", .Omit, .At { value: mtime })?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+        let root = st_root("/www")
+        let etag: str = http.file_etag(10u64, mtime)
+        let imf: str = http.format_date(mtime)
+        let opts = FileOptions { cache_control: .Some("max-age=60") }
+
+        // 304 Not Modified includes ETag, Last-Modified, Cache-Control, empty body.
+        let r304: Response = http.serve_file(root, "/data.txt", st_get("If-None-Match: ${etag}\r\n"), opts)
+        assert r304.status == 304u16
+        assert r304.body.is_empty()
+        assert r304.header("ETag") == .Some(etag.clone())
+        assert r304.header("Last-Modified") == .Some(imf.clone())
+        assert r304.header("Cache-Control") == .Some("max-age=60")
+
+        // 412 Precondition Failed (weak file_etag fails strong If-Match; * succeeds).
+        assert etag.starts_with("W/\"")
+        let r412: Response = http.serve_file(root, "/data.txt", st_get("If-Match: \"nope\"\r\n"), opts)
+        assert r412.status == 412u16 && st_body_str(r412) == "Precondition Failed\n"
+        assert http.serve_file(root, "/data.txt", st_get("If-Match: ${etag}\r\n"), opts).status == 412u16
+        assert http.serve_file(root, "/data.txt", st_get("If-Match: *\r\n"), opts).status == 200u16
+
+        // 206 Partial Content.
+        let r206: Response = http.serve_file(root, "/data.txt", st_get("Range: bytes=2-5\r\n"), opts)
+        assert r206.status == 206u16
+        assert st_body_str(r206) == "2345"
+        assert r206.header("Content-Range") == .Some("bytes 2-5/10")
+        assert r206.header("Accept-Ranges") == .Some("bytes")
+
+        // 416 Range Not Satisfiable.
+        let r416: Response = http.serve_file(root, "/data.txt", st_get("Range: bytes=50-\r\n"), opts)
+        assert r416.status == 416u16
+        assert r416.header("Content-Range") == .Some("bytes */10")
+        assert st_body_str(r416) == "Range Not Satisfiable\n"
+
+        // Multi-range and duplicate Range lines -> 200 OK full body.
+        assert http.serve_file(root, "/data.txt", st_get("Range: bytes=0-1, 2-3\r\n")).status == 200u16
+        assert http.serve_file(root, "/data.txt", st_get("Range: bytes=0-1\r\nRange: bytes=2-3\r\n")).status == 200u16
+
+        // If-Range: file_etag is weak and HTTP-date lacks Clock -> always full 200 OK.
+        let bare_etag: str = etag[2u64..etag.len()]
+        assert http.serve_file(root, "/data.txt", st_get("Range: bytes=0-2\r\nIf-Range: ${etag}\r\n")).status == 200u16
+        assert http.serve_file(root, "/data.txt", st_get("Range: bytes=0-2\r\nIf-Range: ${bare_etag}\r\n")).status == 200u16
+        assert http.serve_file(root, "/data.txt", st_get("Range: bytes=0-2\r\nIf-Range: \"other\"\r\n")).status == 200u16
+        assert http.serve_file(root, "/data.txt", st_get("Range: bytes=0-2\r\nIf-Range: ${imf}\r\n")).status == 200u16
+        assert http.serve_file(root, "/data.txt", st_get("Range: bytes=0-2\r\nIf-Range: Sun, 06 Nov 1994 08:49:38 GMT\r\n")).status == 200u16
+        assert http.serve_file(root, "/data.txt", st_get("Range: bytes=0-2\r\nIf-Range: ${etag}\r\nIf-Range: ${etag}\r\n")).status == 200u16
+
+        // max_buffered_bytes -> 413 on both GET and HEAD (matching Content-Length), 206 when slice fits.
+        let small = FileOptions { max_buffered_bytes: 4u64 }
+        let g413: Response = http.serve_file(root, "/data.txt", st_get(), small)
+        assert g413.status == 413u16
+        let h413: Response = http.serve_file(root, "/data.txt", st_head(), small)
+        assert h413.status == 413u16
+        assert h413.body == Body.SizedEmpty(g413.body.len())
+        assert h413.body.as_bytes().len() == 0u64
+        assert h413.content_type == g413.content_type
+        let h413_wire: str = st_wire(move h413, b"", false, BodyMode.HeadOnly)
+        let g413_head_wire: str = st_wire(move g413, b"", false, BodyMode.HeadOnly)
+        assert h413_wire == g413_head_wire && h413_wire.ends_with("\r\n\r\n")
+        // Buffered HEAD within max_buffered_bytes carries Body.SizedEmpty(len) and exact Content-Length.
+        let h_ok: Response = http.serve_file(root, "/data.txt", st_head(), opts)
+        assert h_ok.status == 200u16
+        assert h_ok.body == Body.SizedEmpty(10u64)
+        assert h_ok.body.len() == 10u64 && !h_ok.body.is_empty() && h_ok.body.as_bytes().len() == 0u64
+        let h_ok_wire: str = st_wire(move h_ok, b"", false, BodyMode.HeadOnly)
+        assert h_ok_wire.starts_with("HTTP/1.1 200 OK\r\n")
+        assert h_ok_wire.ends_with("Content-Length: 10\r\n\r\n")
+        let p_res: Response = http.serve_file(root, "/data.txt", st_get("Range: bytes=0-3\r\n"), small)
+        assert p_res.status == 206u16
+        assert st_body_str(p_res) == "0123"
+
+        // RFC 9110 §14.2: HEAD ignores Range (both satisfiable and unsatisfiable -> 200).
+        let h_r1: Response = http.serve_file(root, "/data.txt", st_head("Range: bytes=2-5\r\n"), opts)
+        assert h_r1.status == 200u16 && h_r1.header("Content-Range") is .None
+        let h_r2: Response = http.serve_file(root, "/data.txt", st_head("Range: bytes=999-\r\n"), opts)
+        assert h_r2.status == 200u16 && h_r2.header("Content-Range") is .None
+        let date_line: [u8; 37] = http.date_header(mtime)
+        let h_rep: StaticReply = http.open_static_file(root, "/data.txt", st_head("Range: bytes=2-5\r\n"), opts)
+        match move h_rep {
+            .File { head, file, offset, len } => {
+                assert head.status == 200u16 && head.is_head && head.total_len == 10u64
+                let htx: std.bytes.Bytes = std.bytes.Bytes.new()
+                StaticReply.write_head(head, mut htx, date_line, false)
+                let hwire: str = std.bytes.Bytes.into_str_lossy(move htx)
+                assert hwire.starts_with("HTTP/1.1 200 OK\r\n") && hwire.contains("Content-Length: 10\r\n")
+                StaticReply.close(StaticReply.File { head, file, offset, len })
+            },
+            .Reply(_) => assert false,
+        }
+
+        // open_static_file + StaticReply.write_head + StaticReply.close on GET 206.
+        let rep: StaticReply = http.open_static_file(root, "/data.txt", st_get("Range: bytes=2-5\r\n"), opts)
+        match move rep {
+            .File { head, file, offset, len } => {
+                assert head.status == 206u16
+                assert !head.is_head
+                assert head.total_len == 10u64
+                let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+                StaticReply.write_head(head, mut tx, date_line, true)
+                let wire: str = std.bytes.Bytes.into_str_lossy(move tx)
+                assert wire.starts_with("HTTP/1.1 206 Partial Content\r\n")
+                assert wire.contains("Content-Type: text/plain; charset=utf-8\r\n")
+                assert wire.contains("Accept-Ranges: bytes\r\n")
+                assert wire.contains("Content-Range: bytes 2-5/10\r\n")
+                assert wire.contains("Cache-Control: max-age=60\r\n")
+                assert wire.contains("X-Content-Type-Options: nosniff\r\n")
+                assert wire.contains("Connection: close\r\n")
+                assert wire.contains("Content-Length: 4\r\n")
+                assert wire.ends_with("\r\n\r\n")
+                StaticReply.close(StaticReply.File { head, file, offset, len })
+            },
+            .Reply(_) => assert false,
+        }
+        StaticReply.close(http.open_static_file(root, "/missing", st_get()))
+
+        // Hand-constructed poisoned FileHead cannot inject CRLF headers; invalid 206 emits 500.
+        let bad_head = FileHead {
+            status: 200u16,
+            content_type: "text/plain\r\nX-Inject: 1",
+            etag: "\"ok\"\r\nX-Inject: 2",
+            last_modified: "bad\r\nX-Inject: 3",
+            total_len: 10u64,
+            range: .None,
+            cache_control: .Some("no-cache\r\nX-Inject: 4"),
+            nosniff: true,
+            is_head: false,
+        }
+        let tx_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+        StaticReply.write_head(bad_head, mut tx_bad, b"Date: bad\r\nX-Inject: 5\r\n", false)
+        let bad_wire: str = std.bytes.Bytes.into_str_lossy(move tx_bad)
+        assert bad_wire.starts_with("HTTP/1.1 200 OK\r\n")
+        assert !bad_wire.contains("X-Inject")
+        assert bad_wire.contains("Content-Type: application/octet-stream\r\n")
+        assert bad_wire.contains("Content-Length: 10\r\n")
+        assert !bad_wire.contains("Cache-Control:")
+
+        // Empty, OWS-only, or invalid content_type/cache_control fail closed on both paths.
+        let ows_head = FileHead {
+            status: 200u16,
+            content_type: "   \t  ",
+            etag: "\"ok\"",
+            last_modified: "",
+            total_len: 10u64,
+            range: .None,
+            cache_control: .Some(" \t "),
+            nosniff: false,
+            is_head: false,
+        }
+        let tx_ows: std.bytes.Bytes = std.bytes.Bytes.new()
+        StaticReply.write_head(ows_head, mut tx_ows, b"Date: ok\r\n", false)
+        let ows_wire: str = std.bytes.Bytes.into_str_lossy(move tx_ows)
+        assert ows_wire.contains("Content-Type: application/octet-stream\r\n")
+        assert !ows_wire.contains("Cache-Control:")
+        let ows_res: Response = build_file_response(ows_head, Body.Empty)
+        assert ows_res.content_type == "application/octet-stream"
+        assert ows_res.header("Cache-Control") is .None
+        let poison_head = FileHead {
+            status: 200u16,
+            content_type: "text/plain\r\nX-Inject: 1",
+            etag: "\"ok\"",
+            last_modified: "",
+            total_len: 10u64,
+            range: .None,
+            cache_control: .Some("no-cache\r\nX-Inject: 1"),
+            nosniff: false,
+            is_head: false,
+        }
+        let poison_res: Response = build_file_response(poison_head, Body.Empty)
+        assert poison_res.content_type == "application/octet-stream"
+        assert poison_res.header("Cache-Control") is .None
+        assert poison_res.header("X-Inject") is .None
+
+        let inv_head = FileHead {
+            status: 206u16,
+            content_type: "text/plain",
+            etag: "\"ok\"",
+            last_modified: imf.clone(),
+            total_len: 10u64,
+            range: .None,
+            cache_control: .None,
+            nosniff: true,
+            is_head: false,
+        }
+        let tx_inv: std.bytes.Bytes = std.bytes.Bytes.new()
+        StaticReply.write_head(inv_head, mut tx_inv, date_line, true)
+        let inv_wire: str = std.bytes.Bytes.into_str_lossy(move tx_inv)
+        assert inv_wire.starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+        assert inv_wire.contains("Content-Length: 0\r\n")
+        // Caller-constructed HEAD + 206 is rejected with 500.
+        let head_206 = FileHead {
+            status: 206u16,
+            content_type: "text/plain",
+            etag: "\"ok\"",
+            last_modified: imf.clone(),
+            total_len: 10u64,
+            range: .Some(ByteRange { start: 0u64, end: 5u64 }),
+            cache_control: .None,
+            nosniff: true,
+            is_head: true,
+        }
+        let tx_h206: std.bytes.Bytes = std.bytes.Bytes.new()
+        StaticReply.write_head(head_206, mut tx_h206, date_line, false)
+        assert std.bytes.Bytes.into_str_lossy(move tx_h206).starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+
+        // Contradictory (head, offset, len) passed to into_response fails closed with 500.
+        let rep_mis: StaticReply = http.open_static_file(root, "/data.txt", st_get("Range: bytes=0-4\r\n"))
+        match move rep_mis {
+            .File { head, file, .. } => {
+                let mis_res: Response = StaticReply.into_response(StaticReply.File { head, file, offset: 2u64, len: 3u64 }, 1024u64)
+                assert mis_res.status == 500u16
+            },
+            .Reply(_) => assert false,
+        }
+
+        // File shrinking mid-read returns 500 instead of truncated 200.
+        let rep_shrink: StaticReply = http.open_static_file(root, "/data.txt", st_get())
+        match move rep_shrink {
+            .File { head, file, offset, len } => {
+                let trunc_ok: bool = try {
+                    let wfd: std.os.Fd = std.sys.Fs.open("/www/data.txt", std.sys.OpenHow.ReadWrite)?
+                    defer std.sys.Fs.close_quiet(move wfd)
+                    std.sys.Fs.truncate(wfd, 3u64)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                assert trunc_ok
+                let shrunk_res: Response = StaticReply.into_response(StaticReply.File { head, file, offset, len }, 1024u64)
+                assert shrunk_res.status == 500u16
+            },
+            .Reply(_) => assert false,
+        }
+    }
+}
+
+test "static: real filesystem symlinks and FIFO do not escape or hang" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let td_res = try {
+            std.r#test.TempDir.new_in("/tmp", "blood-static-")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        defer td_res.close_quiet()
+        let base: str = td_res.path()
+        let root_path: str = "${base}/root"
+        let out_path: str = "${base}/outside"
+        let fifo_path: str = "${root_path}/pipe.fifo"
+        let setup_ok: bool = try {
+            std.sys.Fs.make_dir_all("${root_path}/sub")?
+            std.sys.Fs.make_dir_all(out_path)?
+            st_write("${root_path}/sub/ok.txt", "real-ok")?
+            st_write("${out_path}/secret.txt", "real-secret")?
+            std.sys.Fs.symlink("${root_path}/sub/ok.txt", "${root_path}/in.txt")?
+            std.sys.Fs.symlink("${out_path}/secret.txt", "${root_path}/out.txt")?
+            std.sys.Fs.symlink("${root_path}/sub", "${root_path}/in_dir")?
+            std.sys.Fs.symlink(out_path, "${root_path}/out_dir")?
+            let cmd = std.sys.Command {
+                program: "mkfifo",
+                args: [fifo_path.clone()],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 5_000_000_000u64,
+            }
+            let _ = std.sys.run_bytes(cmd, 1024u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert setup_ok
+        let root = st_root(root_path)
+        let forbid = FileOptions { symlinks: .Forbid }
+        let within = FileOptions { symlinks: .WithinRoot }
+
+        assert st_body_str(http.serve_file(root, "/sub/ok.txt", st_get(), forbid)) == "real-ok"
+        assert http.serve_file(root, "/in.txt", st_get(), forbid).status == 404u16
+        assert http.serve_file(root, "/out.txt", st_get(), forbid).status == 404u16
+        assert http.serve_file(root, "/in_dir/ok.txt", st_get(), forbid).status == 404u16
+        assert http.serve_file(root, "/out_dir/secret.txt", st_get(), forbid).status == 404u16
+
+        assert st_body_str(http.serve_file(root, "/in.txt", st_get(), within)) == "real-ok"
+        assert st_body_str(http.serve_file(root, "/in_dir/ok.txt", st_get(), within)) == "real-ok"
+        assert http.serve_file(root, "/out.txt", st_get(), within).status == 404u16
+        assert http.serve_file(root, "/out_dir/secret.txt", st_get(), within).status == 404u16
+
+        // FIFO returns 404 without blocking for either symlink policy.
+        assert http.serve_file(root, "/pipe.fifo", st_get(), forbid).status == 404u16
+        assert http.serve_file(root, "/pipe.fifo", st_get(), within).status == 404u16
+
+        // Root symlink with trailing `/.` and POSIX `x:/` symlink are rejected under .Forbid.
+        let rlink_ok: bool = try {
+            std.sys.Fs.symlink(out_path, "${base}/root_link")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert rlink_ok
+        assert http.serve_file(st_root("${base}/root_link/."), "/secret.txt", st_get(), forbid).status == 404u16
+        // Verify trim_root_os on POSIX does not treat `x:/` as a Windows drive root.
+        assert trim_root_os(st_root("x:/")) == st_root("x:")
+    }
+}
+
+test "static: HEAD parity, Body.SizedEmpty fail-closed guard, and 304 Content-Type" {
+    let date: [u8; 37] = http.date_header(st_ts(784_111_777i64))
+    let bad_date: [u8] = b"Date: evil\r\nX-Inject: 1\r\n"
+
+    // 1. Body.SizedEmpty metadata helpers and write_response HeadOnly / Full framing.
+    assert Body.SizedEmpty(0u64).len() == 0u64 && Body.SizedEmpty(0u64).is_empty() && Body.SizedEmpty(0u64).as_bytes().len() == 0u64
+    assert Body.SizedEmpty(10u64).len() == 10u64 && !Body.SizedEmpty(10u64).is_empty() && Body.SizedEmpty(10u64).as_bytes().len() == 0u64
+
+    let w_head: str = st_wire(
+        Response { status: 200u16, content_type: "text/plain", headers: "X-Ok: 1\r\n", body: Body.SizedEmpty(10u64) },
+        date,
+        false,
+        BodyMode.HeadOnly,
+    )
+    assert w_head.starts_with("HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\n")
+    assert w_head.contains("X-Ok: 1\r\nContent-Type: text/plain\r\n")
+    assert w_head.ends_with("Content-Length: 10\r\n\r\n")
+
+    // Full mode with non-zero SizedEmpty fails closed before writing any bytes of the response.
+    let tx_full: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx_full.push_str("PRIOR")
+    write_response(
+        mut tx_full,
+        Response { status: 200u16, content_type: "application/json", headers: "X-Leak: 1\r\n", body: Body.SizedEmpty(10u64) },
+        date,
+        true,
+        BodyMode.Full,
+    )
+    let w_full: str = std.bytes.Bytes.into_str_lossy(move tx_full)
+    assert w_full == "PRIORHTTP/1.1 500 Internal Server Error\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+
+    let w_full_keep: str = st_wire(
+        Response { status: 200u16, content_type: "text/plain", headers: "", body: Body.SizedEmpty(1u64) },
+        bad_date,
+        false,
+        BodyMode.Full,
+    )
+    assert w_full_keep == "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
+
+    // SizedEmpty(0) on Full is allowed; bodyless statuses never 500 even for non-zero SizedEmpty.
+    let w_zero: str = st_wire(
+        Response { status: 200u16, content_type: "text/plain", headers: "", body: Body.SizedEmpty(0u64) },
+        b"",
+        false,
+        BodyMode.Full,
+    )
+    assert w_zero == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n"
+
+    for code in [100u16, 204u16, 304u16] {
+        let wb: str = st_wire(
+            Response { status: code, content_type: "text/plain", headers: "", body: Body.SizedEmpty(10u64) },
+            b"",
+            false,
+            BodyMode.Full,
+        )
+        assert wb.starts_with("HTTP/1.1 ${code} ") && !wb.contains("Content-Length") && wb.ends_with("\r\n\r\n")
+    }
+    let w205: str = st_wire(
+        Response { status: 205u16, content_type: "text/plain", headers: "", body: Body.SizedEmpty(10u64) },
+        b"",
+        false,
+        BodyMode.Full,
+    )
+    assert w205 == "HTTP/1.1 205 Reset Content\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n"
+
+    // Response.into_json_error and worker_zeroize_response handle Body.SizedEmpty.
+    let j404: Response = Response.into_json_error(
+        Response { status: 404u16, content_type: "text/plain", headers: "X-Id: 1\r\n", body: Body.SizedEmpty(10u64) },
+    )
+    assert j404.status == 404u16 && j404.content_type == "application/json" && j404.header("X-Id") == .Some("1")
+    assert j404.body == Response.status_json(404u16).body
+    let wr: Response = Response { status: 200u16, content_type: "text/plain", headers: "X-A: 1\r\n", body: Body.SizedEmpty(42u64) }
+    worker_zeroize_response(mut wr)
+    assert wr.body == Body.Empty
+
+    // 2. exchange_write_reply matches write_response on HEAD and Full fail-closed smuggling guard.
+    let meta = RequestMeta {}
+    provide { StNoopExchange } {
+        let ex_h: std.bytes.Bytes = std.bytes.Bytes.new()
+        exchange_write_reply(
+            meta,
+            Response { status: 200u16, content_type: "text/plain", headers: "", body: Body.SizedEmpty(10u64) },
+            date,
+            false,
+            true,
+            false,
+            mut ex_h,
+        )
+        let ex_hw: str = std.bytes.Bytes.into_str_lossy(move ex_h)
+        assert ex_hw.starts_with("HTTP/1.1 200 OK\r\n") && ex_hw.ends_with("Content-Length: 10\r\n\r\n")
+
+        let ex_f: std.bytes.Bytes = std.bytes.Bytes.new()
+        ex_f.push_str("PRIOR")
+        exchange_write_reply(
+            meta,
+            Response { status: 200u16, content_type: "application/json", headers: "X-Leak: 1\r\n", body: Body.SizedEmpty(10u64) },
+            date,
+            false,
+            false,
+            false,
+            mut ex_f,
+        )
+        let ex_fw: str = std.bytes.Bytes.into_str_lossy(move ex_f)
+        assert ex_fw == "PRIORHTTP/1.1 500 Internal Server Error\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
+
+        let ex_z: std.bytes.Bytes = std.bytes.Bytes.new()
+        exchange_write_reply(
+            meta,
+            Response { status: 200u16, content_type: "text/plain", headers: "", body: Body.SizedEmpty(0u64) },
+            b"",
+            false,
+            false,
+            false,
+            mut ex_z,
+        )
+        assert std.bytes.Bytes.into_str_lossy(move ex_z).ends_with("Content-Length: 0\r\n\r\n")
+
+        let ex_304: std.bytes.Bytes = std.bytes.Bytes.new()
+        exchange_write_reply(
+            meta,
+            Response { status: 304u16, content_type: "bad\r\nX-Evil: 1", headers: "", body: Body.SizedEmpty(10u64) },
+            b"",
+            false,
+            false,
+            false,
+            mut ex_304,
+        )
+        let ex_304w: str = std.bytes.Bytes.into_str_lossy(move ex_304)
+        assert ex_304w == "HTTP/1.1 304 Not Modified\r\n\r\n"
+    }
+    provide { StFlipTo200CloseExchange } {
+        // on_send flips 304 -> 200 and sets Connection: close; check runs after on_send.
+        let ex_flip: std.bytes.Bytes = std.bytes.Bytes.new()
+        exchange_write_reply(
+            meta,
+            Response { status: 304u16, content_type: "", headers: "", body: Body.SizedEmpty(10u64) },
+            b"",
+            false,
+            false,
+            false,
+            mut ex_flip,
+        )
+        assert std.bytes.Bytes.into_str_lossy(move ex_flip)
+            == "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    }
+
+    // 3. 304 Content-Type omission and HEAD control-reply parity across static files.
+    provide { std.sys.MemFs() } {
+        let mtime: std.time.Timestamp = st_ts(784_111_777i64)
+        let ok: bool = try {
+            std.sys.Fs.make_dir_all("/www/dir")?
+            st_write("/www/app.js", "console.log(1)\n")?
+            st_write("/www/style.css", "body{}\n")?
+            st_write("/www/blob", "raw-unknown")?
+            st_write("/www/empty.txt", "")?
+            st_write("/www/dir/index.html", "<h1>hi</h1>")?
+            std.sys.Fs.set_times("/www/app.js", .Omit, .At { value: mtime })?
+            std.sys.Fs.set_times("/www/style.css", .Omit, .At { value: mtime })?
+            std.sys.Fs.set_times("/www/blob", .Omit, .At { value: mtime })?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+        let root = st_root("/www")
+
+        for path in ["/app.js", "/style.css", "/blob"] {
+            let g: Response = http.serve_file(root, path, st_get())
+            let .Some(tag) = g.header("ETag") else { assert false; return }
+            assert tag.starts_with("W/\"")
+            for mode in [BodyMode.Full, BodyMode.HeadOnly] {
+                let r304: Response = http.serve_file(root, path, st_get("If-None-Match: ${tag}\r\n"))
+                assert r304.status == 304u16 && r304.content_type == ""
+                let w304: str = st_wire(move r304, b"", false, mode)
+                assert w304.starts_with("HTTP/1.1 304 Not Modified\r\n")
+                assert !std.text.lower(w304).contains("content-type:")
+                assert !std.text.lower(w304).contains("content-length:")
+                assert w304.ends_with("\r\n\r\n")
+            }
+        }
+        // Invalid or OWS-only Content-Type on 304 is omitted; explicit valid Content-Type is emitted.
+        for bad_ct in ["bad\r\nX-Evil: 1", "   ", "\t \t"] {
+            let bad_304: str = st_wire(
+                Response { status: 304u16, content_type: bad_ct.clone(), headers: "", body: Body.Empty },
+                b"",
+                false,
+                BodyMode.Full,
+            )
+            assert bad_304 == "HTTP/1.1 304 Not Modified\r\n\r\n"
+        }
+        let good_304: str = st_wire(
+            Response { status: 304u16, content_type: "text/javascript", headers: "", body: Body.Empty },
+            b"",
+            false,
+            BodyMode.Full,
+        )
+        assert good_304 == "HTTP/1.1 304 Not Modified\r\nContent-Type: text/javascript\r\n\r\n"
+
+        // Empty 0-byte file on HEAD yields Body.Empty (not SizedEmpty(0)).
+        let h_empty: Response = http.serve_file(root, "/empty.txt", st_head())
+        assert h_empty.status == 200u16 && h_empty.body == Body.Empty
+
+        // HEAD 404, 308 (preserving Location), 412 match GET headers and Content-Length exactly.
+        let g404: Response = http.serve_file(root, "/nope", st_get())
+        let h404: Response = http.serve_file(root, "/nope", st_head())
+        assert h404.body == Body.SizedEmpty(g404.body.len()) && h404.body.as_bytes().len() == 0u64
+        assert st_wire(move h404, b"", false, BodyMode.HeadOnly) == st_wire(move g404, b"", false, BodyMode.HeadOnly)
+        let gj404: Response = Response.into_json_error(http.serve_file(root, "/nope", st_get()))
+        let hj404: Response = Response.into_json_error(http.serve_file(root, "/nope", st_head()))
+        assert gj404.body == hj404.body
+
+        let g308: Response = http.serve_file(root, "/dir", st_get())
+        let h308: Response = http.serve_file(root, "/dir", st_head())
+        assert h308.status == 308u16 && h308.header("Location") == .Some("/dir/")
+        assert h308.body == Body.SizedEmpty(g308.body.len()) && h308.body.as_bytes().len() == 0u64
+        assert st_wire(move h308, b"", false, BodyMode.HeadOnly) == st_wire(move g308, b"", false, BodyMode.HeadOnly)
+
+        let g412: Response = http.serve_file(root, "/app.js", st_get("If-Match: \"nope\"\r\n"))
+        let h412: Response = http.serve_file(root, "/app.js", st_head("If-Match: \"nope\"\r\n"))
+        assert h412.status == 412u16 && h412.body == Body.SizedEmpty(g412.body.len())
+        assert st_wire(move h412, b"", false, BodyMode.HeadOnly) == st_wire(move g412, b"", false, BodyMode.HeadOnly)
+
+        // head_sized_copy preserves Content-Range on 416 and matches 500.
+        let r416_h: Response = head_sized_copy(Response.status(416u16).with_header("Content-Range", "bytes */10"))
+        assert r416_h.status == 416u16 && r416_h.header("Content-Range") == .Some("bytes */10")
+        assert r416_h.body == Body.SizedEmpty(22u64)
+        assert st_body_str(Response.status(412u16)) == "Precondition Failed\n"
+        assert st_body_str(Response.status(416u16)) == "Range Not Satisfiable\n"
+        assert st_wire(Response.status(412u16), b"", false, .HeadOnly).starts_with("HTTP/1.1 412 Precondition Failed\r\n")
+        assert st_wire(Response.status(416u16), b"", false, .HeadOnly).starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n")
+
+        // Contradictory HEAD StaticReply.File yields 500 with SizedEmpty matching GET 500.
+        let g500: Response = Response.status(500u16)
+        let rep_h: StaticReply = http.open_static_file(root, "/app.js", st_head())
+        match move rep_h {
+            .File { head, file, .. } => {
+                let h500: Response = StaticReply.into_response(StaticReply.File { head, file, offset: 1u64, len: 2u64 }, 1024u64)
+                assert h500.status == 500u16 && h500.body == Body.SizedEmpty(g500.body.len())
+                assert st_wire(move h500, b"", false, BodyMode.HeadOnly) == st_wire(move g500, b"", false, BodyMode.HeadOnly)
+            },
+            .Reply(_) => assert false,
+        }
+    }
+}
+
+test "static: Windows segment validation rejects trailing dots/spaces, colons, and DOS devices" {
+    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+    let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+
+    for bad in [
+        "safe.",
+        "safe ",
+        "safe. ",
+        "safe..",
+        "...",
+        " ",
+        "index.html.",
+        "index.html ",
+        "a:b",
+        "foo:bar",
+        "C:x",
+        "CON",
+        "CoN",
+        "con.txt",
+        "con .txt",
+        "con..txt",
+        "NUL",
+        "nul.html",
+        "nul.a.b",
+        "PRN",
+        "AUX",
+        "COM0",
+        "COM1.js",
+        "COM9",
+        "LPT0",
+        "LPT9.css",
+    ] {
+        assert !valid_single_segment_in(bad, true, win)
+        assert !valid_single_segment_in(bad, false, win)
+    }
+
+    for good in [
+        "safe.txt",
+        "a.b",
+        "a b",
+        "console",
+        "null",
+        "COM10",
+        "LPT10",
+        ".gitignore",
+        "con_1.txt",
+        "com",
+        "lpt",
+    ] {
+        assert valid_single_segment_in(good, true, win)
+        assert valid_single_segment_in(good, false, win)
+    }
+
+    // POSIX allows trailing dots/spaces, DOS device names, and non-drive colons (not `a:`).
+    for ok_posix in ["safe.", "safe ", "index.html.", "nul.txt", "CON", "foo:bar"] {
+        assert valid_single_segment_in(ok_posix, true, posix)
+    }
+    assert !valid_single_segment_in("a:b", false, posix)
+
+    // Percent-decoded segments are checked under the requested flavor (including %2e and %20).
+    for bad_path in [
+        "/safe%2e/a.txt",
+        "/safe%20/a.txt",
+        "/a/safe%2e%20",
+        "/%2e%2e%2e",
+        "/con%2etxt",
+        "/COM1.html",
+        "/con%20.txt",
+        "/a/x%3ay",
+        "/a/foo%3abar",
+    ] {
+        assert parse_rel_segments_in(bad_path, win) is .None
+    }
+    match parse_rel_segments_in("/file.txt/%2e", win) {
+        .Some((segs, trailing, req_dir)) => {
+            assert segs.len() == 1u64 && segs[0u64] == "file.txt" && !trailing && req_dir
+        },
+        .None => assert false,
+    }
+    match parse_rel_segments_in("/console/COM10/a%20b.txt", win) {
+        .Some((segs, trailing, req_dir)) => {
+            assert segs.len() == 3u64 && segs[0u64] == "console" && segs[1u64] == "COM10" && segs[2u64] == "a b.txt"
+            assert !trailing && !req_dir
+        },
+        .None => assert false,
+    }
+    assert parse_rel_segments_in("/safe%2e/a.txt", posix) is .Some(_)
+    assert parse_rel_segments_in("/safe%20/a.txt", posix) is .Some(_)
+    assert parse_rel_segments_in("/con%2etxt", posix) is .Some(_)
+    assert parse_rel_segments_in("/a/foo%3abar", posix) is .Some(_)
+
+    // options.index uses valid_single_segment(idx, true); verify .Windows rejection and host behavior.
+    for bad_idx in ["index.html.", "index.html ", "CON", "nul.html", "COM1.js", "a:b"] {
+        assert !valid_single_segment_in(bad_idx, true, win)
+    }
+    provide { std.sys.MemFs() } {
+        let ok: bool = try {
+            std.sys.Fs.make_dir_all("/www/dir")?
+            st_write("/www/dir/index.html.", "dot-index")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+        let res: Response = http.serve_file(
+            st_root("/www"),
+            "/dir/",
+            st_get(),
+            FileOptions { index: .Some("index.html.") },
+        )
+        if std.path.host_flavor() is .Windows {
+            assert res.status == 404u16
+        } else {
+            assert res.status == 200u16 && st_body_str(res) == "dot-index"
+        }
+    }
+}
+
+test "static: exchange omits empty or OWS-only Content-Type on 304 after on_send" {
+    let want_304_empty: str = "HTTP/1.1 304 Not Modified\r\n\r\n"
+    let want_304_js: str = "HTTP/1.1 304 Not Modified\r\nContent-Type: text/javascript\r\n\r\n"
+
+    provide { StNoopExchange } {
+        let meta = RequestMeta {}
+        for ct in ["", "   ", "\t \t"] {
+            assert st_ex_wire(meta, Response { status: 304u16, content_type: ct.clone(), headers: "", body: Body.Empty }) == want_304_empty
+        }
+        // Raw Content-Type lines in res.headers are dropped by exchange_extract_head.
+        assert st_ex_wire(meta, Response { status: 304u16, content_type: "   ", headers: "Content-Type: text/javascript\r\n", body: Body.Empty }) == want_304_empty
+
+        // Status 200 omits synthesized Content-Type for Body.Empty, keeps the default for empty
+        // Body.Text, and preserves explicit or whitespace-only Content-Type.
+        let w200_empty = st_ex_wire(meta, Response { status: 200, content_type: "", headers: "", body: .Empty })
+        assert w200_empty == "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let w200_bad_ct = st_ex_wire(meta, Response { status: 200, content_type: "bad\r\nX-Evil: 1", headers: "", body: .Empty })
+        assert w200_bad_ct == "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let w200_empty_text = st_ex_wire(meta, Response { status: 200, content_type: "", headers: "", body: .Text("") })
+        assert w200_empty_text == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
+        assert st_ex_wire(meta, Response.text(200, "")) == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n"
+        assert st_ex_wire(meta, Response.bytes(200, [])) == "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n"
+        let w200_empty_ct = st_ex_wire(meta, Response.empty(200).with_content_type("application/json"))
+        assert w200_empty_ct == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n"
+        let w200_mixed_ct = st_ex_wire(meta, Response.empty(200).with_header("content-type", "application/json"))
+        assert w200_mixed_ct == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n"
+        for (status, line) in [
+            (202u16, "HTTP/1.1 202 Accepted"),
+            (403, "HTTP/1.1 403 Forbidden"),
+            (405, "HTTP/1.1 405 Method Not Allowed"),
+        ] {
+            let want = "$line\r\nContent-Length: 0\r\n\r\n"
+            let w_empty = st_ex_wire(meta, Response.empty(status))
+            assert w_empty == want && !std.text.lower(w_empty).contains("content-type:")
+            let tx_head = std.bytes.Bytes.new()
+            exchange_write_reply(meta, Response.empty(status), b"", false, true, false, mut tx_head)
+            let w_head = std.bytes.Bytes.into_str_lossy(move tx_head)
+            assert w_head == want && !std.text.lower(w_head).contains("content-type:")
+        }
+        let tx_head_text = std.bytes.Bytes.new()
+        exchange_write_reply(meta, Response { status: 200, content_type: "", headers: "", body: .Text("hi") }, b"", false, true, false, mut tx_head_text)
+        assert std.bytes.Bytes.into_str_lossy(move tx_head_text) == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\n"
+        let w200_ows = st_ex_wire(meta, Response { status: 200, content_type: "   ", headers: "", body: .Empty })
+        assert w200_ows.contains("Content-Type:    \r\n")
+    }
+
+    provide { StSetCt304Exchange } {
+        // Starting as 304: on_send sets empty/OWS -> omitted; valid -> preserved; duplicate OWS skipped.
+        assert st_ex_wire(RequestMeta { route_id: 1u32 }, Response { status: 304u16, content_type: "text/plain", headers: "", body: Body.Empty }) == want_304_empty
+        assert st_ex_wire(RequestMeta { route_id: 2u32 }, Response { status: 304u16, content_type: "text/plain", headers: "", body: Body.Empty }) == want_304_empty
+        assert st_ex_wire(RequestMeta { route_id: 3u32 }, Response { status: 304u16, content_type: "text/plain", headers: "", body: Body.Empty }) == want_304_empty
+        assert st_ex_wire(RequestMeta { route_id: 4u32 }, Response { status: 304u16, content_type: "text/plain", headers: "", body: Body.Empty }) == want_304_js
+        assert st_ex_wire(RequestMeta { route_id: 10u32 }, Response { status: 304u16, content_type: "", headers: "", body: Body.Empty }) == want_304_js
+        assert st_ex_wire(RequestMeta { route_id: 11u32 }, Response { status: 304u16, content_type: "", headers: "", body: Body.Empty }) == want_304_empty
+        assert st_ex_wire(RequestMeta { route_id: 12u32 }, Response { status: 304u16, content_type: "   ", headers: "", body: Body.Empty }) == want_304_js
+
+        // Starting as 200, changed to 304 inside on_send.
+        assert st_ex_wire(RequestMeta { route_id: 5u32 }, Response { status: 200u16, content_type: "text/plain", headers: "", body: Body.Empty }) == want_304_empty
+        assert st_ex_wire(RequestMeta { route_id: 6u32 }, Response { status: 200u16, content_type: "text/plain", headers: "", body: Body.Empty }) == want_304_empty
+        assert st_ex_wire(RequestMeta { route_id: 7u32 }, Response { status: 200u16, content_type: "text/plain", headers: "", body: Body.Empty }) == want_304_empty
+        assert st_ex_wire(RequestMeta { route_id: 8u32 }, Response { status: 200u16, content_type: "text/plain", headers: "", body: Body.Empty }) == want_304_js
+        assert st_ex_wire(RequestMeta { route_id: 9u32 }, Response { status: 200u16, content_type: "   ", headers: "", body: Body.Empty }) == want_304_empty
+
+        // Starting as 200 and staying 200: on_send empty/OWS Content-Type keeps existing behavior.
+        let w200_hook_empty: str = st_ex_wire(RequestMeta { route_id: 1u32 }, Response { status: 200u16, content_type: "text/plain", headers: "", body: Body.Empty })
+        assert w200_hook_empty.contains("Content-Type: \r\n")
+        let w200_hook_ows: str = st_ex_wire(RequestMeta { route_id: 2u32 }, Response { status: 200u16, content_type: "text/plain", headers: "", body: Body.Empty })
+        assert w200_hook_ows.contains("Content-Type:    \r\n")
+    }
+
+    // exchange_write_bodyless_head omits empty/OWS Content-Type on 304 and skips OWS duplicates.
+    let h_ows: ClientHeaders = ClientHeaders.new()
+    let _ = try h_ows.set("Content-Type", "   ")
+    let tx_ows: std.bytes.Bytes = std.bytes.Bytes.new()
+    exchange_write_bodyless_head(mut tx_ows, 304u16, b"", 1u8, h_ows)
+    assert std.bytes.Bytes.into_str_lossy(move tx_ows) == "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+
+    let h_empty: ClientHeaders = ClientHeaders.new()
+    let _ = try h_empty.set("Content-Type", "")
+    let tx_empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    exchange_write_bodyless_head(mut tx_empty, 304u16, b"", 1u8, h_empty)
+    assert std.bytes.Bytes.into_str_lossy(move tx_empty) == "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+
+    let h_dup: ClientHeaders = ClientHeaders.new()
+    let _ = try h_dup.append("Content-Type", "   ")
+    let _ = try h_dup.append("Content-Type", "text/javascript")
+    let tx_dup: std.bytes.Bytes = std.bytes.Bytes.new()
+    exchange_write_bodyless_head(mut tx_dup, 304u16, b"", 1u8, h_dup)
+    assert std.bytes.Bytes.into_str_lossy(move tx_dup) == "HTTP/1.1 304 Not Modified\r\nContent-Type: text/javascript\r\nConnection: close\r\n\r\n"
+}

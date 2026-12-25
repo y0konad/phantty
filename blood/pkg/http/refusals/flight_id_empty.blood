@@ -1,0 +1,4 @@
+/// External namespaces must not construct http.FlightId with an empty struct literal: privacy_violation.
+namespace http.refusals
+
+pub fn make_empty_flight_id() -> http.FlightId { http.FlightId {} }

@@ -1,0 +1,105 @@
+/// `sse_writer` over bytes: every frame a test compares is the bytes a browser parses, and a
+/// line break in a value can never become a field of its own.
+namespace http
+
+/// `b`'s bytes as text.
+priv fn sse_body_text(b: std.bytes.Bytes) -> str fails { std.Malformed } {
+    b.to_str()?
+}
+
+test "an event frame writes event, id and one data line, then dispatches once" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    sse_event(mut out, "datastar-patch-elements", "7", "hello")
+    assert sse_body_text(out)? == "event: datastar-patch-elements\nid: 7\ndata: hello\n\n"
+}
+
+test "a line break in data can never write a field of its own" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    sse_event(mut out, "", "", "a\nb\rc\r\n\r\nevent: forged")
+    assert sse_body_text(out)? == "data: a\ndata: b\ndata: c\ndata: \ndata: event: forged\n\n"
+}
+
+test "a line break in event or id is written as a space" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    sse_event(mut out, "a\r\nb", "1\n2", "x")
+    assert sse_body_text(out)? == "event: a  b\nid: 1 2\ndata: x\n\n"
+}
+
+test "a keepalive is a comment no client dispatches" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    sse_keepalive(mut out)
+    assert sse_body_text(out)? == ": keepalive\n\n"
+}
+
+test "datastar-patch-elements carries one escaped fragment across its lines" {
+    let page: HtmlBuf = HtmlBuf.new()
+    page.raw("<div id=\"a\">")
+    page.text("a & b")
+    page.raw("\n<span>x</span></div>")
+    let frag: SafeHtml = page.finish()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160)
+    sse_patch_elements(mut out, frag)
+    assert sse_body_text(out)? == "event: datastar-patch-elements\ndata: elements <div id=\"a\">a &amp; b\ndata: elements <span>x</span></div>\n\n"
+}
+
+/// A value cannot smuggle a frame directive in: a line of html text that reads as `selector`/`mode`
+/// stays html, because every line keeps its `elements` key.
+test "a html line that reads as a directive still keeps its elements key" {
+    let page: HtmlBuf = HtmlBuf.new()
+    page.text("<div>\nselector body\nmode remove\n</div>")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160)
+    sse_patch_elements(mut out, page.finish())
+    assert sse_body_text(out)? == "event: datastar-patch-elements\ndata: elements &lt;div&gt;\ndata: elements selector body\ndata: elements mode remove\ndata: elements &lt;/div&gt;\n\n"
+}
+
+test "an event stream head has no Content-Length" {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    provide { Arena } {
+        let no_date: [u8] = std.slice.new<u8>(0, 0)
+        begin_event_stream(mut tx, 200, no_date)
+    }
+    assert sse_body_text(tx)? == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"
+}
+
+test "SseWriter matches begin_event_stream and free SSE frame writers byte-for-byte" {
+    let page1: HtmlBuf = HtmlBuf.new()
+    page1.text("hi & bye")
+    let frag1: SafeHtml = page1.finish()
+
+    let tx_w: std.bytes.Bytes = std.bytes.Bytes.new()
+    let w: SseWriter = SseWriter.begin(mut tx_w, 200, b"")
+    w.event(mut tx_w, "tick", "1", "a\nb")
+    w.send(mut tx_w, "plain")
+    w.patch_elements(mut tx_w, frag1)
+    w.keepalive(mut tx_w)
+    w.finish()
+
+    let page2: HtmlBuf = HtmlBuf.new()
+    page2.text("hi & bye")
+    let frag2: SafeHtml = page2.finish()
+
+    let tx_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    begin_event_stream(mut tx_f, 200, b"")
+    sse_event(mut tx_f, "tick", "1", "a\nb")
+    sse_event(mut tx_f, "", "", "plain")
+    sse_patch_elements(mut tx_f, frag2)
+    sse_keepalive(mut tx_f)
+
+    assert std.bytes.eq(tx_w.view_of(), tx_f.view_of())
+}
+
+test "ResponseWriter.sse keeps custom headers and strips conflicting framing or SSE headers" {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: ResponseWriter = begin_response(mut tx, 200, b"")
+    assert r.header(mut tx, "X-Trace", "abc")
+    assert r.header(mut tx, "Content-Type", "text/plain")
+    assert r.header(mut tx, "Content-Length", "99")
+    assert r.header(mut tx, "Cache-Control", "public, max-age=60")
+    assert r.header(mut tx, "X-Accel-Buffering", "yes")
+    assert r.header(mut tx, "Connection", "keep-alive")
+    let w: SseWriter = r.sse(mut tx)
+    w.send(mut tx, "go")
+    w.finish()
+
+    assert sse_body_text(tx)? == "HTTP/1.1 200 OK\r\nX-Trace: abc\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\ndata: go\n\n"
+}

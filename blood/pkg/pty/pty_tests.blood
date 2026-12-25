@@ -1,0 +1,1116 @@
+namespace pty
+
+priv fn is_posix() -> bool { std.os.target_os() < 2u8 }
+
+priv fn abort_quiet(move p: Pty) needs { PtySys, std.os.Libc } {
+    let _ = Pty.kill_and_close(move p)
+}
+
+priv fn spawn_err(program: str, args: [str], opts: SpawnOptions) -> std.sys.IoKind needs { PtySys, std.os.Libc } {
+    try {
+        let p: Pty = Pty.spawn(program, args, opts)?
+        abort_quiet(move p)
+        std.sys.IoKind.Other { code: 0i32 }
+    } catch {
+        std.sys.IoError { kind, .. } => kind,
+    }
+}
+
+priv fn read_until_contains(
+    mut p: Pty,
+    mut buf: std.bytes.Bytes,
+    needle: str,
+    timeout: std.time.Duration,
+) -> str needs { PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let budget_ns: u64 = duration_to_ns(timeout)
+    let now: u64 = std.perf.now_ns()
+    let deadline: u64 = if std.u64.MAX - now < budget_ns { std.u64.MAX } else { now + budget_ns }
+    loop {
+        let text: str = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains(needle) { break text }
+        let cur: u64 = std.perf.now_ns()
+        if cur >= deadline { fail std.sys.io(std.sys.IoKind.TimedOut, needle) }
+        let n: u64 = p.read_within(mut buf, std.time.nanos(deadline - cur))?
+        if n == 0u64 { break text }
+    }
+}
+
+priv fn fd_is_closed(raw: i32) -> bool needs { std.os.Libc } {
+    if !is_posix() { return true }
+    try {
+        let _ = std.os.Libc.fcntl(raw, 1i32, 0i32)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.EBADF,
+    }
+}
+
+priv fn pid_is_reaped(pid: i32) -> bool needs { std.sys.ProcSys } {
+    if !is_posix() { return true }
+    try {
+        let _ = std.sys.ProcSys.send_signal(pid, 0i32)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+}
+
+priv fn require_posix_fd(p: Pty) -> i32 {
+    match p.wait_handle() {
+        .PosixFd(fd) => fd,
+        .WindowsPipe(_) => -1i32,
+    }
+}
+
+priv fn nap_10ms() needs { std.sys.SleepSys } {
+    if is_posix() {
+        let _ = std.sys.SleepSys.usleep(10_000i32)
+    }
+}
+
+priv fn wait_fd_readable(fd: i32, timeout_ms: u64) -> bool needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return false }
+    let fds: std.os.PollBatch = std.os.poll_batch(fd, std.os.POLLIN)
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        fds.items[0].revents = 0i16
+        let now: u64 = std.perf.now_ns()
+        let left_ms: i32 = if now >= deadline {
+            0i32
+        } else {
+            ((deadline - now - 1u64) / 1_000_000u64 + 1u64).to_i32()
+        }
+        let rc: i32 = try {
+            std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), left_ms)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { -1i32 } else { return false }
+        }
+        if rc > 0i32 { return (fds.items[0].revents & std.os.POLLIN) != 0i16 }
+        if rc == 0i32 && (left_ms == 0i32 || std.perf.now_ns() >= deadline) { return false }
+    }
+}
+
+priv fn wait_pid_gone(pid: i32, max_polls: u64) -> bool needs { std.sys.ProcSys, std.sys.SleepSys } {
+    if pid <= 0i32 || !is_posix() { return true }
+    for _ in 0u64..max_polls {
+        if pid_is_reaped(pid) { return true }
+        nap_10ms()
+    }
+    pid_is_reaped(pid)
+}
+
+priv fn poll_try_wait(mut p: Pty, max_polls: u64) -> Option<ExitStatus> needs { PtySys, std.sys.SleepSys } {
+    for _ in 0u64..max_polls {
+        let st: Option<ExitStatus> = p.try_wait()
+        if st is .Some(v) { return .Some(v) }
+        nap_10ms()
+    }
+    p.try_wait()
+}
+
+priv fn parse_pos_after(s: str, key: u8) -> i32 {
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i + 1u64 < bytes.len {
+        if bytes[i] == key && bytes[i + 1u64] == 61u8 {
+            let j: u64 = i + 2u64
+            let acc: i64 = 0i64
+            let seen: bool = false
+            while j < bytes.len && bytes[j] >= 48u8 && bytes[j] <= 57u8 {
+                acc = acc * 10i64 + (bytes[j] - 48u8).to_i64()
+                seen = true
+                j += 1u64
+            }
+            if seen && acc > 0i64 && acc <= 2_147_483_647i64 { return acc.to_i32() }
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+// ---------------------------------------------------------------------------
+// Portable pure unit tests (run on every OS)
+// ---------------------------------------------------------------------------
+
+test "WinSize, SpawnOptions, WaitHandle, ProcessId, and ExitStatus helpers" {
+    let ws_def: WinSize = WinSize { rows: 24u16, cols: 80u16 }
+    let ws_new: WinSize = WinSize.new(24u16, 80u16)
+    assert ws_def == ws_new
+    assert ws_def.xpixel == 0u16 && ws_def.ypixel == 0u16
+
+    let opts: SpawnOptions = SpawnOptions {}
+    assert opts.cwd == "" && opts.env == EnvPolicy.Inherit && opts.size == ws_new && opts.raw_win_args is .None
+    let opts2: SpawnOptions = SpawnOptions.new(WinSize.new(30u16, 100u16))
+    assert opts2.size == WinSize.new(30u16, 100u16) && opts2.raw_win_args is .None
+
+    let wh_fd: WaitHandle = .PosixFd(7i32)
+    let wh_win: WaitHandle = .WindowsPipe(0x1234u64)
+    assert wh_fd.as_raw_fd() == .Some(7i32) && wh_fd.as_windows_handle() is .None
+    assert wh_win.as_windows_handle() == .Some(0x1234u64) && wh_win.as_raw_fd() is .None
+    assert wh_fd != wh_win && wh_win == .WindowsPipe(0x1234u64)
+
+    let pid_sample: ProcessId = process_id_from_raw(42u32)
+    let pid_other: ProcessId = process_id_from_raw(99u32)
+    assert ProcessId.raw(pid_sample) == 42u32 && pid_sample.raw() == 42u32
+    assert pid_sample == process_id_from_raw(42u32) && pid_sample != pid_other
+
+    let ok: ExitStatus = .Exited(0u32)
+    let fail137: ExitStatus = .Exited(137u32)
+    let kill9: ExitStatus = .Signaled(9u32)
+    let unk: ExitStatus = .Unknown
+    assert ok.is_success() && ok.code() == .Some(0u32) && ok.signal() is .None
+    assert !fail137.is_success() && fail137.code() == .Some(137u32) && fail137.signal() is .None
+    assert !kill9.is_success() && kill9.code() is .None && kill9.signal() == .Some(9u32)
+    assert fail137 != kill9
+    assert !unk.is_success() && unk.code() is .None && unk.signal() is .None
+
+    assert duration_to_ns(std.time.millis(-50i64)) == 0u64
+    assert duration_to_ns(std.time.millis(0i64)) == 0u64
+    assert duration_to_ns(std.time.millis(25i64)) == 25_000_000u64
+}
+
+test "Windows ConPTY pure helpers pack COORD, map exit codes, HRESULTs, and env blocks" {
+    assert win_pack_coord(WinSize.new(24u16, 80u16)) == 80u32 | (24u32 << 16u32)
+    assert win_pack_coord(WinSize.new(65535u16, 50000u16)) == 32767u32 | (32767u32 << 16u32)
+
+    assert win_exit_status(0u32) == .Exited(0u32)
+    assert win_exit_status(137u32) == .Exited(137u32)
+    assert win_exit_status(0x1234_5678u32) == .Exited(0x1234_5678u32)
+    assert win_exit_status(WIN_KILL_EXIT_CODE) == .Signaled(9u32)
+    assert win_exit_status(0xC000_013Au32) == .Signaled(2u32)
+
+    assert win_hresult_code(-2147024894i32) == 2u32 // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+    assert win_hresult_code(-2147024809i32) == 87u32 // HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER)
+
+    assert win_is_eof_error(109u32) && win_is_eof_error(38u32) && win_is_eof_error(232u32) && win_is_eof_error(233u32)
+    assert !win_is_eof_error(5u32)
+
+    assert win_poll_sleep_ms(1u64) == 1u32
+    assert win_poll_sleep_ms(4_500_000u64) == 5u32
+    assert win_poll_sleep_ms(500_000_000u64) == WIN_POLL_SLICE_MAX_MS.to_u32()
+
+    let base: Vec<str> = ["Path=C:\\old", "KEEP=1"]
+    let over: Vec<(str, str)> = [("PATH", "C:\\new"), ("A", "2")]
+    let block: Vec<u16> = win_merge_env_block(base, over.view_of())
+    assert block.len() >= 2u64
+    assert block[block.len() - 1u64] == 0u16 && block[block.len() - 2u64] == 0u16
+
+    let empty_block: Vec<u16> = win_merge_env_block(Vec.new<str>(), [])
+    assert empty_block.len() == 2u64 && empty_block[0] == 0u16 && empty_block[1] == 0u16
+
+    // S_OK / S_FALSE / zero-code FACILITY_WIN32 fallback for CreatePseudoConsole.
+    assert win_pseudo_console_err(0i32) == WIN_ERROR_GEN_FAILURE
+    assert win_pseudo_console_err(1i32) == WIN_ERROR_GEN_FAILURE
+    assert win_pseudo_console_err(-2147024894i32) == 2u32
+    assert win_pseudo_console_err(-2147024896i32) == WIN_ERROR_GEN_FAILURE
+
+    // STARTUPINFOEXW dwFlags at offset 60 = STARTF_USESTDHANDLES (0x100) in high dword of si[7].
+    assert win_siex_flags_word() == 0x0000_0100_0000_0000u64
+
+    // Recorded last_signal distinguishes Hangup/Interrupt/Quit/Terminate/Kill (1/2/3/15/9).
+    assert win_exit_status_with_signal(WIN_TERM_EXIT_CODE, .Some(.Hangup)) == .Signaled(1u32)
+    assert win_exit_status_with_signal(WIN_TERM_EXIT_CODE, .Some(.Interrupt)) == .Signaled(2u32)
+    assert win_exit_status_with_signal(WIN_TERM_EXIT_CODE, .Some(.Quit)) == .Signaled(3u32)
+    assert win_exit_status_with_signal(WIN_TERM_EXIT_CODE, .Some(.Terminate)) == .Signaled(15u32)
+    assert win_exit_status_with_signal(WIN_TERM_EXIT_CODE, .Some(.Kill)) == .Signaled(9u32)
+    assert win_exit_status_with_signal(WIN_TERM_EXIT_CODE, .None) == .Signaled(2u32)
+    assert win_exit_status_with_signal(WIN_KILL_EXIT_CODE, .Some(.Terminate)) == .Signaled(9u32)
+    assert win_exit_status_with_signal(0u32, .Some(.Terminate)) == .Exited(0u32)
+    assert win_exit_status_with_signal(42u32, .Some(.Interrupt)) == .Exited(42u32)
+}
+
+test "Windows ConPTY rejects batch extensions (incl. trailing dot/space and ADS) and resolves bare names" {
+    assert win_is_disallowed_batch("run.bat")
+    assert win_is_disallowed_batch("run.BAT")
+    assert win_is_disallowed_batch("script.cmd")
+    assert win_is_disallowed_batch("C:\\Scripts\\BUILD.Cmd")
+    assert win_is_disallowed_batch("evil.bat.")
+    assert win_is_disallowed_batch("evil.bat. ")
+    assert win_is_disallowed_batch("evil.cmd... ")
+    assert win_is_disallowed_batch("evil.bat::$$DATA")
+    assert win_is_disallowed_batch("evil.CMD:stream")
+    assert win_is_disallowed_batch("C:\\dir\\run.bat. ::$$DATA")
+    assert win_is_disallowed_batch("\\\\?\\C:\\dir\\run.cmd:foo")
+    assert win_is_disallowed_batch("evil.bat:innocent.exe")
+    assert win_is_disallowed_batch("C:run.bat::$$DATA")
+
+    assert !win_is_disallowed_batch("")
+    assert !win_is_disallowed_batch("cmd.exe")
+    assert !win_is_disallowed_batch("C:\\Windows\\System32\\cmd.exe")
+    assert !win_is_disallowed_batch("foo.bat.exe")
+    assert !win_is_disallowed_batch("bat")
+    assert !win_is_disallowed_batch("cmd")
+
+    assert win_has_ads_colon("evil.exe::$$DATA")
+    assert win_has_ads_colon("C:\\dir\\app.exe:ads")
+    assert win_has_ads_colon("\\\\?\\C:\\dir\\app.exe:ads")
+    assert !win_has_ads_colon("C:\\dir\\app.exe")
+    assert !win_has_ads_colon("\\\\?\\C:\\dir\\app.exe")
+    assert !win_has_ads_colon("\\\\srv\\share\\app.exe")
+    assert !win_has_ads_colon("app.exe")
+
+    assert win_is_bare_name("cmd") && win_is_bare_name("cmd.exe") && win_is_bare_name("my.tool")
+    assert !win_is_bare_name("")
+    assert !win_is_bare_name(".\\cmd.exe") && !win_is_bare_name("./cmd.exe")
+    assert !win_is_bare_name("C:\\cmd.exe") && !win_is_bare_name("C:cmd.exe")
+    assert !win_is_bare_name("dir/cmd")
+
+    assert !win_has_extension("cmd") && !win_has_extension("cmd.") && !win_has_extension("cmd. ")
+    assert win_has_extension("cmd.exe") && win_has_extension("my.tool")
+    assert !win_has_leaf_extension("C:\\dir.with.dots\\cmd")
+    assert win_has_leaf_extension("C:\\dir\\cmd.exe")
+}
+
+test "Windows ConPTY preserves hidden =C:= env entries and pending_out compaction stays 0-alloc when empty" {
+    let base: Vec<str> = [
+        "=C:=C:\\foo",
+        "=D:=D:\\bar",
+        "=ExitCode=00000000",
+        "Path=C:\\old",
+        "KEEP=1",
+    ]
+    let over: Vec<(str, str)> = [("PATH", "C:\\new"), ("A", "2")]
+    let merged: Vec<str> = win_merge_env_lines(base, over.view_of())
+    assert merged.len() == 6u64
+    assert merged[0] == "=C:=C:\\foo"
+    assert merged[1] == "=D:=D:\\bar"
+    assert merged[2] == "=ExitCode=00000000"
+    assert merged[3] == "A=2"
+    assert merged[4] == "KEEP=1"
+    assert merged[5] == "PATH=C:\\new"
+
+    // Hidden-only env block contains both entries separated by a single NUL, ending with double NUL.
+    let hidden_only: Vec<u16> = win_merge_env_block(["=C:=C:\\a", "=D:=D:\\b"], [])
+    let want_len: u64 = 8u64 + 1u64 + 8u64 + 1u64 + 1u64
+    assert hidden_only.len() == want_len
+    assert hidden_only[8] == 0u16 && hidden_only[9] == 61u16
+    assert hidden_only[want_len - 2u64] == 0u16 && hidden_only[want_len - 1u64] == 0u16
+
+    // win_merge_env_block matches std.sys.win_build_env_block and deduplicates identical hidden keys.
+    let dup_hidden: Vec<u16> = win_merge_env_block(["=C:=C:\\old", "=c:=C:\\new", "=D:=D:\\d"], [])
+    let want_hidden: Vec<u16> = std.sys.win_build_env_block(["=c:=C:\\new", "=D:=D:\\d"])
+    assert dup_hidden.len() == want_hidden.len()
+    for i: u64 in 0..dup_hidden.len() {
+        assert dup_hidden[i] == want_hidden[i]
+    }
+
+    // PATH lookup ignores hidden =C:= entries and honors case-insensitive overlay precedence.
+    assert win_lookup_env_value(["=C:=C:\\x", "Path=C:\\sys"], [], "PATH") == "C:\\sys"
+    assert win_lookup_env_value(["=C:=C:\\x", "Path=C:\\sys"], [], "PaTh") == "C:\\sys"
+    assert win_lookup_env_value(["=C:=C:\\x", "Path=C:\\sys"], [], "PAT") == ""
+    assert win_lookup_env_value(["=C:=C:\\x", "Path=C:\\sys"], [], "PATHS") == ""
+    assert win_lookup_env_value(["=C:=C:\\x", "Path=C:\\sys"], [("path", "C:\\over")], "PATH") == "C:\\over"
+    assert win_lookup_env_value(Vec.new<str>(), [], "PATH") == ""
+
+    // pending_out starts 0-alloc, stays 0-alloc on empty take, and compacts at >= half-consumed.
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let off: u64 = 0u64
+    let dst: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert pending.cap() == 0u64
+    assert win_pending_take(mut pending, mut off, mut dst, 16u64) == 0u64
+    assert pending.cap() == 0u64 && off == 0u64
+
+    pending.push_str("abcdefgh")
+    assert win_pending_take(mut pending, mut off, mut dst, 2u64) == 2u64
+    assert off == 2u64 && pending.len() == 8u64
+    assert win_pending_take(mut pending, mut off, mut dst, 2u64) == 2u64
+    assert off == 0u64 && pending.len() == 4u64
+    assert win_pending_take(mut pending, mut off, mut dst, 16u64) == 4u64
+    assert off == 0u64 && pending.len() == 0u64
+    assert std.text.from_utf8_lossy(dst.view_of()) == "abcdefgh"
+}
+
+test "Windows ConPTY WinExitDrain persists across zero-timeout polls and resets on late bytes" {
+    let s: WinExitDrain = .Running
+    // Still running: empty polls and bytes stay Running.
+    s = win_exit_drain_on_empty(s, false, 1000u64)
+    assert s == .Running
+    s = win_exit_drain_on_bytes(s, 1010u64)
+    assert s == .Running
+
+    // First empty poll after child exit enters DrainingUntil(now + 50).
+    s = win_exit_drain_on_empty(s, true, 1000u64)
+    assert s == .DrainingUntil(1050u64)
+    // Repeated zero-timeout polls before deadline keep the original deadline intact.
+    s = win_exit_drain_on_empty(s, true, 1015u64)
+    assert s == .DrainingUntil(1050u64)
+    s = win_exit_drain_on_empty(s, false, 1049u64)
+    assert s == .DrainingUntil(1050u64)
+
+    // Late bytes push the deadline forward to now + 50.
+    s = win_exit_drain_on_bytes(s, 1040u64)
+    assert s == .DrainingUntil(1090u64)
+    s = win_exit_drain_on_empty(s, true, 1089u64)
+    assert s == .DrainingUntil(1090u64)
+
+    // At or past deadline transitions to Eof and stays Eof.
+    s = win_exit_drain_on_empty(s, true, 1090u64)
+    assert s == .Eof
+    assert win_exit_drain_on_empty(s, true, 2000u64) == .Eof
+
+    // Saturates cleanly near u64::MAX.
+    let near_max: u64 = std.u64.MAX - 10u64
+    let sat: WinExitDrain = win_exit_drain_on_empty(.Running, true, near_max)
+    assert sat == .DrainingUntil(std.u64.MAX)
+    assert win_exit_drain_on_bytes(sat, near_max) == .DrainingUntil(std.u64.MAX)
+    assert win_exit_drain_on_empty(sat, true, std.u64.MAX) == .Eof
+}
+
+test "Windows ConPTY overlapped layout, pipe naming, retry errors, and bare PATH candidate order" {
+    assert WIN_OVERLAPPED_U64S * 8u64 == 32u64
+    assert WIN_OVERLAPPED_HEVENT_IDX * 8u64 == 24u64
+    let ov: Vec<u64> = [1u64, 2u64, 3u64, 4u64]
+    win_fill_overlapped(mut ov, 0xCAFE_BABEu64)
+    assert ov.len() == 4u64 && ov[0] == 0u64 && ov[1] == 0u64 && ov[2] == 0u64 && ov[3] == 0xCAFE_BABEu64
+
+    assert win_in_pipe_name(1234u32, 9u64) == "\\\\.\\pipe\\blood-pty-1234-9"
+    assert win_is_pipe_retry_error(WIN_ERROR_PIPE_BUSY)
+    assert win_is_pipe_retry_error(WIN_ERROR_ACCESS_DENIED)
+    assert !win_is_pipe_retry_error(WIN_ERROR_BROKEN_PIPE)
+
+    // Extensionless bare names try name.exe BEFORE bare name in each PATH directory.
+    let cands: Vec<str> = win_bare_candidates("node", "C:\\npm;C:\\bin")
+    assert cands.len() == 4u64
+    assert cands[0] == "C:\\npm\\node.exe"
+    assert cands[1] == "C:\\npm\\node"
+    assert cands[2] == "C:\\bin\\node.exe"
+    assert cands[3] == "C:\\bin\\node"
+
+    // Explicit extension emits only exact name per directory.
+    let ext_cands: Vec<str> = win_bare_candidates("node.exe", "C:\\npm;C:\\bin")
+    assert ext_cands.len() == 2u64
+    assert ext_cands[0] == "C:\\npm\\node.exe"
+    assert ext_cands[1] == "C:\\bin\\node.exe"
+
+    // Empty and relative PATH entries are skipped.
+    let rel_cands: Vec<str> = win_bare_candidates("tool", ";.;rel;C:\\ok")
+    assert rel_cands.len() == 2u64
+    assert rel_cands[0] == "C:\\ok\\tool.exe"
+    assert rel_cands[1] == "C:\\ok\\tool"
+}
+
+test "win_build_cmd_line preserves raw_win_args verbatim and quotes argv otherwise" {
+    let shell_cmd: std.sys.Command = std.sys.Command.win_shell(
+        "C:\\Custom Shell\\cmd.exe",
+        "dir \"C:\\Program Files\" && dir C:\\Windows\\",
+    )
+    let want: str = "\"C:\\Custom Shell\\cmd.exe\" /d /s /c \"dir \"C:\\Program Files\" && dir C:\\Windows\\\""
+    assert win_build_cmd_line(shell_cmd.program, shell_cmd.args.view_of(), shell_cmd.raw_win_args) == want
+    let u16_raw: Vec<u16> = win_build_cmd_utf16(shell_cmd.program, shell_cmd.args.view_of(), shell_cmd.raw_win_args)?
+    assert u16_raw == std.sys.utf8_to_utf16_nul(want)
+
+    // Without raw_win_args, argv entries still use MSVCRT quoting (e.g. PowerShell/bash).
+    assert win_build_cmd_line("pwsh.exe", ["-NoLogo", "-Command", "a b\\"], .None) == "pwsh.exe -NoLogo -Command \"a b\\\\\""
+}
+
+// ---------------------------------------------------------------------------
+// Live POSIX integration tests
+// ---------------------------------------------------------------------------
+
+test "spawn validates inputs and reports missing executables or unsupported OS" {
+    provide { PtySys, std.os.Libc } {
+        if std.os.target_os() > 2u8 {
+            assert spawn_err("/bin/sh", [], SpawnOptions {}) == std.sys.IoKind.Other { code: std.os.ENOSYS }
+        } else {
+            assert spawn_err("", [], SpawnOptions {}) is std.sys.IoKind.NotFound
+            assert spawn_err("a\0b", [], SpawnOptions {}) is std.sys.IoKind.Invalid
+            assert spawn_err("sh", ["a\0b"], SpawnOptions {}) is std.sys.IoKind.Invalid
+            assert spawn_err("sh", [], SpawnOptions { cwd: "a\0b" }) is std.sys.IoKind.Invalid
+            assert spawn_err("sh", [], SpawnOptions { raw_win_args: .Some("a\0b") }) is std.sys.IoKind.Invalid
+            assert spawn_err("sh", [], SpawnOptions { env: .Overlay([("", "v")]) }) is std.sys.IoKind.Invalid
+            assert spawn_err("sh", [], SpawnOptions { env: .Overlay([("A=B", "v")]) }) is std.sys.IoKind.Invalid
+            assert spawn_err("sh", [], SpawnOptions { env: .Overlay([("A", "a\0b")]) }) is std.sys.IoKind.Invalid
+            assert spawn_err("sh", [], SpawnOptions { env: .Clear([("", "v")]) }) is std.sys.IoKind.Invalid
+            if is_posix() {
+                assert spawn_err("/nonexistent-blood-pty-bin-xyz", [], SpawnOptions {}) is std.sys.IoKind.NotFound
+                assert spawn_err("/bin/sh", ["-c", "true"], SpawnOptions { cwd: "/nonexistent-blood-pty-dir-xyz" }) is std.sys.IoKind.NotFound
+            } else {
+                assert spawn_err("bad\"exe", [], SpawnOptions {}) is std.sys.IoKind.Invalid
+                assert spawn_err("evil.bat", [], SpawnOptions {}) is std.sys.IoKind.Invalid
+                assert spawn_err("evil.cmd. ::$$DATA", [], SpawnOptions {}) is std.sys.IoKind.Invalid
+            }
+        }
+    }
+}
+
+test "spawn reports initial WinSize, WaitHandle, ProcessId, interactive I/O, is_eof, and ExitStatus" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        let p: Pty = Pty.spawn(
+            "/bin/sh",
+            ["-c", "stty size; echo hello; read line; echo got:$$line; exit 7"],
+            SpawnOptions.new(WinSize.new(31u16, 107u16)),
+        )?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let pid_u32: u32 = p.process_id().raw()
+        let child_pid: i32 = pid_u32.to_i32()
+        assert fd >= 0i32 && pid_u32 > 0u32
+        assert p.wait_handle() == .PosixFd(fd)
+        assert !p.is_eof()
+        let flags: i32 = std.os.Libc.fcntl(fd, 1i32, 0i32)?
+        assert (flags & std.os.FD_CLOEXEC) != 0i32
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out1: str = read_until_contains(mut p, mut buf, "hello", std.time.seconds(5i64))?
+        assert out1.contains("31 107") && out1.contains("hello")
+
+        p.write_all(b"world\n")?
+        let out2: str = read_until_contains(mut p, mut buf, "got:world", std.time.seconds(5i64))?
+        assert out2.contains("got:world")
+
+        while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+        assert p.is_eof()
+        assert p.read_some(mut buf)? == 0u64
+        assert p.read_within(mut buf, std.time.millis(0i64))? == 0u64
+
+        let status: ExitStatus = Pty.close(move p)
+        assert status == .Exited(7u32)
+        assert fd_is_closed(fd)
+        assert pid_is_reaped(child_pid)
+    }
+}
+
+test "exit code 137 is ExitStatus.Exited(137) and distinct from Signaled(SIGKILL)" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        let p: Pty = Pty.spawn("/bin/sh", ["-c", "exit 137"], SpawnOptions {})?
+        errdefer abort_quiet(move p)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+        let st: ExitStatus = Pty.close(move p)
+        assert st == .Exited(137u32)
+        assert st.code() == .Some(137u32)
+        assert st.signal() is .None
+        assert st != .Signaled(std.sys.SIGKILL.to_u32())
+    }
+}
+
+test "try_wait is non-blocking, caches status idempotently, blocks signal, and close returns cached status" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys, std.sys.SleepSys } {
+        let p: Pty = Pty.spawn(
+            "/bin/sh",
+            ["-c", "echo ready; read go; exit 42"],
+            SpawnOptions {},
+        )?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let child_pid: i32 = p.process_id().raw().to_i32()
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: str = read_until_contains(mut p, mut buf, "ready", std.time.seconds(5i64))?
+        assert out.contains("ready")
+        assert p.try_wait() is .None
+
+        p.write_all(b"go\n")?
+        while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+
+        let first: Option<ExitStatus> = poll_try_wait(mut p, 200u64)
+        assert first == .Some(.Exited(42u32))
+        // Repeated try_wait returns cached status and does not waitpid a potentially recycled PID.
+        assert p.try_wait() == .Some(.Exited(42u32))
+        assert pid_is_reaped(child_pid)
+
+        let sig_err: std.sys.IoKind = try {
+            Pty.signal(mut p, .Terminate)?
+            std.sys.IoKind.Other { code: 0i32 }
+        } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        assert sig_err == std.sys.io_of(std.os.ESRCH, "").kind
+
+        let final_st: ExitStatus = Pty.close(move p)
+        assert final_st == .Exited(42u32)
+        assert fd_is_closed(fd)
+    }
+}
+
+test "signal delivers Terminate and Kill to running child without closing PTY" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys, std.sys.SleepSys } {
+        // Terminate
+        {
+            let p1: Pty = Pty.spawn("/bin/sh", ["-c", "echo up; exec sleep 30"], SpawnOptions {})?
+            errdefer abort_quiet(move p1)
+            let fd1: i32 = require_posix_fd(p1)
+            let buf1: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = read_until_contains(mut p1, mut buf1, "up", std.time.seconds(5i64))?
+            p1.signal(.Terminate)?
+            assert !fd_is_closed(fd1)
+            let st1: Option<ExitStatus> = poll_try_wait(mut p1, 300u64)
+            assert st1 == .Some(.Signaled(std.os.SIGTERM.to_u32()))
+            assert Pty.close(move p1) == .Signaled(std.os.SIGTERM.to_u32())
+            assert fd_is_closed(fd1)
+        }
+
+        // Kill (even when SIGTERM is ignored)
+        {
+            let p2: Pty = Pty.spawn("/bin/sh", ["-c", "trap '' TERM; echo up2; exec sleep 30"], SpawnOptions {})?
+            errdefer abort_quiet(move p2)
+            let fd2: i32 = require_posix_fd(p2)
+            let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = read_until_contains(mut p2, mut buf2, "up2", std.time.seconds(5i64))?
+            p2.signal(.Kill)?
+            assert !fd_is_closed(fd2)
+            let st2: Option<ExitStatus> = poll_try_wait(mut p2, 300u64)
+            assert st2 == .Some(.Signaled(std.sys.SIGKILL.to_u32()))
+            assert Pty.kill_and_close(move p2) == .Signaled(std.sys.SIGKILL.to_u32())
+            assert fd_is_closed(fd2)
+        }
+    }
+}
+
+test "resize updates terminal size and cwd and EnvPolicy.Overlay apply to child" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        let p: Pty = Pty.spawn(
+            "/bin/sh",
+            ["-c", "pwd; printf 'v=%s\\n' \"$$PTY_TEST_VAR\"; read go; stty size"],
+            SpawnOptions {
+                cwd: "/tmp",
+                env: .Overlay([("PTY_TEST_VAR", "first"), ("PTY_TEST_VAR", "second")]),
+                size: WinSize.new(24u16, 80u16),
+            },
+        )?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let child_pid: i32 = p.process_id().raw().to_i32()
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out1: str = read_until_contains(mut p, mut buf, "v=second", std.time.seconds(5i64))?
+        assert out1.contains("/tmp") && out1.contains("v=second")
+
+        p.resize(WinSize.new(42u16, 132u16))?
+        p.write_all(b"go\n")?
+        let out2: str = read_until_contains(mut p, mut buf, "42 132", std.time.seconds(5i64))?
+        assert out2.contains("42 132")
+        while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+
+        assert Pty.close(move p).is_success()
+        assert fd_is_closed(fd)
+        assert pid_is_reaped(child_pid)
+    }
+}
+
+test "EnvPolicy.Clear starts from an empty environment without inherited PATH or HOME" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        {
+            let p: Pty = Pty.spawn(
+                "/bin/sh",
+                ["-c", "printf 'H=%s P=%s K=%s\\n' \"$${HOME-unset}\" \"$${PATH-unset}\" \"$${ONLY_KEY-unset}\""],
+                SpawnOptions {
+                    env: .Clear([("ONLY_KEY", "a"), ("ONLY_KEY", "b")]),
+                },
+            )?
+            errdefer abort_quiet(move p)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+            let out: str = std.text.from_utf8_lossy(buf.view_of())
+            assert out.contains("H=unset") && out.contains("K=b")
+            assert Pty.close(move p).is_success()
+        }
+
+        // Verify raw envp directly with `env` (no shell startup defaults).
+        {
+            let p2: Pty = Pty.spawn(
+                "/usr/bin/env",
+                [],
+                SpawnOptions {
+                    env: .Clear([("ONLY_A", "1"), ("ONLY_B", "2"), ("ONLY_A", "3")]),
+                },
+            )?
+            errdefer abort_quiet(move p2)
+            let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+            while p2.read_within(mut buf2, std.time.seconds(5i64))? > 0u64 { () }
+            let out2: str = std.text.from_utf8_lossy(buf2.view_of())
+            assert out2.contains("ONLY_A=3") && out2.contains("ONLY_B=2")
+            assert !out2.contains("PATH=") && !out2.contains("HOME=")
+            assert Pty.close(move p2).is_success()
+        }
+
+        // Completely empty environment.
+        {
+            let p3: Pty = Pty.spawn("/usr/bin/env", [], SpawnOptions { env: .Clear([]) })?
+            errdefer abort_quiet(move p3)
+            let buf3: std.bytes.Bytes = std.bytes.Bytes.new()
+            while p3.read_within(mut buf3, std.time.seconds(5i64))? > 0u64 { () }
+            let out3: str = std.text.from_utf8_lossy(buf3.view_of())
+            assert !out3.contains("=")
+            assert Pty.close(move p3).is_success()
+        }
+    }
+}
+
+test "read_within honors Duration timeout (negative, zero, positive) and kill_and_close reaps cleanly" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        let p: Pty = Pty.spawn("/bin/sh", ["-c", "echo ready; exec sleep 30"], SpawnOptions {})?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let child_pid: i32 = p.process_id().raw().to_i32()
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: str = read_until_contains(mut p, mut buf, "\n", std.time.seconds(5i64))?
+        assert out.contains("ready")
+        let before: u64 = buf.len()
+
+        for d in [std.time.millis(-10i64), std.time.millis(0i64), std.time.millis(50i64)] {
+            let start: u64 = std.perf.now_ns()
+            let timed_out: bool = try {
+                let _ = p.read_within(mut buf, d)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.TimedOut,
+            }
+            assert timed_out
+            let want_ns: u64 = duration_to_ns(d)
+            assert std.perf.now_ns() - start >= want_ns
+            assert buf.len() == before
+        }
+
+        let status: ExitStatus = Pty.kill_and_close(move p)
+        assert status == .Signaled(std.sys.SIGKILL.to_u32())
+        assert fd_is_closed(fd)
+        assert pid_is_reaped(child_pid)
+    }
+}
+
+test "spawn resolves PATH past short env entries and reports missing command" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        let p: Pty = Pty.spawn(
+            "sh",
+            ["-c", "printf 'a=%s b=%s\\n' \"$$A\" \"$$B\""],
+            SpawnOptions {
+                env: .Overlay([("A", ""), ("B", "1"), ("PA", ""), ("PAT", ""), ("PATH", "/usr/bin:/bin")]),
+            },
+        )?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let child_pid: i32 = p.process_id().raw().to_i32()
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+        let out: str = std.text.from_utf8_lossy(buf.view_of())
+        assert out.contains("a= b=1")
+
+        assert Pty.close(move p).is_success()
+        assert fd_is_closed(fd)
+        assert pid_is_reaped(child_pid)
+
+        assert spawn_err(
+            "nonexistent-blood-pty-bin-xyz",
+            [],
+            SpawnOptions { env: .Overlay([("A", ""), ("PA", "1"), ("PATH", "/usr/bin:/bin")]) },
+        ) is std.sys.IoKind.NotFound
+    }
+}
+
+test "spawn resets ignored and blocked SIGUSR1 in child" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        let block: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        block.words[0] = 1u64 << (std.os.SIGUSR1 - 1i32).to_u64()
+        let prev_mask: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut block, mut prev_mask)
+        defer {
+            let restore: std.sys.SigSet = prev_mask
+            let scratch: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+            let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut restore, mut scratch)
+        }
+        let prev_disp: u64 = std.sys.ProcSys.signal(std.os.SIGUSR1, std.os.SIG_IGN)
+        defer { let _ = std.sys.ProcSys.signal(std.os.SIGUSR1, prev_disp) }
+
+        let p: Pty = Pty.spawn("/bin/sh", ["-c", "kill -s USR1 $$$$; echo survived"], SpawnOptions {})?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let child_pid: i32 = p.process_id().raw().to_i32()
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+        let out: str = std.text.from_utf8_lossy(buf.view_of())
+        assert !out.contains("survived")
+
+        assert Pty.close(move p) == .Signaled(std.os.SIGUSR1.to_u32())
+        assert fd_is_closed(fd)
+        assert pid_is_reaped(child_pid)
+    }
+}
+
+test "kill_and_close signals session child in a separate process group ignoring SIGHUP" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys, std.sys.SleepSys } {
+        let p: Pty = Pty.spawn(
+            "/bin/sh",
+            [
+                "-c",
+                "trap '' HUP; set -m; sleep 10 & g=$$!; pg=$$(ps -o pgid= -p \"$$g\" | tr -d ' '); printf 'G=%s P=%s\\n' \"$$g\" \"$$pg\"; exec sleep 10",
+            ],
+            SpawnOptions {},
+        )?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let child_pid: i32 = p.process_id().raw().to_i32()
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: str = read_until_contains(mut p, mut buf, "\n", std.time.seconds(5i64))?
+        let gpid: i32 = parse_pos_after(out, 71u8)
+        let gpgid: i32 = parse_pos_after(out, 80u8)
+        assert gpid > 1i32 && gpid != child_pid && gpgid == gpid
+        let gpid_gone: bool = false
+        defer {
+            if !gpid_gone && !pid_is_reaped(gpid) {
+                let _ = try { std.sys.ProcSys.send_signal(-gpid, std.sys.SIGKILL)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+            }
+        }
+        assert !pid_is_reaped(gpid)
+
+        assert Pty.kill_and_close(move p) == .Signaled(std.sys.SIGKILL.to_u32())
+        assert fd_is_closed(fd)
+        assert pid_is_reaped(child_pid)
+        gpid_gone = wait_pid_gone(gpid, 200u64)
+        assert gpid_gone
+    }
+}
+
+test "signal after child exit (before try_wait) caches status and fails ESRCH; pid <= 1 fails EINVAL" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys, std.sys.SleepSys } {
+        // Direct PID guard: reject pid <= 1 with EINVAL before touching waitpid/kill.
+        for bad_pid in [-42i32, -1i32, 0i32, 1i32] {
+            let ex: i32 = 1i32
+            let k: i32 = 1i32
+            let v: u32 = 7u32
+            assert PtySys.signal(bad_pid, 3i32, mut ex, mut k, mut v) == std.os.EINVAL
+            assert ex == 0i32 && k == 0i32 && v == 0u32
+        }
+
+        // Spawn a short-lived child, drain to EOF without calling try_wait, let it become a zombie,
+        // then call Pty.signal(mut p, .Terminate): must reap/cache Exited(19) and return ESRCH.
+        let p: Pty = Pty.spawn("/bin/sh", ["-c", "echo done; exit 19"], SpawnOptions {})?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let child_pid: i32 = p.process_id().raw().to_i32()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+        for _ in 0u64..15u64 { nap_10ms() }
+
+        let sig_err: std.sys.IoKind = try {
+            Pty.signal(mut p, .Terminate)?
+            std.sys.IoKind.Other { code: 0i32 }
+        } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        assert sig_err == std.sys.io_of(std.os.ESRCH, "").kind
+        assert pid_is_reaped(child_pid)
+        assert p.try_wait() == .Some(.Exited(19u32))
+        assert Pty.close(move p) == .Exited(19u32)
+        assert fd_is_closed(fd)
+    }
+}
+
+test "kill_and_close with unread child output returns Signaled(SIGKILL) promptly" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        let p: Pty = Pty.spawn("/bin/sh", ["-c", "echo hi; exec sleep 30"], SpawnOptions {})?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let child_pid: i32 = p.process_id().raw().to_i32()
+        assert wait_fd_readable(fd, 5000u64)
+        let start: u64 = std.perf.now_ns()
+        let status: ExitStatus = Pty.kill_and_close(move p)
+        let elapsed_ns: u64 = std.perf.now_ns() - start
+        assert status == .Signaled(std.sys.SIGKILL.to_u32())
+        assert elapsed_ns < 2_000_000_000u64
+        assert fd_is_closed(fd)
+        assert pid_is_reaped(child_pid)
+    }
+}
+
+test "spawn refuses SIGCHLD = SIG_IGN auto-reaping with Invalid" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        let prev: u64 = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_IGN)
+        defer { let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, prev) }
+        assert spawn_err("/bin/sh", ["-c", "true"], SpawnOptions {}) is std.sys.IoKind.Invalid
+    }
+}
+
+test "win_cancel_write_outcome keeps partial bytes and win_write_some fails Unsupported off Windows" {
+    assert win_cancel_write_outcome(true, 17u32, false) == .Wrote(17u32)
+    assert win_cancel_write_outcome(true, 17u32, true) == .Wrote(17u32)
+    assert win_cancel_write_outcome(true, 0u32, false) == .WouldBlock
+    assert win_cancel_write_outcome(true, 0u32, true) == .BrokenPipe
+    assert win_cancel_write_outcome(false, 0u32, false) == .WouldBlock
+    assert win_cancel_write_outcome(false, 9u32, false) == .WouldBlock
+    assert win_cancel_write_outcome(false, 0u32, true) == .BrokenPipe
+
+    if std.os.target_os() != 2u8 {
+        provide { PtySys } {
+            let st: WinPty = WinPty {
+                h_pc: 0u64,
+                h_in_w: 0u64,
+                h_out_r: 0u64,
+                h_write_ev: 0u64,
+                h_proc: 0u64,
+                h_job: 0u64,
+                child_pid: 0u32,
+                last_signal: .None,
+            }
+            let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+            let pending_off: u64 = 0u64
+            let drain: WinExitDrain = .Running
+            let is_unsupported: bool = try {
+                let _ = win_write_some(st, "cmd.exe", b"hi", mut pending, mut pending_off, mut drain)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Other { code: std.os.ENOSYS },
+            }
+            assert is_unsupported
+        }
+    }
+}
+
+test "Pty.write_some returns 0 on empty input and writes bytes on POSIX" {
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        let p: Pty = Pty.spawn("/bin/sh", ["-c", "read line; printf 'ok:%s\n' \"$$line\""], SpawnOptions.new(WinSize.new(24u16, 80u16)))?
+        errdefer abort_quiet(move p)
+        assert p.write_some(b"")? == 0u64
+        let payload: [u8] = b"partial\n"
+        let sent: u64 = 0u64
+        while sent < payload.len {
+            let n: u64 = p.write_some(payload[sent..payload.len])?
+            assert n > 0u64 && n <= payload.len - sent
+            sent += n
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: str = read_until_contains(mut p, mut buf, "ok:partial", std.time.seconds(5i64))?
+        assert out.contains("ok:partial")
+        while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+        let status: ExitStatus = Pty.close(move p)
+        assert status == .Exited(0u32)
+    }
+}
+
+test "Pty.line_mode and Pty.echo_state track ICANON and ECHO on POSIX, and return Unknown on EOF or bad fd" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { PtySys, std.os.Libc } {
+        assert PtySys.line_mode(-1i32) == -1i32
+        let p: Pty = Pty.spawn(
+            "/bin/sh",
+            [
+                "-c",
+                "echo MODE_INIT; read a; stty icanon -echo; echo MODE_CNE; read b; stty -icanon -echo min 1 time 0; echo MODE_RNE; read c; stty -icanon echo min 1 time 0; echo MODE_RE; read d; stty icanon echo; echo MODE_CE; read e",
+            ],
+            SpawnOptions.new(WinSize.new(24u16, 80u16)),
+        )?
+        errdefer abort_quiet(move p)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = read_until_contains(mut p, mut buf, "MODE_INIT", std.time.seconds(5i64))?
+        assert p.line_mode() == .CanonicalEcho
+        assert !p.line_mode().is_password_prompt()
+        assert p.echo_state() == .Enabled
+
+        p.write_all(b"\n")?
+        let _ = read_until_contains(mut p, mut buf, "MODE_CNE", std.time.seconds(5i64))?
+        assert p.line_mode() == .CanonicalNoEcho
+        assert p.line_mode().is_password_prompt()
+        assert p.echo_state() == .Disabled
+
+        p.write_all(b"\n")?
+        let _ = read_until_contains(mut p, mut buf, "MODE_RNE", std.time.seconds(5i64))?
+        assert p.line_mode() == .RawNoEcho
+        assert !p.line_mode().is_password_prompt()
+        assert p.echo_state() == .Disabled
+
+        p.write_all(b"\n")?
+        let _ = read_until_contains(mut p, mut buf, "MODE_RE", std.time.seconds(5i64))?
+        assert p.line_mode() == .RawEcho
+        assert !p.line_mode().is_password_prompt()
+        assert p.echo_state() == .Enabled
+
+        p.write_all(b"\n")?
+        let _ = read_until_contains(mut p, mut buf, "MODE_CE", std.time.seconds(5i64))?
+        assert p.line_mode() == .CanonicalEcho
+        assert !p.line_mode().is_password_prompt()
+        assert p.echo_state() == .Enabled
+
+        p.write_all(b"\n")?
+        while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+        assert p.is_eof()
+        assert p.line_mode() == .Unknown
+        assert !p.line_mode().is_password_prompt()
+        assert p.echo_state() == .Unknown
+
+        let status: ExitStatus = Pty.close(move p)
+        assert status == .Exited(0u32)
+    }
+}
+
+priv fn pt_parse_pos_pids_framed(out: str) -> Vec<(i32, i32)> fails { std.NotFound } {
+    let pairs: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+    let s_idx: u64 = std.text.find(out, "PIDS:")?
+    let body_start: u64 = s_idx + 5u64
+    let rest: str = out[body_start..out.len()].clone()
+    let e_idx: u64 = std.text.find(rest, ":END")?
+    let frame: str = rest[0u64..e_idx].clone()
+    let nums: Vec<i32> = Vec.new<i32>()
+    let cur: i64 = 0i64
+    let in_num: bool = false
+    let i: u64 = 0u64
+    while i < frame.len() {
+        let b: u8 = frame.byte(i)
+        if b >= 0x30u8 && b <= 0x39u8 {
+            if cur <= 2147483647i64 {
+                cur = cur * 10i64 + (b - 0x30u8).to_i64()
+            }
+            in_num = true
+        } else if in_num {
+            if cur > 1i64 && cur <= 2147483647i64 {
+                nums.push(cur.to_i32())
+            }
+            cur = 0i64
+            in_num = false
+        }
+        i += 1u64
+    }
+    if in_num && cur > 1i64 && cur <= 2147483647i64 {
+        nums.push(cur.to_i32())
+    }
+    let k: u64 = 0u64
+    while k + 1u64 < nums.len() {
+        pairs.push((nums[k], nums[k + 1u64]))
+        k += 2u64
+    }
+    pairs
+}
+
+test "pgrp_set grows past 64/128, deduplicates, and stops cleanly at max_cap" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { PtySys } {
+        assert PtySys.test_pgrp_set_probe() == 0i32
+    }
+}
+
+test "kill_and_close signals past 64 distinct SIGHUP-ignoring process groups" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys, std.sys.SleepSys } {
+        let p: Pty = Pty.spawn(
+            "/bin/sh",
+            [
+                "-c",
+                r#"mode=''; if ps -o pid=,pgid= -p "$$" >/dev/null 2>&1; then mode=ps; elif [ -r /proc/self/stat ]; then mode=proc; else printf 'PIDS:SKIP_NO_PS:END\n'; exec sleep 10; fi; trap '' HUP; set -m; i=0; csv=''; list=''; while [ "$i" -lt 70 ]; do sleep 10 & pid="$!"; list="$list $pid"; if [ -z "$csv" ]; then csv="$pid"; else csv="$csv,$pid"; fi; i=$((i+1)); done; if [ "$mode" = ps ] && ps_out="$(ps -o pid=,pgid= -p "$csv" 2>/dev/null)" && [ -n "$ps_out" ]; then printf 'PIDS:%s:END\n' "$(printf '%s\n' "$ps_out" | tr '\n' ';')"; elif [ -r /proc/self/stat ]; then set -f; res=''; for q in $list; do if [ -r "/proc/$q/stat" ] && IFS= read -r rest < "/proc/$q/stat" 2>/dev/null; then case "$rest" in *') '*) rest="${rest##*) }"; set -- $rest; [ -n "$3" ] && res="$res $q $3;" ;; esac; fi; done; printf 'PIDS:%s:END\n' "$res"; else kill -9 $list 2>/dev/null || true; printf 'PIDS:SKIP_NO_PS:END\n'; fi; exec sleep 10"#,
+            ],
+            SpawnOptions {},
+        )?
+        // `abort_quiet` signals only verified session members while `child_pid` stays pinned,
+        // avoiding blind PID-based kills that could hit a recycled PID after reaping.
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let child_pid: i32 = p.process_id().raw().to_i32()
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: str = read_until_contains(mut p, mut buf, ":END", std.time.seconds(10i64))?
+        if out.contains("PIDS:SKIP_NO_PS:END") {
+            let _ = Pty.kill_and_close(move p)
+            assert pid_is_reaped(child_pid)
+            return ()
+        }
+        let pairs: Vec<(i32, i32)> = pt_parse_pos_pids_framed(out) ?? Vec.new<(i32, i32)>()
+
+        let shape_ok: bool = pairs.len() == 70u64
+        let i: u64 = 0u64
+        while shape_ok && i < pairs.len() {
+            let (gp, pg) = pairs[i]
+            if gp <= 1i32 || gp == child_pid || pg != gp {
+                shape_ok = false
+            }
+            let prev: u64 = 0u64
+            while shape_ok && prev < i {
+                let (_, prev_pg) = pairs[prev]
+                if prev_pg == pg {
+                    shape_ok = false
+                }
+                prev += 1u64
+            }
+            i += 1u64
+        }
+
+        // Always terminate and reap the session while `child_pid` is pinned before asserting.
+        let kill_st: ExitStatus = Pty.kill_and_close(move p)
+        assert shape_ok
+        assert kill_st == .Signaled(std.sys.SIGKILL.to_u32())
+        assert fd_is_closed(fd)
+        assert pid_is_reaped(child_pid)
+
+        let j: u64 = 0u64
+        while j < pairs.len() {
+            let (gp, _) = pairs[j]
+            assert wait_pid_gone(gp, 300u64)
+            j += 1u64
+        }
+    }
+}
+
+test "Pty.spawn(Clear) and Pty.kill_and_close run on PoolTasks workers via channel handoff" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: Pty = Pty.spawn("/bin/sh", ["-c", "exec sleep 15"], SpawnOptions { env: .Clear([]) })?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let child_pid: i32 = p.process_id().raw().to_i32()
+        let in_ch: std.sync.Channel<Pty> = std.sync.Channel.new<Pty>(1u64)
+        let done_ch: std.sync.Channel<ExitStatus> = std.sync.Channel.new<ExitStatus>(1u64)
+        let spawn_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+        let st: ExitStatus = ExitStatus.Unknown
+        let worker_spawn_ok: bool = false
+        match in_ch.try_send(move p) {
+            .Ok(_) => {
+                in_ch.close()
+                scope {
+                    let closer: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        let res: ExitStatus = try {
+                            let wp: Pty = in_ch.recv()?
+                            Pty.kill_and_close(move wp)
+                        } catch {
+                            std.sync.ChannelClosed {} => ExitStatus.Unknown,
+                        }
+                        let _ = done_ch.try_send(res)
+                    }
+                    let spawner: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        let ok: bool = try {
+                            let wp2: Pty = Pty.spawn(
+                                "/bin/sh",
+                                ["-c", "exec sleep 15"],
+                                SpawnOptions { env: .Clear([("BLOOD_PTY_W", "1")]) },
+                            )?
+                            Pty.kill_and_close(move wp2) == .Signaled(std.sys.SIGKILL.to_u32())
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        let _ = spawn_ch.try_send(ok)
+                    }
+                    // Block on the completion channels before `join_ok` so the pool's work-stealing
+                    // waiter (`pool_help_on`) cannot execute the forked teardowns inline on us.
+                    st = try { done_ch.recv()? } catch { std.sync.ChannelClosed {} => ExitStatus.Unknown }
+                    worker_spawn_ok = try { spawn_ch.recv()? } catch { std.sync.ChannelClosed {} => false }
+                    std.tasks.Task.join_ok<()>(move closer)
+                    std.tasks.Task.join_ok<()>(move spawner)
+                }
+            }
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                abort_quiet(move item)
+            }
+        }
+        std.sync.Channel.close_drain<Pty>(move in_ch, |move leftover: Pty| { abort_quiet(move leftover) })
+        std.sync.Channel.release<ExitStatus>(move done_ch)
+        std.sync.Channel.release<bool>(move spawn_ch)
+        assert worker_spawn_ok
+        assert st == .Signaled(std.sys.SIGKILL.to_u32())
+        assert fd_is_closed(fd)
+        assert pid_is_reaped(child_pid)
+    }
+}

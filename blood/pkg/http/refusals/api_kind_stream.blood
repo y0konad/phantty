@@ -1,0 +1,8 @@
+/// @derive(http.Api) must refuse legacy .stream for route kind: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service KindStreamApi {
+    @http.get(path: "/s", kind: .stream)
+    fn show() -> str
+}

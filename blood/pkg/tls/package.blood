@@ -1,0 +1,15 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// `tls`: TLS 1.3 (RFC 8446) and X.509 path validation (RFC 5280), sans-I/O, over `std` alone.
+/// All record ciphers are Blood. Declares `caps: [.Fs]` solely because `TrustStore.system()`
+/// requests `std.sys.TlsRoots` (which currently widens from `.Fs`); no non-test function requests
+/// `std.sys.Fs` or any other host service, and only tests request broader host access.
+Package {
+    name: "tls"
+    caps: [.Fs]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    batches: [
+        Batch { name: "tls", include: ["pkg/tls/*.blood"], exclude: ["pkg/tls/*_tests.blood"] }
+    ]
+}

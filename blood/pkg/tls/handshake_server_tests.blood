@@ -1,0 +1,1400 @@
+/// Deterministic in-process client/server tests for the TLS 1.3 server.
+namespace tls
+
+priv const SHT_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const SHT_ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const SHT_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+priv const SHT_P256_LEAF: str = "3082018a30820130a003020102021437ec303eb65dd370c749d750b0509263d15f475a300a06082a8648ce3d04030230233121301f06035504030c18426c6f6f6420544c532050323536205465737420526f6f74301e170d3236313231303036313730305a170d3336313230373036313730305a30173115301306035504030c0c6578616d706c652e746573743059301306072a8648ce3d020106082a8648ce3d030107034200042b476e6fd97910b3ee7a4d2db6c089025f8b593691a9e20fd0fa3adf456eacc438df0ffcb9efaa405562f1644de1a32bf61f16d18b4414fbe2d9c665d6ab5811a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d0403020348003045022100971b7a0bfaf2a602ac155338c361dfd390c6976095bb5baaff4aa8931bb522ea0220384b76857bc5b598d0e0dc5c4d029d7eda2b308004ea074127dc7e89d1bf2bb4"
+priv const SHT_P256_ROOT: str = "3082018a30820130a003020102021465fddcfc206922fa4e087ba8034a3a29a17af7f0300a06082a8648ce3d04030230233121301f06035504030c18426c6f6f6420544c532050323536205465737420526f6f74301e170d3236313231303036313730305a170d3336313230373036313730305a30233121301f06035504030c18426c6f6f6420544c532050323536205465737420526f6f743059301306072a8648ce3d020106082a8648ce3d03010703420004009f276be367fe99c8d7c8163140bb7f4f7b1f1f17dd5009beed6f6439a4b779805da9371bd71947120ac29eb95e7b5f1a1fe9d6c0a390335e89b041caa0d78fa3423040301d0603551d0e0416041468014b063b4347c956428b1212e4515f598a3bde300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d0403020348003045022100a64b2b1a7d2324688e19cebb7a06ea45dca9f58f464a9745fd472d2f8800e3a50220795b51a8e5c706f8188d4c467602e15cb992ba4b607baf58047b475256c34ccc"
+priv const SHT_P256_KEY: str = "af5b7ef2d7289b5bd77e79accf831a190aee3354c6ad19b83388bfd4556e9d6f"
+
+priv const SHT_CLIENT_SEED: str = "a2b8478c962f4d465fcd895b322a03e219ecea6ed9de98abb1051f04b0e400f7"
+priv const SHT_SERVER_SEED: str = "86016c5fb70e34a0e75cfc39bb10a1f6790466a7926d9867f13e47a2eb8a4556"
+
+priv fn sht_now() -> std.time.Timestamp { std.time.Timestamp { ns: 1800000000i64 * 1000000000 } }
+
+priv fn sht_server_with(move suites: Vec<CipherSuite>, move groups: Vec<Group>) -> TlsServer fails { ServerConfigError } {
+    TlsServer.from_config(ServerConfig {
+        identities: [ServerIdentity { chain: [hex(SHT_LEAF)], key: ServerKey.ed25519(hex32(SHT_KEY)), names: ["example.test"] }],
+        fallback: Option.Some(0), suites, groups,
+    })?
+}
+
+priv fn sht_server() -> TlsServer fails { ServerConfigError } { sht_server_with([], [])? }
+
+priv fn sht_server_p256(move suites: Vec<CipherSuite>, move groups: Vec<Group>) -> TlsServer fails { ServerConfigError } {
+    TlsServer.from_config(ServerConfig {
+        identities: [ServerIdentity { chain: [hex(SHT_P256_LEAF)], key: ServerKey.p256(hex32(SHT_P256_KEY))?, names: ["example.test"] }],
+        fallback: Option.Some(0), suites, groups,
+    })?
+}
+
+priv fn sht_client_p256() -> TlsHandshake {
+    TlsHandshake.client(hs_plain_cfg([SHT_P256_ROOT]), hex32(SHT_CLIENT_SEED), sht_now())
+}
+
+priv fn sht_client() -> TlsHandshake {
+    TlsHandshake.client(hs_plain_cfg([SHT_ROOT]), hex32(SHT_CLIENT_SEED), sht_now())
+}
+
+/// Drives one server handshake with its peer bytes arriving chunk bytes at a time.
+priv fn sht_drive(move first: ServerHandshake, client: [u8], chunk: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ServerProgress fails { Error } {
+    loop (cur: ServerHandshake = first, at: u64 = 0) {
+        match cur.step(mut rx, mut tx)? {
+            ServerProgress.Established { session, peer } => break ServerProgress.Established { session, peer }
+            ServerProgress.NeedMore { hs } => {
+                if at >= client.len { break ServerProgress.NeedMore { hs } }
+                let end: u64 = if at + chunk < client.len { at + chunk } else { client.len }
+                rx.push_bytes(client[at..end])
+                continue(hs, end)
+            }
+        }
+    }
+}
+
+priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups: Vec<Group>, want_suite: CipherSuite, want_group: Group, reject_ticket: bool, identity: u8) needs { std.test.Asserts } fails { Error, ServerConfigError } {
+    let listener: TlsServer = if identity == 1 { sht_server_p256(move suites, move groups)? } else { sht_server_with(move suites, move groups)? }
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+
+    let client_progress_first: Progress = try {
+        (if identity == 1 { sht_client_p256() } else { sht_client() }).step(mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_first.abort()
+            fail err
+        }
+    }
+    let client_first: TlsHandshake = match client_progress_first {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_first.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+    let server_progress: ServerProgress = try {
+        sht_drive(move server_first, tx_c.view_of(), chunk, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            let _ = client_first.abort()
+            fail err
+        }
+    }
+    let server_wait: ServerHandshake = match server_progress {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_first.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    tx_c.clear()
+    let client_progress: Progress = try {
+        hs_drive(move client_first, tx_s.view_of(), chunk, mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_wait.abort()
+            fail err
+        }
+    }
+    let client: Session = match client_progress {
+        Progress.Established { session, .. } => session
+        Progress.NeedMore { hs: client_retry } => {
+            // One HRR means one more server flight before client Finished (RFC 8446 §4.1.4).
+            tx_s.clear()
+            let retry_progress: ServerProgress = try {
+                sht_drive(move server_wait, tx_c.view_of(), chunk, mut rx_s, mut tx_s)?
+            } catch {
+                err => {
+                    let _ = client_retry.abort()
+                    fail err
+                }
+            }
+            server_wait = match retry_progress {
+                ServerProgress.NeedMore { hs } => hs
+                ServerProgress.Established { session, .. } => {
+                    session.abort()
+                    let _ = client_retry.abort()
+                    fail Error.Truncated { at: Phase.Connected }
+                }
+            }
+            tx_c.clear()
+            let second: Progress = try {
+                hs_drive(move client_retry, tx_s.view_of(), chunk, mut rx_c, mut tx_c)?
+            } catch {
+                err => {
+                    let _ = server_wait.abort()
+                    fail err
+                }
+            }
+            match second {
+                Progress.Established { session, .. } => session
+                Progress.NeedMore { hs } => {
+                    let at: Phase = hs.abort()
+                    let _ = server_wait.abort()
+                    fail Error.Truncated { at }
+                }
+            }
+        }
+    }
+    let server_progress_final: ServerProgress = try {
+        sht_drive(move server_wait, tx_c.view_of(), chunk, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            client.abort()
+            fail err
+        }
+    }
+    let server: Session = match server_progress_final {
+        ServerProgress.Established { session, peer } => {
+            assert peer.suite == want_suite
+            assert peer.group == want_group
+            session
+        }
+        ServerProgress.NeedMore { hs } => {
+            let at: Phase = hs.abort()
+            client.abort()
+            fail Error.Truncated { at }
+        }
+    }
+    tx_s.clear()
+    tx_c.clear()
+    try {
+        tx_c.reserve(sealed_len(4))
+        client.seal("ping", mut tx_c)
+        rx_s.push_bytes(tx_c.view_of())
+        tx_c.clear()
+        let plain_s = std.bytes.Bytes.new()
+        assert server.open(mut rx_s, mut plain_s, mut tx_s)? == Opened.Data
+        assert plain_s.view_of().eq("ping")
+        tx_s.reserve(sealed_len(4))
+        server.seal("pong", mut tx_s)
+        rx_c.push_bytes(tx_s.view_of())
+        tx_s.clear()
+        let plain_c = std.bytes.Bytes.new()
+        assert client.open(mut rx_c, mut plain_c, mut tx_c)? == Opened.Data
+        assert plain_c.view_of().eq("pong")
+        if reject_ticket {
+            let ticket: [u8; 18] = [4, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0]
+            client.state.write.seal(RecordKind.Handshake, ticket, mut tx_c)
+            rx_s.push_bytes(tx_c.view_of())
+            tx_c.clear()
+            let verdict: Error = try {
+                let _ = server.open(mut rx_s, mut plain_s, mut tx_s)?
+                Error.Truncated { at: Phase.Connected }
+            } catch { err => err }
+            assert verdict == Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.Connected }
+        }
+    } catch {
+        err => {
+            client.abort()
+            server.abort()
+            fail err
+        }
+    }
+    client.abort()
+    server.abort()
+}
+
+priv fn sht_exchange(chunk: u64) needs { std.test.Asserts } fails { Error, ServerConfigError } {
+    sht_exchange_with(chunk, [], [], CipherSuite.Aes128GcmSha256, Group.X25519, false, 0)?
+}
+
+test "a Blood client and server complete a fragmented TLS 1.3 handshake" {
+    sht_exchange(1)?
+}
+
+test "a Blood client and server exchange application data" {
+    sht_exchange(100000)?
+}
+
+test "a server refuses a client NewSessionTicket" {
+    sht_exchange_with(100000, [], [], CipherSuite.Aes128GcmSha256, Group.X25519, true, 0)?
+}
+
+test "an in-repo P-256 handshake uses HRR and ECDSA" {
+    sht_exchange_with(100000, [CipherSuite.Aes128GcmSha256], [Group.Secp256r1], CipherSuite.Aes128GcmSha256, Group.Secp256r1, false, 1)?
+}
+
+test "all suites and groups complete; P-256 uses one HRR" {
+    for suite in SUITES {
+        for group in GROUPS {
+            sht_exchange_with(100000, [suite], [group], suite, group, false, 0)?
+        }
+    }
+}
+
+test "the server flight replays byte for byte from the same seed" {
+    let first = std.bytes.Bytes.new()
+    let second = std.bytes.Bytes.new()
+    let hello = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
+    let listener: TlsServer = sht_server()?
+    let a: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let b: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let rx_a = std.bytes.Bytes.new()
+    let rx_b = std.bytes.Bytes.new()
+    rx_a.push_bytes(hello.view_of())
+    rx_b.push_bytes(hello.view_of())
+    let progress_a: ServerProgress = try {
+        a.step(mut rx_a, mut first)?
+    } catch {
+        err => {
+            let _ = b.abort()
+            fail err
+        }
+    }
+    match progress_a {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.Established { session, .. } => session.abort()
+    }
+    match b.step(mut rx_b, mut second)? {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.Established { session, .. } => session.abort()
+    }
+    assert first.len() > 0 && first.view_of().eq(second.view_of())
+}
+
+@derive(Eq, Show, Copy)
+priv enum ShtParse { Accepted, Rejected { rule: Rule } }
+
+priv fn sht_parse(msg: [u8]) -> ShtParse {
+    let cfg: SharedServerConfig = srv_share_config(ServerConfig { identities: [ServerIdentity { chain: [], key: ServerKey.ed25519(hex32(SHT_KEY)), names: ["example.test"] }], fallback: Option.Some(0) })
+    let parsed: Result<ServerClientHello, RuleBroken> = try {
+        Result.Ok(srv_read_client_hello(cfg, msg, .None)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    srv_wipe_shared_config(move cfg)
+    match parsed {
+        Result.Ok(ch) => {
+            let _ = ch
+            ShtParse.Accepted
+        }
+        Result.Err(err) => ShtParse.Rejected { rule: err.rule }
+    }
+}
+
+priv fn sht_hello() -> Vec<u8> {
+    let record: Vec<u8> = hex(HS_B_CLIENT_HELLO)
+    std.slice.to_vec(record.view_of()[5..record.len()])
+}
+
+/// Appends an extension to the fixed ClientHello prefix; its extensions start at byte 83.
+priv fn sht_append_ext(prefix: [u8], ty: u16, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(prefix)
+    push_be16(mut out, ty)
+    push_be16(mut out, body.len.to_u16())
+    out.push_bytes(body)
+    let len = out.len()
+    let block = len - 83
+    out.set(81, (block >> 8).to_u8())
+    out.set(82, (block & 255).to_u8())
+    hs_close_len(mut out, 4, 3)
+    out.into_vec()
+}
+
+test "ClientHello accepts TLS 1.3 X25519 and Ed25519" {
+    let hello: Vec<u8> = sht_hello()
+    assert sht_parse(hello.view_of()) == ShtParse.Accepted
+}
+
+test "ClientHello rejects an unsupported version suite and compression" {
+    // RFC 8446 §4.2.1: ignore legacy_version when supported_versions offers TLS 1.3 (0x0304).
+    for pair in [(3u8, 2u8), (3u8, 4u8), (4u8, 0u8)] {
+        let hello: Vec<u8> = sht_hello()
+        hello[4] = pair.0
+        hello[5] = pair.1
+        assert sht_parse(hello.view_of()) == ShtParse.Accepted
+    }
+    // Without supported_versions (or without 0x0304), any legacy_version fails VersionDowngrade.
+    for minor in [3u8, 2u8] {
+        let extless: Vec<u8> = sht_hello_with([0], [])
+        extless[5] = minor
+        assert sht_parse(extless.view_of()) == ShtParse.Rejected { rule: Rule.VersionDowngrade }
+        let empty_exts: Vec<u8> = sht_hello_with([0], [0, 0])
+        empty_exts[5] = minor
+        assert sht_parse(empty_exts.view_of()) == ShtParse.Rejected { rule: Rule.VersionDowngrade }
+        let sv12: Vec<u8> = sht_hello_with([0], [0, 7, 0, 0x2b, 0, 3, 2, 3, 3])
+        sv12[5] = minor
+        assert sht_parse(sv12.view_of()) == ShtParse.Rejected { rule: Rule.VersionDowngrade }
+    }
+    let suite: Vec<u8> = sht_hello()
+    for i: u64 in 0..3 {
+        suite[73 + 2 * i] = 0x13
+        suite[74 + 2 * i] = 0x04
+    }
+    assert sht_parse(suite.view_of()) == ShtParse.Rejected { rule: Rule.NoCommonSuite }
+    let compression: Vec<u8> = sht_hello()
+    compression[80] = 1
+    assert sht_parse(compression.view_of()) == ShtParse.Rejected { rule: Rule.IllegalParameter }
+}
+
+test "ClientHello ignores an unknown extension but rejects every duplicate" {
+    let unknown = sht_append_ext(sht_hello(), 0xfffe, "")
+    assert sht_parse(unknown.view_of()) == ShtParse.Accepted
+    let duplicate = sht_append_ext(unknown.view_of(), 0xfffe, "")
+    assert sht_parse(duplicate.view_of()) == ShtParse.Rejected { rule: Rule.IllegalParameter }
+}
+
+test "padding extension bytes are all zero or decode_error" {
+    let hello = sht_hello()
+    let zeros = sht_append_ext(hello.view_of(), hs_ext_code(.Padding), [0, 0, 0])
+    assert sht_parse(zeros.view_of()) == ShtParse.Accepted
+    let nonzero = sht_append_ext(hello.view_of(), hs_ext_code(.Padding), [0, 0, 1])
+    assert sht_parse(nonzero.view_of()) == ShtParse.Rejected { rule: Rule.Decode }
+    let record = std.bytes.Bytes.new()
+    push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, nonzero.view_of(), mut record)
+    let error: Error = sht_share_outcome([Group.X25519], record.into_vec())?
+    assert error == Error.Protocol { rule: Rule.Decode, at: Phase.ClientHello }
+    assert error.alert() == Option.Some(Alert.DecodeError)
+}
+
+/// A server that has sent its flight and is waiting for the client Finished.
+priv fn sht_waiting() -> (ServerHandshake, std.bytes.Bytes) fails { Error, ServerConfigError } {
+    let client_rx = std.bytes.Bytes.new()
+    let hello = std.bytes.Bytes.new()
+    let client: TlsHandshake = match sht_client().step(mut client_rx, mut hello)? {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+    let _ = client.abort()
+    let listener: TlsServer = sht_server()?
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let tx = std.bytes.Bytes.new()
+    match hs.step(mut hello, mut tx)? {
+        ServerProgress.NeedMore { hs: waiting } => (waiting, tx)
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+}
+
+/// Seals one forged client record with the actual client handshake traffic secret.
+priv fn sht_forged_finished(move flight: ServerFlight, app_data: bool, mut rx: std.bytes.Bytes) -> ServerHandshake {
+    let peer = HalfConn.from_secret(flight.suite, flight.client_hs_secret[0..flight.suite.hash().len()])
+    if app_data {
+        peer.seal(.ApplicationData, "early", mut rx)
+    } else {
+        let msg = sht_client_finished(flight)
+        msg[4] = msg[4] ^ 1
+        peer.seal(.Handshake, msg.view_of(), mut rx)
+    }
+    peer.wipe()
+    ServerHandshake { state: ServerHandshakeState.WaitClientFinished { flight } }
+}
+
+priv fn sht_forged_with_flight(move flight: ServerFlight, app_data: bool) -> Error needs { std.test.Asserts } fails { RuleBroken } {
+    let app_write_secret: [u8; 48] = flight.write_secret
+    let rx = std.bytes.Bytes.new()
+    let hs: ServerHandshake = sht_forged_finished(move flight, app_data, mut rx)
+    let tx = std.bytes.Bytes.new()
+    let outcome: Error = try {
+        match hs.step(mut rx, mut tx)? {
+            ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            ServerProgress.Established { session, .. } => {
+                session.abort()
+                Error.Truncated { at: Phase.Connected }
+            }
+        }
+    } catch {
+        err => err
+    }
+    if app_data {
+        assert outcome == Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.Finished }
+    } else {
+        assert outcome == Error.Protocol { rule: Rule.BadFinished, at: Phase.Finished }
+    }
+    assert tx.len() > 0
+    let reader = HalfConn.from_secret(CipherSuite.Aes128GcmSha256, app_write_secret[0..32])
+    let alert_plain = std.bytes.Bytes.new()
+    let opened: RecordKind = try {
+        reader.open(tx.view_of(), mut alert_plain)?
+    } catch {
+        err => {
+            reader.wipe()
+
+            zeroize_bytes(mut app_write_secret)
+            fail err
+        }
+    }
+    assert opened == RecordKind.Alert
+    if app_data {
+        assert alert_plain.view_of().eq([2, 10])
+    } else {
+        assert alert_plain.view_of().eq([2, 51])
+    }
+    reader.wipe()
+
+    zeroize_bytes(mut app_write_secret)
+    outcome
+}
+
+test "a one-bit wrong client Finished gets decrypt_error under the application write key" {
+    let error: Error = sht_forged_outcome(false, false)?
+    assert error.alert() == Option.Some(Alert.DecryptError)
+}
+
+test "application data before client Finished is unexpected_message" {
+    let error: Error = sht_forged_outcome(true, false)?
+    assert error.alert() == Option.Some(Alert.UnexpectedMessage)
+}
+
+priv fn sht_forged_outcome(app_data: bool, early: bool) -> Error needs { std.test.Asserts } fails { Error, ServerConfigError, RuleBroken } {
+    let held: (ServerHandshake, std.bytes.Bytes) = sht_waiting()?
+    let (waiting, _sent) = held
+    if early { waiting = sht_mark_early(waiting) }
+    let ServerHandshake { state } = waiting
+    match state {
+        ServerHandshakeState.WaitClientFinished { flight } => return sht_forged_with_flight(move flight, app_data)?
+        ServerHandshakeState.WaitClientHello { hello } => {
+            srv_end_hello(move hello)
+            fail Error.Truncated { at: Phase.ClientHello }
+        }
+    }
+}
+
+test "sealed application data is not skipped as rejected early data" {
+    let error: Error = sht_forged_outcome(true, true)?
+    assert error == Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.Finished }
+}
+
+/// The client Finished the peer would send: its MAC over the flight transcript alone.
+priv fn sht_client_finished(flight: ServerFlight) -> Vec<u8> {
+    let msg: [u8; 52] = [0; 52]
+    let n = hs_finished(flight.transcript, flight.client_hs_secret, mut msg)
+    std.slice.to_vec(msg[0..n])
+}
+
+/// Seals `payload` under the client handshake key, split after `split` bytes when nonzero.
+priv fn sht_seal_client(move flight: ServerFlight, payload: [u8], split: u64, mut rx: std.bytes.Bytes) -> ServerHandshake {
+    let peer = HalfConn.from_secret(flight.suite, flight.client_hs_secret[0..flight.suite.hash().len()])
+    if split == 0 {
+        peer.seal(RecordKind.Handshake, payload, mut rx)
+    } else {
+        peer.seal(RecordKind.Handshake, payload[0..split], mut rx)
+        peer.seal(RecordKind.Handshake, payload[split..payload.len], mut rx)
+    }
+    peer.wipe()
+    ServerHandshake { state: ServerHandshakeState.WaitClientFinished { flight } }
+}
+
+/// Delivers one client payload to a server waiting for Finished and answers its exact verdict.
+priv fn sht_client_payload_outcome(payload: [u8]) -> Error fails { Error, ServerConfigError } {
+    let held: (ServerHandshake, std.bytes.Bytes) = sht_waiting()?
+    let (waiting, _sent) = held
+    let ServerHandshake { state } = waiting
+    match state {
+        ServerHandshakeState.WaitClientFinished { flight } => {
+            let rx = std.bytes.Bytes.new()
+            let hs: ServerHandshake = sht_seal_client(move flight, payload, 0, mut rx)
+            let tx = std.bytes.Bytes.new()
+            try {
+                match hs.step(mut rx, mut tx)? {
+                    ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+                    ServerProgress.Established { session, .. } => {
+                        session.abort()
+                        Error.Truncated { at: Phase.Connected }
+                    }
+                }
+            } catch {
+                err => err
+            }
+        }
+        ServerHandshakeState.WaitClientHello { hello } => {
+            srv_end_hello(move hello)
+            fail Error.Truncated { at: Phase.ClientHello }
+        }
+    }
+}
+
+test "client Finished type is refused from its type byte alone" {
+    let error: Error = sht_client_payload_outcome([HS_CLIENT_HELLO])?
+    assert error == Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.Finished }
+    assert error.alert() == Option.Some(Alert.UnexpectedMessage)
+}
+
+test "client Finished length is refused from its header alone" {
+    let error: Error = sht_client_payload_outcome([HS_FINISHED, 0, 0, 31])?
+    assert error == Error.Protocol { rule: Rule.Decode, at: Phase.Finished }
+    assert error.alert() == Option.Some(Alert.DecodeError)
+}
+
+test "client Finished must not carry bytes past its fixed end" {
+    let payload: Vec<u8> = [HS_FINISHED, 0, 0, 32]
+    for _ in 0..33 { payload.push(0) }
+    let error: Error = sht_client_payload_outcome(payload.view_of())?
+    assert error == Error.Protocol { rule: Rule.KeyBoundary, at: Phase.Finished }
+    assert error.alert() == Option.Some(Alert.UnexpectedMessage)
+}
+
+test "a client Finished split across records still completes" {
+    let held: (ServerHandshake, std.bytes.Bytes) = sht_waiting()?
+    let (waiting, _sent) = held
+    let ServerHandshake { state } = waiting
+    match state {
+        ServerHandshakeState.WaitClientFinished { flight } => {
+            let payload: Vec<u8> = sht_client_finished(flight)
+            let rx = std.bytes.Bytes.new()
+            let hs: ServerHandshake = sht_seal_client(move flight, payload.view_of(), 2, mut rx)
+            let tx = std.bytes.Bytes.new()
+            let established: bool = match hs.step(mut rx, mut tx)? {
+                ServerProgress.Established { session, .. } => {
+                    session.abort()
+                    true
+                }
+                ServerProgress.NeedMore { hs } => {
+                    let _ = hs.abort()
+                    false
+                }
+            }
+            assert established
+        }
+        ServerHandshakeState.WaitClientHello { hello } => {
+            srv_end_hello(move hello)
+            fail Error.Truncated { at: Phase.ClientHello }
+        }
+    }
+}
+
+test "wipes inline keys, IVs, secrets and transcript in place with srv_wipe_flight" {
+    provide { Arena } {
+        let held: (ServerHandshake, std.bytes.Bytes) = sht_waiting()?
+        let (waiting, _sent) = held
+        let ServerHandshake { state } = waiting
+        match state {
+            ServerHandshakeState.WaitClientFinished { flight } => {
+                assert !hs_same48(flight.client_hs_secret, [0; 48])
+                assert !hs_same48(flight.read_secret, [0; 48])
+                assert !hs_same48(flight.write_secret, [0; 48])
+                assert !hs_zero12(flight.read.iv)
+                assert !hs_zero32(flight.read.key.key)
+                assert !flight.transcript.is_wiped()
+                let n: u64 = flight.suite.hash().len()
+                let empty_iv: [u8] = std.slice.new<u8>(n, 0)
+                hash_into(flight.suite.hash(), b"", mut empty_iv)
+                let live_dig: [u8] = std.slice.new<u8>(n, 0)
+                flight.transcript.finish_into(mut live_dig)
+                assert !std.slice.eq(live_dig, empty_iv)
+                flight.inbox.push_byte(0x61)
+                srv_wipe_flight(mut flight)
+                assert hs_same48(flight.client_hs_secret, [0; 48])
+                assert hs_same48(flight.read_secret, [0; 48])
+                assert hs_same48(flight.write_secret, [0; 48])
+                assert hs_zero12(flight.read.iv)
+                assert hs_zero32(flight.read.key.key)
+                assert flight.read.seq() == std.u64.MAX
+                assert flight.inbox.len() == 0
+                assert flight.transcript.is_wiped()
+                srv_disarm_flight(move flight)
+            }
+            ServerHandshakeState.WaitClientHello { hello } => {
+                srv_end_hello(move hello)
+                fail Error.Truncated { at: Phase.ClientHello }
+            }
+        }
+    }
+}
+
+test "ServerHandshake.abort ends a server in each state it can wait in" {
+    let client_rx = std.bytes.Bytes.new()
+    let hello = std.bytes.Bytes.new()
+    let client: TlsHandshake = match sht_client().step(mut client_rx, mut hello)? {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+    let _ = client.abort()
+    let listener: TlsServer = sht_server()?
+    let fresh: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let partial: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    // Nothing has arrived.
+    assert fresh.abort() == Phase.ClientHello
+    // Half a ClientHello record has arrived: the server still waits for the rest of it.
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(hello.view_of()[0..hello.len() / 2])
+    let tx = std.bytes.Bytes.new()
+    match partial.step(mut rx, mut tx)? {
+        ServerProgress.NeedMore { hs } => { assert hs.abort() == Phase.ClientHello }
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    assert tx.len() == 0
+    // The server flight is out and its keys are live: the server waits for the client Finished.
+    let held: (ServerHandshake, std.bytes.Bytes) = sht_waiting()?
+    let (waiting, _sent) = held
+    assert waiting.abort() == Phase.Finished
+}
+
+priv fn sht_locate(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len == 0 || hay.len < needle.len { return Option.None }
+    for i in 0..hay.len - needle.len + 1 {
+        if hay[i..i + needle.len].eq(needle) { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn sht_mutate_retry(mut bytes: std.bytes.Bytes, kind: u8) fails { Error } {
+    match kind {
+        1 => bytes.set(6 + 5 + 6, bytes.byte(6 + 5 + 6) ^ 1)
+        2 => {
+            let at: u64 = sht_locate(bytes.view_of(), "example.test") ?? fail Error.Truncated { at: Phase.ClientHello }
+            bytes.set(at, 'g')
+        }
+        3 => {
+            let needle: [u8; 9] = [0, 16, 0, 5, 0, 3, 2, 104, 50]
+            let at: u64 = sht_locate(bytes.view_of(), needle) ?? fail Error.Truncated { at: Phase.ClientHello }
+            bytes.set(at + 8, 51)
+        }
+        4 => {
+            bytes.set(6 + 5 + 73, 0x13)
+            bytes.set(6 + 5 + 74, 0x04)
+        }
+        5 => {
+            let needle: [u8; 4] = [0, 23, 0, 65]
+            let at: u64 = sht_locate(bytes.view_of(), needle) ?? fail Error.Truncated { at: Phase.ClientHello }
+            bytes.set(at, 0)
+            bytes.set(at + 1, 0x18)
+        }
+        _ => fail Error.Truncated { at: Phase.ClientHello }
+    }
+}
+
+/// Drives through CH2, applies one prohibited mutation, and returns the server's exact verdict.
+priv fn sht_retry_outcome(kind: u8) -> Error fails { Error, ServerConfigError } {
+    let listener: TlsServer = TlsServer.from_config(ServerConfig {
+        identities: [ServerIdentity { chain: [hex(SHT_LEAF)], key: ServerKey.ed25519(hex32(SHT_KEY)), names: ["example.test"] }],
+        fallback: Option.Some(0), alpn: ["h2"], groups: [Group.Secp256r1],
+    })?
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let cfg: ClientConfig = hs_cfg(ServerName.Dns { name: "example.test" }, [SHT_ROOT], ["h2"])
+    let client_progress: Progress = try {
+        TlsHandshake.client(move cfg, hex32(SHT_CLIENT_SEED), sht_now()).step(mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_first.abort()
+            fail err
+        }
+    }
+    let client_first: TlsHandshake = match client_progress {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_first.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    let first: ServerProgress = try {
+        sht_drive(move server_first, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            let _ = client_first.abort()
+            fail err
+        }
+    }
+    let server_retry: ServerHandshake = match first {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_first.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    tx_c.clear()
+    let second: Progress = try {
+        hs_drive(move client_first, tx_s.view_of(), 100000, mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_retry.abort()
+            fail err
+        }
+    }
+    let client_retry: TlsHandshake = match second {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_retry.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    try {
+        sht_mutate_retry(mut tx_c, kind)?
+    } catch {
+        err => {
+            let _ = client_retry.abort()
+            let _ = server_retry.abort()
+            fail err
+        }
+    }
+    tx_s.clear()
+    try {
+        match sht_drive(move server_retry, tx_c.view_of(), 100000, mut rx_s, mut tx_s)? {
+            ServerProgress.NeedMore { hs } => {
+                let at: Phase = hs.abort()
+                let _ = client_retry.abort()
+                Error.Truncated { at }
+            }
+            ServerProgress.Established { session, .. } => {
+                session.abort()
+                let _ = client_retry.abort()
+                Error.Truncated { at: Phase.Connected }
+            }
+        }
+    } catch {
+        err => {
+            let _ = client_retry.abort()
+            err
+        }
+    }
+}
+
+test "ClientHello2 may not change random SNI ALPN suite or requested share" {
+    for kind: u8 in 1..6 {
+        let error: Error = sht_retry_outcome(kind)?
+        assert error == Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ClientHello }
+        assert error.alert() == Option.Some(Alert.IllegalParameter)
+    }
+}
+
+test "a large certificate chain is split into TLS-sized records" {
+    let root = xwt_custom_ca(XwtCaMods { padding: RECORD_MAX_PLAIN })?
+    let leaf = xwt_leaf(root.view_of(), "example.test")?
+    let listener = TlsServer.from_config(ServerConfig {
+        identities: [ServerIdentity { chain: [leaf, root], key: ServerKey.p256(XWT_LEAF_KEY)?, names: ["example.test"] }],
+        fallback: Option.Some(0),
+    })?
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let hello = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
+    let tx = std.bytes.Bytes.new()
+    match hs.step(mut hello, mut tx)? {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.Established { session, .. } => session.abort()
+    }
+    let at: u64 = 0
+    let protected: u64 = 0
+    while at < tx.len() {
+        let len: u64 = be16(tx.view_of(), at + 3).to_u64()
+        assert len <= RECORD_MAX_PLAIN + 1 + AEAD_TAG_LEN
+        if tx.byte(at) == RecordKind.ApplicationData.code() { protected += 1 }
+        at += RECORD_HEADER_LEN + len
+    }
+    assert at == tx.len() && protected >= 2
+}
+
+test "an alert between ClientHello fragments is unexpected_message" {
+    let listener: TlsServer = sht_server()?
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let hello: Vec<u8> = hex(HS_B_CLIENT_HELLO)
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes([0x16, 0x03, 0x03, 0x00, 0x0a])
+    rx.push_bytes(hello.view_of()[5..15])
+    rx.push_bytes([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28])
+    let tx = std.bytes.Bytes.new()
+    let outcome: Error = try {
+        match hs.step(mut rx, mut tx)? {
+            ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            ServerProgress.Established { session, .. } => {
+                session.abort()
+                Error.Truncated { at: Phase.Connected }
+            }
+        }
+    } catch {
+        err => err
+    }
+    assert outcome == Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.ClientHello }
+}
+
+priv fn sht_share_outcome(move groups: Vec<Group>, move hello: Vec<u8>) -> Error fails { Error, ServerConfigError } {
+    let listener: TlsServer = sht_server_with([], move groups)?
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let rx = std.bytes.Bytes.from_vec(move hello)
+    let tx = std.bytes.Bytes.new()
+    try {
+        match hs.step(mut rx, mut tx)? {
+            ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            ServerProgress.Established { session, .. } => {
+                session.abort()
+                Error.Truncated { at: Phase.Connected }
+            }
+        }
+    } catch {
+        err => err
+    }
+}
+
+test "low-order X25519 and invalid P-256 shares get illegal_parameter" {
+    let low: Vec<u8> = hex(HS_B_CLIENT_HELLO)
+    let at: u64 = sht_locate(low.view_of(), [0, 0x1d, 0, 0x20]) ?? 0
+    for i in at + 4..at + 36 { low[i] = 0 }
+    let error: Error = sht_share_outcome([Group.X25519], move low)?
+    assert error == Error.Protocol { rule: Rule.BadKeyShare, at: Phase.ClientHello }
+
+    let hello = std.bytes.Bytes.new()
+    let plan = HelloPlan { cfg: hs_config(hs_plain_cfg([SHT_ROOT])), seed: hex32(SHT_CLIENT_SEED), now: sht_now() }
+    client_hello(plan, Group.Secp256r1, [], mut hello)
+    hs_end_plan(move plan)
+    let share_at: u64 = sht_locate(hello.view_of(), [0, 0x17, 0, 0x41]) ?? 0
+    assert share_at > 0
+    hello.set(share_at + 4, 0)
+    let record = std.bytes.Bytes.new()
+    push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, hello.view_of(), mut record)
+    let invalid: Error = sht_share_outcome([Group.Secp256r1], record.into_vec())?
+    assert invalid == Error.Protocol { rule: Rule.BadKeyShare, at: Phase.ClientHello }
+
+    let missing: Vec<u8> = hex(HS_B_CLIENT_HELLO)
+    let group_at: u64 = sht_locate(missing.view_of(), [0, 0x0a, 0, 6, 0, 4, 0, 0x1d, 0, 0x17]) ?? 0
+    assert group_at > 0
+    missing[group_at + 7] = 0x17
+    let refused: Error = sht_share_outcome([Group.X25519], move missing)?
+    assert refused == Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ClientHello }
+}
+
+/// Replace the vector's final, single-share extension with two real shares.
+priv fn sht_hello_two_shares(p256_first: bool) -> Vec<u8> {
+    let msg = sht_hello()
+    let x: [u8] = msg.view_of()[msg.len() - 36..msg.len()]
+    let p = std.bytes.Bytes.new()
+    push_be16(mut p, Group.Secp256r1.code())
+    push_be16(mut p, 65)
+    p256_public(hex32(SHT_CLIENT_SEED), mut p)
+    let entries = std.bytes.Bytes.new()
+    push_be16(mut entries, (x.len + p.len()).to_u16())
+    if p256_first { entries.push_bytes(p.view_of()) }
+    entries.push_bytes(x)
+    if !p256_first { entries.push_bytes(p.view_of()) }
+    sht_append_ext(msg.view_of()[0..msg.len() - 42], hs_ext_code(.KeyShare), entries.view_of())
+}
+
+test "key_share entries are a same-order subset of supported_groups" {
+    let ordered: Vec<u8> = sht_hello_two_shares(false)
+    assert sht_parse(ordered.view_of()) == ShtParse.Accepted
+    let record = std.bytes.Bytes.new()
+    push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, ordered.view_of(), mut record)
+    let accepted: Error = sht_share_outcome([Group.X25519], record.into_vec())?
+    assert accepted == Error.Truncated { at: Phase.Finished }
+    // Both groups are offered; the shares may skip groups but may not swap their order.
+    let reversed: Vec<u8> = sht_hello_two_shares(true)
+    assert sht_parse(reversed.view_of()) == ShtParse.Rejected { rule: Rule.IllegalParameter }
+    let record = std.bytes.Bytes.new()
+    push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, reversed.view_of(), mut record)
+    let refused: Error = sht_share_outcome([Group.X25519], record.into_vec())?
+    assert refused == Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ClientHello }
+    assert refused.alert() == Option.Some(Alert.IllegalParameter)
+}
+
+test "an unknown zero-length key share is decode_error" {
+    let body: [u8; 6] = [0, 4, 0x99, 0x99, 0, 0]
+    let groups = HsReader { at: 2, end: 4 }
+    let shares = HsReader { at: 0, end: body.len }
+    assert (try srv_read_shares(body, shares, groups, false)) is .Err(RuleBroken { rule: .Decode })
+}
+
+priv fn sht_mark_early(move hs: ServerHandshake) -> ServerHandshake {
+    sht_early_budget(move hs, 16384)
+}
+
+priv fn sht_early_budget(move hs: ServerHandshake, budget: u64) -> ServerHandshake {
+    let ServerHandshake { state } = hs
+    match state {
+        ServerHandshakeState.WaitClientHello { hello } => {
+            hello.early_data = true
+            hello.early_left = budget
+            ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello } }
+        }
+        ServerHandshakeState.WaitClientFinished { flight } => {
+            flight.early_data = true
+            flight.early_left = budget
+            ServerHandshake { state: ServerHandshakeState.WaitClientFinished { flight } }
+        }
+    }
+}
+
+priv fn sht_early_record() -> Vec<u8> {
+    // Two plaintext bytes (MQTT PINGREQ) plus the inner type and AEAD tag.
+    let record: Vec<u8> = [0x17, 0x03, 0x03, 0, 19]
+    for _ in 0..19 { record.push(0x5a) }
+    record
+}
+
+priv fn sht_ccs_count(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len {
+        if bytes[at] == RecordKind.ChangeCipherSpec.code() { count += 1 }
+        at += RECORD_HEADER_LEN + be16(bytes, at + 3).to_u64()
+    }
+    assert at == bytes.len
+    count
+}
+
+test "HRR and ServerHello each put exactly one compatibility CCS after the first flight" {
+    let listener: TlsServer = sht_server_with([], [Group.Secp256r1])?
+    let first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let rx_c = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let client_progress: Progress = try {
+        sht_client().step(mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = first.abort()
+            fail err
+        }
+    }
+    let client_first: TlsHandshake = match client_progress {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = first.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let server_retry: ServerHandshake = match (try { sht_drive(move first, tx_c.view_of(), 100000, mut rx_s, mut tx_s)? } catch { err => {
+        let _ = client_first.abort()
+        fail err
+    } }) {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_first.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    tx_c.clear()
+    let client_retry: TlsHandshake = match (try { hs_drive(move client_first, tx_s.view_of(), 100000, mut rx_c, mut tx_c)? } catch { err => {
+        let _ = server_retry.abort()
+        fail err
+    } }) {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_retry.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    let after = std.bytes.Bytes.new()
+    let final_progress: ServerProgress = try {
+        sht_drive(move server_retry, tx_c.view_of(), 100000, mut rx_s, mut after)?
+    } catch {
+        err => {
+            let _ = client_retry.abort()
+            fail err
+        }
+    }
+    match final_progress {
+        ServerProgress.NeedMore { hs } => {
+            let _ = hs.abort()
+            let _ = client_retry.abort()
+        }
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_retry.abort()
+        }
+    }
+    tx_s.push_bytes(after.view_of())
+    assert sht_ccs_count(tx_s.view_of()) == 1
+
+    let plain_listener: TlsServer = sht_server()?
+    let plain_hs: ServerHandshake = plain_listener.handshake(hex32(SHT_SERVER_SEED))
+    plain_listener.close()
+    let plain_rx = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
+    let plain_tx = std.bytes.Bytes.new()
+    match plain_hs.step(mut plain_rx, mut plain_tx)? {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.Established { session, .. } => session.abort()
+    }
+    assert sht_ccs_count(plain_tx.view_of()) == 1
+}
+
+test "rejected early data is skipped within budget on HRR and 1-RTT" {
+    let listener: TlsServer = sht_server_with([], [Group.Secp256r1])?
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let first_rx = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
+    let tx = std.bytes.Bytes.new()
+    let waiting: ServerHandshake = match hs.step(mut first_rx, mut tx)? {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    waiting = sht_mark_early(waiting)
+    let rx = std.bytes.Bytes.from_vec(sht_early_record())
+    let early_tx = std.bytes.Bytes.new()
+    match waiting.step(mut rx, mut early_tx)? {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.Established { session, .. } => session.abort()
+    }
+
+    let plain_listener: TlsServer = sht_server()?
+    let plain_hs: ServerHandshake = plain_listener.handshake(hex32(SHT_SERVER_SEED))
+    plain_listener.close()
+    let plain_first = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
+    let plain_tx = std.bytes.Bytes.new()
+    let plain_waiting: ServerHandshake = match plain_hs.step(mut plain_first, mut plain_tx)? {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    plain_waiting = sht_mark_early(plain_waiting)
+    let plain_rx = std.bytes.Bytes.from_vec(sht_early_record())
+    let plain_out = std.bytes.Bytes.new()
+    match plain_waiting.step(mut plain_rx, mut plain_out)? {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.Established { session, .. } => session.abort()
+    }
+
+    let over_listener: TlsServer = sht_server()?
+    let over_hs: ServerHandshake = over_listener.handshake(hex32(SHT_SERVER_SEED))
+    over_listener.close()
+    let over_first = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
+    let over_tx = std.bytes.Bytes.new()
+    let over_waiting: ServerHandshake = match over_hs.step(mut over_first, mut over_tx)? {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    over_waiting = sht_early_budget(over_waiting, 4)
+    let over_rx = std.bytes.Bytes.new()
+    // Five plaintext bytes must fail at once against a four-byte budget; counting the outer
+    // header in the body overhead would incorrectly charge zero and accept this record.
+    let over_record: Vec<u8> = [0x17, 0x03, 0x03, 0, 22]
+    for _ in 0..22 { over_record.push(0x5a) }
+    over_rx.push_bytes(over_record.view_of())
+    let over_out = std.bytes.Bytes.new()
+    let outcome: Error = try {
+        match over_waiting.step(mut over_rx, mut over_out)? {
+            ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            ServerProgress.Established { session, .. } => {
+                session.abort()
+                Error.Truncated { at: Phase.Connected }
+            }
+        }
+    } catch {
+        err => err
+    }
+    assert outcome == Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.Finished }
+}
+
+test "rejected early data can precede a valid client Finished" {
+    let listener: TlsServer = sht_server()?
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let client_first: TlsHandshake = match (try { sht_client().step(mut rx_c, mut tx_c)? } catch { err => {
+        let _ = server_first.abort()
+        fail err
+    } }) {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_first.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+    let waiting: ServerHandshake = match (try { sht_drive(move server_first, tx_c.view_of(), 100000, mut rx_s, mut tx_s)? } catch { err => {
+        let _ = client_first.abort()
+        fail err
+    } }) {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_first.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    tx_c.clear()
+    let client: Session = match (try { hs_drive(move client_first, tx_s.view_of(), 100000, mut rx_c, mut tx_c)? } catch { err => {
+        let _ = waiting.abort()
+        fail err
+    } }) {
+        Progress.Established { session, .. } => session
+        Progress.NeedMore { hs } => {
+            let _ = hs.abort()
+            let _ = waiting.abort()
+            fail Error.Truncated { at: Phase.Finished }
+        }
+    }
+    waiting = sht_mark_early(waiting)
+    let early_record: Vec<u8> = sht_early_record()
+    rx_s.push_bytes(early_record.view_of())
+    rx_s.push_bytes(tx_c.view_of())
+    let established: bool = match (try { waiting.step(mut rx_s, mut tx_s)? } catch { err => {
+        client.abort()
+        fail err
+    } }) {
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            true
+        }
+        ServerProgress.NeedMore { hs } => {
+            let _ = hs.abort()
+            false
+        }
+    }
+    client.abort()
+    assert established
+    assert rx_s.len() == 0
+}
+
+test "shares listener ServerConfig across handshakes without cloning keys" {
+    let listener: TlsServer = sht_server()?
+    assert listener.cfg.strong_count() == 1
+    let a: ServerHandshake = listener.handshake([1; 32])
+    let b: ServerHandshake = listener.handshake([2; 32])
+    assert listener.cfg.strong_count() == 3
+    let _ = a.abort()
+    assert listener.cfg.strong_count() == 2
+    let _ = b.abort()
+    assert listener.cfg.strong_count() == 1
+    listener.close()
+}
+
+/// Rebuilds `sht_hello` with `compression` (length-prefixed) and raw trailing `tail` bytes.
+priv fn sht_hello_with(compression: [u8], tail: [u8]) -> Vec<u8> {
+    let base: Vec<u8> = sht_hello()
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(base.view_of()[0..79])
+    out.push_byte(compression.len.to_u8())
+    out.push_bytes(compression)
+    out.push_bytes(tail)
+    hs_close_len(mut out, 4, 3)
+    out.into_vec()
+}
+
+test "legacy ClientHello reports protocol_version before compression or extensions" {
+    let extensionless: Vec<u8> = sht_hello_with([0], [])
+    assert sht_parse(extensionless.view_of()) == ShtParse.Rejected { rule: Rule.VersionDowngrade }
+    let record = std.bytes.Bytes.new()
+    push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, extensionless.view_of(), mut record)
+    let error: Error = sht_share_outcome([Group.X25519], record.into_vec())?
+    assert error == Error.Protocol { rule: Rule.VersionDowngrade, at: Phase.ClientHello }
+    assert error.alert() == Option.Some(Alert.ProtocolVersion)
+
+    let legacy_comp_extless: Vec<u8> = sht_hello_with([1, 0], [])
+    assert sht_parse(legacy_comp_extless.view_of()) == ShtParse.Rejected { rule: Rule.VersionDowngrade }
+
+    let legacy_comp_empty_exts: Vec<u8> = sht_hello_with([1, 0], [0, 0])
+    assert sht_parse(legacy_comp_empty_exts.view_of()) == ShtParse.Rejected { rule: Rule.VersionDowngrade }
+
+    let legacy_comp_sv12: Vec<u8> = sht_hello_with([1, 0], [0, 7, 0, 0x2b, 0, 3, 2, 3, 3])
+    assert sht_parse(legacy_comp_sv12.view_of()) == ShtParse.Rejected { rule: Rule.VersionDowngrade }
+
+    let v13_comp_min: Vec<u8> = sht_hello_with([1, 0], [0, 7, 0, 0x2b, 0, 3, 2, 3, 4])
+    assert sht_parse(v13_comp_min.view_of()) == ShtParse.Rejected { rule: Rule.IllegalParameter }
+
+    let base: Vec<u8> = sht_hello()
+    let v13_comp_full: Vec<u8> = sht_hello_with([1, 0], base.view_of()[81..base.len()])
+    assert sht_parse(v13_comp_full.view_of()) == ShtParse.Rejected { rule: Rule.IllegalParameter }
+
+    let trunc_exts: Vec<u8> = sht_hello_with([0], [0])
+    assert sht_parse(trunc_exts.view_of()) == ShtParse.Rejected { rule: Rule.Decode }
+
+    let empty_comp: Vec<u8> = sht_hello_with([], [])
+    assert sht_parse(empty_comp.view_of()) == ShtParse.Rejected { rule: Rule.Decode }
+}
+
+/// Drives one ClientHello through a two-identity server (exact `example.test` and wildcard
+/// `*.wild.test`, falling back to `example.test`), validates and returns the decrypted
+/// EncryptedExtensions bytes, and reports whether the wildcard P-256 identity was sent.
+priv fn sht_encrypted_extensions(move name: ServerName, move client_alpn: Vec<str>) -> (Vec<u8>, bool) fails { Error, ServerConfigError, RuleBroken } {
+    let key: ServerKey = ServerKey.p256(hex32(SHT_P256_KEY))?
+    let listener: TlsServer = TlsServer.from_config(ServerConfig {
+        identities: [
+            ServerIdentity { chain: [hex(SHT_LEAF)], key: ServerKey.ed25519(hex32(SHT_KEY)), names: ["example.test"] },
+            ServerIdentity { chain: [hex(SHT_P256_LEAF)], key, names: ["*.wild.test"] },
+        ],
+        fallback: .Some(0),
+        alpn: ["h2"],
+    })?
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let rx_c = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let cfg: ClientConfig = hs_cfg(move name, [SHT_ROOT, SHT_P256_ROOT], move client_alpn)
+    let client_progress: Progress = try {
+        TlsHandshake.client(move cfg, hex32(SHT_CLIENT_SEED), sht_now()).step(mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_first.abort()
+            fail err
+        }
+    }
+    let client_first: TlsHandshake = match client_progress {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_first.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let server_progress: ServerProgress = try {
+        sht_drive(move server_first, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            let _ = client_first.abort()
+            fail err
+        }
+    }
+    match server_progress {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_first.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    let sh_len: u64 = RECORD_HEADER_LEN + be16(tx_s.view_of(), 3).to_u64()
+    rx_c.push_bytes(tx_s.view_of()[0..sh_len])
+    tx_c.clear()
+    let keyed: TlsHandshake = match client_first.step(mut rx_c, mut tx_c)? {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.EncryptedExtensions }
+        }
+    }
+    let flight: Flight = hs_flight_of(move keyed)?
+    let at: u64 = sh_len
+    if at < tx_s.len() && tx_s.byte(at) == RecordKind.ChangeCipherSpec.code() {
+        at += RECORD_HEADER_LEN + be16(tx_s.view_of(), at + 3).to_u64()
+    }
+    let rec_len: u64 = RECORD_HEADER_LEN + be16(tx_s.view_of(), at + 3).to_u64()
+    let plain = std.bytes.Bytes.new()
+    let ee: Vec<u8> = try {
+        let kind: RecordKind = flight.read.open(tx_s.view_of()[at..at + rec_len], mut plain)?
+        if kind != RecordKind.Handshake { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+        let ee_len: u64 = handshake_ready(plain.view_of())? ?? fail RuleBroken { rule: Rule.Decode }
+        let msg: Vec<u8> = std.slice.to_vec(plain.view_of()[0..ee_len])
+        hs_on_encrypted_extensions(mut flight, msg.view_of())?
+        msg
+    } catch {
+        err => {
+            let _ = hs_wait_flight(move flight).abort()
+            fail err
+        }
+    }
+    let _ = hs_wait_flight(move flight).abort()
+    let p256_leaf: Vec<u8> = hex(SHT_P256_LEAF)
+    let picked_p256: bool = sht_locate(plain.view_of()[ee.len()..plain.len()], p256_leaf.view_of()) is .Some(_)
+    (ee, picked_p256)
+}
+
+test "EncryptedExtensions acknowledges matched exact and wildcard SNI only" {
+    let (exact_ee, exact_p256) = sht_encrypted_extensions(ServerName.Dns { name: "example.test" }, [])?
+    assert !exact_p256 && is_hex(exact_ee.view_of(), "08000006000400000000")
+    let (exact_alpn_ee, exact_alpn_p256) = sht_encrypted_extensions(ServerName.Dns { name: "example.test" }, ["h2"])?
+    assert !exact_alpn_p256 && is_hex(exact_alpn_ee.view_of(), "0800000f000d00000000001000050003026832")
+    let (wild_ee, wild_p256) = sht_encrypted_extensions(ServerName.Dns { name: "a.wild.test" }, [])?
+    assert wild_p256 && is_hex(wild_ee.view_of(), "08000006000400000000")
+    let (wild_alpn_ee, wild_alpn_p256) = sht_encrypted_extensions(ServerName.Dns { name: "a.wild.test" }, ["h2"])?
+    assert wild_alpn_p256 && is_hex(wild_alpn_ee.view_of(), "0800000f000d00000000001000050003026832")
+    let (miss_ee, miss_p256) = sht_encrypted_extensions(ServerName.Dns { name: "other.test" }, [])?
+    assert !miss_p256 && is_hex(miss_ee.view_of(), "080000020000")
+    let (miss_alpn_ee, miss_alpn_p256) = sht_encrypted_extensions(ServerName.Dns { name: "other.test" }, ["h2"])?
+    assert !miss_alpn_p256 && is_hex(miss_alpn_ee.view_of(), "0800000b0009001000050003026832")
+    let (none_ee, none_p256) = sht_encrypted_extensions(ServerName.Ip4 { addr: 0x7f000001 }, [])?
+    assert !none_p256 && is_hex(none_ee.view_of(), "080000020000")
+    let (none_alpn_ee, none_alpn_p256) = sht_encrypted_extensions(ServerName.Ip4 { addr: 0x7f000001 }, ["h2"])?
+    assert !none_alpn_p256 && is_hex(none_alpn_ee.view_of(), "0800000b0009001000050003026832")
+}
+
+test "srv_identity_name enforces the 253-byte DNS name limit on plain and wildcard names" {
+    let w253: str = "*.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let w254: str = "*.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let p253: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let p254: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert w253.len == 253 && w254.len == 254 && p253.len == 253 && p254.len == 254
+    assert srv_identity_name(w253)
+    assert !srv_identity_name(w254)
+    assert srv_identity_name(p253)
+    assert !srv_identity_name(p254)
+    assert !srv_identity_name("127.0x.0x.0x1")
+    assert srv_identity_name("www.0x.0x1")
+    assert srv_identity_name("*.0x.0x1")
+    assert !srv_identity_name("*.foo.123")
+}
+
+test "hs_seen_record detects duplicates before, at, and after 32-entry bitmap promotion" {
+    let small: [u16; 32] = [0u16; 32]
+    let count: u64 = 0
+    let big: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..32u64 {
+        hs_seen_record(mut small, mut count, mut big, (i * 17 + 1).to_u16())?
+    }
+    assert count == 32 && big.len() == 0
+    // Duplicate of first and last inline entries before promotion.
+    assert (try { hs_seen_record(mut small, mut count, mut big, 1u16)?; false } catch { RuleBroken { rule: .IllegalParameter } => true, RuleBroken { .. } => false })
+    assert (try { hs_seen_record(mut small, mut count, mut big, 528u16)?; false } catch { RuleBroken { rule: .IllegalParameter } => true, RuleBroken { .. } => false })
+    assert big.len() == 0
+    // 33rd distinct entry promotes to the 8192-byte bitmap.
+    hs_seen_record(mut small, mut count, mut big, 0xffffu16)?
+    assert big.len() == HS_EXT_SET_LEN
+    // Duplicates from both the original inline set and post-promotion entries fail.
+    assert (try { hs_seen_record(mut small, mut count, mut big, 1u16)?; false } catch { RuleBroken { rule: .IllegalParameter } => true, RuleBroken { .. } => false })
+    assert (try { hs_seen_record(mut small, mut count, mut big, 0xffffu16)?; false } catch { RuleBroken { rule: .IllegalParameter } => true, RuleBroken { .. } => false })
+    hs_seen_record(mut small, mut count, mut big, 0u16)?
+    assert (try { hs_seen_record(mut small, mut count, mut big, 0u16)?; false } catch { RuleBroken { rule: .IllegalParameter } => true, RuleBroken { .. } => false })
+}
+
+test "srv_ee_len and srv_protected_cap match encoded EncryptedExtensions across SNI and ALPN" {
+    let cases: [(bool, Option<str>); 6] = [
+        (false, .None),
+        (true, .None),
+        (false, .Some("")),
+        (true, .Some("")),
+        (false, .Some("h2")),
+        (true, .Some("http/1.1")),
+    ]
+    for c in cases {
+        let out = std.bytes.Bytes.new()
+        srv_push_encrypted_extensions(c.0, c.1, mut out)
+        assert srv_ee_len(c.0, c.1) == out.len()
+    }
+    // Previously `16 + alpn.len` was 1 byte short whenever both SNI and ALPN were echoed.
+    assert srv_ee_len(true, .Some("h2")) == 19
+    let cap_ed = srv_protected_cap(true, .Some("h2"), .Ed25519, 32, 1, 300)
+    assert cap_ed == 19 + 8 + 5 + 300 + 72 + 4 + 32
+    let cap_rsa = srv_protected_cap(true, .Some("http/1.1"), .RsaPssRsaeSha384, 48, 2, 1200)
+    assert cap_rsa == 25 + 8 + 10 + 1200 + 520 + 4 + 48
+    let cap_p256 = srv_protected_cap(false, .None, .EcdsaP256Sha256, 32, 1, 400)
+    assert cap_p256 == 6 + 8 + 5 + 400 + 80 + 4 + 32
+    let cap_p384 = srv_protected_cap(true, .None, .EcdsaP384Sha384, 48, 1, 400)
+    assert cap_p384 == 10 + 8 + 5 + 400 + 112 + 4 + 48
+}

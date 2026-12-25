@@ -1,0 +1,825 @@
+/// Unit tests for `http.Client`, issuer-checked `BodyHandle`, and `Client.Stub`.
+namespace http
+
+@derive(std.Json, std.Eq)
+priv struct ClientStubJsonPayload {
+    priv name: str,
+    priv count: u64,
+}
+
+priv fn test_is_body_read_err(err: ClientError) -> bool {
+    match err {
+        ClientError.Request { kind: RequestError.BodyRead { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+priv fn test_is_transport_err(err: ClientError) -> bool {
+    match err {
+        ClientError.Request { kind: RequestError.Transport { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+priv fn test_is_invalid_url_err(err: ClientError) -> bool {
+    match err {
+        ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+priv fn test_expect_read_fails(mut h: BodyHandle) -> bool needs { Client } {
+    try {
+        let _ = Client.read_body(mut h, 64u64)?
+        false
+    } catch {
+        err => test_is_body_read_err(err),
+    }
+}
+
+priv fn test_expect_close_fails(move h: BodyHandle) -> bool needs { Client } {
+    try {
+        Client.close_body(move h)?
+        false
+    } catch {
+        err => test_is_body_read_err(err),
+    }
+}
+
+priv fn test_read_matches(mut h: BodyHandle, max_bytes: u64, want: str, want_done: bool) -> bool needs { Client } {
+    try {
+        let chunk: ClientBodyChunk = Client.read_body(mut h, max_bytes)?
+        if chunk.done != want_done {
+            return false
+        }
+        let text: str = try {
+            std.text.from_utf8_slice(chunk.data.view_of())?
+        } catch {
+            std.Malformed { .. } => return false,
+        }
+        text == want
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+}
+
+priv fn test_probe_inner_stub(
+    outer_issuer: u64,
+    mut outer_body: BodyHandle,
+    move outer_body2: BodyHandle,
+) -> bool needs { Client, ClientStubCtrl } {
+    let inner_issuer: u64 = ClientStubCtrl.issuer_id()
+    ClientStubCtrl.on_get("/inner1", 200u16, "INNER-1")
+    ClientStubCtrl.on_get("/inner2", 200u16, "INNER-2")
+    let req1: ClientRequest = ClientRequest.get("https://example.com/inner1")
+    let r1_res = try Client.open(req1)
+    match r1_res {
+        Result.Err { error } => {
+            let _ = error
+            Client.close_body_quiet(move outer_body2)
+            false
+        },
+        Result.Ok { value: r1 } => {
+            let (_, _, inner_body1): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move r1)
+            defer Client.close_body_quiet(move inner_body1)
+            let req2: ClientRequest = ClientRequest.get("https://example.com/inner2")
+            let r2_res = try Client.open(req2)
+            match r2_res {
+                Result.Err { error } => {
+                    let _ = error
+                    Client.close_body_quiet(move outer_body2)
+                    false
+                },
+                Result.Ok { value: r2 } => {
+                    let (_, _, inner_body2): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move r2)
+                    defer Client.close_body_quiet(move inner_body2)
+                    // Both providers hand out identical (slot, gen) pairs; only `issuer_id` distinguishes them.
+                    let s1_ok: bool = inner_body1.slot == outer_body.slot && inner_body1.gen == outer_body.gen
+                    let s2_ok: bool = inner_body2.slot == outer_body2.slot && inner_body2.gen == outer_body2.gen
+                    let ids_ok: bool = inner_issuer != 0u64 && inner_issuer != outer_issuer && inner_body1.issuer == inner_issuer && s1_ok && s2_ok && ClientStubCtrl.open_body_count() == 2u64
+                    // Cross-provider read and close fail cleanly without touching the inner provider's slots.
+                    let read_rejected: bool = test_expect_read_fails(mut outer_body)
+                    let close_rejected: bool = test_expect_close_fails(move outer_body2)
+                    let inner_intact: bool = ClientStubCtrl.open_body_count() == 2u64 && test_read_matches(mut inner_body1, 64u64, "INNER-1", true) && test_read_matches(mut inner_body2, 64u64, "INNER-2", true)
+                    ids_ok && read_rejected && close_rejected && inner_intact
+                },
+            }
+        },
+    }
+}
+
+priv fn test_get_err(url: str) -> Option<ClientError> needs { Client } {
+    try {
+        let _ = Client.get(url)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+test "client service get post put delete headers recording and filter_status_ok" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        assert ClientStubCtrl.issuer_id() != 0u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        ClientStubCtrl.on_get("/hello", 200u16, "world")
+        ClientStubCtrl.on_post("/items", 201u16, "created")
+        ClientStubCtrl.on_put("/items/1", 200u16, "updated")
+        ClientStubCtrl.on_delete("/items/1", 204u16, "")
+        ClientStubCtrl.on(Method.Get, StubMatch.Prefix { prefix: "/files/" }, 200u16, "file-hit")
+        ClientStubCtrl.on(Method.Get, StubMatch.Target { target: "/search?q=blood" }, 200u16, "query-hit")
+        ClientStubCtrl.on(Method.Get, StubMatch.Url { url: "https://other.example/exact" }, 200u16, "url-hit")
+
+        let custom_hdrs: ClientHeaders = ClientHeaders.new()
+        custom_hdrs.set("X-Trace", "abc-9")?
+        let hdr_route: StubRoute = StubRoute.ok(
+            Method.Post,
+            StubMatch.Exact { path: "/echo" },
+            404u16,
+            move custom_hdrs,
+            std.bytes.of_str("not-here"),
+        )
+        ClientStubCtrl.add_route(hdr_route)
+
+        let g: ClientResponse = Client.get("https://example.com/hello?ignored=1")?
+        assert g.status == 200u16 && g.method == Method.Get && g.text()? == "world"
+        let g_ok: ClientResponse = g.filter_status_ok()?
+        assert g_ok.status == 200u16
+
+        let p: ClientResponse = Client.post("https://example.com/items", ClientBody.Text { data: "payload" })?
+        assert p.status == 201u16 && p.method == Method.Post && p.text()? == "created"
+
+        let u: ClientResponse = Client.put("https://example.com/items/1", ClientBody.Bytes { data: std.bytes.of_str("v2") })?
+        assert u.status == 200u16 && u.text()? == "updated"
+
+        let d: ClientResponse = Client.delete("https://example.com/items/1")?
+        assert d.status == 204u16 && d.bytes().len() == 0u64
+
+        let f_resp: ClientResponse = Client.get("https://example.com/files/a/b.txt")?
+        assert f_resp.text()? == "file-hit"
+        let q_resp: ClientResponse = Client.get("https://example.com/search?q=blood")?
+        assert q_resp.text()? == "query-hit"
+        let u_resp: ClientResponse = Client.get("https://other.example/exact")?
+        assert u_resp.text()? == "url-hit"
+
+        let req_echo0: ClientRequest = ClientRequest.post("https://example.com/echo")
+        let req_echo1: ClientRequest = req_echo0.with_header("X-Client", "unit")?
+        let req_echo: ClientRequest = req_echo1.with_json_body("{\"k\":1}")
+        let echo_resp: ClientResponse = Client.execute(req_echo)?
+        assert echo_resp.status == 404u16 && !echo_resp.is_ok()
+        assert echo_resp.header("x-trace") == Option.Some("abc-9")
+        let status_err: Option<ClientError> = try {
+            let _ = echo_resp.filter_status_ok()?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let .Some(se) = status_err else { assert false; return }
+        match se {
+            ClientError.Response { status, headers, body, kind: ResponseError.Status, .. } => {
+                assert status == 404u16
+                assert headers.get("X-Trace") == Option.Some("abc-9")
+                assert std.text.from_utf8_slice(body.view_of())? == "not-here"
+            },
+            _ => assert false,
+        }
+
+        assert ClientStubCtrl.open_body_count() == 0u64
+        assert ClientStubCtrl.request_count() == 8u64
+        let seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen.len() == 8u64
+        assert seen[0].method == Method.Get && seen[0].url == "https://example.com/hello?ignored=1"
+        assert seen[1].method == Method.Post && seen[1].body == ClientBody.Text { data: "payload" }
+        assert seen[7].headers.get("x-client") == Option.Some("unit")
+        assert seen[7].body == ClientBody.Json { data: "{\"k\":1}" }
+
+        ClientStubCtrl.clear_requests()
+        assert ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "client execute streams chunks and enforces max_response_bytes with clean close" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.set_chunk_size(3u64)
+        ClientStubCtrl.on_get("/ten", 200u16, "abcdefghij")
+        ClientStubCtrl.on_get("/empty", 200u16, "")
+        ClientStubCtrl.on_get("/one", 200u16, "x")
+
+        // Exact limit succeeds across multiple 3-byte chunks.
+        let req_exact: ClientRequest = ClientRequest.get("https://example.com/ten").with_max_response_bytes(10u64)
+        let exact: ClientResponse = Client.execute(req_exact)?
+        assert exact.text()? == "abcdefghij"
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // Limit below body length fails BodyTooLarge (3 + 3 = 6 > 5) and closes handle.
+        let req_small: ClientRequest = ClientRequest.get("https://example.com/ten").with_max_response_bytes(5u64)
+        let too_big: Option<ClientError> = try {
+            let _ = Client.execute(req_small)?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let .Some(be) = too_big else { assert false; return }
+        match be {
+            ClientError.Response { status, kind: ResponseError.BodyTooLarge { seen, max }, .. } => {
+                assert status == 200u16 && seen == 6u64 && max == 5u64
+            },
+            _ => assert false,
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // Limit 0 allows empty body and rejects a 1-byte body.
+        let req_zero_ok: ClientRequest = ClientRequest.get("https://example.com/empty").with_max_response_bytes(0u64)
+        let zero_ok: ClientResponse = Client.execute(req_zero_ok)?
+        assert zero_ok.bytes().len() == 0u64
+        let req_zero_bad: ClientRequest = ClientRequest.get("https://example.com/one").with_max_response_bytes(0u64)
+        let zero_err: Option<ClientError> = try {
+            let _ = Client.execute(req_zero_bad)?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let .Some(ze) = zero_err else { assert false; return }
+        match ze {
+            ClientError.Response { kind: ResponseError.BodyTooLarge { seen, max }, .. } => {
+                assert seen == 1u64 && max == 0u64
+            },
+            _ => assert false,
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // Manual streaming observes zero-byte read and incremental chunk completion.
+        let req_stream: ClientRequest = ClientRequest.get("https://example.com/ten")
+        let opened: OpenedResponse = Client.open(req_stream)?
+        assert OpenedResponse.is_ok(opened)
+        let (status, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+        assert status == 200u16 && ClientStubCtrl.open_body_count() == 1u64
+        assert test_read_matches(mut body, 0u64, "", false)
+        assert test_read_matches(mut body, 10u64, "abc", false)
+        assert test_read_matches(mut body, 10u64, "def", false)
+        assert test_read_matches(mut body, 10u64, "ghi", false)
+        assert test_read_matches(mut body, 10u64, "j", true)
+        assert test_read_matches(mut body, 10u64, "", true)
+        Client.close_body(move body)?
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "client stub error routes mid-stream body error unmatched route and invalid url" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.on_get("/only-get", 200u16, "ok")
+        ClientStubCtrl.on_error(
+            Method.Get,
+            StubMatch.Exact { path: "/timeout" },
+            RequestError.Timeout { phase: TimeoutPhase.Connect },
+        )
+        let mid_route: StubRoute = StubRoute.any(
+            StubMatch.Exact { path: "/mid-fail" },
+            StubReply.BodyErr {
+                status: 200u16,
+                prefix: std.bytes.of_str("part"),
+                kind: RequestError.BodyRead { detail: "reset" },
+            },
+        )
+        ClientStubCtrl.add_route(mid_route)
+
+        let .Some(te) = test_get_err("https://example.com/timeout") else { assert false; return }
+        assert te.is_retryable()
+        match te {
+            ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Connect }, .. } => (),
+            _ => assert false,
+        }
+
+        let .Some(me) = test_get_err("https://example.com/mid-fail") else { assert false; return }
+        match me {
+            ClientError.Request { kind: RequestError.BodyRead { detail }, .. } => assert detail == "reset",
+            _ => assert false,
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        // Unmatched path and method mismatch fail with Transport.
+        let .Some(ue) = test_get_err("https://example.com/missing") else { assert false; return }
+        assert test_is_transport_err(ue)
+        let del_err: Option<ClientError> = try {
+            let _ = Client.delete("https://example.com/only-get")?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let .Some(de) = del_err else { assert false; return }
+        assert test_is_transport_err(de)
+
+        // Malformed URLs fail with InvalidUrl.
+        let .Some(ie1) = test_get_err("not a url") else { assert false; return }
+        assert test_is_invalid_url_err(ie1)
+        let .Some(ie2) = test_get_err("") else { assert false; return }
+        assert test_is_invalid_url_err(ie2)
+
+        assert ClientStubCtrl.request_count() == 6u64
+
+        // ClientStubConfig initializes routes, chunk_size, and fallback reply directly.
+        let cfg0: ClientStubConfig = ClientStubConfig.empty()
+        let cfg1: ClientStubConfig = cfg0.with_route(StubRoute.text(Method.Get, StubMatch.Exact { path: "/a" }, 200u16, "alpha"))
+        let cfg2: ClientStubConfig = cfg1.with_chunk_size(2u64)
+        let cfg: ClientStubConfig = cfg2.with_default_reply(StubReply.Ok { status: 418u16, body: std.bytes.of_str("fallback") })
+        provide { Client.Stub(move cfg) } {
+            let alpha_open: OpenedResponse = Client.open(ClientRequest.get("https://example.com/a"))?
+            let (alpha_status, _, alpha_body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move alpha_open)
+            defer Client.close_body_quiet(move alpha_body)
+            assert alpha_status == 200u16
+            assert test_read_matches(mut alpha_body, 64u64, "al", false)
+            assert test_read_matches(mut alpha_body, 64u64, "ph", false)
+            assert test_read_matches(mut alpha_body, 64u64, "a", true)
+            let fb: ClientResponse = Client.get("https://example.com/anything")?
+            assert fb.status == 418u16 && fb.text()? == "fallback"
+            // Outer scope's /only-get route is not present in the configured scope.
+            let isolated: ClientResponse = Client.get("https://example.com/only-get")?
+            assert isolated.status == 418u16
+
+            ClientStubCtrl.clear_routes()
+            let .Some(ce) = test_get_err("https://example.com/a") else { assert false; return }
+            assert test_is_transport_err(ce)
+            assert ClientStubCtrl.open_body_count() == 1u64
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "client body handle rejects cross-provider read and close without touching inner slot" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        let outer_issuer: u64 = ClientStubCtrl.issuer_id()
+        ClientStubCtrl.on_get("/outer1", 200u16, "OUTER-SECRET")
+        ClientStubCtrl.on_get("/outer2", 200u16, "OUTER-2")
+        let req1: ClientRequest = ClientRequest.get("https://example.com/outer1")
+        let o1: OpenedResponse = Client.open(req1)?
+        let (_, _, outer_body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move o1)
+        defer Client.close_body_quiet(move outer_body)
+        let req2: ClientRequest = ClientRequest.get("https://example.com/outer2")
+        let o2: OpenedResponse = Client.open(req2)?
+        let (_, _, outer_body2): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move o2)
+        assert ClientStubCtrl.open_body_count() == 2u64
+
+        let inner_ok: bool = provide { Client.Stub(ClientStubConfig.empty()) } {
+            test_probe_inner_stub(outer_issuer, mut outer_body, move outer_body2)
+        }
+        assert inner_ok
+
+        // Outer slot 1 was never closed by the inner stub, and outer slot 0 was never read.
+        assert ClientStubCtrl.open_body_count() == 2u64
+        assert test_read_matches(mut outer_body, 64u64, "OUTER-SECRET", true)
+    }
+}
+
+test "client stub bumps generation on slot reuse and rejects stale handles" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        let issuer: u64 = ClientStubCtrl.issuer_id()
+        ClientStubCtrl.on_get("/a", 200u16, "first")
+        ClientStubCtrl.on_get("/b", 200u16, "second")
+
+        let req_a: ClientRequest = ClientRequest.get("https://example.com/a")
+        let oa: OpenedResponse = Client.open(req_a)?
+        let (_, _, ba): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move oa)
+        let slot_a: u32 = ba.slot
+        let gen_a: u32 = ba.gen
+        assert ba.issuer == issuer && slot_a == 0u32 && gen_a == 1u32
+        Client.close_body(move ba)?
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        let req_b: ClientRequest = ClientRequest.get("https://example.com/b")
+        let ob: OpenedResponse = Client.open(req_b)?
+        let (_, _, bb): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move ob)
+        defer Client.close_body_quiet(move bb)
+        assert bb.slot == slot_a && bb.gen == 2u32
+
+        let stale: BodyHandle = BodyHandle { issuer: issuer, slot: slot_a, gen: gen_a }
+        assert test_expect_read_fails(mut stale)
+        assert test_expect_close_fails(move stale)
+
+        let zero: BodyHandle = BodyHandle { issuer: 0u64, slot: slot_a, gen: 2u32 }
+        assert test_expect_read_fails(mut zero)
+        assert test_expect_close_fails(move zero)
+
+        let oob: BodyHandle = BodyHandle { issuer: issuer, slot: 99u32, gen: 1u32 }
+        assert test_expect_read_fails(mut oob)
+        assert test_expect_close_fails(move oob)
+
+        let fc1: BodyMintCap = next_client_issuer()
+        let fc2: BodyMintCap = next_client_issuer()
+        assert fc1 != fc2 && fc1.id() != 0u64 && fc2.id() != 0u64
+        let fh: BodyHandle = BodyHandle.mint(fc1, slot_a, 2u32)
+        assert BodyHandle.parts(fc1, fh) == .Some((slot_a, 2u32))
+        assert BodyHandle.parts(fc2, fh) is Option.None
+        assert BodyHandle.unpack(fc2, move fh) is Option.None
+        let fh2: BodyHandle = BodyHandle.mint(fc1, slot_a, 2u32)
+        assert test_expect_read_fails(mut fh2)
+        assert test_expect_close_fails(move fh2)
+
+        assert ClientStubCtrl.open_body_count() == 1u64
+        assert test_read_matches(mut bb, 64u64, "second", true)
+    }
+}
+
+test "client stub isolates sequential provide scopes and closes opened response" {
+    let first_issuer: u64 = provide { Client.Stub(ClientStubConfig.empty()) } {
+        let hdrs: ClientHeaders = ClientHeaders.new()
+        hdrs.set("X-Scope", "one")?
+        let r: StubRoute = StubRoute.ok(
+            Method.Get,
+            StubMatch.Exact { path: "/scoped" },
+            200u16,
+            move hdrs,
+            std.bytes.of_str("s1"),
+        )
+        ClientStubCtrl.add_route(r)
+        let req: ClientRequest = ClientRequest.get("/scoped")
+        let opened: OpenedResponse = Client.open(req)?
+        assert OpenedResponse.is_ok(opened) && OpenedResponse.header(opened, "x-scope") == Option.Some("one")
+        OpenedResponse.close(move opened)?
+        assert ClientStubCtrl.open_body_count() == 0u64
+        ClientStubCtrl.issuer_id()
+    }
+    let second_issuer: u64 = provide { Client.Stub(ClientStubConfig.empty()) } {
+        assert ClientStubCtrl.request_count() == 0u64
+        let .Some(err) = test_get_err("/scoped") else { assert false; return }
+        assert test_is_transport_err(err)
+        ClientStubCtrl.issuer_id()
+    }
+    assert first_issuer != 0u64 && second_issuer != 0u64 && first_issuer != second_issuer
+}
+
+priv fn test_client_exec_eq(url: str, want_status: u16, want_body: str) -> bool needs { http.Client } {
+    try {
+        let resp: ClientResponse = Client.execute(ClientRequest.get(url))?
+        resp.status == want_status && resp.body.view_of().eq(std.bytes.of_str(want_body).view_of())
+    } catch {
+        ClientError.Request { .. } | ClientError.Response { .. } => false,
+    }
+}
+
+priv fn test_client_stream_eq(url: str, want_status: u16, want_body: str, chunk_bytes: u64) -> bool needs { http.Client } {
+    try {
+        let opened: OpenedResponse = Client.open(ClientRequest.get(url))?
+        let (status, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+        let out: Vec<u8> = []
+        let read_ok: bool = loop {
+            match (try Client.read_body(mut body, chunk_bytes)) {
+                .Ok(ClientBodyChunk { data, done }) => {
+                    if data.len() > 0u64 {
+                        out.push_bytes(data.view_of())
+                    }
+                    if done { break true }
+                },
+                .Err(_) => break false,
+            }
+        }
+        let close_ok: bool = (try Client.close_body(move body)) is .Ok(_)
+        if !read_ok || !close_ok || status != want_status {
+            return false
+        }
+        out.view_of().eq(std.bytes.of_str(want_body).view_of())
+    } catch {
+        ClientError.Request { .. } | ClientError.Response { .. } => false,
+    }
+}
+
+priv fn test_client_worker_run(
+    base_url: str,
+    idx: u64,
+    stream: bool,
+    chunk_bytes: u64,
+    rounds: u64,
+    go: std.sync.WaitFlag,
+) -> bool needs { http.Client } {
+    if !(std.os.target() is .Wasm) {
+        let _ = go.wait_timeout(5_000_000_000u64)
+    }
+    let url: str = "${base_url}/w${idx}"
+    let want: str = "worker-${idx}-payload"
+    for _ in 0u64..rounds {
+        let ok: bool = if stream {
+            test_client_stream_eq(url, 200u16, want, chunk_bytes)
+        } else {
+            test_client_exec_eq(url, 200u16, want)
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn test_client_fork_workers(
+    base_url: str,
+    count: u64,
+    chunk_bytes: u64,
+    rounds: u64,
+) -> bool needs { http.Client, std.tasks.Tasks } {
+    let go: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    scope {
+        let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for i in 0u64..count {
+            let stream: bool = (i & 1u64) == 1u64
+            let t: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                test_client_worker_run(base_url, i, stream, chunk_bytes, rounds, go)
+            }
+            tasks.push_linear(move t)
+        }
+        go.notify_all()
+        let all_ok: bool = true
+        Vec.drain_with<std.tasks.Task<bool, std.tasks.NoError>>(move tasks, |move t: std.tasks.Task<bool, std.tasks.NoError>| {
+            if !(std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false) {
+                all_ok = false
+            }
+        })
+        all_ok
+    }
+}
+
+priv fn test_loopback_read_head(peer: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let p: std.sys.Poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return "" }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    try {
+        std.sys.Poll.register_fd(mut p, peer.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let deadline: u64 = std.sys.Clock.now() + 3_000_000_000u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let evs: Vec<std.sys.PollEvent> = []
+    loop {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(peer, mut buf, 1024u64)
+        let s: str = buf.view_of().to_str() ?? ""
+        if s.contains("\r\n\r\n") { return s }
+        match got {
+            .Ok(0u64) => return s,
+            .Ok(_) => continue,
+            .Err(io) => if !(io.kind is std.sys.IoKind.WouldBlock || fetch_is_errno(io, std.os.EINTR)) { return s },
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { return s }
+        evs.clear()
+        let _ = try std.sys.Poll.wait(mut p, mut evs, Option.Some(deadline - now))
+    }
+}
+
+priv fn test_loopback_serve_workers(listener: std.os.Fd, stop: std.sync.Atomic<u32>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let lp: std.sys.Poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
+    defer { let _ = try std.sys.Poll.close(mut lp) }
+    try {
+        std.sys.Poll.register_fd(mut lp, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let evs: Vec<std.sys.PollEvent> = []
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 {
+        let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+        if move acc is .Some(peer) {
+            let _ = try std.sys.Net.set_nonblocking(peer, true)
+            let head: str = test_loopback_read_head(peer)
+            let body: str = for i in 0u64..8u64 {
+                if head.contains("GET /w${i} ") { break "worker-${i}-payload" }
+            } else { "unexpected" }
+            let resp: str = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+            let tx: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(resp))
+            let sent: u64 = 0u64
+            let deadline: u64 = std.sys.Clock.now() + 3_000_000_000u64
+            let wp: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+            match move wp {
+                .Ok(p) => {
+                    defer { let _ = try std.sys.Poll.close(mut p) }
+                    if (try std.sys.Poll.register_fd(mut p, peer.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))) is .Ok(_) {
+                        let wevs: Vec<std.sys.PollEvent> = []
+                        while sent < tx.len() {
+                            match (try std.sys.Net.send_from(peer, tx, sent)) {
+                                .Ok(0u64) => break,
+                                .Ok(n) => { sent += n },
+                                .Err(io) => {
+                                    if fetch_is_errno(io, std.os.EINTR) { continue }
+                                    if !(io.kind is std.sys.IoKind.WouldBlock) { break }
+                                    let now: u64 = std.sys.Clock.now()
+                                    if now >= deadline { break }
+                                    wevs.clear()
+                                    let _ = try std.sys.Poll.wait(mut p, mut wevs, Option.Some(deadline - now))
+                                },
+                            }
+                        }
+                    }
+                },
+                .Err(_) => (),
+            }
+            std.sys.Net.close_quiet(move peer)
+        } else {
+            evs.clear()
+            let _ = try std.sys.Poll.wait(mut lp, mut evs, Option.Some(10_000_000u64))
+        }
+    }
+}
+
+test "http.Client is shareable across PoolTasks fork workers" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Client.Stub(ClientStubConfig.empty().with_chunk_size(3u64)) } {
+        for i in 0u64..8u64 {
+            ClientStubCtrl.on_get("/w${i}", 200u16, "worker-${i}-payload")
+        }
+        assert test_client_fork_workers("https://example.test", 8u64, 3u64, 4u64)
+        assert ClientStubCtrl.request_count() == 32u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    if !(std.os.target() is .Wasm) && std.perf.steps() == 0u64 {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let base: str = "http://127.0.0.1:${port}"
+            let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+            scope {
+                let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    test_loopback_serve_workers(listener, stop)
+                }
+                defer {
+                    stop.store(1u32, std.sync.Ordering.Release)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+                }
+
+                provide { ClientFetch(ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    assert test_client_fork_workers(base, 4u64, 3u64, 2u64)
+                    assert ClientFetchCtrl.open_body_count() == 0u64
+                }
+
+                provide { Client.Reactor(ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+                    assert test_client_fork_workers(base, 4u64, 3u64, 2u64)
+                    assert ClientReactorCtrl.open_body_count() == 0u64
+                }
+            }
+        }
+    }
+}
+
+test "client execute preserves multi-chunk heap body on success and cleans up on overflow and mid-stream error" {
+    let payload: str = std.text.repeat("p", 160u64)
+    provide { Client.Stub(ClientStubConfig.empty().with_chunk_size(48u64)) } {
+        ClientStubCtrl.on_get("/big", 200u16, payload)
+        let mid: StubRoute = StubRoute.any(
+            StubMatch.Exact { path: "/mid-heap" },
+            StubReply.BodyErr {
+                status: 200u16,
+                prefix: std.bytes.of_str(std.text.repeat("q", 96u64)),
+                kind: RequestError.BodyRead { detail: "drop" },
+            },
+        )
+        ClientStubCtrl.add_route(mid)
+
+        let ok: ClientResponse = Client.get("https://example.com/big")?
+        assert ok.text()? == payload
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        let over_req: ClientRequest = ClientRequest.get("https://example.com/big").with_max_response_bytes(95u64)
+        let over: Option<ClientError> = try {
+            let _ = Client.execute(over_req)?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let .Some(oe) = over else { assert false; return }
+        match oe {
+            ClientError.Response { body, kind: ResponseError.BodyTooLarge { seen, max }, .. } => {
+                assert body.len() == 0u64 && seen == 96u64 && max == 95u64
+            },
+            _ => assert false,
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        let .Some(me) = test_get_err("https://example.com/mid-heap") else { assert false; return }
+        assert me is ClientError.Request { kind: RequestError.BodyRead { .. }, .. }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client patch, head, and optional RequestOptions forward options and map InvalidHeader to ClientError" {
+    let custom_timeout: ClientTimeout = ClientTimeout { connect_ms: 2_000, headers_ms: 5_000 }
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.on_get("/me", 200u16, "alice")
+        ClientStubCtrl.on_post("/items", 201u16, "created")
+        ClientStubCtrl.on_put("/items/1", 200u16, "replaced")
+        ClientStubCtrl.on(Method.Patch, StubMatch.Exact { path: "/items/1" }, 200u16, "patched")
+        ClientStubCtrl.on_delete("/items/1", 204u16, "")
+        ClientStubCtrl.on(Method.Head, StubMatch.Exact { path: "/items/1" }, 200u16, "")
+
+        let p_plain: ClientResponse = Client.patch("https://example.com/items/1", ClientBody.Text { data: "p0" })?
+        assert p_plain.status == 200u16 && p_plain.method == Method.Patch && p_plain.text()? == "patched"
+        let h_plain: ClientResponse = Client.head("https://example.com/items/1")?
+        assert h_plain.status == 200u16 && h_plain.method == Method.Head && h_plain.bytes().len() == 0u64
+
+        // Labeled trailing RequestOptions on get and post.
+        let g: ClientResponse = Client.get(
+            "https://example.com/me",
+            bearer: .Some("sec-tok"),
+            headers: [("X-Trace", "tr-1")],
+            timeout: .Some(custom_timeout),
+            max_response_bytes: .Some(1_024u64),
+        )?
+        assert g.status == 200u16 && g.text()? == "alice"
+
+        let p: ClientResponse = Client.post(
+            "https://example.com/items",
+            ClientBody.Json { data: "{\"ok\":true}" },
+            bearer: .Some("sec-post"),
+            timeout: .Some(custom_timeout),
+        )?
+        assert p.status == 201u16 && p.text()? == "created"
+
+        // Shared RequestOptions struct reused across put, patch, delete, head.
+        let shared: RequestOptions = RequestOptions {
+            bearer: .Some("sec-shared"),
+            headers: [("X-Req", "r1")],
+        }
+        assert Client.put("https://example.com/items/1", ClientBody.Text { data: "u" }, shared)?.status == 200u16
+        assert Client.patch("https://example.com/items/1", ClientBody.Text { data: "m" }, shared)?.status == 200u16
+        assert Client.delete("https://example.com/items/1", shared)?.status == 204u16
+        assert Client.head("https://example.com/items/1", shared)?.status == 200u16
+
+        let seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen.len() == 8u64
+        assert seen[2].headers.get("Authorization") == Option<str>.Some("Bearer sec-tok")
+        assert seen[2].headers.get("X-Trace") == Option<str>.Some("tr-1")
+        assert seen[2].timeout == custom_timeout
+        assert seen[2].max_response_bytes == 1_024u64
+        assert seen[3].headers.get("Authorization") == Option<str>.Some("Bearer sec-post")
+        assert seen[3].body == ClientBody.Json { data: "{\"ok\":true}" }
+        assert seen[4].method == Method.Put && seen[4].headers.get("X-Req") == Option<str>.Some("r1")
+        assert seen[5].method == Method.Patch && seen[5].headers.get("Authorization") == Option<str>.Some("Bearer sec-shared")
+        assert seen[6].method == Method.Delete && seen[7].method == Method.Head
+
+        // Invalid bearer and invalid header map to ClientError.Request (RequestError.InvalidHeader)
+        // without dispatching to Client.Stub.
+        let bad_bearer: bool = try {
+            let _ = Client.get("https://example.com/me", bearer: .Some("has space"))?
+            false
+        } catch {
+            err => err is ClientError.Request {
+                method: Method.Get,
+                kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { .. } },
+                ..
+            },
+        }
+        assert bad_bearer
+
+        let bad_hdr: bool = try {
+            let _ = Client.post(
+                "https://example.com/items",
+                ClientBody.Text { data: "body" },
+                headers: [("Bad Header", "1")],
+            )?
+            false
+        } catch {
+            err => err is ClientError.Request {
+                method: Method.Post,
+                kind: RequestError.InvalidHeader { err: InvalidHeader.BadNameByte { .. } },
+                ..
+            },
+        }
+        assert bad_hdr
+        assert ClientStubCtrl.request_count() == 8u64
+
+        // max_response_bytes override enforced by Client.execute.
+        let too_big: bool = try {
+            let _ = Client.get("https://example.com/me", max_response_bytes: .Some(2u64))?
+            false
+        } catch {
+            err => err is ClientError.Response { kind: ResponseError.BodyTooLarge { seen: 3u64, max: 2u64 }, .. },
+        }
+        assert too_big
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "ClientStubCtrl on_patch on_head and on_json register exact routes" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        let payload: ClientStubJsonPayload = ClientStubJsonPayload { name: "widget", count: 3u64 }
+        ClientStubCtrl.on_patch("/items/1", 200u16, "patched")
+        ClientStubCtrl.on_head("/items/1", 200u16)
+        ClientStubCtrl.on_json(Method.Post, "/items", 201u16, payload)
+
+        let patch_resp: ClientResponse = Client.patch("https://example.com/items/1", ClientBody.Text { data: "p" })?
+        assert patch_resp.status == 200u16 && patch_resp.method == Method.Patch && patch_resp.text()? == "patched"
+
+        let head_resp: ClientResponse = Client.head("https://example.com/items/1")?
+        assert head_resp.status == 200u16 && head_resp.method == Method.Head && head_resp.bytes().len() == 0u64
+
+        let json_resp: ClientResponse = Client.post("https://example.com/items", ClientBody.Text { data: "{}" })?
+        assert json_resp.status == 201u16 && json_resp.method == Method.Post
+        assert json_resp.header("Content-Type") == Option.Some("application/json")
+        let decoded: ClientStubJsonPayload = json_resp.json<ClientStubJsonPayload>()?
+        assert decoded == payload
+
+        let seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen.len() == 3u64
+        assert seen[0].method == Method.Patch && seen[0].url == "https://example.com/items/1"
+        assert seen[1].method == Method.Head && seen[1].url == "https://example.com/items/1"
+        assert seen[2].method == Method.Post && seen[2].url == "https://example.com/items"
+        assert ClientStubCtrl.request_count() == 3u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}

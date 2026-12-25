@@ -1,0 +1,202 @@
+/// Pure `needs {}` tests for shared HTTP v2 value algebra (`Method.Query`, `MethodSet`,
+/// `BodyPlan`, `RouterBuilder.current_param_count`/`current_prefix`, `TraceContext`, `ResponseHead`).
+namespace http
+
+test "Method.Query parses, formats, routes, and is idempotent" {
+    assert method_name(Method.Query) == "QUERY"
+    assert Method.Query.is_idempotent()
+    assert Method.count() == 10u64
+
+    let after: u64 = 0u64
+    let raw: str = "QUERY /search HTTP/1.1"
+    let raw_bytes: [u8] = raw
+    assert http.parse_method(raw_bytes, raw_bytes.len(), mut after)? == Method.Query
+    assert after == 6u64
+
+    let b: RouterBuilder = RouterBuilder.new()
+    b.add(Method.Get, "/search", 1u32)?
+    b.add(Method.Query, "/search", 2u32)?
+    let r: Router = b.compile()?
+    let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
+    assert r.match_bytes(Method.Query, b"/search", mut spans) is MatchResult.Found { index: 2u64, .. }
+    assert match r.match_bytes(Method.Post, b"/search", mut spans) {
+        MatchResult.WrongMethod { allow } => allow.contains("QUERY"),
+        _ => false,
+    }
+}
+
+test "MethodSet tracks standard methods without duplicates or allocation" {
+    let s: MethodSet = MethodSet.empty()
+    assert s.is_empty() && s.len() == 0u32
+    s.insert(Method.Get)
+    s.insert(Method.Get)
+    s.insert(Method.Query)
+    assert s.len() == 2u32
+    assert s.contains(Method.Get)
+    assert s.contains(Method.Query)
+    assert !s.contains(Method.Post)
+
+    let all: MethodSet = MethodSet.all_standard()
+    assert all.len() == 10u32
+    assert all.contains(Method.Query)
+    assert s.intersect(MethodSet.of(Method.Query).with(Method.Post)) == MethodSet.of(Method.Query)
+    assert s.union(MethodSet.of(Method.Post)).len() == 3u32
+
+    s.remove(Method.Get)
+    assert !s.contains(Method.Get) && s.len() == 1u32
+    assert (s.bits() & (1u32 << 9u32)) != 0u32
+}
+
+test "BodyPlan effective_max_body and RouterBuilder prefix param counting" {
+    assert BodyPlan.Discard.effective_max_body(Option.None) == Option.Some(0u64)
+    assert BodyPlan.Discard.effective_max_body(Option.Some(4096u64)) == Option.Some(0u64)
+    assert (BodyPlan.Buffer {}).effective_max_body(Option.None) is Option.None
+    assert (BodyPlan.Buffer {}).effective_max_body(Option.Some(1024u64)) == Option.Some(1024u64)
+    assert (BodyPlan.Buffer { max_bytes: Option.Some(512u64) }).effective_max_body(Option.Some(1024u64)) == Option.Some(512u64)
+    assert (BodyPlan.Buffer { max_bytes: Option.Some(2048u64) }).effective_max_body(Option.Some(1024u64)) == Option.Some(1024u64)
+    assert (BodyPlan.Spool { max_bytes: 8192u64 }).effective_max_body(Option.None) == Option.Some(8192u64)
+    assert BodyPlan.Pipe.effective_max_body(Option.Some(4096u64)) == Option.Some(4096u64)
+    assert (BodyPlan.Worker { max_bytes: Option.Some(256u64) }).effective_max_body(Option.None) == Option.Some(256u64)
+
+    let b: RouterBuilder = RouterBuilder.new()
+    assert b.current_prefix() == ""
+    assert b.current_param_count()? == 0u8
+    b.push_prefix("/orgs/{org}")?
+    assert b.current_prefix() == "/orgs/{org}"
+    assert b.current_param_count()? == 1u8
+    b.push_prefix("/v{ver}/files")?
+    assert b.current_param_count()? == 2u8
+    b.add_with_plan(Method.Get, "/{id}", 10u32, BodyPlan.Discard)?
+    b.add_with_plan(Method.Post, "/upload", 11u32, BodyPlan.Spool { max_bytes: 65536u64 })?
+    assert b.pop_prefix()
+    assert b.current_param_count()? == 1u8
+
+    let r: Router = b.compile()?
+    assert match r.policy(10u32) {
+        .Some(p) => p.body_plan == BodyPlan.Discard && p.effective_max_body() == Option.Some(0u64),
+        .None => false,
+    }
+    assert match r.policy(11u32) {
+        .Some(p) => p.body_plan == BodyPlan.Spool { max_bytes: 65536u64 } && p.effective_max_body() == Option.Some(65536u64),
+        .None => false,
+    }
+}
+
+test "TraceContext parses and formats W3C traceparent strictly" {
+    let valid: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let tc: TraceContext = TraceContext.parse("  ${valid}\t") ?? { assert false; return }
+    assert tc.version == 0u8
+    assert tc.is_valid()
+    assert tc.is_sampled()
+    assert tc.format() == valid
+
+    let child_id: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let child: TraceContext = tc.child(child_id, false)
+    assert child.trace_id == tc.trace_id
+    assert child.parent_id == child_id
+    assert !child.is_sampled()
+    assert child.format() == "00-4bf92f3577b34da6a3ce929d0e0e4736-0102030405060708-00"
+
+    // Future version allows end-of-string or '-' suffix (W3C versioning), rejects non-dash suffix.
+    // format() downgrades future versions to v00 and clears unknown flag bits.
+    let fut: TraceContext = TraceContext.parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-extra") ?? { assert false; return }
+    assert fut.version == 1u8 && fut.flags == 0x03u8
+    assert fut.format() == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    assert TraceContext.parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00") is Option.Some(_)
+    assert TraceContext.parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00-") is Option.Some(_)
+    assert TraceContext.parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00x") is Option.None
+    assert !(TraceContext { version: 0xffu8 }).is_valid()
+    assert !(TraceContext {}).is_valid()
+
+    // Reject v00 trailing data, uppercase hex, version ff, all-zero trace/parent IDs.
+    for bad in [
+        "",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+    ] {
+        assert TraceContext.parse(bad) is Option.None
+    }
+}
+
+test "TraceContext converts to and from std.log.SpanContext" {
+    let base: TraceContext = TraceContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") ?? { assert false; return }
+
+    // Round-trip sampled (01), unsampled (00), and preserved v00 flag bits (03).
+    for valid in [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03",
+    ] {
+        let tc: TraceContext = TraceContext.parse(valid) ?? { assert false; return }
+        let sc: std.log.SpanContext = tc.to_span_context() ?? { assert false; return }
+        assert sc.flags == tc.flags
+        assert sc.to_traceparent() == Option.Some(tc.format())
+        assert sc.to_traceparent() == Option.Some(valid.clone())
+        let back: TraceContext = TraceContext.from_span_context(sc) ?? { assert false; return }
+        assert back == tc
+        assert back.format() == tc.format()
+    }
+
+    // to_span_context rejects future versions, version 0xff, and all-zero trace/parent IDs.
+    let fut: TraceContext = TraceContext.parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-extra") ?? { assert false; return }
+    assert fut.to_span_context() is Option.None
+    assert (TraceContext {
+        version: 0xffu8,
+        trace_id: base.trace_id,
+        parent_id: base.parent_id,
+        flags: 1u8,
+    }).to_span_context() is Option.None
+    assert (TraceContext {
+        version: 0u8,
+        trace_id: [0u8; 16],
+        parent_id: base.parent_id,
+        flags: 1u8,
+    }).to_span_context() is Option.None
+    assert (TraceContext {
+        version: 0u8,
+        trace_id: base.trace_id,
+        parent_id: [0u8; 8],
+        flags: 1u8,
+    }).to_span_context() is Option.None
+
+    // from_span_context rejects invalid SpanContext (zero trace_id or zero span_id).
+    assert TraceContext.from_span_context(std.log.SpanContext {
+        trace_id: std.log.TraceId.zero(),
+        span_id: std.log.SpanId.from_u64(1u64),
+        flags: 1u8,
+    }) is Option.None
+    assert TraceContext.from_span_context(std.log.SpanContext {
+        trace_id: std.log.TraceId.from_u64s(1u64, 2u64),
+        span_id: std.log.SpanId.zero(),
+        flags: 1u8,
+    }) is Option.None
+    assert TraceContext.from_span_context(std.log.SpanContext {
+        trace_id: std.log.TraceId.zero(),
+        span_id: std.log.SpanId.zero(),
+        flags: 0u8,
+    }) is Option.None
+}
+
+test "ResponseHead validates headers and builds SSE heads" {
+    let sse: ResponseHead = ResponseHead.sse()
+    assert sse.status == 200u16
+    assert sse.content_type() == Option.Some("text/event-stream; charset=utf-8")
+    assert sse.header("cache-control") == Option.Some("no-cache")
+
+    let h: ResponseHead = ResponseHead.new(201u16)
+        .with_content_type("application/json")?
+        .with_added_header("Set-Cookie", "a=1")?
+        .with_added_header("Set-Cookie", "b=2")?
+        .with_header("X-Id", "1")?
+        .with_header("X-Id", "2")?
+    assert h.status == 201u16
+    assert h.content_type() == Option.Some("application/json")
+    assert h.header("x-id") == Option.Some("2")
+    assert h.headers.get_all("set-cookie").len() == 2u64
+    let bad_hdr: bool = try { let _ = ResponseHead.ok().with_header("Bad Name", "v")?; false } catch { err => match err { InvalidHeader.BadNameByte { .. } => true, _ => false } }
+    assert bad_hdr
+    assert (BodyPlan.Spool { max_bytes: 8192u64 }).effective_max_body(Option.Some(1024u64)) == Option.Some(1024u64)
+}

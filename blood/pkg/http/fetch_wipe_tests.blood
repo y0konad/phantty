@@ -1,0 +1,508 @@
+/// Behavioral and helper regression tests for `fetch_once` and `fetch_attempt` zeroization parity
+/// with `pool_exchange_once` and `pool_reply_zeroize` (raw freed-memory and slot-byte probes are
+/// sealed outside `std`, so byte-level zeroing is verified inside `std`):
+/// - `pool_reply_zeroize` clears headers, body, and trailers across empty, inline SSO, static, and
+///   heap replies without allocating.
+/// - Zeroizing `Reader.plain` and `Reader.body` after `Reader.reply()` preserves returned reply
+///   bytes across sized, chunked (with trailers), until-close, empty 204, and HEAD responses.
+/// - `fetch_once` matches `Pool.send` output, retries once on pre-byte drops, and never retries
+///   after partial body bytes or an interim 100 head (the retry check runs before
+///   `reader.plain` is wiped).
+/// - `fetch_attempt` and `fetch_once` return `FetchError.Cancelled` on post-reply cancellation
+///   (while `socket_close_before` closes the socket) without leaking or double-closing sockets.
+namespace http;
+
+priv const FW_SIZED_HDR: str = "Content-Length: 32\r\nX-Header-Value: 0123456789abcdef0123456789ab\r\n"
+priv const FW_SIZED_BODY: str = "payload-0123456789abcdef01234567"
+priv const FW_SIZED_WIRE: str = "HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Header-Value: 0123456789abcdef0123456789ab\r\n\r\npayload-0123456789abcdef01234567"
+
+priv const FW_CHUNK_HDR: str = "Transfer-Encoding: chunked\r\nX-Header-Value: fedcba9876543210fedcba987654\r\n"
+priv const FW_CHUNK_BODY: str = "chunk-one-012345chunk-two-6789ab"
+priv const FW_CHUNK_TRL: str = "X-Trailer-Value: 0123456789abcdef01234567\r\n"
+priv const FW_CHUNK_WIRE: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Header-Value: fedcba9876543210fedcba987654\r\n\r\n10\r\nchunk-one-012345\r\n10\r\nchunk-two-6789ab\r\n0\r\nX-Trailer-Value: 0123456789abcdef01234567\r\n\r\n"
+
+priv const FW_UC_HDR: str = "X-Header-Value: aabbccddeeff0011223344556677\r\n"
+priv const FW_UC_BODY: str = "until-close-0123456789abcdef0123"
+priv const FW_UC_WIRE: str = "HTTP/1.1 200 OK\r\nX-Header-Value: aabbccddeeff0011223344556677\r\n\r\nuntil-close-0123456789abcdef0123"
+
+priv const FW_CANCEL_TIMEOUT_NS: u64 = 2_000_000_000u64
+
+priv struct FwCancelState {
+    armed: bool = false,
+    // Handshake with a forked canceler task: 0 = idle, 1 = fire, 2 = fired, 3 = abort.
+    gate: u8 = 0u8,
+    fire_flag: std.sync.Shared<std.sync.WaitFlag>,
+    done_flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv fn fw_cancel_state_new() -> FwCancelState {
+    FwCancelState {
+        fire_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        done_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    }
+}
+
+priv fn fw_cancel_gate_release(move s: std.sync.Shared<std.sync.Mutex<FwCancelState>>) {
+    std.sync.Shared.release_mutex_with<FwCancelState>(move s, |move st: FwCancelState| {
+        let FwCancelState { fire_flag, done_flag, .. } = move st
+        std.sync.Shared.release<std.sync.WaitFlag>(move fire_flag)
+        std.sync.Shared.release<std.sync.WaitFlag>(move done_flag)
+    })
+}
+
+priv fn fw_reset_flag(mut slot: std.sync.Shared<std.sync.WaitFlag>) -> std.sync.Shared<std.sync.WaitFlag> {
+    std.mem.replace<std.sync.Shared<std.sync.WaitFlag>>(
+        mut slot,
+        std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    )
+}
+
+priv fn fw_notify_flag(move f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(f, |wf: std.sync.WaitFlag| { wf.notify_all() })
+    std.sync.Shared.release<std.sync.WaitFlag>(move f)
+}
+
+priv fn fw_wait_flag(move f: std.sync.Shared<std.sync.WaitFlag>, timeout_ns: u64) -> bool {
+    let start: u64 = std.perf.now_ns()
+    let ok: bool = loop {
+        let now: u64 = std.perf.now_ns()
+        let elapsed: u64 = if now >= start { now - start } else { 0u64 }
+        if elapsed >= timeout_ns {
+            break std.sync.Shared.with<std.sync.WaitFlag, bool>(f, |wf: std.sync.WaitFlag| -> bool { wf.is_set() })
+        }
+        let rem: u64 = timeout_ns - elapsed
+        let hit: bool = std.sync.Shared.with<std.sync.WaitFlag, bool>(f, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(rem) })
+        if hit { break true }
+    }
+    std.sync.Shared.release<std.sync.WaitFlag>(move f)
+    ok
+}
+
+// `scope_cancelled()` reads TLS scope state directly via sealed `std.rt`, and `std.sys.Net` is
+// `shareable` so its mock layer cannot retain a non-`Portable` `CancelToken`. Park on bounded
+// `WaitFlag`s so neither side busy-spins or deadlocks if `PoolTasks` runs a fork inline.
+priv shareable service FwCancelGate {
+    fn reset(armed: bool)
+    fn fire()
+    fn wait_fire(timeout_ns: u64) -> bool
+    fn mark_fired()
+    fn abort()
+    fn gate() -> u8
+}
+
+priv layer FwCancelGateMem(): FwCancelGate {
+    let state: std.sync.Shared<std.sync.Mutex<FwCancelState>> = std.sync.Shared.new_mutex<FwCancelState>(fw_cancel_state_new())
+    defer fw_cancel_gate_release(move state)
+
+    fn reset(armed: bool) {
+        let (o1, o2): (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) =
+            std.sync.Shared.with_mutex<FwCancelState, (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>)>(
+                state,
+                |mut st: FwCancelState| -> (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) {
+                    st.armed = armed
+                    st.gate = 0u8
+                    (fw_reset_flag(mut st.fire_flag), fw_reset_flag(mut st.done_flag))
+                },
+            )
+        std.sync.Shared.release<std.sync.WaitFlag>(move o1)
+        std.sync.Shared.release<std.sync.WaitFlag>(move o2)
+    }
+    fn fire() {
+        let (fire_opt, done_opt): (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) =
+            std.sync.Shared.with_mutex<FwCancelState, (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>)>(
+                state,
+                |mut st: FwCancelState| -> (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+                    if st.armed && st.gate == 0u8 {
+                        st.armed = false
+                        st.gate = 1u8
+                        (Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag)), Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag)))
+                    } else {
+                        (Option.None, Option.None)
+                    }
+                },
+            )
+        if move fire_opt is .Some(fg) {
+            fw_notify_flag(move fg)
+        }
+        if move done_opt is .Some(dg) {
+            if !fw_wait_flag(move dg, FW_CANCEL_TIMEOUT_NS) {
+                let (af, ad): (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) =
+                    std.sync.Shared.with_mutex<FwCancelState, (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>)>(
+                        state,
+                        |mut st: FwCancelState| -> (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) {
+                            if st.gate == 1u8 { st.gate = 3u8 }
+                            (std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag), std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag))
+                        },
+                    )
+                fw_notify_flag(move af)
+                fw_notify_flag(move ad)
+            }
+        }
+    }
+    fn wait_fire(timeout_ns: u64) -> bool {
+        let (cur, fg): (u8, std.sync.Shared<std.sync.WaitFlag>) =
+            std.sync.Shared.with_mutex<FwCancelState, (u8, std.sync.Shared<std.sync.WaitFlag>)>(
+                state,
+                |mut st: FwCancelState| -> (u8, std.sync.Shared<std.sync.WaitFlag>) {
+                    (st.gate, std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag))
+                },
+            )
+        if cur != 0u8 {
+            std.sync.Shared.release<std.sync.WaitFlag>(move fg)
+            cur == 1u8
+        } else {
+            let _ = fw_wait_flag(move fg, timeout_ns)
+            std.sync.Shared.with_mutex<FwCancelState, bool>(
+                state,
+                |mut st: FwCancelState| -> bool {
+                    if st.gate == 0u8 { st.gate = 3u8 }
+                    st.gate == 1u8
+                },
+            )
+        }
+    }
+    fn mark_fired() {
+        let dg: std.sync.Shared<std.sync.WaitFlag> =
+            std.sync.Shared.with_mutex<FwCancelState, std.sync.Shared<std.sync.WaitFlag>>(
+                state,
+                |mut st: FwCancelState| -> std.sync.Shared<std.sync.WaitFlag> {
+                    if st.gate == 1u8 { st.gate = 2u8 }
+                    std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag)
+                },
+            )
+        fw_notify_flag(move dg)
+    }
+    fn abort() {
+        let (af, ad): (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) =
+            std.sync.Shared.with_mutex<FwCancelState, (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>)>(
+                state,
+                |mut st: FwCancelState| -> (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) {
+                    if st.gate == 0u8 || st.gate == 1u8 { st.gate = 3u8 }
+                    (std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag), std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag))
+                },
+            )
+        fw_notify_flag(move af)
+        fw_notify_flag(move ad)
+    }
+    fn gate() -> u8 {
+        std.sync.Shared.with_mutex<FwCancelState, u8>(state, |mut st: FwCancelState| -> u8 { st.gate })
+    }
+}
+
+priv layer FwCancelOnCloseNet: std.sys.Net needs { PtNetCtrl, FwCancelGate } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(PtNetCtrl.on_connect()?)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let recorded = if bytes.len() > 0u64 { std.bytes.to_str(bytes) ?? "<binary>" } else { "" }
+        PtNetCtrl.on_send(fd.borrow().raw_fd(), recorded)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let recorded = if from == 0u64 { std.bytes.to_str(tx.view_of()) ?? "<binary>" } else { "" }
+        PtNetCtrl.on_send(fd.borrow().raw_fd(), recorded)?
+        tx.len() - from
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        let _ = spare
+        match PtNetCtrl.on_recv(fd.borrow().raw_fd()) {
+            .Data { text } => {
+                into.reserve(text.len())
+                into.push_str(text)
+                text.len()
+            },
+            .Eof => 0u64,
+            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
+            .Aborted => fail std.sys.io_of(std.os.ECONNABORTED, "mock connaborted"),
+        }
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        PtNetCtrl.on_readable(fd.borrow().raw_fd())
+    }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        FwCancelGate.fire()
+        PtNetCtrl.on_close(std.os.into_raw(move fd))
+    }
+}
+
+test "pool_reply_zeroize clears headers, body, and trailers without allocating" {
+    let empty: Reply = Reply { status: 204u16, headers: "", body: Vec.new<u8>(), trailers: "" }
+    let a0: u64 = std.perf.heap_allocs()
+    pool_reply_zeroize(mut empty)
+    assert std.perf.heap_allocs() == a0
+    assert empty.status == 204u16 && empty.headers.len() == 0u64 && empty.body.len() == 0u64 && empty.trailers.len() == 0u64
+
+    let heap_r: Reply = Reply {
+        status: 200u16,
+        headers: std.text.repeat("h", 48u64),
+        body: Vec.filled<u8>(48u64, 0x5au8),
+        trailers: std.text.repeat("t", 48u64),
+    }
+    let a1: u64 = std.perf.heap_allocs()
+    pool_reply_zeroize(mut heap_r)
+    assert std.perf.heap_allocs() == a1
+    assert heap_r.status == 200u16 && heap_r.headers.len() == 0u64 && heap_r.body.len() == 0u64 && heap_r.trailers.len() == 0u64
+
+    let inline_hdr: str = ""
+    inline_hdr.push("X-Short: ok\r\n")
+    let inline_trl: str = ""
+    inline_trl.push("X-End: 1\r\n")
+    let inline_r: Reply = Reply {
+        status: 201u16,
+        headers: inline_hdr,
+        body: Vec.filled<u8>(8u64, 0x33u8),
+        trailers: inline_trl,
+    }
+    let a2: u64 = std.perf.heap_allocs()
+    pool_reply_zeroize(mut inline_r)
+    assert std.perf.heap_allocs() == a2
+    assert inline_r.status == 201u16 && inline_r.headers.len() == 0u64 && inline_r.body.len() == 0u64 && inline_r.trailers.len() == 0u64
+
+    let static_r: Reply = Reply {
+        status: 200u16,
+        headers: "X-Static-Header: 0123456789abcdef0123456789\r\n",
+        body: Vec.new<u8>(),
+        trailers: "X-Static-Trailer: fedcba9876543210fedcba9876\r\n",
+    }
+    let a3: u64 = std.perf.heap_allocs()
+    pool_reply_zeroize(mut static_r)
+    assert std.perf.heap_allocs() == a3
+    assert static_r.headers.len() == 0u64 && static_r.body.len() == 0u64 && static_r.trailers.len() == 0u64
+}
+
+test "Reader plain and body zeroize after reply preserves sized, chunked, until-close, and empty replies" {
+    let rs: Reader = Reader.new(1024u64, false)
+    rs.plain.push_str(FW_SIZED_WIRE)
+    rs.process()?
+    assert rs.whole()
+    let rep_s: Reply = rs.reply()?
+    assert rs.plain.len() > 0u64 && rs.body.len() == 0u64
+    let a0: u64 = std.perf.heap_allocs()
+    rs.plain.zeroize()
+    rs.body.zeroize()
+    assert std.perf.heap_allocs() == a0
+    assert rs.plain.len() == 0u64 && rs.body.len() == 0u64
+    assert rep_s.status == 200u16 && rep_s.headers == FW_SIZED_HDR && pt_body_eq(rep_s.body, FW_SIZED_BODY) && rep_s.trailers == ""
+
+    let rc: Reader = Reader.new(1024u64, false)
+    rc.plain.push_str(FW_CHUNK_WIRE)
+    rc.process()?
+    assert rc.whole()
+    let rep_c: Reply = rc.reply()?
+    assert rc.plain.len() > 0u64 && rc.body.len() == 32u64
+    let a1: u64 = std.perf.heap_allocs()
+    rc.plain.zeroize()
+    rc.body.zeroize()
+    assert std.perf.heap_allocs() == a1
+    assert rc.plain.len() == 0u64 && rc.body.len() == 0u64
+    assert rep_c.status == 200u16 && rep_c.headers == FW_CHUNK_HDR && pt_body_eq(rep_c.body, FW_CHUNK_BODY) && rep_c.trailers == FW_CHUNK_TRL
+
+    let ru: Reader = Reader.new(1024u64, false)
+    ru.plain.push_str(FW_UC_WIRE)
+    ru.process()?
+    assert !ru.whole() && ru.open_ended()
+    let rep_u: Reply = ru.reply()?
+    assert ru.plain.len() > 0u64
+    ru.plain.zeroize()
+    ru.body.zeroize()
+    assert ru.plain.len() == 0u64 && ru.body.len() == 0u64
+    assert rep_u.status == 200u16 && rep_u.headers == FW_UC_HDR && pt_body_eq(rep_u.body, FW_UC_BODY) && rep_u.trailers == ""
+
+    let re: Reader = Reader.new(1024u64, false)
+    re.plain.push_str("HTTP/1.1 204 No Content\r\nX-Header-Value: 0123456789abcdef0123456789ab\r\n\r\n")
+    re.process()?
+    assert re.whole()
+    let rep_e: Reply = re.reply()?
+    re.plain.zeroize()
+    re.body.zeroize()
+    assert re.plain.len() == 0u64 && re.body.len() == 0u64
+    assert rep_e.status == 204u16 && rep_e.body.len() == 0u64 && rep_e.trailers == ""
+
+    let rh: Reader = Reader.new(1024u64, true)
+    rh.plain.push_str(PT_HEAD_OK)
+    rh.process()?
+    assert rh.whole()
+    let rep_h: Reply = rh.reply()?
+    rh.plain.zeroize()
+    rh.body.zeroize()
+    assert rh.plain.len() == 0u64 && rh.body.len() == 0u64
+    assert rep_h.status == 200u16 && rep_h.body.len() == 0u64
+}
+
+test "fetch_once preserves replies on parity with Pool.send and checks retry before deferred reader wipe" {
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+            let roots: tls.TrustStore = tls.TrustStore.new()
+            let u: Url = parse_url("http://api.example.test/parity")?
+
+            // 1. Sized reply parity between fetch_once and Pool.send.
+            let _ = pt_push_replies([FW_SIZED_WIRE])
+            let _ = pt_push_replies([FW_SIZED_WIRE])
+            let fs: Reply = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
+            {
+                let p: Pool = Pool.new(0u64, 0u64)
+                defer p.close()
+                let ps: FetchReply = p.send(FetchRequest { url: "http://api.example.test/parity", allow_http: true }, roots)?
+                assert fs.status == ps.status && fs.headers == ps.headers && fs.body == ps.body && fs.trailers == ps.trailers
+                assert fs.status == 200u16 && fs.headers == FW_SIZED_HDR && pt_body_eq(fs.body, FW_SIZED_BODY)
+            }
+            pt_assert_no_leaks()
+
+            // 2. Chunked reply with trailers parity between fetch_once and Pool.send.
+            PtNetCtrl.reset()
+            let _ = pt_push_replies([FW_CHUNK_WIRE])
+            let _ = pt_push_replies([FW_CHUNK_WIRE])
+            let fc: Reply = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
+            {
+                let p: Pool = Pool.new(0u64, 0u64)
+                defer p.close()
+                let pc: FetchReply = p.send(FetchRequest { url: "http://api.example.test/parity", allow_http: true }, roots)?
+                assert fc.status == pc.status && fc.headers == pc.headers && fc.body == pc.body && fc.trailers == pc.trailers
+                assert fc.status == 200u16 && fc.headers == FW_CHUNK_HDR && pt_body_eq(fc.body, FW_CHUNK_BODY) && fc.trailers == FW_CHUNK_TRL
+            }
+            pt_assert_no_leaks()
+
+            // 3. Pre-byte ECONNRESET on GET retries once (`reader.plain` is wiped, then reused).
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Reset] })
+            let _ = pt_push_replies([FW_CHUNK_WIRE])
+            let fr: Reply = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
+            assert fr.status == 200u16 && pt_body_eq(fr.body, FW_CHUNK_BODY) && fr.trailers == FW_CHUNK_TRL
+            assert PtNetCtrl.stats().opened == 2u64
+            pt_assert_no_leaks()
+
+            // 4. Partial bytes before ECONNRESET must not retry (`reader.plain` is not empty).
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\npart" }, .Reset] })
+            let _ = pt_push_replies([FW_SIZED_WIRE])
+            let partial_failed: bool = try {
+                let _ = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
+                false
+            } catch {
+                err => err is FetchError.Network { .. },
+            }
+            assert partial_failed && PtNetCtrl.stats().opened == 1u64
+            pt_assert_no_leaks()
+
+            // 5. Interim 100 Continue before ECONNRESET must not retry (reader.interim preserved).
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: "HTTP/1.1 100 Continue\r\n\r\n" }, .Reset] })
+            let _ = pt_push_replies([FW_SIZED_WIRE])
+            let interim_failed: bool = try {
+                let _ = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
+                false
+            } catch {
+                err => err is FetchError.Network { .. },
+            }
+            assert interim_failed && PtNetCtrl.stats().opened == 1u64
+            pt_assert_no_leaks()
+
+            // 6. Oversized chunked reply fails TooLarge cleanly without leaking sockets.
+            PtNetCtrl.reset()
+            let _ = pt_push_replies([FW_CHUNK_WIRE])
+            let too_large: bool = try {
+                let _ = fetch_once(u, Method.Get, "", ClientBody.Empty, 8u64, 30_000u64, true, false, roots)?
+                false
+            } catch {
+                err => err is FetchError.TooLarge { .. },
+            }
+            assert too_large && PtNetCtrl.stats().opened == 1u64
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "fetch_attempt and fetch_once fail Cancelled when cancelled during post-reply socket close" {
+    // Native-only: scope_cancelled() is false under the BIR VM.
+    if std.perf.steps() != 0u64 { return }
+    provide { PtNetCtrlMem, FwCancelGateMem, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { FwCancelOnCloseNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+            let roots: tls.TrustStore = tls.TrustStore.new()
+            let u: Url = parse_url("http://api.example.test/cancel-close")?
+            let req_bytes: std.bytes.Bytes = fetch_request_bytes(Method.Get, u, "", ClientBody.Empty)?
+            defer req_bytes.zeroize()
+
+            // 1. Direct fetch_attempt: cancel fires inside socket_close_before after fetch_over
+            //    returns a full chunked reply with headers, body, and trailers.
+            FwCancelGate.reset(true)
+            let _ = pt_push_replies([FW_CHUNK_WIRE])
+            let reader: Reader = Reader.new(FETCH_MAX_BYTES, false)
+            let (att_cancelled, att_fired): (bool, bool) = scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    if FwCancelGate.wait_fire(FW_CANCEL_TIMEOUT_NS) {
+                        tok.cancel()
+                        FwCancelGate.mark_fired()
+                    }
+                }
+                let no_client: Option<tls.Client> = Option.None
+                defer fetch_client_close(move no_client)
+                let got: bool = try {
+                    let _ = fetch_attempt(["93.184.216.34"], u, no_client, req_bytes, 0u64, std.u64.MAX, mut reader)?
+                    false
+                } catch {
+                    err => err is FetchError.Cancelled {},
+                }
+                let fired: bool = FwCancelGate.gate() == 2u8
+                FwCancelGate.abort()
+                let _ = std.tasks.Task.join_ok<()>(move canceler)
+                (got, fired)
+            }
+            assert att_cancelled && att_fired
+            // fetch_attempt leaves reader buffers intact for caller retry inspection; clean them here.
+            assert reader.plain.len() > 0u64 && reader.body.len() == 32u64
+            reader.plain.zeroize()
+            reader.body.zeroize()
+            assert reader.plain.len() == 0u64 && reader.body.len() == 0u64
+            assert PtNetCtrl.stats().opened == 1u64
+            pt_assert_no_leaks()
+
+            // 2. Through fetch_once: returns Cancelled without retrying and closes once.
+            PtNetCtrl.reset()
+            FwCancelGate.reset(true)
+            let _ = pt_push_replies([FW_CHUNK_WIRE])
+            let _ = pt_push_replies([FW_SIZED_WIRE])
+            let (once_cancelled, once_fired): (bool, bool) = scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    if FwCancelGate.wait_fire(FW_CANCEL_TIMEOUT_NS) {
+                        tok.cancel()
+                        FwCancelGate.mark_fired()
+                    }
+                }
+                let got: bool = try {
+                    let _ = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
+                    false
+                } catch {
+                    err => err is FetchError.Cancelled {},
+                }
+                let fired: bool = FwCancelGate.gate() == 2u8
+                FwCancelGate.abort()
+                let _ = std.tasks.Task.join_ok<()>(move canceler)
+                (got, fired)
+            }
+            assert once_cancelled && once_fired && PtNetCtrl.stats().opened == 1u64
+            pt_assert_no_leaks()
+        }
+    }
+}

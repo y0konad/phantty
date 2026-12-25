@@ -1,0 +1,410 @@
+/// Tests for `middleware.blood`: request headers, bearer/API-key extraction, CORS preflight and
+/// response headers, and `retry_after_secs` across client response types.
+namespace http
+
+priv fn mw_empty_req(method: Method, headers: std.bytes.Span) -> WireRequest {
+    WireRequest {
+        head: RequestHead {
+            method,
+            target: std.bytes.Span { off: 0, len: 0 },
+            path_len: 0,
+            minor: 1,
+            headers,
+            header_count: 1,
+            content_length: 0,
+            chunked: false,
+            keep_alive: true,
+        },
+        body: std.bytes.Span { off: 0, len: 0 },
+    }
+}
+
+priv fn mw_parse_req(raw: [u8]) -> WireRequest {
+    let scan: u64 = 0
+    match next_request(raw, mut scan, 65536) {
+        .Whole { req } => req,
+        _ => {
+            assert false
+            mw_empty_req(Method.Get, std.bytes.Span { off: 0, len: 0 })
+        },
+    }
+}
+
+priv fn mw_render_wire(move ans: Response) -> str fails { std.Malformed } {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    write_response(mut tx, move ans, b"", false, BodyMode.Full)
+    tx.to_str()?
+}
+
+priv fn mw_count_substr(hay: str, needle: str) -> u64 {
+    if needle.len() == 0 || needle.len() > hay.len() { return 0 }
+    let count: u64 = 0
+    let limit: u64 = hay.len() - needle.len()
+    loop (i: u64 = 0) {
+        if i > limit { break count }
+        if std.bytes.eq(hay[i..i + needle.len()], needle) {
+            count += 1
+            continue(i + needle.len())
+        }
+        continue(i + 1)
+    }
+}
+
+test "request_header looks up case-insensitively and rejects invalid names or UTF-8" {
+    let raw: [u8] = b"GET /items HTTP/1.1\r\nHost: example.com\r\nX-Custom-Id:   abc_123 \t\r\nX-Dup: first\r\nX-Dup: second\r\nX-Empty:   \r\nX-Long: 0123456789abcdefghijklmnopqrstuvwxyz\r\n\r\n"
+    let req: WireRequest = mw_parse_req(raw)
+
+    assert request_header(req, raw, "x-custom-id") == .Some("abc_123")
+    assert request_header(req, raw, "X-CUSTOM-ID") == .Some("abc_123")
+    assert request_header(req, raw, "x-dup") == .Some("first")
+    assert request_header(req, raw, "x-empty") == .Some("")
+    assert request_header(req, raw, "X-Long") == .Some("0123456789abcdefghijklmnopqrstuvwxyz")
+    assert request_header(req, raw, "X-Missing") is .None
+    assert request_header(req, raw, "") is .None
+    assert request_header(req, raw, "X-Dup: first") is .None
+
+    // Absolute-form Host resolves from head.authority via http.header.
+    let abs_raw: [u8] = b"GET http://api.example.com:8080/v1 HTTP/1.1\r\nHost: ignored.example\r\n\r\n"
+    let abs_req: WireRequest = mw_parse_req(abs_raw)
+    assert request_header(abs_req, abs_raw, "host") == .Some("api.example.com:8080")
+
+    // Invalid UTF-8 and out-of-bounds synthetic spans return None.
+    let bad_utf8: [u8] = [88, 45, 66, 58, 32, 0xff, 0xfe, 13, 10]
+    let bad_req: WireRequest = mw_empty_req(Method.Get, std.bytes.Span { off: 0, len: 9 })
+    assert request_header(bad_req, bad_utf8, "X-B") is .None
+
+    let oob_req: WireRequest = mw_empty_req(Method.Get, std.bytes.Span { off: 0, len: 99 })
+    assert request_header(oob_req, bad_utf8, "X-B") is .None
+}
+
+test "bearer_token and api_key_header extract valid credentials and reject malformed values" {
+    let r_ok: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer tok_123.abc-XYZ_9+/=\r\nX-API-Key:   key_secret_9876543210abcdef \r\n\r\n"
+    let req_ok: WireRequest = mw_parse_req(r_ok)
+    assert bearer_token(req_ok, r_ok) == .Some("tok_123.abc-XYZ_9+/=")
+
+    let r_jwt: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.sig\r\n\r\n"
+    assert bearer_token(mw_parse_req(r_jwt), r_jwt) == .Some("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.sig")
+    assert api_key_header(req_ok, r_ok, "x-api-key") == .Some("key_secret_9876543210abcdef")
+    assert api_key_header(req_ok, r_ok, "X-Other-Key") is .None
+    assert api_key_header(req_ok, r_ok, "") is .None
+
+    let r_case: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nauthorization:   bEaReR   short_tok  \r\nX-API-Key:   \r\n\r\n"
+    let req_case: WireRequest = mw_parse_req(r_case)
+    assert bearer_token(req_case, r_case) == .Some("short_tok")
+    assert api_key_header(req_case, r_case, "X-API-Key") is .None
+
+    let r_none: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"
+    assert bearer_token(mw_parse_req(r_none), r_none) is .None
+
+    let r_basic: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+    assert bearer_token(mw_parse_req(r_basic), r_basic) is .None
+
+    let r_nospace: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nAuthorization: BearerToken\r\n\r\n"
+    assert bearer_token(mw_parse_req(r_nospace), r_nospace) is .None
+
+    let r_empty: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer   \r\n\r\n"
+    assert bearer_token(mw_parse_req(r_empty), r_empty) is .None
+
+    let r_bare: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer\r\n\r\n"
+    assert bearer_token(mw_parse_req(r_bare), r_bare) is .None
+
+    let r_space_in_tok: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer tok1 tok2\r\n\r\n"
+    assert bearer_token(mw_parse_req(r_space_in_tok), r_space_in_tok) is .None
+
+    let r_tab_sep: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer\ttok\r\n\r\n"
+    assert bearer_token(mw_parse_req(r_tab_sep), r_tab_sep) is .None
+
+    let r_tab_tok: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer tok\t2\r\n\r\n"
+    assert bearer_token(mw_parse_req(r_tab_tok), r_tab_tok) is .None
+
+    // Non-ASCII byte inside token in a synthetic header is rejected.
+    let bad_tok: [u8] = [
+        65, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110, 58, 32,
+        66, 101, 97, 114, 101, 114, 32, 97, 0x80, 98, 13, 10,
+    ]
+    let bad_req: WireRequest = mw_empty_req(Method.Get, std.bytes.Span { off: 0, len: 27 })
+    assert bearer_token(bad_req, bad_tok) is .None
+}
+
+test "CORS fails closed by default and handles wildcard versus allow_credentials safely" {
+    let raw: [u8] = b"GET /api HTTP/1.1\r\nHost: h\r\nOrigin: https://app.example.com\r\n\r\n"
+    let req: WireRequest = mw_parse_req(raw)
+
+    // Default CorsConfig denies cross-origin requests.
+    let ans_default: Response = Response.text(200, move "ok")
+    apply_cors(req, raw, mut ans_default, CorsConfig {})
+    assert ans_default.headers == ""
+
+    // Uncredentialed wildcard emits Access-Control-Allow-Origin: * without Vary: Origin.
+    let ans_wild: Response = Response.text(200, move "ok")
+    let cfg_wild: CorsConfig = CorsConfig { allow_origins: ["*"] }
+    apply_cors(req, raw, mut ans_wild, cfg_wild)
+    assert ans_wild.headers == "Access-Control-Allow-Origin: *\r\n"
+
+    // Wildcard combined with allow_credentials: true is rejected (never reflects or emits *).
+    let ans_wild_cred: Response = Response.text(200, move "ok")
+    let cfg_wild_cred: CorsConfig = CorsConfig { allow_origins: ["*"], allow_credentials: true }
+    apply_cors(req, raw, mut ans_wild_cred, cfg_wild_cred)
+    assert ans_wild_cred.headers == ""
+
+    // Explicit origin still matches when listed alongside "*" with allow_credentials: true.
+    let ans_mixed: Response = Response.text(200, move "ok")
+    let cfg_mixed: CorsConfig = CorsConfig {
+        allow_origins: ["*", "https://app.example.com"],
+        allow_credentials: true,
+    }
+    apply_cors(req, raw, mut ans_mixed, cfg_mixed)
+    assert ans_mixed.headers.contains("Access-Control-Allow-Origin: https://app.example.com\r\n")
+    assert ans_mixed.headers.contains("Access-Control-Allow-Credentials: true\r\n")
+    assert ans_mixed.headers.contains("Vary: Origin\r\n")
+
+    let evil_raw: [u8] = b"GET /api HTTP/1.1\r\nHost: h\r\nOrigin: https://evil.example.com\r\n\r\n"
+    let ans_evil: Response = Response.text(200, move "ok")
+    apply_cors(mw_parse_req(evil_raw), evil_raw, mut ans_evil, cfg_mixed)
+    assert !ans_evil.headers.contains("Access-Control-Allow-Origin")
+    assert !ans_evil.headers.contains("Access-Control-Allow-Credentials")
+    assert ans_evil.headers == "Vary: Origin\r\n"
+}
+
+test "cors_preflight handles OPTIONS with Origin and apply_cors covers errors and idempotency" {
+    let cfg: CorsConfig = CorsConfig {
+        allow_origins: ["https://app.example.com"],
+        allow_methods: "GET, POST, DELETE",
+        allow_headers: "Authorization, Content-Type",
+        allow_credentials: true,
+        max_age_secs: .Some(600),
+    }
+
+    // Non-OPTIONS and OPTIONS without Origin return None.
+    let get_raw: [u8] = b"GET /api HTTP/1.1\r\nHost: h\r\nOrigin: https://app.example.com\r\n\r\n"
+    let get_req: WireRequest = mw_parse_req(get_raw)
+    assert cors_preflight(get_req, get_raw, cfg) is .None
+
+    let opt_no_origin: [u8] = b"OPTIONS /api HTTP/1.1\r\nHost: h\r\n\r\n"
+    assert cors_preflight(mw_parse_req(opt_no_origin), opt_no_origin, cfg) is .None
+
+    // Permitted OPTIONS preflight emits 204 and full preflight headers.
+    let opt_raw: [u8] = b"OPTIONS /api HTTP/1.1\r\nHost: h\r\nOrigin: https://app.example.com\r\nAccess-Control-Request-Method: POST\r\n\r\n"
+    let opt_req: WireRequest = mw_parse_req(opt_raw)
+    let .Some(pre) = cors_preflight(opt_req, opt_raw, cfg) else { assert false; return }
+    assert pre.status == 204 && pre.body == Body.Empty
+    assert pre.headers.contains("Vary: Origin\r\n")
+    assert pre.headers.contains("Access-Control-Allow-Origin: https://app.example.com\r\n")
+    assert pre.headers.contains("Access-Control-Allow-Credentials: true\r\n")
+    assert pre.headers.contains("Access-Control-Allow-Methods: GET, POST, DELETE\r\n")
+    assert pre.headers.contains("Access-Control-Allow-Headers: Authorization, Content-Type\r\n")
+    assert pre.headers.contains("Access-Control-Max-Age: 600\r\n")
+
+    // Calling apply_cors again after cors_preflight does not duplicate any header.
+    apply_cors(opt_req, opt_raw, mut pre, cfg)
+    assert mw_count_substr(pre.headers, "Access-Control-Allow-Origin:") == 1
+    assert mw_count_substr(pre.headers, "Access-Control-Allow-Credentials:") == 1
+    assert mw_count_substr(pre.headers, "Access-Control-Allow-Methods:") == 1
+    assert mw_count_substr(pre.headers, "Access-Control-Allow-Headers:") == 1
+    assert mw_count_substr(pre.headers, "Access-Control-Max-Age:") == 1
+    assert mw_count_substr(pre.headers, "Vary:") == 1
+
+    let wire_pre: str = mw_render_wire(move pre)?
+    assert wire_pre.starts_with("HTTP/1.1 204 No Content\r\n")
+    assert !wire_pre.contains("Content-Length:")
+    assert wire_pre.contains("Access-Control-Allow-Origin: https://app.example.com\r\n")
+    assert wire_pre.ends_with("\r\n\r\n")
+
+    // Disallowed preflight still returns 204 with Vary: Origin and no Allow-* headers.
+    let opt_null: [u8] = b"OPTIONS /api HTTP/1.1\r\nHost: h\r\nOrigin: null\r\n\r\n"
+    let .Some(denied) = cors_preflight(mw_parse_req(opt_null), opt_null, cfg) else { assert false; return }
+    assert denied.status == 204 && denied.headers == "Vary: Origin\r\n"
+
+    // Non-preflight 2xx, 4xx, and 5xx answers get ACAO/ACAC/Vary without preflight-only headers.
+    let err_401: Response = Response.status(401)
+    apply_cors(get_req, get_raw, mut err_401, cfg)
+    assert err_401.headers.contains("Access-Control-Allow-Origin: https://app.example.com\r\n")
+    assert err_401.headers.contains("Access-Control-Allow-Credentials: true\r\n")
+    assert err_401.headers.contains("Vary: Origin\r\n")
+    assert !err_401.headers.contains("Access-Control-Allow-Methods")
+    assert !err_401.headers.contains("Access-Control-Max-Age")
+
+    let err_500: Response = Response.status(500)
+    err_500 = err_500.with_added_header("Vary", "Accept-Encoding")
+    apply_cors(get_req, get_raw, mut err_500, cfg)
+    assert err_500.headers.contains("Vary: Accept-Encoding\r\n")
+    assert err_500.headers.contains("Vary: Origin\r\n")
+    let wire_500: str = mw_render_wire(move err_500)?
+    assert wire_500.starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+    assert wire_500.contains("Access-Control-Allow-Origin: https://app.example.com\r\n")
+
+    // Existing Vary listing Origin or * is not duplicated.
+    let has_vary_origin: Response = Response.text(200, move "ok")
+    has_vary_origin = has_vary_origin.with_added_header("Vary", "Accept-Encoding, origin")
+    apply_cors(get_req, get_raw, mut has_vary_origin, cfg)
+    assert mw_count_substr(has_vary_origin.headers, "Vary:") == 1
+
+    let has_vary_star: Response = Response.text(200, move "ok")
+    has_vary_star = has_vary_star.with_added_header("Vary", "*")
+    apply_cors(get_req, get_raw, mut has_vary_star, cfg)
+    assert mw_count_substr(has_vary_star.headers, "Vary:") == 1
+
+    // Missing Origin on explicit allowlist still sets Vary: Origin without ACAO.
+    let no_origin_raw: [u8] = b"GET /api HTTP/1.1\r\nHost: h\r\n\r\n"
+    let ans_same: Response = Response.text(200, move "ok")
+    apply_cors(mw_parse_req(no_origin_raw), no_origin_raw, mut ans_same, cfg)
+    assert ans_same.headers == "Vary: Origin\r\n"
+}
+
+test "apply_cors rejects control bytes in synthetic Origin and config values" {
+    let forged_origin: [u8] = [
+        79, 114, 105, 103, 105, 110, 58, 32,
+        104, 116, 116, 112, 115, 58, 47, 47, 97, 0x00, 98, 13, 10,
+    ]
+    let forged_req: WireRequest = mw_empty_req(Method.Get, std.bytes.Span { off: 0, len: 21 })
+    let cfg_bad: CorsConfig = CorsConfig {
+        allow_origins: ["https://a\0b", "https://good.example"],
+        allow_methods: "GET\r\nX-Bad: 1",
+        allow_headers: "Authorization\nX-Bad: 1",
+        allow_credentials: true,
+    }
+    let ans_forged: Response = Response.text(200, move "ok")
+    apply_cors(forged_req, forged_origin, mut ans_forged, cfg_bad)
+    assert !ans_forged.headers.contains("Access-Control-Allow-Origin")
+    assert !ans_forged.headers.contains("Access-Control-Allow-Credentials")
+
+    let opt_good: [u8] = b"OPTIONS / HTTP/1.1\r\nHost: h\r\nOrigin: https://good.example\r\n\r\n"
+    let .Some(pre) = cors_preflight(mw_parse_req(opt_good), opt_good, cfg_bad) else { assert false; return }
+    assert pre.headers.contains("Access-Control-Allow-Origin: https://good.example\r\n")
+    assert !pre.headers.contains("X-Bad")
+    assert !pre.headers.contains("Access-Control-Allow-Methods")
+    assert !pre.headers.contains("Access-Control-Allow-Headers")
+}
+
+test "retry_after_secs wraps parse_retry_after_secs on client response types" {
+    let h_ok: ClientHeaders = ClientHeaders.new()
+    h_ok.set("retry-after", "  45\t")?
+    let cr_ok: ClientResponse = ClientResponse { status: 429, headers: h_ok }
+    assert cr_ok.retry_after_secs() == .Some(45u64)
+
+    let h_zero: ClientHeaders = ClientHeaders.new()
+    h_zero.set("Retry-After", "0")?
+    let cr_zero: ClientResponse = ClientResponse { status: 503, headers: h_zero }
+    assert cr_zero.retry_after_secs() == .Some(0u64)
+
+    let h_max: ClientHeaders = ClientHeaders.new()
+    h_max.set("Retry-After", "18446744073709551615")?
+    let cr_max: ClientResponse = ClientResponse { status: 429, headers: h_max }
+    assert cr_max.retry_after_secs() == .Some(std.u64.MAX)
+
+    let h_bad: ClientHeaders = ClientHeaders.new()
+    h_bad.set("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT")?
+    let cr_bad: ClientResponse = ClientResponse { status: 429, headers: h_bad }
+    assert cr_bad.retry_after_secs() is .None
+
+    let cr_none: ClientResponse = ClientResponse { status: 429 }
+    assert cr_none.retry_after_secs() is .None
+
+    let rep_ok: Reply = Reply { status: 503, headers: "retry-after: 90\r\n", body: [] }
+    assert rep_ok.retry_after_secs() == .Some(90u64)
+
+    let rep_neg: Reply = Reply { status: 503, headers: "Retry-After: -5\r\n", body: [] }
+    assert rep_neg.retry_after_secs() is .None
+
+    let rep_none: Reply = Reply { status: 200, headers: "Content-Length: 0\r\n", body: [] }
+    assert rep_none.retry_after_secs() is .None
+
+    // OpenedResponse via Client.Stub (cleanly closed on scope exit).
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        let sh: ClientHeaders = ClientHeaders.new()
+        sh.set("Retry-After", "17")?
+        ClientStubCtrl.add_route(StubRoute.ok(
+            Method.Get,
+            StubMatch.Exact { path: "/limited" },
+            429,
+            move sh,
+            [],
+        ))
+        let opened: OpenedResponse = Client.open(ClientRequest.get("https://example.com/limited"))?
+        let got: Option<u64> = opened.retry_after_secs()
+        opened.close_quiet()
+        assert got == .Some(17u64)
+        assert ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_headers_zero_alloc(
+    req: WireRequest,
+    rx: [u8],
+    basic_req: WireRequest,
+    basic_rx: [u8],
+    rep: Reply,
+    crep: ClientResponse,
+) -> bool {
+    let h_hit: bool = request_header(req, rx, "x-short") == .Some("inline_val")
+    let h_miss: bool = request_header(req, rx, "X-Nope") is .None
+    let h_empty: bool = request_header(req, rx, "") is .None
+    let h_colon: bool = request_header(req, rx, "X-Short: x") is .None
+    // Authorization header is > 23 bytes total, while the extracted token is 20 bytes (inline).
+    let b_hit: bool = bearer_token(req, rx) == .Some("12345678901234567890")
+    let b_miss: bool = bearer_token(basic_req, basic_rx) is .None
+    let k_hit: bool = api_key_header(req, rx, "x-key") == .Some("k123")
+    let k_miss: bool = api_key_header(req, rx, "x-empty") is .None
+    let ra_ok: bool = rep.retry_after_secs() == .Some(120u64)
+        && crep.retry_after_secs() == .Some(45u64)
+    h_hit && h_miss && h_empty && h_colon && b_hit && b_miss && k_hit && k_miss && ra_ok
+}
+
+test "request_header, bearer_token, api_key_header, and retry_after_secs allocate zero heap bytes on inline values" {
+    let raw: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nX-Short: inline_val\r\nAuthorization: Bearer 12345678901234567890\r\nX-Key: k123\r\nX-Empty:  \r\n\r\n"
+    let basic: [u8] = b"GET / HTTP/1.1\r\nHost: h\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+    let rep: Reply = Reply { status: 429, headers: "Retry-After: 120\r\n", body: [] }
+    let ch: ClientHeaders = ClientHeaders.new()
+    ch.set("Retry-After", "45")?
+    let crep: ClientResponse = ClientResponse { status: 429, headers: ch }
+    assert mw_headers_zero_alloc(mw_parse_req(raw), raw, mw_parse_req(basic), basic, rep, crep)
+}
+
+@derive(Copy)
+priv struct MwRouteTag {}
+
+priv fn mw_request_from(raw: [u8]) -> Request {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes(raw)
+    let wire: WireRequest = mw_parse_req(buf.view_of())
+    Request.from_wire(wire, move buf)
+}
+
+test "Request and At CORS wrappers delegate to cors_preflight and apply_cors" {
+    let config: CorsConfig = CorsConfig {
+        allow_origins: ["https://app.example.com"],
+        allow_methods: "GET, POST",
+        allow_headers: "Authorization",
+        allow_credentials: true,
+        max_age_secs: .Some(300),
+    }
+
+    let opt_raw: [u8] = b"OPTIONS /items HTTP/1.1\r\nHost: h\r\nOrigin: https://app.example.com\r\n\r\n"
+    let req_opt: Request = mw_request_from(opt_raw)
+    let .Some(pre_req) = req_opt.cors_preflight(config) else { assert false; return }
+    assert pre_req.status == 204
+    assert pre_req.headers.contains("Access-Control-Allow-Origin: https://app.example.com\r\n")
+    assert pre_req.headers.contains("Access-Control-Allow-Methods: GET, POST\r\n")
+    assert pre_req.headers.contains("Access-Control-Max-Age: 300\r\n")
+
+    let at_opt: At<MwRouteTag> = At.new(mw_request_from(opt_raw), MwRouteTag {})
+    let .Some(pre_at) = at_opt.cors_preflight(config) else { assert false; return }
+    assert pre_at.status == pre_req.status && pre_at.headers == pre_req.headers
+
+    let get_raw: [u8] = b"GET /items HTTP/1.1\r\nHost: h\r\nOrigin: https://app.example.com\r\n\r\n"
+    let req_get: Request = mw_request_from(get_raw)
+    assert req_get.cors_preflight(config) is .None
+    let ans_req: Response = Response.text(200, move "ok")
+    req_get.apply_cors(mut ans_req, config)
+    assert ans_req.headers.contains("Access-Control-Allow-Origin: https://app.example.com\r\n")
+    assert ans_req.headers.contains("Access-Control-Allow-Credentials: true\r\n")
+    assert ans_req.headers.contains("Vary: Origin\r\n")
+    assert !ans_req.headers.contains("Access-Control-Allow-Methods")
+
+    let at_get: At<MwRouteTag> = At.new(mw_request_from(get_raw), MwRouteTag {})
+    assert at_get.cors_preflight(config) is .None
+    let ans_at: Response = Response.text(200, move "ok")
+    at_get.apply_cors(mut ans_at, config)
+    assert ans_at.headers == ans_req.headers
+}

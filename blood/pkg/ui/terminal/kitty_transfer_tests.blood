@@ -1,0 +1,395 @@
+/// Unit and integration tests for local Kitty graphics transfers (`kitty_transfer.blood`,
+/// `kitty_transfer.c`, and `PaneState.feed_local`).
+namespace ui.terminal
+
+priv fn ktt_req(medium: vt.KittyMedium, path: str, offset: u64, size: u64, max_bytes: u64) -> vt.KittyTransferRequest {
+    vt.KittyTransferRequest {
+        medium,
+        path: path.clone(),
+        offset,
+        size,
+        max_bytes,
+        is_query: false,
+    }
+}
+
+priv fn ktt_bytes_vec(data: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    b.into_vec()
+}
+
+priv fn ktt_str_with_nul(prefix: str, suffix: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + 1u64 + suffix.len())
+    b.push_str(prefix)
+    b.push_byte(0u8)
+    b.push_str(suffix)
+    b.to_str() ?? ""
+}
+
+priv fn ktt_ok_eq(res: Result<Vec<u8>, vt.KittyTransferError>, expected: [u8]) -> bool {
+    match res {
+        .Ok(v) => std.bytes.eq(v.view_of(), expected),
+        .Err(_) => false,
+    }
+}
+
+priv fn ktt_collect_sent(actions: Vec<PaneAction>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for act in actions {
+        if act is PaneAction.SendBytes(b) {
+            out.push_bytes(b.view_of())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ktt_append_kitty_cmd(mut buf: std.bytes.Bytes, ctrl: str, payload: [u8]) {
+    let b64: str = std.enc.base64_str(payload, std.enc.Base64.Standard)
+    buf.push_str("\x1b_G")
+    buf.push_str(ctrl)
+    buf.push_byte(';')
+    buf.push_str(b64)
+    buf.push_str("\x1b\\")
+}
+
+test "KittyTransferLimits.local_with_tmpdir normalizes, filters, and deduplicates roots" {
+    let lim: KittyTransferLimits = KittyTransferLimits.local_with_tmpdir(.Some("/var/tmp///"))
+    assert lim.allow_file && lim.allow_temp_file && lim.allow_shared_mem
+    assert lim.temp_dirs.len() == 3u64
+    assert lim.temp_dirs[0u64] == "/var/tmp"
+    assert lim.temp_dirs[1u64] == "/tmp"
+    assert lim.temp_dirs[2u64] == "/private/tmp"
+
+    let dup: KittyTransferLimits = KittyTransferLimits.local_with_tmpdir(.Some("/tmp/"))
+    assert dup.temp_dirs.len() == 2u64
+    assert dup.temp_dirs[0u64] == "/tmp" && dup.temp_dirs[1u64] == "/private/tmp"
+
+    let bad_root: KittyTransferLimits = KittyTransferLimits.local_with_tmpdir(.Some("/"))
+    assert bad_root.temp_dirs.len() == 2u64
+
+    let bad_rel: KittyTransferLimits = KittyTransferLimits.local_with_tmpdir(.Some("relative/tmp"))
+    assert bad_rel.temp_dirs.len() == 2u64
+
+    let bad_dirs: [str; 10] = [
+        "///", "/.", "/..", "/./", "/../",
+        "/tmp/.", "/tmp/..", "/tmp/../out", "/tmp/./sub", "/tmp/a\0b",
+    ]
+    for bad in bad_dirs {
+        let rej: KittyTransferLimits = KittyTransferLimits.local_with_tmpdir(.Some(bad.clone()))
+        assert rej.temp_dirs.len() == 2u64
+    }
+    for ok_dir in ["/var/tmp/.hidden", "/var/tmp/..hidden"] {
+        let kept: KittyTransferLimits = KittyTransferLimits.local_with_tmpdir(.Some(ok_dir.clone()))
+        assert kept.temp_dirs.len() == 3u64 && kept.temp_dirs[0u64] == ok_dir
+    }
+
+    let none: KittyTransferLimits = KittyTransferLimits.none()
+    assert !none.allow_file && !none.allow_temp_file && !none.allow_shared_mem && none.temp_dirs.len() == 0u64
+}
+
+test "load_kitty_transfer File enforces bounds, symlinks, dirs, blocked prefixes, and preserves file" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, KittyTransferSys } {
+        let td = std.r#test.TempDir.with_prefix("kitty_transfer_file")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let path: str = td.join("sample.bin")?
+        std.sys.Fs.write(path, ktt_bytes_vec(b"0123456789"))?
+
+        let sub: str = td.join("subdir")?
+        std.sys.Fs.create_dir_mode(sub, 448u32)?
+
+        let link: str = td.join("link.bin")?
+        std.sys.Fs.symlink(path, link)?
+
+        let lim: KittyTransferLimits = KittyTransferLimits.local_with_tmpdir(.Some(td.path()))
+        let off: KittyTransferLimits = KittyTransferLimits.none()
+
+        assert ktt_ok_eq(load_kitty_transfer(ktt_req(.File, path, 0u64, 0u64, 64u64), lim), b"0123456789")
+        assert ktt_ok_eq(load_kitty_transfer(ktt_req(.File, path, 3u64, 4u64, 64u64), lim), b"3456")
+        assert ktt_ok_eq(load_kitty_transfer(ktt_req(.File, path, 10u64, 0u64, 64u64), lim), b"")
+        assert load_kitty_transfer(ktt_req(.File, path, 11u64, 0u64, 64u64), lim) is .Err(.InvalidOffset)
+        assert load_kitty_transfer(ktt_req(.File, path, 8u64, 5u64, 64u64), lim) is .Err(.InvalidOffset)
+        assert load_kitty_transfer(ktt_req(.File, path, 0u64, 0u64, 9u64), lim) is .Err(.TooLarge)
+        assert load_kitty_transfer(ktt_req(.File, path, 2u64, 4u64, 3u64), lim) is .Err(.TooLarge)
+
+        let sym_res = load_kitty_transfer(ktt_req(.File, link, 0u64, 0u64, 64u64), lim)
+        assert (sym_res is .Err(.AccessDenied)) || (sym_res is .Err(.InvalidPath))
+
+        assert load_kitty_transfer(ktt_req(.File, sub, 0u64, 0u64, 64u64), lim) is .Err(.AccessDenied)
+        assert load_kitty_transfer(ktt_req(.File, "/dev/null", 0u64, 0u64, 64u64), lim) is .Err(.AccessDenied)
+        assert load_kitty_transfer(ktt_req(.File, "/dev", 0u64, 0u64, 64u64), lim) is .Err(.AccessDenied)
+        assert load_kitty_transfer(ktt_req(.File, "/proc/self/cmdline", 0u64, 0u64, 64u64), lim) is .Err(.AccessDenied)
+        assert load_kitty_transfer(ktt_req(.File, "/sys/class", 0u64, 0u64, 64u64), lim) is .Err(.AccessDenied)
+        assert load_kitty_transfer(ktt_req(.File, "relative.bin", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.File, "/tmp/../dev/null", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.File, "/./proc/self/environ", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        let dir: str = td.path()
+        assert load_kitty_transfer(ktt_req(.File, std.text.concat(dir, "/./sample.bin"), 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.File, std.text.concat(dir, "/subdir/../sample.bin"), 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.File, ktt_str_with_nul(path, "x"), 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.File, path, 0u64, 0u64, 64u64), off) is .Err(.Unsupported)
+        assert load_kitty_transfer(ktt_req(.Direct, path, 0u64, 0u64, 64u64), lim) is .Err(.Unsupported)
+
+        // Regular `t=f` reads must never unlink the file.
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "load_kitty_transfer TempFile validates root, marker, traversal, symlinks, and unlinks safely" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, KittyTransferSys } {
+        let td = std.r#test.TempDir.with_prefix("kitty_transfer_temp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let allowed: str = td.join("allowed")?
+        let outside: str = td.join("outside")?
+        let nested: str = td.join("allowed/nested")?
+        std.sys.Fs.create_dir_mode(allowed, 448u32)?
+        std.sys.Fs.create_dir_mode(outside, 448u32)?
+        std.sys.Fs.create_dir_mode(nested, 448u32)?
+
+        let lim: KittyTransferLimits = KittyTransferLimits {
+            allow_file: false,
+            allow_temp_file: true,
+            allow_shared_mem: false,
+            temp_dirs: [allowed.clone()],
+        }
+
+        // Valid temp file in nested directory is read and deleted.
+        let ok_path: str = td.join("allowed/nested/tty-graphics-protocol-ok.bin")?
+        std.sys.Fs.write(ok_path, ktt_bytes_vec(b"abcdef"))?
+        assert ktt_ok_eq(load_kitty_transfer(ktt_req(.TempFile, ok_path, 1u64, 3u64, 64u64), lim), b"bcd")
+        assert !(std.sys.Fs.exists(ok_path)?)
+
+        // Missing `tty-graphics-protocol` marker is rejected and NOT deleted.
+        let no_marker: str = td.join("allowed/plain.bin")?
+        std.sys.Fs.write(no_marker, ktt_bytes_vec(b"keep"))?
+        assert load_kitty_transfer(ktt_req(.TempFile, no_marker, 0u64, 0u64, 64u64), lim) is .Err(_)
+        assert std.sys.Fs.exists(no_marker)?
+
+        // `..` traversal is rejected and target is NOT deleted.
+        let out_file: str = td.join("outside/tty-graphics-protocol-out.bin")?
+        std.sys.Fs.write(out_file, ktt_bytes_vec(b"secret"))?
+        let trav: str = std.text.concat(allowed, "/../outside/tty-graphics-protocol-out.bin")
+        assert load_kitty_transfer(ktt_req(.TempFile, trav, 0u64, 0u64, 64u64), lim) is .Err(_)
+        assert std.sys.Fs.exists(out_file)?
+
+        // Leaf symlink inside temp dir is rejected and neither link nor target is deleted.
+        let leaf_link: str = td.join("allowed/tty-graphics-protocol-link.bin")?
+        std.sys.Fs.symlink(out_file, leaf_link)?
+        assert load_kitty_transfer(ktt_req(.TempFile, leaf_link, 0u64, 0u64, 64u64), lim) is .Err(_)
+        assert std.sys.Fs.exists(out_file)?
+        assert std.sys.Fs.exists(leaf_link)?
+
+        // Intermediate directory symlink inside temp dir is rejected and target is NOT deleted.
+        let dir_link: str = td.join("allowed/dirlink")?
+        std.sys.Fs.symlink(outside, dir_link)?
+        let via_dir_link: str = td.join("allowed/dirlink/tty-graphics-protocol-out.bin")?
+        assert load_kitty_transfer(ktt_req(.TempFile, via_dir_link, 0u64, 0u64, 64u64), lim) is .Err(_)
+        assert std.sys.Fs.exists(out_file)?
+
+        // File directly outside `temp_dirs` is rejected and NOT deleted.
+        assert load_kitty_transfer(ktt_req(.TempFile, out_file, 0u64, 0u64, 64u64), lim) is .Err(_)
+        assert std.sys.Fs.exists(out_file)?
+
+        // Empty segment (`//`) and `.` segment are rejected and NOT deleted.
+        let seg_file: str = td.join("allowed/tty-graphics-protocol-seg.bin")?
+        std.sys.Fs.write(seg_file, ktt_bytes_vec(b"seg"))?
+        let dbl_slash: str = std.text.concat(allowed, "//tty-graphics-protocol-seg.bin")
+        let dot_seg: str = std.text.concat(allowed, "/./tty-graphics-protocol-seg.bin")
+        assert load_kitty_transfer(ktt_req(.TempFile, dbl_slash, 0u64, 0u64, 64u64), lim) is .Err(_)
+        assert load_kitty_transfer(ktt_req(.TempFile, dot_seg, 0u64, 0u64, 64u64), lim) is .Err(_)
+        assert std.sys.Fs.exists(seg_file)?
+
+        // Oversized valid temp file returns `TooLarge` AND is deleted to avoid leaks.
+        let big: str = td.join("allowed/tty-graphics-protocol-big.bin")?
+        std.sys.Fs.write(big, ktt_bytes_vec(b"0123456789"))?
+        assert load_kitty_transfer(ktt_req(.TempFile, big, 0u64, 0u64, 4u64), lim) is .Err(.TooLarge)
+        assert !(std.sys.Fs.exists(big)?)
+
+        // Directory inside temp dir with marker is rejected and NOT deleted.
+        let marker_dir: str = td.join("allowed/tty-graphics-protocol-dir")?
+        std.sys.Fs.create_dir_mode(marker_dir, 448u32)?
+        assert load_kitty_transfer(ktt_req(.TempFile, marker_dir, 0u64, 0u64, 64u64), lim) is .Err(.AccessDenied)
+        assert std.sys.Fs.exists(marker_dir)?
+
+        // Direct `temp_dirs` entries with `.` or `..` segments are ignored and files stay intact.
+        let dot_lim: KittyTransferLimits = KittyTransferLimits {
+            allow_file: false,
+            allow_temp_file: true,
+            allow_shared_mem: false,
+            temp_dirs: [std.text.concat(allowed, "/.."), std.text.concat(allowed, "/.")],
+        }
+        assert load_kitty_transfer(ktt_req(.TempFile, trav, 0u64, 0u64, 64u64), dot_lim)
+            is .Err(.AccessDenied)
+        assert load_kitty_transfer(ktt_req(.TempFile, dot_seg, 0u64, 0u64, 64u64), dot_lim)
+            is .Err(.AccessDenied)
+        assert std.sys.Fs.exists(out_file)?
+        assert std.sys.Fs.exists(seg_file)?
+    }
+}
+
+priv fn ktt_create_shm(name: str, payload: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let script: str = "import sys\nfrom multiprocessing import shared_memory, resource_tracker\npy_name, data = sys.argv[1].lstrip('/'), sys.argv[2].encode('ascii')\ntry:\n    old = shared_memory.SharedMemory(name=py_name, create=False)\n    old.close()\n    old.unlink()\nexcept FileNotFoundError:\n    pass\ntry:\n    s = shared_memory.SharedMemory(name=py_name, create=True, size=len(data), track=False)\nexcept TypeError:\n    s = shared_memory.SharedMemory(name=py_name, create=True, size=len(data))\n    resource_tracker.unregister(s._name, 'shared_memory')\ns.buf[:len(data)] = data\ns.close()\n"
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, name)
+    std.sys.arg(mut cmd, payload)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    out.status is std.sys.Exit.Code { code: 0 }
+}
+
+priv fn ktt_create_shm_raw(name: str, payload: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let script: str = "import _posixshmem, mmap, os, sys\nname, data = sys.argv[1], sys.argv[2].encode('ascii')\ntry:\n    _posixshmem.shm_unlink(name)\nexcept FileNotFoundError:\n    pass\nfd = _posixshmem.shm_open(name, os.O_RDWR | os.O_CREAT, 0o600)\ntry:\n    os.ftruncate(fd, len(data))\n    mm = mmap.mmap(fd, len(data))\n    try:\n        mm[:len(data)] = data\n    finally:\n        mm.close()\nfinally:\n    os.close(fd)\n"
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, name)
+    std.sys.arg(mut cmd, payload)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    out.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "load_kitty_transfer SharedMem validates names, reads with offset/size, and unlinks" {
+    provide { KittyTransferSys, std.sys.SystemProcess, std.sys.FsSys, std.sys.SystemFs } {
+        let lim: KittyTransferLimits = KittyTransferLimits {
+            allow_file: false,
+            allow_temp_file: false,
+            allow_shared_mem: true,
+            temp_dirs: Vec.new<str>(),
+        }
+        let off: KittyTransferLimits = KittyTransferLimits.none()
+
+        assert load_kitty_transfer(ktt_req(.SharedMem, "/valid", 0u64, 0u64, 64u64), off) is .Err(.Unsupported)
+        assert load_kitty_transfer(ktt_req(.SharedMem, "", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.SharedMem, "/", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.SharedMem, "//", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.SharedMem, "//a", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.SharedMem, "/a/b", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.SharedMem, "a/b", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.SharedMem, ".", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.SharedMem, "..", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.SharedMem, "/.", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.SharedMem, "/..", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+        assert load_kitty_transfer(ktt_req(.SharedMem, ktt_str_with_nul("/ab", "c"), 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
+
+        if std.os.target_os() >= 2u8 {
+            assert load_kitty_transfer(ktt_req(.SharedMem, "/ok", 0u64, 0u64, 64u64), lim) is .Err(.Unsupported)
+            return
+        }
+
+        let pid: u32 = std.os.current_pid()
+        let name_a: str = "/b2kt-$pid-a"
+        assert ktt_create_shm(name_a, "hello-kitty-shm")?
+        // Explicit `size` avoids macOS rounding `shm_open` `st_size` up to the VM page size.
+        assert ktt_ok_eq(load_kitty_transfer(ktt_req(.SharedMem, name_a, 0u64, 15u64, 65_536u64), lim), b"hello-kitty-shm")
+        // Second read observes the immediate `shm_unlink`.
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_a, 0u64, 15u64, 65_536u64), lim) is .Err(.NotFound)
+
+        let name_b: str = "/b2kt-$pid-b"
+        assert ktt_create_shm(name_b, "0123456789abcdef")?
+        assert ktt_ok_eq(load_kitty_transfer(ktt_req(.SharedMem, name_b, 4u64, 6u64, 65_536u64), lim), b"456789")
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_b, 0u64, 6u64, 65_536u64), lim) is .Err(.NotFound)
+
+        // Whole-object read (`size == 0`) with generous cap handles macOS page-size rounding.
+        let name_c: str = "/b2kt-$pid-c"
+        assert ktt_create_shm(name_c, "rawshm")?
+        let whole = load_kitty_transfer(ktt_req(.SharedMem, name_c, 0u64, 0u64, 65_536u64), lim)
+        let whole_ok: bool = match whole {
+            .Ok(v) => v.len() >= 6u64 && std.bytes.eq(v.view_of()[0..6], b"rawshm"),
+            .Err(_) => false,
+        }
+        assert whole_ok
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_c, 0u64, 0u64, 65_536u64), lim) is .Err(.NotFound)
+
+        // Optional leading slash: a bare shm name is accepted and opened verbatim.
+        let name_d: str = "b2kt-$pid-d"
+        assert ktt_create_shm_raw(name_d, "noslash")?
+        assert ktt_ok_eq(load_kitty_transfer(ktt_req(.SharedMem, name_d, 0u64, 7u64, 65_536u64), lim), b"noslash")
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_d, 0u64, 7u64, 65_536u64), lim) is .Err(.NotFound)
+
+        // Rejected range/size requests must not unlink the peer's shm object; the valid read does.
+        let name_e: str = "/b2kt-$pid-e"
+        assert ktt_create_shm(name_e, "persist-on-reject")?
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_e, 0u64, 17u64, 4u64), lim) is .Err(.TooLarge)
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_e, 0u64, 0u64, 4u64), lim) is .Err(.TooLarge)
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_e, 999999u64, 1u64, 65_536u64), lim) is .Err(.InvalidOffset)
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_e, 10u64, 65_536u64, 65_536u64), lim) is .Err(.InvalidOffset)
+        assert ktt_ok_eq(load_kitty_transfer(ktt_req(.SharedMem, name_e, 0u64, 17u64, 65_536u64), lim), b"persist-on-reject")
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_e, 0u64, 17u64, 65_536u64), lim) is .Err(.NotFound)
+
+        // Zero-length read at EOF (`offset == fsize`, `size == 0`) succeeds with no bytes and unlinks.
+        // A page-multiple payload keeps `st_size` exact on macOS where shm sizes round up to the VM page.
+        let name_f: str = "/b2kt-$pid-f"
+        let page_payload: str = std.text.with_capacity(16_384u64)
+        let pi: u64 = 0u64
+        while pi < 16_384u64 {
+            page_payload.push("a")
+            pi += 1u64
+        }
+        assert ktt_create_shm(name_f, page_payload)?
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_f, 16_380u64, 10u64, 65_536u64), lim) is .Err(.InvalidOffset)
+        assert ktt_ok_eq(load_kitty_transfer(ktt_req(.SharedMem, name_f, 16_384u64, 0u64, 65_536u64), lim), b"")
+        assert load_kitty_transfer(ktt_req(.SharedMem, name_f, 0u64, 16_384u64, 65_536u64), lim) is .Err(.NotFound)
+
+        // On Linux, `shm_open` resolves names under `/dev/shm`; a directory there is rejected
+        // without being unlinked.
+        if std.os.target_os() == 0u8 {
+            let dir: str = "/dev/shm/b2kt-$pid-dir"
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            defer { let _ = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }; }
+            assert load_kitty_transfer(ktt_req(.SharedMem, "/b2kt-$pid-dir", 0u64, 0u64, 65_536u64), lim) is .Err(.AccessDenied)
+            assert load_kitty_transfer(ktt_req(.SharedMem, "/b2kt-$pid-dir", 999_999u64, 1u64, 65_536u64), lim) is .Err(.AccessDenied)
+            assert std.sys.Fs.exists(dir)?
+        }
+    }
+}
+
+test "PaneState.feed_local loads t=t before same-buffer a=p and PaneState.feed rejects t=f" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, KittyTransferSys } {
+        let td = std.r#test.TempDir.with_prefix("kitty_transfer_pane")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let img_path: str = td.join("tty-graphics-protocol-px.rgba")?
+        std.sys.Fs.write(img_path, ktt_bytes_vec(b"\xff\x00\x00\xff"))?
+
+        let lim: KittyTransferLimits = KittyTransferLimits.local_with_tmpdir(.Some(td.path()))
+        let pane: PaneState = PaneState.new(24u64, 80u64, .Dark)
+        let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+        let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+        let path_bytes: [u8] = img_path
+        ktt_append_kitty_cmd(mut stream, "a=t,i=7,f=32,s=1,v=1,t=t", path_bytes)
+        stream.push_str("\x1b_Ga=p,i=7,p=1\x1b\\")
+
+        pane.feed_local(stream.view_of(), 100u64, lim, mut actions)
+        assert pane.term.kitty_image_count() == 1u64
+        assert pane.term.kitty_placement_count() == 1u64
+        assert !(std.sys.Fs.exists(img_path)?)
+        let sent: str = ktt_collect_sent(actions)
+        assert std.text.contains(sent, "\x1b_Gi=7;OK\x1b\\")
+
+        // Pure `PaneState.feed` rejects `t=f` with `ENOTSUP` without reading or deleting the file.
+        let file_path: str = td.join("remote-reject.rgba")?
+        std.sys.Fs.write(file_path, ktt_bytes_vec(b"\x00\xff\x00\xff"))?
+        let pure_pane: PaneState = PaneState.new(24u64, 80u64, .Dark)
+        let pure_actions: Vec<PaneAction> = Vec.new<PaneAction>()
+        let pure_stream: std.bytes.Bytes = std.bytes.Bytes.new()
+        let fbytes: [u8] = file_path
+        ktt_append_kitty_cmd(mut pure_stream, "a=t,i=9,f=32,s=1,v=1,t=f", fbytes)
+        pure_pane.feed(pure_stream.view_of(), 200u64, mut pure_actions)
+        assert pure_pane.term.kitty_image_count() == 0u64
+        assert std.sys.Fs.exists(file_path)?
+        let pure_sent: str = ktt_collect_sent(pure_actions)
+        assert std.text.contains(pure_sent, "\x1b_Gi=9;ENOTSUP")
+    }
+}

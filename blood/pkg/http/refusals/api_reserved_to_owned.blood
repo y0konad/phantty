@@ -1,0 +1,8 @@
+/// @derive(http.Api) must refuse an operation named to_owned colliding with Url.to_owned: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service ReservedToOwnedApi {
+    @http.get(path: "/")
+    fn to_owned() -> str
+}

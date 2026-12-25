@@ -1,0 +1,865 @@
+namespace tls
+
+/// Whether `sig` verifies over `digest` under the uncompressed public key `point` (all hex).
+pub fn ec_verifies(curve: Curve, point: str, digest: str, sig: str) -> bool {
+    let p: Vec<u8> = hex(point)
+    let d: Vec<u8> = hex(digest)
+    let s: Vec<u8> = hex(sig)
+    try {
+        ecdsa_verify(curve, p.view_of(), d.view_of(), s.view_of())?
+        true
+    } catch { BadSignature { .. } => false }
+}
+
+pub fn ec_on_curve(curve: Curve, point: str) -> bool {
+    let p: Vec<u8> = hex(point)
+    ec_point_valid(curve, p.view_of())
+}
+
+pub fn ec_p256_public_is(d: str, want: str) -> bool {
+    let out = std.bytes.Bytes.new()
+    p256_public(hex32(d), mut out)
+    holds_hex(out, want)
+}
+
+/// Whether ECDH of the scalar `d` with the point `peer` gives the x-coordinate `want`.
+pub fn ec_p256_shared_is(d: str, peer: str, want: str) -> bool {
+    let p: Vec<u8> = hex(peer)
+    try {
+        let s = p256_shared(hex32(d), p.view_of())?
+        let got: [u8; 32] = s.expose()
+        s.wipe()
+        is_hex32(got, want)
+    } catch { BadKeyShare { .. } => false }
+}
+
+/// Whether `peer` is refused as a key share.
+pub fn ec_p256_refused(d: str, peer: str) -> bool {
+    let p: Vec<u8> = hex(peer)
+    try {
+        let s = p256_shared(hex32(d), p.view_of())?
+        s.wipe()
+        false
+    } catch { BadKeyShare { group } => group == Group.Secp256r1 }
+}
+
+test "each curve's field and scalar are its own length" {
+    assert Curve.P256.len() == 32
+    assert Curve.P384.len() == 48
+}
+
+test "P-384 ECDH is symmetric and refuses off-curve peers" {
+    let da: [u8; 48] = [0; 48]
+    da[15] = 0x5a
+    da[47] = 0x0b
+    let db: [u8; 48] = [0; 48]
+    db[22] = 0xc3
+    db[47] = 0x17
+    let pub_a = std.bytes.Bytes.new()
+    p384_public(da, mut pub_a)
+    let pub_b = std.bytes.Bytes.new()
+    p384_public(db, mut pub_b)
+    let sec_ab = p384_shared(da, pub_b.view_of())?
+    let s_ab: [u8; 48] = sec_ab.expose()
+    sec_ab.wipe()
+    let sec_ba = p384_shared(db, pub_a.view_of())?
+    let s_ba: [u8; 48] = sec_ba.expose()
+    sec_ba.wipe()
+    assert std.bytes.eq(s_ab, s_ba)
+    let any_nonzero = false
+    for i: u64 in 0..48 { if s_ab[i] != 0 { any_nonzero = true } }
+    assert any_nonzero
+    zeroize_bytes(mut s_ab)
+    zeroize_bytes(mut s_ba)
+
+    let off_curve: [u8; 97] = [0; 97]
+    off_curve[0] = 0x04
+    let refused: bool = try {
+        let s = p384_shared(da, off_curve)?
+        s.wipe()
+        false
+    } catch {
+        BadKeyShare { group } => group == Group.Secp384r1
+    }
+    assert refused
+    zeroize_bytes(mut da)
+    zeroize_bytes(mut db)
+}
+
+test "p384_shared_into matches p384_shared and wipes out on invalid peer" {
+    let da: [u8; 48] = [0; 48]
+    da[15] = 0x5a
+    da[47] = 0x0b
+    let db: [u8; 48] = [0; 48]
+    db[22] = 0xc3
+    db[47] = 0x17
+    let pub_b = std.bytes.Bytes.new()
+    p384_public(db, mut pub_b)
+
+    let want_sec = p384_shared(da, pub_b.view_of())?
+    let want: [u8; 48] = want_sec.expose()
+    want_sec.wipe()
+
+    let out = Secret48.from_array([0xaa; 48])
+    let ok: bool = try {
+        p384_shared_into(da, pub_b.view_of(), mut out)?
+        true
+    } catch {
+        BadKeyShare { .. } => false
+    }
+    assert ok
+    let got: [u8; 48] = out.expose()
+    assert std.bytes.eq(got, want)
+    zeroize_bytes(mut got)
+    zeroize_bytes(mut want)
+
+    let off_curve: [u8; 97] = [0; 97]
+    off_curve[0] = 0x04
+    let off_refused: bool = try {
+        p384_shared_into(da, off_curve, mut out)?
+        false
+    } catch {
+        BadKeyShare { group } => group == Group.Secp384r1
+    }
+    assert off_refused
+    for i: u64 in 0..48 { assert out.bytes[i] == 0 }
+    out.wipe()
+
+    let compressed: [u8; 49] = [0; 49]
+    compressed[0] = 0x02
+    let out2 = Secret48.from_array([0xaa; 48])
+    let comp_refused: bool = try {
+        p384_shared_into(da, compressed, mut out2)?
+        false
+    } catch {
+        BadKeyShare { group } => group == Group.Secp384r1
+    }
+    assert comp_refused
+    for i: u64 in 0..48 { assert out2.bytes[i] == 0 }
+    out2.wipe()
+
+    let truncated: [u8; 96] = [0; 96]
+    truncated[0] = 0x04
+    let out3 = Secret48.from_array([0xaa; 48])
+    let trunc_refused: bool = try {
+        p384_shared_into(da, truncated, mut out3)?
+        false
+    } catch {
+        BadKeyShare { group } => group == Group.Secp384r1
+    }
+    assert trunc_refused
+    for i: u64 in 0..48 { assert out3.bytes[i] == 0 }
+    out3.wipe()
+
+    zeroize_bytes(mut da)
+    zeroize_bytes(mut db)
+}
+
+test "ECDSA P-256 verifies the RFC 6979 §A.2.5 signatures" {
+    // The key of §A.2.5; each signature is the RFC's r and s as the DER a certificate carries.
+    let key: str = "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+    assert ec_verifies(Curve.P256, key, "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf", "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    assert ec_verifies(Curve.P256, key, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "3045022100f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d383670220019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083")
+    assert ec_verifies(Curve.P256, key, "9a9083505bc92276aec4be312696ef7bf3bf603f4bbd381196a029f340585312313bca4a9b5b890efee42c77b1ee25fe", "304402200eafea039b20e9b42309fb1d89e213057cbf973dc0cfc8f129edddc800ef771902204861f0491e6998b9455193e34e7b0d284ddd7149a74b95b9261f13abde940954") // a digest longer than the curve: its leftmost 32 bytes count
+    assert ec_verifies(Curve.P256, key, "768412320f7b0aa5812fce428dc4706b3cae50e02a64caa16a782249bfe8efc4b7ef1ccb126255d196047dfedf17a0a9", "304602210083910e8b48bb0c74244ebdf7f07a1c5413d61472bd941ef3920e623fbccebeb60221008ddbec54cf8cd5874883841d712142a56a8d0f218f5003cb0296b6b509619f2c") // a digest longer than the curve: its leftmost 32 bytes count
+    assert ec_verifies(Curve.P256, key, "39a5e04aaff7455d9850c605364f514c11324ce64016960d23d5dc57d3ffd8f49a739468ab8049bf18eef820cdb1ad6c9015f838556bc7fad4138b23fdf986c7", "30450221008496a60b5e9b47c825488827e0495b0e3fa109ec4568fd3f8d1097678eb97f0002202362ab1adbe2b8adf9cb9edab740ea6049c028114f2460f96554f61fae3302fe") // a digest longer than the curve: its leftmost 32 bytes count
+    assert ec_verifies(Curve.P256, key, "ee26b0dd4af7e749aa1a8ee3c10ae9923f618980772e473f8819a5d4940e0db27ac185f8a0e1d5f84f88bc887fd67b143732c304cc5fa9ad8e6f57f50028a8ff", "30440220461d93f31b6540894788fd206c07cfa0cc35f46fa3c91816fff1040ad1581a04022039af9f15de0db8d97e72719c74820d304ce5226e32dedae67519e840d1194e55") // a digest longer than the curve: its leftmost 32 bytes count
+    // The same signature over another message, and under another key.
+    assert !ec_verifies(Curve.P256, key, "cd85c43dbac58591659f83aa302711cef13c6d5da954a79456baea2ab9828df5", "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    assert !ec_verifies(Curve.P256, "048e533b6fa0bf7b4625bb30667c01fb607ef9f8b8a80fef5b300628703187b2a373eb1dbde03318366d069f83a6f5900053c73633cb041b21c55e1a86c1f400b4", "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf", "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    // A key that is not a point of the curve verifies nothing.
+    assert !ec_verifies(Curve.P256, "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462298", "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf", "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+}
+
+test "ECDSA holds r and s to the range 1 to n-1" {
+    let key: str = "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+    let digest: str = "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf"
+    assert ec_verifies(Curve.P256, key, digest, "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    // r and s must each lie in [1, n-1] (FIPS 186-5 §6.4.2 step 1): zero, n and n + r are refused,
+    // though n + r is the same value mod n.
+    assert !ec_verifies(Curve.P256, key, digest, "3026020100022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8") // r = 0
+    assert !ec_verifies(Curve.P256, key, digest, "3026022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716020100") // s = 0
+    assert !ec_verifies(Curve.P256, key, digest, "3046022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8") // r = n
+    assert !ec_verifies(Curve.P256, key, digest, "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551") // s = n
+    assert !ec_verifies(Curve.P256, key, digest, "3046022101efd48b29acb6a8fe1140dd9cd45e81d65a138228fdc29816b706d96b4b125c67022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8") // r + n
+    assert !ec_verifies(Curve.P256, key, digest, "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022101f7cb1c932d657c42d436c7a1b6e29f65b0cffb8960c7928b417e75f2809df2f9") // s + n
+    // n - s verifies too (the signature is malleable), and that is not this function's to refuse.
+    assert ec_verifies(Curve.P256, key, digest, "3045022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf371602200834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9") // n - s
+    // Bytes after the SEQUENCE, an empty signature, and r alone.
+    assert !ec_verifies(Curve.P256, key, digest, "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda800")
+    assert !ec_verifies(Curve.P256, key, digest, "")
+    assert !ec_verifies(Curve.P256, key, digest, "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
+}
+
+test "ECDSA P-384 verifies the RFC 6979 §A.2.6 signatures" {
+    // The key of §A.2.6; each signature is the RFC's r and s as the DER a certificate carries.
+    let key: str = "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720"
+    assert ec_verifies(Curve.P384, key, "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf", "3065023021b13d1e013c7fa1392d03c5f99af8b30c570c6f98d4ea8e354b63a21d3daa33bde1e888e63355d92fa2b3c36d8fb2cd023100f3aa443fb107745bf4bd77cb3891674632068a10ca67e3d45db2266fa7d1feebefdc63eccd1ac42ec0cb8668a4fa0ab0") // a digest shorter than the curve is used whole
+    assert ec_verifies(Curve.P384, key, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "306402306d6defac9ab64dabafe36c6bf510352a4cc27001263638e5b16d9bb51d451559f918eedaf2293be5b475cc8f0188636b02302d46f3becbcc523d5f1a1256bf0c9b024d879ba9e838144c8ba6baeb4b53b47d51ab373f9845c0514eefb14024787265") // a digest shorter than the curve is used whole
+    assert ec_verifies(Curve.P384, key, "9a9083505bc92276aec4be312696ef7bf3bf603f4bbd381196a029f340585312313bca4a9b5b890efee42c77b1ee25fe", "306602310094edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4602310099ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8")
+    assert ec_verifies(Curve.P384, key, "768412320f7b0aa5812fce428dc4706b3cae50e02a64caa16a782249bfe8efc4b7ef1ccb126255d196047dfedf17a0a9", "30660231008203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023db023100ddd0760448d42d8a43af45af836fce4de8be06b485e9b61b827c2f13173923e06a739f040649a667bf3b828246baa5a5")
+    assert ec_verifies(Curve.P384, key, "39a5e04aaff7455d9850c605364f514c11324ce64016960d23d5dc57d3ffd8f49a739468ab8049bf18eef820cdb1ad6c9015f838556bc7fad4138b23fdf986c7", "3065023100ed0959d5880ab2d869ae7f6c2915c6d60f96507f9cb3e047c0046861da4a799cfe30f35cc900056d7c99cd78824337090230512c8cceee3890a84058ce1e22dbc2198f42323ce8aca9135329f03c068e5112dc7cc3ef3446defceb01a45c2667fdd5") // a digest longer than the curve: its leftmost 48 bytes count
+    assert ec_verifies(Curve.P384, key, "ee26b0dd4af7e749aa1a8ee3c10ae9923f618980772e473f8819a5d4940e0db27ac185f8a0e1d5f84f88bc887fd67b143732c304cc5fa9ad8e6f57f50028a8ff", "3066023100a0d5d090c9980faf3c2ce57b7ae951d31977dd11c775d314af55f76c676447d06fb6495cd21b4b6e340fc236584fb277023100976984e59b4c77b0e8e4460dca3d9f20e07b9bb1f63beefaf576f6b2e8b224634a2092cd3792e0159ad9cee37659c736") // a digest longer than the curve: its leftmost 48 bytes count
+    // The same signature over another message, and under another key.
+    assert !ec_verifies(Curve.P384, key, "cd85c43dbac58591659f83aa302711cef13c6d5da954a79456baea2ab9828df5", "3065023021b13d1e013c7fa1392d03c5f99af8b30c570c6f98d4ea8e354b63a21d3daa33bde1e888e63355d92fa2b3c36d8fb2cd023100f3aa443fb107745bf4bd77cb3891674632068a10ca67e3d45db2266fa7d1feebefdc63eccd1ac42ec0cb8668a4fa0ab0")
+    assert !ec_verifies(Curve.P384, "04283c1d7365ce4788f29f8ebf234edffead6fe997fbea5ffa2d58cc9dfa7b1c508b05526f55b9ebb2040f05b48fb6d0e19475c99061e41b88ba52efdb8c1690471a61d867ed799729d9c92cd01dbd225630d84ede32a78f9e64664cdac512ef8c", "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf", "3065023021b13d1e013c7fa1392d03c5f99af8b30c570c6f98d4ea8e354b63a21d3daa33bde1e888e63355d92fa2b3c36d8fb2cd023100f3aa443fb107745bf4bd77cb3891674632068a10ca67e3d45db2266fa7d1feebefdc63eccd1ac42ec0cb8668a4fa0ab0")
+    // A key that is not a point of the curve verifies nothing.
+    assert !ec_verifies(Curve.P384, "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264721", "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf", "3065023021b13d1e013c7fa1392d03c5f99af8b30c570c6f98d4ea8e354b63a21d3daa33bde1e888e63355d92fa2b3c36d8fb2cd023100f3aa443fb107745bf4bd77cb3891674632068a10ca67e3d45db2266fa7d1feebefdc63eccd1ac42ec0cb8668a4fa0ab0")
+}
+
+test "ECDSA P-256 accepts Wycheproof's valid signatures" {
+    let key: str = "042927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+    assert ec_verifies(Curve.P256, key, "70239dd877f7c944c422f44dea4ed1a52f2627416faf2f072fa50c772ed6f807", "3044022064a1aab5000d0e804f3e2fc02bdee9be8ff312334e2ba16d11547c97711c898e02206af015971cc30be6d1a206d4e013e0997772a2f91d73286ffd683b9bb2cf4f1b") // 295 Edge case for Shamir multiplication [EdgeCaseShamirMultiplication]
+    assert ec_verifies(Curve.P256, key, "00000000690ed426ccf17803ebe2bd0884bcd58a1bb5e7477ead3645f356e7a9", "3044022016aea964a2f6506d6f78c81c91fc7e8bded7d397738448de1e19a0ec580bf2660220252cd762130c6667cfe8b7bc47d27d78391e8e80c578d1cd38c3ff033be928e9") // 296 special case hash [SpecialCaseHash]
+    assert ec_verifies(Curve.P256, key, "7300000000213f2a525c6035725235c2f696ad3ebb5ee47f140697ad25770d91", "30450221009cc98be2347d469bf476dfc26b9b733df2d26d6ef524af917c665baccb23c8820220093496459effe2d8d70727b82462f61d0ec1b7847929d10ea631dacb16b56c32") // 297 special case hash [SpecialCaseHash]
+    assert ec_verifies(Curve.P256, key, "ddf2000000005e0be0635b245f0b97978afd25daadeb3edb4a0161c27fe06045", "3044022073b3c90ecd390028058164524dde892703dce3dea0d53fa8093999f07ab8aa4302202f67b0b8e20636695bb7d8bf0a651c802ed25a395387b5f4188c0c4075c88634") // 298 special case hash [SpecialCaseHash]
+    assert ec_verifies(Curve.P256, key, "67ab1900000000784769c4ecb9e164d6642b8499588b89855be1ec355d0841a0", "3046022100bfab3098252847b328fadf2f89b95c851a7f0eb390763378f37e90119d5ba3dd022100bdd64e234e832b1067c2d058ccb44d978195ccebb65c2aaf1e2da9b8b4987e3b") // 299 special case hash [SpecialCaseHash]
+}
+
+test "ECDSA P-256 accepts Wycheproof's valid signatures under edge-case keys" {
+    assert ec_verifies(Curve.P256, "0404aaec73635726f213fb8a9e64da3b8632e41495a944d0045b522eba7240fad587d9315798aaa3a5ba01775787ced05eaaf7b4e09fc81d6d1aa546e8365d525d", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "3045022100b292a619339f6e567a305c951c0dcbcc42d16e47f219f9e98e76e09d8770b34a02200177e60492c5a8242f76f07bfe3661bde59ec2a17ce5bd2dab2abebdf89a62e2") // 1 pseudorandom signature [ValidSignature]
+    assert ec_verifies(Curve.P256, "0404aaec73635726f213fb8a9e64da3b8632e41495a944d0045b522eba7240fad587d9315798aaa3a5ba01775787ced05eaaf7b4e09fc81d6d1aa546e8365d525d", "dc1921946f4af96a2856e7be399007c9e807bdf4c5332f19f59ec9dd1bb8c7b3", "30450220530bd6b0c9af2d69ba897f6b5fb59695cfbf33afe66dbadcf5b8d2a2a6538e23022100d85e489cb7a161fd55ededcedbf4cc0c0987e3e3f0f242cae934c72caa3f43e9") // 2 pseudorandom signature [ValidSignature]
+    assert ec_verifies(Curve.P256, "0404aaec73635726f213fb8a9e64da3b8632e41495a944d0045b522eba7240fad587d9315798aaa3a5ba01775787ced05eaaf7b4e09fc81d6d1aa546e8365d525d", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3046022100a8ea150cb80125d7381c4c1f1da8e9de2711f9917060406a73d7904519e51388022100f3ab9fa68bd47973a73b2d40480c2ba50c22c9d76ec217257288293285449b86") // 3 pseudorandom signature [ValidSignature]
+    assert ec_verifies(Curve.P256, "0404aaec73635726f213fb8a9e64da3b8632e41495a944d0045b522eba7240fad587d9315798aaa3a5ba01775787ced05eaaf7b4e09fc81d6d1aa546e8365d525d", "de47c9b27eb8d300dbb5f2c353e632c393262cf06340c4fa7f1b40c4cbd36f90", "3045022100986e65933ef2ed4ee5aada139f52b70539aaf63f00a91f29c69178490d57fb7102203dafedfb8da6189d372308cbf1489bbbdabf0c0217d1c0ff0f701aaa7a694b9c") // 4 pseudorandom signature [ValidSignature]
+    assert ec_verifies(Curve.P256, "040ad99500288d466940031d72a9f5445a4d43784640855bf0a69874d2de5fe103c5011e6ef2c42dcd50d5d3d29f99ae6eba2c80c9244f4c5422f0979ff0c3ba5e", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "303502104319055358e8617b0c46353d039cdaab022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254e") // 350 k*G has a large x-coordinate [ArithmeticError]
+    assert ec_verifies(Curve.P256, "04ab05fd9d0de26b9ce6f4819652d9fc69193d0aa398f0fba8013e09c58220455419235271228c786759095d12b75af0692dd4103f19f6a8c32f49435a1e9b8d45", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3046022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254e") // 352 r,s are large [ArithmeticError]
+    assert ec_verifies(Curve.P256, "0480984f39a1ff38a86a68aa4201b6be5dfbfecf876219710b07badf6fdd4c6c5611feb97390d9826e7a06dfb41871c940d74415ed3cac2089f1445019bb55ed95", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304502207ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd022100909135bdb6799286170f5ead2de4f6511453fe50914f3df2de54a36383df8dd4") // 353 r and s^-1 have a large Hamming weight [ArithmeticError]
+    assert ec_verifies(Curve.P256, "044201b4272944201c3294f5baa9a3232b6dd687495fcc19a70a95bc602b4f7c0595c37eba9ee8171c1bb5ac6feaf753bc36f463e3aef16629572c0c0a8fb0800e", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304402207ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd022027b4577ca009376f71303fd5dd227dcef5deb773ad5f5a84360644669ca249a5") // 354 r and s^-1 have a large Hamming weight [ArithmeticError]
+    assert ec_verifies(Curve.P256, "04a71af64de5126a4a4e02b7922d66ce9415ce88a4c9d25514d91082c8725ac9575d47723c8fbe580bb369fec9c2665d8e30a435b9932645482e7c9f11e872296b", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3006020105020101") // 355 small r and s [SmallRandS,ArithmeticError]
+    assert ec_verifies(Curve.P256, "046627cec4f0731ea23fc2931f90ebe5b7572f597d20df08fc2b31ee8ef16b15726170ed77d8d0a14fc5c9c3c4c9be7f0d3ee18f709bb275eaf2073e258fe694a5", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3006020105020103") // 356 small r and s [SmallRandS,ArithmeticError]
+    assert ec_verifies(Curve.P256, "045a7c8825e85691cce1f5e7544c54e73f14afc010cb731343262ca7ec5a77f5bfef6edf62a4497c1bd7b147fb6c3d22af3c39bfce95f30e13a16d3d7b2812f813", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3006020105020105") // 357 small r and s [SmallRandS,ArithmeticError]
+    assert ec_verifies(Curve.P256, "04cbe0c29132cd738364fedd603152990c048e5e2fff996d883fa6caca7978c73770af6a8ce44cb41224b2603606f4c04d188e80bff7cc31ad5189d4ab0d70e8c1", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3006020105020106") // 358 small r and s [SmallRandS,ArithmeticError]
+    assert ec_verifies(Curve.P256, "0461722eaba731c697c7a9ba4d0afdbb5713d8aa12b0eab601bb33dbaf792c5adc272cd993b2b663aba5b3a26c101182ff178684945e83879e71598b95fe647dfc", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30440220555555550000000055555555555555553ef7a8e48d07df81a693439654210c70022002f676969f451a8ccafa4c4f09791810e6d632dbd60b1d5540f3284fbe1889b0") // 377 edge case modular inverse [ModularInverse,ArithmeticError]
+    assert ec_verifies(Curve.P256, "04c4c91981e720e20d7e478ff19d09b95a98f58c0f469b72801a8ce844a347316594afcd4188182e7779889b3258d0368ece1e66797fe7c648c6f0b9e26bd71871", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30440220555555550000000055555555555555553ef7a8e48d07df81a693439654210c7002204e260962e33362ef0046126d2d5a4edc6947ab20e19b8ec19cf79e5908b6e628") // 378 edge case modular inverse [ModularInverse,ArithmeticError]
+    assert ec_verifies(Curve.P256, "04d58d47bf49bc8f416641f6f760fcbca80aa52a814e56a5fa40bab44fd6f6317216deaa84d45d8e0e29cc9ecf5653f8ee6444750813becae8deb42b04ba07a634", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30440220555555550000000055555555555555553ef7a8e48d07df81a693439654210c700220077ed0d8f20f697d8fc591ac64dd5219c7932122b4f9b9ec6441e44a0092cf21") // 379 edge case modular inverse [ModularInverse,ArithmeticError]
+    assert ec_verifies(Curve.P256, "0491e305822e5e44f3fdb616e2ef42cd98f241b86e9f68815bc4dba6a945e4eefb3c5937e2ac1d9466f6d65e49b35fc8d75ffc22e1fe2f32af42f5fa3c26f9b4b0", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30440220555555550000000055555555555555553ef7a8e48d07df81a693439654210c7002203e0292a67e181c6c0105ee35e956e78e9bdd033c6e71ae57884039a245e4175f") // 380 edge case modular inverse [ModularInverse,ArithmeticError]
+    assert ec_verifies(Curve.P256, "045b812fd521aafa69835a849cce6fbdeb6983b442d2444fe70e134c027fc46963838a40f2a36092e9004e92d8d940cf5638550ce672ce8b8d4e15eba5499249e9", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304502206f2347cab7dd76858fe0555ac3bc99048c4aacafdfb6bcbe05ea6c42c4934569022100bb726660235793aa9957a61e76e00c2c435109cf9a15dd624d53f4301047856b") // 427 point duplication during verification [PointDuplication]
+    assert ec_verifies(Curve.P256, "044f337ccfd67726a805e4f1600ae2849df3807eca117380239fbd816900000000ed9dea124cc8c396416411e988c30f427eb504af43a3146cd5df7ea60666d685", "2f77668a9dfbf8d5848b9eeb4a7145ca94c6ed9236e4a773f6dcafa5132b2f91", "3046022100d434e262a49eab7781e353a3565e482550dd0fd5defa013c7f29745eff3569f10221009b0c0a93f267fb6052fd8077be769c2b98953195d7bc10de844218305c6ba17a") // 448 x-coordinate of the public key has many trailing 0's [EdgeCasePublicKey]
+    assert ec_verifies(Curve.P256, "044f337ccfd67726a805e4f1600ae2849df3807eca117380239fbd816900000000ed9dea124cc8c396416411e988c30f427eb504af43a3146cd5df7ea60666d685", "2f77668a9dfbf8d5848b9eeb4a7145ca94c6ed9236e4a773f6dcafa5132b2f91", "304402200fe774355c04d060f76d79fd7a772e421463489221bf0a33add0be9b1979110b0220500dcba1c69a8fbd43fa4f57f743ce124ca8b91a1f325f3fac6181175df55737") // 449 x-coordinate of the public key has many trailing 0's [EdgeCasePublicKey]
+    assert ec_verifies(Curve.P256, "044f337ccfd67726a805e4f1600ae2849df3807eca117380239fbd816900000000ed9dea124cc8c396416411e988c30f427eb504af43a3146cd5df7ea60666d685", "2f77668a9dfbf8d5848b9eeb4a7145ca94c6ed9236e4a773f6dcafa5132b2f91", "3045022100bb40bf217bed3fb3950c7d39f03d36dc8e3b2cd79693f125bfd06595ee1135e30220541bf3532351ebb032710bdb6a1bf1bfc89a1e291ac692b3fa4780745bb55677") // 450 x-coordinate of the public key has many trailing 0's [EdgeCasePublicKey]
+    assert ec_verifies(Curve.P256, "043cf03d614d8939cfd499a07873fac281618f06b8ff87e8015c3f49726500493584fa174d791c72bf2ce3880a8960dd2a7c7a1338a82f85a9e59cdbde80000000", "2f77668a9dfbf8d5848b9eeb4a7145ca94c6ed9236e4a773f6dcafa5132b2f91", "30440220664eb7ee6db84a34df3c86ea31389a5405badd5ca99231ff556d3e75a233e73a022059f3c752e52eca46137642490a51560ce0badc678754b8f72e51a2901426a1bd") // 451 y-coordinate of the public key has many trailing 0's [EdgeCasePublicKey]
+}
+
+test "ECDSA P-256 refuses a signature that is not strict DER (Wycheproof)" {
+    let key: str = "042927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304402202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e180220b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 6 Legacy: ASN encoding of s misses leading 0 [MissingZero]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30814502202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 8 length of sequence [r, s] uses long form encoding [BerEncodedSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3082004502202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 9 length of sequence [r, s] contains a leading 0 [BerEncodedSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304602202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 10 length of sequence [r, s] uses 70 instead of 69 [InvalidEncoding]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304402202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 11 length of sequence [r, s] uses 68 instead of 69 [InvalidEncoding]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3085010000004502202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 12 uint32 overflow in length of sequence [r, s] [InvalidEncoding]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "308901000000000000004502202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 13 uint64 overflow in length of sequence [r, s] [InvalidEncoding]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "308002202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db0000") // 48 indefinite length [BerEncodedSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30460281202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 67 length of r uses long form encoding [BerEncodedSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30450220d45c5741946b2a137f59262ee6f5bc91001af27a5e1117a64733950642a3d1e8022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 155 replaced r by -r [ModifiedInteger]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3046022100d45c5740946b2a147f59262ee6f5bc90bd01ed280528b62b3aed5fc93f06f739022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 156 replaced r by n - r [ModifiedInteger]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30460221fed45c5742946b2a127f59262ee6f5bc914333f7ccb6f979215379ca434640ac97022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 157 replaced r by -n - r [ModifiedInteger]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30460221ff4cd60b865d442f5a3c7b11eb6c4e0ae79578ec6353a20bf783ecb4b6ea97b825022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 163 replaced s by -s [ModifiedInteger]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3008020100090380fe01") // 232 Signature encoding contains incorrect types: r=0, s=0.25 [InvalidTypesInSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3006020100090142") // 233 Signature encoding contains incorrect types: r=0, s=nan [InvalidTypesInSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3006020100010101") // 234 Signature encoding contains incorrect types: r=0, s=True [InvalidTypesInSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3006020100010100") // 235 Signature encoding contains incorrect types: r=0, s=False [InvalidTypesInSignature]
+}
+
+test "ECDSA P-256 refuses r or s out of range and forged values (Wycheproof)" {
+    let key: str = "042927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304702202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db0000") // 23 appending 0's to sequence [r, s] [ModifiedSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3047000002202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 24 prepending 0's to sequence [r, s] [ModifiedSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304702202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db0500") // 26 appending null value to sequence [r, s] [ModifiedSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304daa00bb00cd00304502202ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 30 including undefined tags [ModifiedSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30460221012ba3a8bd6b94d5ed80a6d9d1190a436ebccc0833490686deac8635bcb9bf5369022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 152 replaced r by r + n [RangeCheck]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30460221ff2ba3a8bf6b94d5eb80a6d9d1190a436f42fe12d7fad749d4c512a036c0f908c7022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 153 replaced r by r - n [RangeCheck]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3047022201002ba3a7be6b94d6ec80a6d9d1190a432be6dfbb2cb98d6d4d72972df620817f18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 154 replaced r by r + 256 * n [RangeCheck]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30460221012ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 158 replaced r by r + 2**256 [IntegerOverflow]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304e02290100000000000000002ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 159 replaced r by r + 2**320 [IntegerOverflow]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3046022101b329f478a2bbd0a6c384ee1493b1f518276e0e4a5375928d6fcd160c11cb6d2c022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 160 replaced s by s + n [RangeCheck]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3046022101b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 165 replaced s by s + 2**256 [IntegerOverflow]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30450220b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db022100b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db") // 166 replaced s by s - 2**256 [IntegerOverflow]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3006020100020100") // 168 Signature with special case values r=0 and s=0 [InvalidSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3006020100020101") // 169 Signature with special case values r=0 and s=1 [InvalidSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30060201000201ff") // 170 Signature with special case values r=0 and s=-1 [InvalidSignature]
+    assert !ec_verifies(Curve.P256, key, "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3026020100022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551") // 171 Signature with special case values r=0 and s=n [InvalidSignature]
+    assert !ec_verifies(Curve.P256, "040ad99500288d466940031d72a9f5445a4d43784640855bf0a69874d2de5fe103c5011e6ef2c42dcd50d5d3d29f99ae6eba2c80c9244f4c5422f0979ff0c3ba5e", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3046022100ffffffff00000001000000000000000000000000fffffffffffffffffffffffc022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254e") // 351 r too large [ArithmeticError]
+    assert !ec_verifies(Curve.P256, "04d03eb09913cc20c6a8d0070f0d8d2a7f63527fafa44117fce6bd1ef2aa4ae3c46d5df3f45ac58fa334c6d102381b3120b7a2455600dcaff3d1a845514f12bf46", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3026022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632557020107") // 363 r is larger than n [ArithmeticError]
+    assert !ec_verifies(Curve.P256, "043a72476291571193b4d109b2c37b59f2807e8fe9cffd804eacded903e77ca0da592dbc74fee0ca7508cc7bc282b0c51a143286ff53c60131668e7a0929e4ed04", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3026020106022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc75fbd8") // 364 s is larger than n [ArithmeticError]
+    assert !ec_verifies(Curve.P256, "048aeb368a7027a4d64abdea37390c0c1d6a26f399e2d9734de1eb3d0e1937387405bd13834715e1dbae9b875cf07bd55e1b6691c7f7536aef3b19bf7a4adf576d", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "30250220555555550000000055555555555555553ef7a8e48d07df81a693439654210c70020100") // 376 s == 0 [ArithmeticError]
+    assert !ec_verifies(Curve.P256, "04b533d4695dd5b8c5e07757e55e6e516f7e2c88fa0239e23f60e8ec07dd70f2871b134ee58cc583278456863f33c3a85d881f7d4a39850143e29d4eaf009afe47", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304402207fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a80220555555550000000055555555555555553ef7a8e48d07df81a693439654210c70") // 392 point at infinity during verify [PointDuplication,ArithmeticError]
+    assert !ec_verifies(Curve.P256, "045b812fd521aafa69835a849cce6fbdeb6983b442d2444fe70e134c027fc469637c75bf0c5c9f6d17ffb16d2726bf30a9c7aaf31a8d317472b1ea145ab66db616", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "304502206f2347cab7dd76858fe0555ac3bc99048c4aacafdfb6bcbe05ea6c42c4934569022100bb726660235793aa9957a61e76e00c2c435109cf9a15dd624d53f4301047856b") // 428 duplication bug [PointDuplication]
+    assert !ec_verifies(Curve.P256, "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3045022100bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050230220249249246db6db6ddb6db6db6db6db6dad4591868595a8ee6bf5f864ff7be0c2") // 444 public key shares x-coordinate with generator [PointDuplication]
+    assert !ec_verifies(Curve.P256, "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3044022044a5ad0ad0636d9f12bc9e0a6bdd5e1cbcb012ea7bf091fcec15b0c43202d52e0220249249246db6db6ddb6db6db6db6db6dad4591868595a8ee6bf5f864ff7be0c2") // 445 public key shares x-coordinate with generator [PointDuplication]
+    assert !ec_verifies(Curve.P256, "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a", "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023", "3045022100bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050230220249249246db6db6ddb6db6db6db6db6dad4591868595a8ee6bf5f864ff7be0c2") // 446 public key shares x-coordinate with generator [PointDuplication]
+}
+
+test "ECDSA P-384 accepts Wycheproof's valid signatures" {
+    let key: str = "042da57dda1089276a543f9ffdac0bff0d976cad71eb7280e7d9bfd9fee4bdb2f20f47ff888274389772d98cc5752138aa4b6d054d69dcf3e25ec49df870715e34883b1836197d76f8ad962e78f6571bbc7407b0d6091f9e4d88f014274406174f"
+    assert ec_verifies(Curve.P384, key, "1ea4d7e33dd2cad2b412822fb60c29b7280cae718af25c51f907eb101cca981ac86a9d1a9186a1b630fb6e7079385911", "3066023100ac042e13ab83394692019170707bc21dd3d7b8d233d11b651757085bdd5767eabbb85322984f14437335de0cdf565684023100bd770d3ee4beadbabe7ca46e8c4702783435228d46e2dd360e322fe61c86926fa49c8116ec940f72ac8c30d9beb3e12f") // 295 Edge case for Shamir multiplication [EdgeCaseShamirMultiplication]
+    assert ec_verifies(Curve.P384, key, "00000000505a3d306890ad438d155166987fcd0d78a44fa79272ef4dcade39c852dcd5a4b23075d7651bb5c57629f198", "3066023100d3298a0193c4316b34e3833ff764a82cff4ef57b5dd79ed6237b51ff76ceab13bf92131f41030515b7e012d2ba857830023100bfc7518d2ad20ed5f58f3be79720f1866f7a23b3bd1bf913d3916819d008497a071046311d3c2fd05fc284c964a39617") // 296 special case hash [SpecialCaseHash]
+    assert ec_verifies(Curve.P384, key, "fc000000009322da48a8586f26f148003932f6d4c0d1ce3a21798f7b651dab7642188c9061a66dc9b190e00b0290e264", "3065023100e14f41a5fc83aa4725a9ea60ab5b0b9de27f519af4b557a601f1fee0243f8eee5180f8c531414f3473f4457430cb7a2602301047ed2bf1f98e3ce93e8fdbdc63cc79f238998fee74e1bb6cd708694950bbffe3945066064da043f04d7083d0a596ec") // 297 special case hash [SpecialCaseHash]
+    assert ec_verifies(Curve.P384, key, "76ec0000000091b9f8b1eafd062de52093243e4eba77f18c415c92cd757f7041715e5946a839457a6b05d15758bf5c8d", "3066023100b7c8b5cf631a96ad908d6a8c8d0e0a35fcc22a5a36050230b665932764ae45bd84cb87ebba8e444abd89e4483fc9c4a8023100a11636c095aa9bc69cf24b50a0a9e5377d0ffbba4fab5433159f006ab4563d55e918493020a19691574e4d1e66e3975e") // 298 special case hash [SpecialCaseHash]
+    assert ec_verifies(Curve.P384, key, "7d383000000000c8e8c1505bdecd51dcb34bf8a0ad3ace53a07eff629b9aeb6792a9b7fd55849e57300e24cb83cfd41d", "306402304a7df2df6a32d59b6bfed54f032c3d6f3acd3ac4063704099cd162ab3908e8eeba4e973ee75b5e285dd572062338fe58023035365be327e2463dc759951c5c0be5e3d094cb706912fdf7d26b15d4a5c42ffebeca5ae73a1823f5e65d571b4ccf1a82") // 299 special case hash [SpecialCaseHash]
+}
+
+test "ECDSA P-384 accepts Wycheproof's valid signatures under edge-case keys" {
+    assert ec_verifies(Curve.P384, "0429bdb76d5fa741bfd70233cb3a66cc7d44beb3b0663d92a8136650478bcefb61ef182e155a54345a5e8e5e88f064e5bc9a525ab7f764dad3dae1468c2b419f3b62b9ba917d5e8c4fb1ec47404a3fc76474b2713081be9db4c00e043ada9fc4a3", "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b", "3064023032401249714e9091f05a5e109d5c1216fdc05e98614261aa0dbd9e9cd4415dee29238afbd3b103c1e40ee5c9144aee0f02304326756fb2c4fd726360dd6479b5849478c7a9d054a833a58c1631c33b63c3441336ddf2c7fe0ed129aae6d4ddfeb753") // 1 pseudorandom signature [ValidSignature]
+    assert ec_verifies(Curve.P384, "0429bdb76d5fa741bfd70233cb3a66cc7d44beb3b0663d92a8136650478bcefb61ef182e155a54345a5e8e5e88f064e5bc9a525ab7f764dad3dae1468c2b419f3b62b9ba917d5e8c4fb1ec47404a3fc76474b2713081be9db4c00e043ada9fc4a3", "5340980991c93d7111312700b83e9e61eed0977c5bca41d5dc9e26a7af4dbef3908df6661e32e039842176176609ba8f", "3066023100d7143a836608b25599a7f28dec6635494c2992ad1e2bbeecb7ef601a9c01746e710ce0d9c48accb38a79ede5b9638f3402310080f9e165e8c61035bf8aa7b5533960e46dd0e211c904a064edb6de41f797c0eae4e327612ee3f816f4157272bb4fabc9") // 2 pseudorandom signature [ValidSignature]
+    assert ec_verifies(Curve.P384, "0429bdb76d5fa741bfd70233cb3a66cc7d44beb3b0663d92a8136650478bcefb61ef182e155a54345a5e8e5e88f064e5bc9a525ab7f764dad3dae1468c2b419f3b62b9ba917d5e8c4fb1ec47404a3fc76474b2713081be9db4c00e043ada9fc4a3", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30650230234503fcca578121986d96be07fbc8da5d894ed8588c6dbcdbe974b4b813b21c52d20a8928f2e2fdac14705b0705498c023100cd7b9b766b97b53d1a80fc0b760af16a11bf4a59c7c367c6c7275dfb6e18a88091eed3734bf5cf41b3dc6fecd6d3baaf") // 3 pseudorandom signature [ValidSignature]
+    assert ec_verifies(Curve.P384, "0429bdb76d5fa741bfd70233cb3a66cc7d44beb3b0663d92a8136650478bcefb61ef182e155a54345a5e8e5e88f064e5bc9a525ab7f764dad3dae1468c2b419f3b62b9ba917d5e8c4fb1ec47404a3fc76474b2713081be9db4c00e043ada9fc4a3", "a5a2cb4f3870291de150e09ee864f3b2b3b342937ac719a149439185ad6a47bb4f23ae83ff20f0c8f0c79a1764244a63", "306502305cad9ae1565f2588f86d821c2cc1b4d0fdf874331326568f5b0e130e4e0c0ec497f8f5f564212bd2a26ecb782cf0a18d023100bf2e9d0980fbb00696673e7fbb03e1f854b9d7596b759a17bf6e6e67a95ea6c1664f82dc449ae5ea779abd99c78e6840") // 4 pseudorandom signature [ValidSignature]
+    assert ec_verifies(Curve.P384, "044bf4e52f958427ebb5915fb8c9595551b4d3a3fdab67badd9d6c3093f425ba43630df71f42f0eb7ceaa94d9f6448a85dd30331588249fd2fdc0b309ec7ed8481bc16f27800c13d7db700fc82e1b1c8545aa0c0d3b56e3bfe789fc18a916887c2", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "304d0218389cb27e0bc8d21fa7e5f24cb74f58851313e696333ad68b023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52970") // 382 k*G has a large x-coordinate [ArithmeticError]
+    assert ec_verifies(Curve.P384, "043623bb296b88f626d0f92656bf016f115b721277ccb4930739bfbd81f9c1e734630e0685d32e154e0b4a5c62e43851f6768356b4a5764c128c7b1105e3d778a89d1e01da297ede1bc4312c2583e0bbddd21613583dd09ab895c63be479f94576", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3066023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52971") // 384 r,s are large [ArithmeticError]
+    assert ec_verifies(Curve.P384, "04d516cb8ac8e4457b693d5192beeb6ce7d9a46bef48eecf3ea823286f101f98d130f5a26dc6fec23662eff07f14486fd58456932e74894b7f0e3bb0dfd362502b3765dd80a3177209fb221dc9b51aaf4470b245391405bef514176b13a267a720", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "306502307ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd023100d1aee55fdc2a716ba2fabcb57020b72e539bf05c7902f98e105bf83d4cc10c2a159a3cf7e01d749d2205f4da6bd8fcf1") // 385 r and s^-1 have a large Hamming weight [ArithmeticError]
+    assert ec_verifies(Curve.P384, "04a8380cd35026e13bf87be693cdb6e75a82d765b4019b529e8d277c4af6c9db27ebb5d3f86e88add9d5b61186f04c83a992a187507c737325d2cc624acef3cd036bfa99e0c1518be65c88bb51f900f94123acabad81d15130d3ade7ff7e4364e1", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "306502307ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd023100b6b681dc484f4f020fd3f7e626d88edc6ded1b382ef3e143d60887b51394260832d4d8f2ef70458f9fa90e38c2e19e4f") // 386 r and s^-1 have a large Hamming weight [ArithmeticError]
+    assert ec_verifies(Curve.P384, "04554f2fd0b700a9f4568752b673d9c0d29dc96c10fe67e38c6d6d339bfafe05f970da8c3d2164e82031307a44bd32251171312b61b59113ff0bd3b8a9a4934df262aa8096f840e9d8bffa5d7491ded87b38c496f9b9e4f0ba1089f8d3ffc88a9f", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3006020102020101") // 387 small r and s [SmallRandS,ArithmeticError]
+    assert ec_verifies(Curve.P384, "0444ee3335fa77d2fb02e4bd7074f45e598a879c0fa822ec718c21dc13b83440edc4e3c10a1858423e03044c9eff22591cd027c49933e5510557d6b4b2c6f66fe5dcb9302a3b13fdc68048c3fcac88ba152b6a9833c87fdc6280afc5d11ab7c107", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3006020102020102") // 388 small r and s [SmallRandS,ArithmeticError]
+    assert ec_verifies(Curve.P384, "04e2f87f72e3c66c73037fe77607d42ad2d9c4cc159893b4b9b8b0365d3a7766dbe8678b02e2b68f58e5a4f7681061a390e38f2142818542bef6b2bc3a2c4f43c95e5259d6bd5401531378c7ca125a1f6cc609d4fadfc5c9a99358ee77ff780c8d", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3006020102020103") // 389 small r and s [SmallRandS,ArithmeticError]
+    assert ec_verifies(Curve.P384, "0460e89510c308089a747f06374c5388416535753b33514480bf8251ff4014754ebaf48aa655dc41ca89f373257a7e50b14dc4c2bed99597c146d577f4333843855da27e395fc81aa90205795bd555b3451dc4b9536e234799185123c4792cfb1d", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3006020103020101") // 390 small r and s [SmallRandS,ArithmeticError]
+    assert ec_verifies(Curve.P384, "045abbf618a084f67138c418a896d61af3af1826040835b73e7619846b495eba6f7eeaa2e9cc61c85f6100fedc25c16743b065a427bc503139529e4faa63dda553aed2696fd02c2b6ceb2d941d2c4363cf9ac7a6759d50e8b9d07fe286f17cef5c", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3064023055555555555555555555555555555555555555555555555542766f2b5167b9f51d5e0490c2e58d28f9a40878eeec63260230427f8227a67d9422557647d27945a90ae1d2ec2931f90113cd5b407099e3d8f5a889d62069e64c0e1c4efe29690b0992") // 407 edge case modular inverse [ModularInverse,ArithmeticError]
+    assert ec_verifies(Curve.P384, "043942027bc7f33c10b159293f2abd0af935642a546ea20de9d85c36a0f4ed40cfada782a297bb2046d633fa53e26adc5230656a4f1804feca511d41372483af36387f658c44fdc5e7f02487ab70e1bf9d185918d7820fee0ea57a4fe006abbe70", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3064023055555555555555555555555555555555555555555555555542766f2b5167b9f51d5e0490c2e58d28f9a40878eeec63260230369cf68bb2919c11d0f82315e1ee68a7ee8c17858bd334bf84536b2b74756a77e4eee10ecc5a6416a8263b5429afcba4") // 408 edge case modular inverse [ModularInverse,ArithmeticError]
+    assert ec_verifies(Curve.P384, "04d5db4d230cadf5bc6350f74d0bc5015b14d377934c879f74caf483dac49ef9fcf7a6676aaac5b405896d5be6ae0653e5e3509606e26f71415a7f8ce37698e1c82286cdcdf3a7def73c347e32b45b32b6deeb34c4038373a30a7f8275f6daf541", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3064023055555555555555555555555555555555555555555555555542766f2b5167b9f51d5e0490c2e58d28f9a40878eeec632602302111832a45fc5967f7bf78ccdfe98d4e707484aad43f67cf5ac8aa2afbde0d1d8b7fe5cfc5012feb033dffdec623dfbf") // 409 edge case modular inverse [ModularInverse,ArithmeticError]
+    assert ec_verifies(Curve.P384, "04629e253d5ef8c23319bbe9a56af387d92f867ef9f81c6d9f0ee7f5ac28412b0227eac75d982814e8e24d82b8308cc9c14ef3b9286c9882d7e853f7032f01dbe88206a7f92ec7c776cdfd2117ccb2ad2165fb8650de299107037edb69109001db", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3064023055555555555555555555555555555555555555555555555542766f2b5167b9f51d5e0490c2e58d28f9a40878eeec6326023020cd002ab7dca06b798fecef3f06a222c2d2a65e9ec92f74659a8d82fe7d75e9af739f0b532e17d6c5f622c4b591442b") // 410 edge case modular inverse [ModularInverse,ArithmeticError]
+    assert ec_verifies(Curve.P384, "04e585a067d6dff37ae7f17f81583119b61291597345f107acffe237a08f4886d4fdf94fe63182e6143c99be25a7b7d86b572c1e06dd2c7b94b873f0578fcb2b99d60e246e51245d0804edd44b32f0f000c8f8f88f1d4a65fea51dbbb4ab1e2823", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3065023100b37699e0d518a4d370dbdaaaea3788850fa03f8186d1f78fdfbae6540aa670b31c8ada0fff3e737bd69520560fe0ce60023064adb4d51a93f96bed4665de2d4e1169cc95819ec6e9333edfd5c07ca134ceef7c95957b719ae349fc439eaa49fbbe34") // 453 point duplication during verification [PointDuplication]
+    assert ec_verifies(Curve.P384, "04ffffffffaa63f1a239ac70197c6ebfcea5756dc012123f82c51fa874d66028be00e976a1080606737cc75c40bdfe4aacacbd85389088a62a6398384c22b52d492f23f46e4a27a4724ad55551da5c483438095a247cb0c3378f1f52c3425ff9f1", "b526d8394134b853bd071719bc99d42b669bc9252baa82dcafabc1f322a3841c57cc0c82f080fd331b1666112b27a329", "3065023007648b6660d01ba2520a09d298adf3b1a02c32744bd2877208f5a4162f6c984373139d800a4cdc1ffea15bce4871a0ed02310099fd367012cb9e02cde2749455e0d495c52818f3c14f6e6aad105b0925e2a7290ac4a06d9fadf4b15b578556fe332a5f") // 474 x-coordinate of the public key is large [EdgeCasePublicKey]
+    assert ec_verifies(Curve.P384, "04ffffffffaa63f1a239ac70197c6ebfcea5756dc012123f82c51fa874d66028be00e976a1080606737cc75c40bdfe4aacacbd85389088a62a6398384c22b52d492f23f46e4a27a4724ad55551da5c483438095a247cb0c3378f1f52c3425ff9f1", "b526d8394134b853bd071719bc99d42b669bc9252baa82dcafabc1f322a3841c57cc0c82f080fd331b1666112b27a329", "3065023100a049dcd96c72e4f36144a51bba30417b451a305dd01c9e30a5e04df94342617dc383f17727708e3277cd7246ca44074102303970e264d85b228bf9e9b9c4947c5dd041ea8b5bde30b93aa59fedf2c428d3e2540a54e0530688acccb83ac7b29b79a2") // 475 x-coordinate of the public key is large [EdgeCasePublicKey]
+    assert ec_verifies(Curve.P384, "04ffffffffaa63f1a239ac70197c6ebfcea5756dc012123f82c51fa874d66028be00e976a1080606737cc75c40bdfe4aacacbd85389088a62a6398384c22b52d492f23f46e4a27a4724ad55551da5c483438095a247cb0c3378f1f52c3425ff9f1", "b526d8394134b853bd071719bc99d42b669bc9252baa82dcafabc1f322a3841c57cc0c82f080fd331b1666112b27a329", "30650230441800ea9377c27865be000ad008eb3d7502bdd105824b26d15cf3d06452969a9d0607a915a8fe989215fc4d61af6e05023100dce29faa5137f75ad77e03918c8ee6747cc7a39b0a69f8b915654cac4cf4bfd9c87cc46ae1631b5c6baebd4fc08ff8fd") // 476 x-coordinate of the public key is large [EdgeCasePublicKey]
+    assert ec_verifies(Curve.P384, "04d1827fc6f6f12f21992c5a409a0653b121d2ef02b2b0ab01a9161ce956280740b1e356b255701b0a6ddc9ec2ca8a9422c6ed5d2ced8d8ab7560fa5bb88c738e74541883d8a2b1c0e2ba7e36d030fc4d9bfb8b22f24db897ebac49dd400000000", "b526d8394134b853bd071719bc99d42b669bc9252baa82dcafabc1f322a3841c57cc0c82f080fd331b1666112b27a329", "306402303244768016457c463b74f2097f216d9670b191f76281c74bc6a1a1971d19f209bf4696468f5eb75d6326a0a43c0a65290230501e0ad985ed9f95697bd17fdbe3f9ca92e0f76426d3664e6896648d9c750bf588d0ce7d011c1a1e8d6c2e082422dc93") // 477 y-coordinate of the public key has many trailing 0's [EdgeCasePublicKey]
+}
+
+test "ECDSA P-384 refuses a signature that is not strict DER (Wycheproof)" {
+    let key: str = "042da57dda1089276a543f9ffdac0bff0d976cad71eb7280e7d9bfd9fee4bdb2f20f47ff888274389772d98cc5752138aa4b6d054d69dcf3e25ec49df870715e34883b1836197d76f8ad962e78f6571bbc7407b0d6091f9e4d88f014274406174f"
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3064023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d70230e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 6 Legacy: ASN encoding of s misses leading 0 [MissingZero]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "308165023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 8 length of sequence [r, s] uses long form encoding [BerEncodedSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30820065023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 9 length of sequence [r, s] contains a leading 0 [BerEncodedSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3066023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 10 length of sequence [r, s] uses 102 instead of 101 [InvalidEncoding]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3064023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 11 length of sequence [r, s] uses 100 instead of 101 [InvalidEncoding]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30850100000065023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 12 uint32 overflow in length of sequence [r, s] [InvalidEncoding]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3089010000000000000065023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 13 uint64 overflow in length of sequence [r, s] [InvalidEncoding]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3080023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f820000") // 48 indefinite length [BerEncodedSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "306602813012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 67 length of r uses long form encoding [BerEncodedSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30650230ed4cf541094ab8901949ed51aa83fbda99e1d94bb4e401e6250d35d71ceecf7c4571b51b33ba5fcdf542cc6b0e3ab729023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 155 replaced r by -r [ModifiedInteger]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3066023100ed4cf541094ab8901949ed51aa83fbda99e1d94bb4e401e5ec7083591125fd5b9d8bc2cd7c6b0748e22ee5d5daffe09c023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 156 replaced r by n - r [ModifiedInteger]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30660231feed4cf541094ab8901949ed51aa83fbda99e1d94bb4e401e65da9e85528b7a19ced57a768eb09b8530856b30041758db6023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 157 replaced r by -n - r [ModifiedInteger]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30660231ff1840da9fc1d2f8f8900cf485d5413b8c2574ee3a8d4ca039ce66e2a219d22358ada554576cda202fb0133b8400bd907e023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 163 replaced s by -s [ModifiedInteger]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3008020100090380fe01") // 232 Signature encoding contains incorrect types: r=0, s=0.25 [InvalidTypesInSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3006020100090142") // 233 Signature encoding contains incorrect types: r=0, s=nan [InvalidTypesInSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3006020100010101") // 234 Signature encoding contains incorrect types: r=0, s=True [InvalidTypesInSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3006020100010100") // 235 Signature encoding contains incorrect types: r=0, s=False [InvalidTypesInSignature]
+}
+
+test "ECDSA P-384 refuses r or s out of range and forged values (Wycheproof)" {
+    let key: str = "042da57dda1089276a543f9ffdac0bff0d976cad71eb7280e7d9bfd9fee4bdb2f20f47ff888274389772d98cc5752138aa4b6d054d69dcf3e25ec49df870715e34883b1836197d76f8ad962e78f6571bbc7407b0d6091f9e4d88f014274406174f"
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3067023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f820000") // 23 appending 0's to sequence [r, s] [ModifiedSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30670000023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 24 prepending 0's to sequence [r, s] [ModifiedSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3067023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f820500") // 26 appending null value to sequence [r, s] [ModifiedSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "306daa00bb00cd003065023012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 30 including undefined tags [ModifiedSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "306602310112b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19a25617aad7485e6312a8589714f647acf7a94cffbe8a724a023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 152 replaced r by r + n [RangeCheck]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30660231ff12b30abef6b5476fe6b612ae557c0425661e26b44b1bfe1a138f7ca6eeda02a462743d328394f8b71dd11a2a25001f64023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 153 replaced r by r - n [RangeCheck]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30670232010012b30abef6b5476fe6b612ae557c0425661e26b44b1bfde13e404c1d1a3f0fdbd49bfd2d7ced1b1ef6d69e61b6eebbd7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 154 replaced r by r + 256 * n [RangeCheck]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "306602310112b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 158 replaced r by r + 2**384 [IntegerOverflow]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "306e023901000000000000000012b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d7023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 159 replaced r by r + 2**448 [IntegerOverflow]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3066023101e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc5f8fc6adfda650a86aa74b95adbd6874b3cd8dde6cc0798f5023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 160 replaced s by s + n [RangeCheck]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3066023101e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 165 replaced s by s + 2**384 [IntegerOverflow]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30650230e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82023100e7bf25603e2d07076ff30b7a2abec473da8b11c572b35fc631991d5de62ddca7525aaba89325dfd04fecc47bff426f82") // 166 replaced s by s - 2**384 [IntegerOverflow]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3006020100020100") // 168 Signature with special case values r=0 and s=0 [InvalidSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3006020100020101") // 169 Signature with special case values r=0 and s=1 [InvalidSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30060201000201ff") // 170 Signature with special case values r=0 and s=-1 [InvalidSignature]
+    assert !ec_verifies(Curve.P384, key, "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3036020100023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973") // 171 Signature with special case values r=0 and s=n [InvalidSignature]
+    assert !ec_verifies(Curve.P384, "044bf4e52f958427ebb5915fb8c9595551b4d3a3fdab67badd9d6c3093f425ba43630df71f42f0eb7ceaa94d9f6448a85dd30331588249fd2fdc0b309ec7ed8481bc16f27800c13d7db700fc82e1b1c8545aa0c0d3b56e3bfe789fc18a916887c2", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3066023100fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffe023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52970") // 383 r too large [ArithmeticError]
+    assert !ec_verifies(Curve.P384, "041301dee63fca91b6de8835480c3d86297b1e6a0a7339fc5011a50c33f350e9938743df496aeaa1e3170ba1e2f0c449187b6812948761816232e414e23b0f9904d171da5cc0492a341e2b4f9477da0a311cdac7c7d01037ed7dddb3376892fd44", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3036023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52976020104") // 393 r is larger than n [ArithmeticError]
+    assert !ec_verifies(Curve.P384, "04cce27e78386d68492fc58dd5f191a690c2ebc0a452442fe0dd331f458f18c8fcd922e148f8f251bf1b85e149ccb3f19295395c884ff97f670631e84b7e0b0dab503ba9c7080eda0e1c66b04e160728067cfe88fbcbbb0f52cfb733cd951fcf26", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3036020103023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accd7fffa") // 394 s is larger than n [ArithmeticError]
+    assert !ec_verifies(Curve.P384, "04bd3d91f003e18adbea73079d4eba23b91fc17fcec14c9eb15a193fbc9ca39c8c747cd7a2c9623e05dd587ccbb8ab4c443adb0a0706aa5ea7a68042082fccefc979612a7a1a3d694b00793b03f89bff866a8b97c8e77990c29360ce795036c764", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3035023055555555555555555555555555555555555555555555555542766f2b5167b9f51d5e0490c2e58d28f9a40878eeec6326020100") // 406 s == 0 [ArithmeticError]
+    assert !ec_verifies(Curve.P384, "04f896353cc3a8afdd543ec3aef062ca97bc32ed1724ea38b940b8c0ea0e23b34187afbe70daf8dbaa5b511557e5d2bddac4bd265da67ceeafca636f6f4c0472f22a9d02e2289184f73bbb700ae8fc921eff4920f290bfcb49fbb232cc13a21028", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "306402307fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294b9023055555555555555555555555555555555555555555555555542766f2b5167b9f51d5e0490c2e58d28f9a40878eeec6326") // 422 point at infinity during verify [PointDuplication,ArithmeticError]
+    assert !ec_verifies(Curve.P384, "04e585a067d6dff37ae7f17f81583119b61291597345f107acffe237a08f4886d4fdf94fe63182e6143c99be25a7b7d86ba8d3e1f922d3846b478c0fa87034d46629f1db91aedba2f7fb122bb4cd0f0ffe3707076fe2b59a015ae2444c54e1d7dc", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3065023100b37699e0d518a4d370dbdaaaea3788850fa03f8186d1f78fdfbae6540aa670b31c8ada0fff3e737bd69520560fe0ce60023064adb4d51a93f96bed4665de2d4e1169cc95819ec6e9333edfd5c07ca134ceef7c95957b719ae349fc439eaa49fbbe34") // 454 duplication bug [PointDuplication]
+    assert !ec_verifies(Curve.P384, "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3065023100f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace02302492492492492492492492492492492492492492492492491c7be680477598d6c3716fabc13dcec86afd2833d41c2a7e") // 470 public key shares x-coordinate with generator [PointDuplication]
+    assert !ec_verifies(Curve.P384, "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "30640230064ed80f27e1432e84845f15ece399f2cbf4fa31aa837de9b953d44413b9f5c7c7f67989d703f07abef11b6ad0373ea502302492492492492492492492492492492492492492492492491c7be680477598d6c3716fabc13dcec86afd2833d41c2a7e") // 471 public key shares x-coordinate with generator [PointDuplication]
+    assert !ec_verifies(Curve.P384, "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7c9e821b569d9d390a26167406d6d23d6070be242d765eb831625ceec4a0f473ef59f4e30e2817e6285bce2846f15f1a0", "f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", "3065023100f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace02302492492492492492492492492492492492492492492492491c7be680477598d6c3716fabc13dcec86afd2833d41c2a7e") // 472 public key shares x-coordinate with generator [PointDuplication]
+}
+
+test "ec_point_valid takes an uncompressed point of the curve and nothing else" {
+    // The generator of each curve, and its negation.
+    assert ec_on_curve(Curve.P256, "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+    assert ec_on_curve(Curve.P256, "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a")
+    assert ec_on_curve(Curve.P384, "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+    // One bit off the curve.
+    assert !ec_on_curve(Curve.P256, "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f4")
+    // A coordinate that is not below the field prime: x = p, and y = p.
+    assert !ec_on_curve(Curve.P256, "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffff4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+    assert !ec_on_curve(Curve.P256, "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+    assert !ec_on_curve(Curve.P384, "04fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+    // (0, 0) is on neither curve.
+    assert !ec_on_curve(Curve.P256, "0400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    assert !ec_on_curve(Curve.P384, "04000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    // Compressed (0x02, 0x03) and hybrid (0x06, 0x07) encodings, whatever their coordinates.
+    assert !ec_on_curve(Curve.P256, "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
+    assert !ec_on_curve(Curve.P256, "076b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+    // The point at infinity, nothing at all, and the wrong number of bytes.
+    assert !ec_on_curve(Curve.P256, "00")
+    assert !ec_on_curve(Curve.P256, "")
+    assert !ec_on_curve(Curve.P256, "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+    assert !ec_on_curve(Curve.P256, "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f500")
+    // A point of the other curve.
+    assert !ec_on_curve(Curve.P256, "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+    assert !ec_on_curve(Curve.P384, "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+}
+
+test "a P-256 private scalar lies in 1 to n-1" {
+    assert p256_scalar_valid(hex32("0000000000000000000000000000000000000000000000000000000000000001"))
+    assert p256_scalar_valid(hex32("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550")) // n - 1
+    assert !p256_scalar_valid(hex32("0000000000000000000000000000000000000000000000000000000000000000"))
+    assert !p256_scalar_valid(hex32("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")) // n
+    assert !p256_scalar_valid(hex32("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552")) // n + 1
+    assert !p256_scalar_valid(hex32("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"))
+}
+
+test "p256_public is the uncompressed point d·G, appended" {
+    assert ec_p256_public_is("0000000000000000000000000000000000000000000000000000000000000001", "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5") // 1·G is the generator
+    assert ec_p256_public_is("0000000000000000000000000000000000000000000000000000000000000002", "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1") // 2·G: the doubling
+    assert ec_p256_public_is("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550", "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a") // (n-1)·G is the generator negated
+    assert ec_p256_public_is("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299") // the RFC 6979 §A.2.5 key
+    let out = hex_bytes("aa")
+    p256_public(hex32("0000000000000000000000000000000000000000000000000000000000000001"), mut out)
+    assert holds_hex(out, "aa046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+}
+
+test "P-256 ECDH agrees with Wycheproof's valid vectors" {
+    // The scalar times the peer's point; the answer is the x-coordinate (SEC 1 §3.3.1).
+    assert ec_p256_shared_is("0612465c89a023ab17855b0a6bcebfd3febb53aef84138647b5352e02c10c346", "0462d5bd3372af75fe85a040715d0f502428e07046868b0bfdfa61d731afe44f26ac333a93a9e70a81cd5a95b5bf8d13990eb741c8c38872b4a07d275a014e30cf", "53020d908b0219328b658b525f26780e3ae12bcd952bb25a93bc0895e1714285") // 1 normal case [Normal]
+    assert ec_p256_shared_is("0a0d622a47e48f6bc1038ace438c6f528aa00ad2bd1da5f13ee46bf5f633d71a", "0458fd4168a87795603e2b04390285bdca6e57de6027fe211dd9d25e2212d29e62080d36bd224d7405509295eed02a17150e03b314f96da37445b0d1d29377d12c", "0000000000000000000000000000000000000000000000000000000000000000") // 3 shared secret has x-coordinate that satisfies x**2 = 0 [EdgeCaseSharedSecret]
+    assert ec_p256_shared_is("0a0d622a47e48f6bc1038ace438c6f528aa00ad2bd1da5f13ee46bf5f633d71a", "04a1ecc24bf0d0053d23f5fd80ddf1735a1925039dc1176c581a7e795163c8b9ba2cb5a4e4d5109f4527575e3137b83d79a9bcb3faeff90d2aca2bed71bb523e7e", "ffffffff00000001000000000000000000000000fffffffffffffffffffffffc") // 4 shared secret has x-coordinate p-3 [EdgeCaseSharedSecret]
+    assert ec_p256_shared_is("0a0d622a47e48f6bc1038ace438c6f528aa00ad2bd1da5f13ee46bf5f633d71a", "041b0e7437c33d379929430d3ec10df59bed7fe2a1d950c5791e1e9ddeef1f4d70fbdb0e3bbce63a27f27838c685207f2ccaf689d25eb622744db1168ac92619e8", "0000000000000000000000000000000000000000000000000000000000010000") // 5 shared secret has x-coordinate 2**16 + 0 [EdgeCaseSharedSecret]
+    assert ec_p256_shared_is("0a0d622a47e48f6bc1038ace438c6f528aa00ad2bd1da5f13ee46bf5f633d71a", "0408d6148d0244d243b3d0d1777de6375fa7ebeab477f19915d05994db04df219727737d4f8ce0a7f390becce92b2bcd5c054f18ecb58e5dd59baf88b4ed6abea8", "0000000000000000000000000000000000000000000000000000000100000000") // 6 shared secret has x-coordinate 2**32 + 0 [EdgeCaseSharedSecret]
+    assert ec_p256_shared_is("0a0d622a47e48f6bc1038ace438c6f528aa00ad2bd1da5f13ee46bf5f633d71a", "042424f9d7ba0a89ce3c7c1e8f15dfd83004d86680967a82cbf9bb6b11dae5fd72e05c3687187b1cf28438a17a7469fa3b094b7d6f36cccc3492c0b0a61fab2a38", "0000000000000000000000000000000000000000000000010000000000000000") // 7 shared secret has x-coordinate 2**64 + 0 [EdgeCaseSharedSecret]
+    assert ec_p256_shared_is("55d55f11bb8da1ea318bca7266f0376662441ea87270aa2077f1b770c4854a48", "047fffffffffffffffffffffffeecf2230ffffffffffffffffffffffffffffffff00000001c7c30643abed0af0a49fe352cb483ff9b97dccdf427c658e8793240d", "6fd26661851a8de3c6d06f834ef3acb8f2a5f9c136a985ffe10d5eeb51edcfa3") // 48 y-coordinate of the public key is small [EdgeCaseEphemeralKey]
+    assert ec_p256_shared_is("55d55f11bb8da1ea318bca7266f0376662441ea87270aa2077f1b770c4854a48", "04000000000000000000000000111124f4000000000000000000000000000000000000000d12d381b0760b1c50be8acf859385052c7f53cde67ce13759de3123a0", "f1f0e43b374feb7e7f96d4ffe7519fa8bb6c3cfd25f6f87dab2623d2a2d33851") // 49 y-coordinate of the public key is small [EdgeCaseEphemeralKey]
+    assert ec_p256_shared_is("55d55f11bb8da1ea318bca7266f0376662441ea87270aa2077f1b770c4854a48", "04000000000000000000000001ea77d449ffffffffffffffffffffffffffffffff000000007afbc0b325e820646dec622fb558a51c342aa257f4b6a8ec5ddf144f", "1b085213a9c89d353e1111af078c38c502b7b4771efba51f589b5be243417bdc") // 50 y-coordinate of the public key is small [EdgeCaseEphemeralKey]
+    assert ec_p256_shared_is("55d55f11bb8da1ea318bca7266f0376662441ea87270aa2077f1b770c4854a48", "047fffffffffffffffffffffffeecf2230fffffffffffffffffffffffffffffffffffffffd383cf9bd5412f50f5b601cad34b7c00746823320bd839a71786cdbf2", "6fd26661851a8de3c6d06f834ef3acb8f2a5f9c136a985ffe10d5eeb51edcfa3") // 54 y-coordinate of the public key is large [EdgeCaseEphemeralKey]
+    assert ec_p256_shared_is("55d55f11bb8da1ea318bca7266f0376662441ea87270aa2077f1b770c4854a48", "04000000000000000000000000111124f400000000000000000000000000000000fffffff1ed2c7e5089f4e3af4175307a6c7afad480ac3219831ec8a621cedc5f", "f1f0e43b374feb7e7f96d4ffe7519fa8bb6c3cfd25f6f87dab2623d2a2d33851") // 55 y-coordinate of the public key is large [EdgeCaseEphemeralKey]
+    assert ec_p256_shared_is("e461c5b5e63d75b4c8c123bf8b9cd45e712af08f7e2e494a8f255ac9d80e058b", "04851eb1b8699d1cc01c6b6048139797dab3981c924f9ef81bd1f464c3182c870901285b2ae7cbcabfd5bccb9441eb3376b491595f60a1ec21dbe9f972bc32abbe", "6d03fef6b354840f4642fba1c8fce9f7d1cda8ae27b6ca01510fb44573fdaffb") // 111 edge case for computation of x with projective coordinates [EdgeCaseDoubling]
+    assert ec_p256_shared_is("e461c5b5e63d75b4c8c123bf8b9cd45e712af08f7e2e494a8f255ac9d80e058b", "04f576e22747f6c77a8f685a7a7b527363e0fe7d351a9e3f5923fff2bf97e91af41e575d400331cfc9f97180d8a48c418c5a982609fab88937d2590bfdaf37d6a4", "98009cee0e8ea4fb42dfb70a5ada46ece32e2885a4f9c3a6afba13e82f87e113") // 112 edge case for computation of x with projective coordinates [EdgeCaseDoubling]
+    assert ec_p256_shared_is("e461c5b5e63d75b4c8c123bf8b9cd45e712af08f7e2e494a8f255ac9d80e058b", "04310785fa42c37bd200781d70e3859b39b2fa1d286a3b6c4f605a41e045634b81b8d32564a7a232c5d47407a7795c01eda819f23a5a190149eb8c9abf94ed7c49", "e8f0e427cc30ae50197d2bbf3a451667a470797d5abe55ff1b1d6de88e41372c") // 113 edge case for computation of x with projective coordinates [EdgeCaseDoubling]
+    assert ec_p256_shared_is("809c461d8b39163537ff8f5ef5b977e4cdb980e70e38a7ee0b37cc876729e9ff", "0481bfb55b010b1bdf08b8d9d8590087aa278e28febff3b05632eeff09011c5579732d0e65267ea28b7af8cfcb148936c2af8664cbb4f04e188148a1457400c2a7", "b485f3364354b738dc5402729b880c90c502d9ab52ccf81e3d21602c7b9bd909") // 114 edge case for computation of x with projective coordinates [EdgeCaseDoubling]
+    assert ec_p256_shared_is("809c461d8b39163537ff8f5ef5b977e4cdb980e70e38a7ee0b37cc876729e9ff", "0402495ac9f43e45aae30d3366e351cc08828cf3e11cc3b7209fbd1730c4a14f4e4aaa98dbe0d94caa44538fcf7949eb44debb7bcd228a54d9cd9b3c2eddf94611", "e5781ddaf18dcfc33f4879a2660b7a32a599fc32ea5a1beb28a48caa3e6ec7b7") // 115 edge case for computation of x with projective coordinates [EdgeCaseDoubling]
+    assert ec_p256_shared_is("0000000000000000000000000000000000000000000000000000000000000003", "0431028f3377fc8f2b1967edaab90213acad0da9f50897f08f57537f78f116744743a1930189363bbde2ac4cbd1649cdc6f451add71dd2f16a8a867f2b17caa16b", "85a0b58519b28e70a694ec5198f72c4bfdabaa30a70f7143b5b1cd7536f716ca") // 315 edge case private key [AdditionChain]
+    assert ec_p256_shared_is("00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0431028f3377fc8f2b1967edaab90213acad0da9f50897f08f57537f78f116744743a1930189363bbde2ac4cbd1649cdc6f451add71dd2f16a8a867f2b17caa16b", "a329a7d80424ea2d6c904393808e510dfbb28155092f1bac284dceda1f13afe5") // 316 edge case private key [AdditionChain]
+    assert ec_p256_shared_is("0100000000000000000000000000000000000000000000000000000000000000", "0431028f3377fc8f2b1967edaab90213acad0da9f50897f08f57537f78f116744743a1930189363bbde2ac4cbd1649cdc6f451add71dd2f16a8a867f2b17caa16b", "bd26d0293e8851c51ebe0d426345683ae94026aca545282a4759faa85fde6687") // 317 edge case private key [AdditionChain]
+    assert ec_p256_shared_is("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0431028f3377fc8f2b1967edaab90213acad0da9f50897f08f57537f78f116744743a1930189363bbde2ac4cbd1649cdc6f451add71dd2f16a8a867f2b17caa16b", "ea9350b2490a2010c7abf43fb1a38be729a2de375ea7a6ac34ff58cc87e51b6c") // 318 edge case private key [AdditionChain]
+    assert ec_p256_shared_is("8000000000000000000000000000000000000000000000000000000000000000", "0431028f3377fc8f2b1967edaab90213acad0da9f50897f08f57537f78f116744743a1930189363bbde2ac4cbd1649cdc6f451add71dd2f16a8a867f2b17caa16b", "34eed3f6673d340b6f716913f6dfa36b5ac85fa667791e2d6a217b0c0b7ba807") // 319 edge case private key [AdditionChain]
+    assert ec_p256_shared_is("2a265f8bcbdcaf94d58519141e578124cb40d64a501fba9c11847b28965bc737", "04023819813ac969847059028ea88a1f30dfbcde03fc791d3a252c6b41211882eaf93e4ae433cc12cf2a43fc0ef26400c0e125508224cdb649380f25479148a4ad", "4d4de80f1534850d261075997e3049321a0864082d24a917863366c0724f5ae3") // 330 CVE-2017-8932 [CVE-2017-8932]
+    assert ec_p256_shared_is("313f72ff9fe811bf573176231b286a3bdb6f1b14e05c40146590727a71c3bccd", "04cc11887b2d66cbae8f4d306627192522932146b42f01d3c6f92bd5c8ba739b06a2f08a029cd06b46183085bae9248b0ed15b70280c7ef13a457f5af382426031", "831c3f6b5f762d2f461901577af41354ac5f228c2591f84f8a6e51e2e3f17991") // 331 CVE-2017-8932 [CVE-2017-8932]
+}
+
+test "P-256 ECDH refuses every invalid point of Wycheproof" {
+    // A share is an uncompressed point of the curve or it is refused (RFC 8446 §4.2.8.2): off-curve
+    // points are how an invalid-curve attack reads a key, and a compressed point is never sent.
+    assert ec_p256_refused("0612465c89a023ab17855b0a6bcebfd3febb53aef84138647b5352e02c10c346", "0362d5bd3372af75fe85a040715d0f502428e07046868b0bfdfa61d731afe44f26") // 2 compressed public key [CompressedPublic,CompressedPoint]
+    assert !ec_on_curve(Curve.P256, "0362d5bd3372af75fe85a040715d0f502428e07046868b0bfdfa61d731afe44f26")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "0400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000") // 332 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "0400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "0400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001") // 333 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "0400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "040000000000000000000000000000000000000000000000000000000000000000ffffffff00000001000000000000000000000000fffffffffffffffffffffffe") // 334 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "040000000000000000000000000000000000000000000000000000000000000000ffffffff00000001000000000000000000000000fffffffffffffffffffffffe")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "040000000000000000000000000000000000000000000000000000000000000000ffffffff00000001000000000000000000000000ffffffffffffffffffffffff") // 335 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "040000000000000000000000000000000000000000000000000000000000000000ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "0400000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000") // 336 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "0400000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "0400000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001") // 337 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "0400000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "040000000000000000000000000000000000000000000000000000000000000001ffffffff00000001000000000000000000000000fffffffffffffffffffffffe") // 338 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "040000000000000000000000000000000000000000000000000000000000000001ffffffff00000001000000000000000000000000fffffffffffffffffffffffe")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "040000000000000000000000000000000000000000000000000000000000000001ffffffff00000001000000000000000000000000ffffffffffffffffffffffff") // 339 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "040000000000000000000000000000000000000000000000000000000000000001ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "04ffffffff00000001000000000000000000000000fffffffffffffffffffffffe0000000000000000000000000000000000000000000000000000000000000000") // 340 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "04ffffffff00000001000000000000000000000000fffffffffffffffffffffffe0000000000000000000000000000000000000000000000000000000000000000")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "04ffffffff00000001000000000000000000000000fffffffffffffffffffffffe0000000000000000000000000000000000000000000000000000000000000001") // 341 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "04ffffffff00000001000000000000000000000000fffffffffffffffffffffffe0000000000000000000000000000000000000000000000000000000000000001")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "04ffffffff00000001000000000000000000000000fffffffffffffffffffffffeffffffff00000001000000000000000000000000fffffffffffffffffffffffe") // 342 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "04ffffffff00000001000000000000000000000000fffffffffffffffffffffffeffffffff00000001000000000000000000000000fffffffffffffffffffffffe")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "04ffffffff00000001000000000000000000000000fffffffffffffffffffffffeffffffff00000001000000000000000000000000ffffffffffffffffffffffff") // 343 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "04ffffffff00000001000000000000000000000000fffffffffffffffffffffffeffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000") // 344 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001") // 345 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffffffffffff00000001000000000000000000000000fffffffffffffffffffffffe") // 346 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffffffffffff00000001000000000000000000000000fffffffffffffffffffffffe")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffffffffffff00000001000000000000000000000000ffffffffffffffffffffffff") // 347 point is not on curve [InvalidCurveAttack]
+    assert !ec_on_curve(Curve.P256, "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffffffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+    assert ec_p256_refused("7e4aa54f714bf01df85c50269bea3a86721f84afe74f7b41ea58abcf3474e88d", "") // 348  [InvalidEncoding]
+    assert !ec_on_curve(Curve.P256, "")
+    assert ec_p256_refused("6f953faff3599e6c762d7f4cabfeed092de2add1df1bc5748c6cbb725cf35458", "02fd4bf61763b46581fd9174d623516cf3c81edd40e29ffa2777fb6cb0ae3ce535") // 349 invalid public key [InvalidCompressedPublic,CompressedPoint]
+    assert !ec_on_curve(Curve.P256, "02fd4bf61763b46581fd9174d623516cf3c81edd40e29ffa2777fb6cb0ae3ce535")
+    assert ec_p256_refused("d27edf0ff5b6b6b465753e7158370332c153b468a1be087ad0f490bdb99e5f02", "03efdde3b32872a9effcf3b94cbf73aa7b39f9683ece9121b9852167f4e3da609b") // 350 public key is a low order point on twist [WrongCurve,CompressedPoint]
+    assert !ec_on_curve(Curve.P256, "03efdde3b32872a9effcf3b94cbf73aa7b39f9683ece9121b9852167f4e3da609b")
+    assert ec_p256_refused("d27edf0ff5b6b6b465753e7158370332c153b468a1be087ad0f490bdb99e5f03", "02efdde3b32872a9effcf3b94cbf73aa7b39f9683ece9121b9852167f4e3da609b") // 351 public key is a low order point on twist [WrongCurve,CompressedPoint]
+    assert !ec_on_curve(Curve.P256, "02efdde3b32872a9effcf3b94cbf73aa7b39f9683ece9121b9852167f4e3da609b")
+    assert ec_p256_refused("95ead84540c2d027aa3130ff1b47888cc1ed67e8dda46156e71ce0991791e835", "02c49524b2adfd8f5f972ef554652836e2efb2d306c6d3b0689234cec93ae73db5") // 352 public key is a low order point on twist [WrongCurve,CompressedPoint]
+    assert !ec_on_curve(Curve.P256, "02c49524b2adfd8f5f972ef554652836e2efb2d306c6d3b0689234cec93ae73db5")
+    assert ec_p256_refused("a8681ef67fb1f189647d95e8db00c52ceef6d41a85ba0a5bd74c44e8e62c8aa4", "0318f9bae7747cd844e98525b7ccd0daf6e1d20a818b2175a9a91e4eae5343bc98") // 353 public key is a low order point on twist [WrongCurve,CompressedPoint]
+    assert !ec_on_curve(Curve.P256, "0318f9bae7747cd844e98525b7ccd0daf6e1d20a818b2175a9a91e4eae5343bc98")
+    assert ec_p256_refused("a8681ef67fb1f189647d95e8db00c52ceef6d41a85ba0a5bd74c44e8e62c8aa5", "0218f9bae7747cd844e98525b7ccd0daf6e1d20a818b2175a9a91e4eae5343bc98") // 354 public key is a low order point on twist [WrongCurve,CompressedPoint]
+    assert !ec_on_curve(Curve.P256, "0218f9bae7747cd844e98525b7ccd0daf6e1d20a818b2175a9a91e4eae5343bc98")
+    assert ec_p256_refused("95ead84540c2d027aa3130ff1b47888cc1ed67e8dda46156e71ce0991791e834", "03c49524b2adfd8f5f972ef554652836e2efb2d306c6d3b0689234cec93ae73db5") // 355 public key is a low order point on twist [WrongCurve,CompressedPoint]
+    assert !ec_on_curve(Curve.P256, "03c49524b2adfd8f5f972ef554652836e2efb2d306c6d3b0689234cec93ae73db5")
+}
+
+/// Whether the numbers `r` and `s` sign `digest` under `point` (all hex): ECDSA with no DER
+/// around it.
+pub fn ec_verifies_raw(curve: Curve, point: str, digest: str, r: str, s: str) -> bool {
+    let p: Vec<u8> = hex(point)
+    let d: Vec<u8> = hex(digest)
+    let rb: Vec<u8> = hex(r)
+    let sb: Vec<u8> = hex(s)
+    ec_verify_raw(curve, p.view_of(), d.view_of(), rb.view_of(), sb.view_of())
+}
+
+/// The number `s` spells in hex, most significant byte first.
+pub fn ec_int_of(s: str) -> [u64; 6] {
+    let v: Vec<u8> = hex(s)
+    ec_int_from_be(v.view_of())
+}
+
+/// The point the uncompressed encoding `point` (hex) names. An encoding that names none is a
+/// mistake in the test itself, and answers the point at infinity, which no test asks for here.
+pub fn ec_point_of(curve: Curve, point: str) -> EcPoint {
+    let v: Vec<u8> = hex(point)
+    ec_point_read(ec_curve(curve), v.view_of()) ?? ec_point_zero(ec_curve(curve))
+}
+
+/// Whether `p` is the point `want` spells in hex: 0x04 || X || Y, or 00 for the point at
+/// infinity (SEC 1 §2.3.3).
+pub fn ec_point_add_test(c: EcCurve, move p: EcPoint, move q: EcPoint) -> EcPoint {
+    let out: EcPoint = ec_point_zero(c)
+    ec_point_add_into(c, p, q, mut out)
+    ec_wipe_point(move p)
+    ec_wipe_point(move q)
+    out
+}
+
+pub fn ec_point_is(curve: Curve, move p: EcPoint, want: str) -> bool {
+    if ec_int_is_zero(p.z) == 1 { ec_wipe_point(move p); return want == "00" }
+    let at: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+    ec_point_affine(ec_curve(curve), p, mut at)
+    ec_wipe_point(move p)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x04)
+    for i in 0..curve.len() { out.push_byte(((at.x[(curve.len() - 1 - i) / 8] >> (8 * ((curve.len() - 1 - i) % 8))) & 0xff).to_u8()) }
+    for i in 0..curve.len() { out.push_byte(((at.y[(curve.len() - 1 - i) / 8] >> (8 * ((curve.len() - 1 - i) % 8))) & 0xff).to_u8()) }
+    ec_wipe_affine(move at)
+    holds_hex(out, want)
+}
+
+/// k·P by the secret-scalar ladder, as a value a test can compare.
+pub fn ec_mul_of(c: EcCurve, k: [u64; 6], move p: EcPoint) -> EcPoint {
+    let acc: EcPoint = ec_point_zero(c)
+    ec_point_mul(c, k, p, mut acc)
+    ec_wipe_point(move p)
+    acc
+}
+
+pub fn ec_mul2_of(c: EcCurve, u1: [u64; 6], u2: [u64; 6], move q: EcPoint) -> EcPoint {
+    let out: EcPoint = ec_point_mul2(c, u1, u2, q)
+    ec_wipe_point(move q)
+    out
+}
+
+/// Whether `m` holds the constants its modulus defines, and its arithmetic the laws they are for.
+pub fn ec_mod_is_sound(m: EcMod) -> bool {
+    let one: [u64; 6] = [1, 0, 0, 0, 0, 0]
+    let two: [u64; 6] = ec_mod_add(m, m.one, m.one)
+    let minus_one: [u64; 6] = ec_mod_sub(m, [0; 6], m.one)
+    m.m[0].wrapping_mul(m.n0) == 0xffffffffffffffff // m·n0 is -1 mod 2^64
+        && ec_int_eq(ec_mod_leave(m, m.one), one) // R mod m leaves Montgomery form as 1
+        && ec_int_eq(ec_mod_leave(m, m.rr), m.one) // R^2/R is R
+        && ec_int_eq(ec_mod_enter(m, one), m.one)
+        && ec_int_eq(ec_mod_add(m, minus_one, m.one), [0; 6]) // (m - 1) + 1 wraps to 0
+        && ec_int_eq(ec_mod_mul(m, minus_one, minus_one), m.one) // (-1)^2 is 1
+        && ec_int_eq(ec_mod_mul(m, ec_mod_inv(m, two), two), m.one) // 2/2 is 1
+        && ec_int_eq(ec_mod_inv(m, [0; 6]), [0; 6]) // zero has no inverse and answers zero
+}
+
+test "each modulus holds the Montgomery constants it defines" {
+    assert ec_mod_is_sound(ec_curve(Curve.P256).p)
+    assert ec_mod_is_sound(ec_curve(Curve.P256).n)
+    assert ec_mod_is_sound(ec_curve(Curve.P384).p)
+    assert ec_mod_is_sound(ec_curve(Curve.P384).n)
+    // 1/2 mod each modulus, out of Montgomery form: (m + 1)/2.
+    let p256 = ec_curve(Curve.P256)
+    let p384 = ec_curve(Curve.P384)
+    assert ec_int_eq(ec_mod_leave(p256.p, ec_mod_inv(p256.p, ec_mod_add(p256.p, p256.p.one, p256.p.one))), ec_int_of("7fffffff80000000800000000000000000000000800000000000000000000000"))
+    assert ec_int_eq(ec_mod_leave(p256.n, ec_mod_inv(p256.n, ec_mod_add(p256.n, p256.n.one, p256.n.one))), ec_int_of("7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9"))
+    assert ec_int_eq(ec_mod_leave(p384.p, ec_mod_inv(p384.p, ec_mod_add(p384.p, p384.p.one, p384.p.one))), ec_int_of("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7fffffff800000000000000080000000"))
+    assert ec_int_eq(ec_mod_leave(p384.n, ec_mod_inv(p384.n, ec_mod_add(p384.n, p384.n.one, p384.n.one))), ec_int_of("7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294ba"))
+}
+
+test "the complete addition takes equal points, opposite points and the point at infinity" {
+    // Every pair here is an exception of the chord-and-tangent law, and one formula takes them
+    // all (Renes, Costello, Batina 2016, algorithm 4). G, 2G and -G of P-256, then of P-384.
+    let g: str = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    let twice: str = "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"
+    let neg: str = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a"
+    let c = ec_curve(Curve.P256)
+    assert ec_point_is(Curve.P256, ec_curve_gen(c), g)
+    assert ec_point_is(Curve.P256, ec_point_add_test(c, ec_curve_gen(c), ec_curve_gen(c)), twice) // equal points: the doubling
+    assert ec_point_is(Curve.P256, ec_point_add_test(c, ec_curve_gen(c), ec_point_of(Curve.P256, neg)), "00") // opposite points
+    assert ec_point_is(Curve.P256, ec_point_add_test(c, ec_point_of(Curve.P256, neg), ec_curve_gen(c)), "00")
+    assert ec_point_is(Curve.P256, ec_point_add_test(c, ec_curve_gen(c), ec_point_zero(c)), g)
+    assert ec_point_is(Curve.P256, ec_point_add_test(c, ec_point_zero(c), ec_curve_gen(c)), g)
+    assert ec_point_is(Curve.P256, ec_point_add_test(c, ec_point_zero(c), ec_point_zero(c)), "00")
+    assert ec_point_is(Curve.P256, ec_point_add_test(c, ec_point_add_test(c, ec_curve_gen(c), ec_curve_gen(c)), ec_point_of(Curve.P256, neg)), g) // 2G - G
+    // The point at infinity is (0 : Y : 0) for any Y but 0, and the sum of two opposite points is one.
+    assert ec_point_is(Curve.P256, ec_point_add_test(c, ec_point_add_test(c, ec_curve_gen(c), ec_point_of(Curve.P256, neg)), ec_curve_gen(c)), g)
+    assert ec_point_is(Curve.P256, ec_point_add_test(c, ec_point_add_test(c, ec_curve_gen(c), ec_point_of(Curve.P256, neg)), ec_point_add_test(c, ec_point_of(Curve.P256, neg), ec_curve_gen(c))), "00")
+    let g384: str = "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+    let twice384: str = "0408d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96e9e4fe0e86ebe0e64f85b96a9c75295df618e80f1fa5b1b3cedb7bfe8dffd6dba74b275d875bc6cc43e904e505f256ab4255ffd43e94d39e22d61501e700a940e80"
+    let neg384: str = "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7c9e821b569d9d390a26167406d6d23d6070be242d765eb831625ceec4a0f473ef59f4e30e2817e6285bce2846f15f1a0"
+    let c384 = ec_curve(Curve.P384)
+    assert ec_point_is(Curve.P384, ec_curve_gen(c384), g384)
+    assert ec_point_is(Curve.P384, ec_point_add_test(c384, ec_curve_gen(c384), ec_curve_gen(c384)), twice384)
+    assert ec_point_is(Curve.P384, ec_point_add_test(c384, ec_curve_gen(c384), ec_point_of(Curve.P384, neg384)), "00")
+    assert ec_point_is(Curve.P384, ec_point_add_test(c384, ec_point_of(Curve.P384, neg384), ec_curve_gen(c384)), "00")
+    assert ec_point_is(Curve.P384, ec_point_add_test(c384, ec_curve_gen(c384), ec_point_zero(c384)), g384)
+    assert ec_point_is(Curve.P384, ec_point_add_test(c384, ec_point_zero(c384), ec_curve_gen(c384)), g384)
+    assert ec_point_is(Curve.P384, ec_point_add_test(c384, ec_point_zero(c384), ec_point_zero(c384)), "00")
+    assert ec_point_is(Curve.P384, ec_point_add_test(c384, ec_point_add_test(c384, ec_curve_gen(c384), ec_curve_gen(c384)), ec_point_of(Curve.P384, neg384)), g384)
+    assert ec_point_is(Curve.P384, ec_point_add_test(c384, ec_point_add_test(c384, ec_curve_gen(c384), ec_point_of(Curve.P384, neg384)), ec_curve_gen(c384)), g384)
+}
+
+test "the ladder and Shamir's trick reach the known multiples of the generator" {
+    // 5G and -G of P-256; n·G is the point at infinity and (n-1)·G is -G (the order is prime).
+    let five: str = "0451590b7a515140d2d784c85608668fdfef8c82fd1f5be52421554a0dc3d033ede0c17da8904a727d8ae1bf36bf8a79260d012f00d4d80888d1d0bb44fda16da4"
+    let neg: str = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a"
+    let last: str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550" // n - 1
+    let c = ec_curve(Curve.P256)
+    assert ec_point_is(Curve.P256, ec_mul_of(c, ec_int_of("05"), ec_curve_gen(c)), five)
+    assert ec_point_is(Curve.P256, ec_mul_of(c, ec_int_of(last), ec_curve_gen(c)), neg)
+    assert ec_point_is(Curve.P256, ec_mul_of(c, c.n.m, ec_curve_gen(c)), "00")
+    assert ec_point_is(Curve.P256, ec_mul_of(c, [0; 6], ec_curve_gen(c)), "00")
+    assert ec_point_is(Curve.P256, ec_mul2_of(c, ec_int_of("02"), ec_int_of("03"), ec_curve_gen(c)), five) // 2G + 3G
+    assert ec_point_is(Curve.P256, ec_mul2_of(c, ec_int_of("05"), [0; 6], ec_point_of(Curve.P256, neg)), five)
+    assert ec_point_is(Curve.P256, ec_mul2_of(c, [0; 6], ec_int_of("05"), ec_curve_gen(c)), five)
+    assert ec_point_is(Curve.P256, ec_mul2_of(c, ec_int_of("01"), ec_int_of("01"), ec_point_of(Curve.P256, neg)), "00") // G - G: the sum a verification refuses
+    assert ec_point_is(Curve.P256, ec_mul2_of(c, ec_int_of("01"), ec_int_of(last), ec_curve_gen(c)), "00") // G + (n-1)G
+    let five384: str = "0411de24a2c251c777573cac5ea025e467f208e51dbff98fc54f6661cbe56583b037882f4a1ca297e60abcdbc3836d84bc8fa696c77440f92d0f5837e90a00e7c5284b447754d5dee88c986533b6901aeb3177686d0ae8fb33184414abe6c1713a"
+    let neg384: str = "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7c9e821b569d9d390a26167406d6d23d6070be242d765eb831625ceec4a0f473ef59f4e30e2817e6285bce2846f15f1a0"
+    let last384: str = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972" // n - 1
+    let c384 = ec_curve(Curve.P384)
+    assert ec_point_is(Curve.P384, ec_mul_of(c384, ec_int_of("05"), ec_curve_gen(c384)), five384)
+    assert ec_point_is(Curve.P384, ec_mul_of(c384, ec_int_of(last384), ec_curve_gen(c384)), neg384)
+    assert ec_point_is(Curve.P384, ec_mul_of(c384, c384.n.m, ec_curve_gen(c384)), "00")
+    assert ec_point_is(Curve.P384, ec_mul2_of(c384, ec_int_of("02"), ec_int_of("03"), ec_curve_gen(c384)), five384)
+    assert ec_point_is(Curve.P384, ec_mul2_of(c384, ec_int_of("01"), ec_int_of("01"), ec_point_of(Curve.P384, neg384)), "00")
+    assert ec_point_is(Curve.P384, ec_mul2_of(c384, ec_int_of("01"), ec_int_of(last384), ec_curve_gen(c384)), "00")
+}
+
+test "ECDSA verifies the r and s of RFC 6979 as numbers, with no DER around them" {
+    // §A.2.5 (P-256, SHA-256) and §A.2.6 (P-384, SHA-384), each over "sample" and then "test":
+    // the digest, r and s as the RFC prints them.
+    let key: str = "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+    let digest: str = "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf"
+    let r: str = "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"
+    let s: str = "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+    assert ec_verifies_raw(Curve.P256, key, digest, r, s)
+    assert ec_verifies_raw(Curve.P256, key, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367", "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083")
+    let key384: str = "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720"
+    assert ec_verifies_raw(Curve.P384, key384, "9a9083505bc92276aec4be312696ef7bf3bf603f4bbd381196a029f340585312313bca4a9b5b890efee42c77b1ee25fe", "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe46", "99ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8")
+    assert ec_verifies_raw(Curve.P384, key384, "768412320f7b0aa5812fce428dc4706b3cae50e02a64caa16a782249bfe8efc4b7ef1ccb126255d196047dfedf17a0a9", "8203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023db", "ddd0760448d42d8a43af45af836fce4de8be06b485e9b61b827c2f13173923e06a739f040649a667bf3b828246baa5a5")
+    // A magnitude carries no leading zeros: s of the second signature is 0x019f..., and r one byte short verifies nothing.
+    assert !ec_verifies_raw(Curve.P256, key, digest, "d48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716", s)
+    // r and s exchanged, another message, zero, n itself, and a magnitude longer than the curve.
+    assert !ec_verifies_raw(Curve.P256, key, digest, s, r)
+    assert !ec_verifies_raw(Curve.P256, key, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", r, s)
+    assert !ec_verifies_raw(Curve.P256, key, digest, "00", s)
+    assert !ec_verifies_raw(Curve.P256, key, digest, r, "")
+    assert !ec_verifies_raw(Curve.P256, key, digest, "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", s)
+    assert !ec_verifies_raw(Curve.P256, key, digest, r, "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+    assert !ec_verifies_raw(Curve.P256, key, digest, "00efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716", s)
+    // A key of the other curve.
+    assert !ec_verifies_raw(Curve.P384, key, digest, r, s)
+}
+
+test "P-384 ECDSA verify handles x >= n lift, rejects r = p - n for x = 0, and handles infinity and doubling" {
+    let one = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+    let r2 = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002"
+    let r3 = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003"
+    let hi_q = "04225c5aabcbe31a79451e83f57904f299018e31a6cc62698885cb614bfd483a12e5c0f6c43556d42be0aa3d7d1e4498510367f6152e6fb04c76e91c13a498c3cad86eb91222f137b0840b61eae466167ff9576449b3182041c62cc3531582089e"
+    assert ec_verifies_raw(Curve.P384, hi_q, r2, r2, r2)
+    assert !ec_verifies_raw(Curve.P384, hi_q, r2, r3, r2)
+    // R = (0, sqrt(b)) on P-384 with r = p - n (r + n == p, not < p) must be rejected.
+    let r_pn = "000000000000000000000000000000000000000000000000389cb27e0bc8d21fa7e5f24cb74f58851313e696333ad68c"
+    let z_q = "04425681d9f40d1379e97e01fcede68b4b026c26ae8955fa85aa99a4834e25138658923f522b752b298ca3196b4c79cd8863659e919700254c8a715474478e855460b38a571fa8b7048131ad07225ff1ede3dbddaba438e8ae09136a2003d53304"
+    assert !ec_verifies_raw(Curve.P384, z_q, r_pn, r_pn, r_pn)
+    // G + (-G) = O must be rejected; G + G = 2G must accept.
+    let neg_g = "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7c9e821b569d9d390a26167406d6d23d6070be242d765eb831625ceec4a0f473ef59f4e30e2817e6285bce2846f15f1a0"
+    assert !ec_verifies_raw(Curve.P384, neg_g, one, one, one)
+    let pub_g = "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+    let r_2g = "08d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96e9e4fe0e86ebe0e64f85b96a9c75295df61"
+    assert ec_verifies_raw(Curve.P384, pub_g, r_2g, r_2g, r_2g)
+}
+
+test "P-384 fixed-base comb matches variable-base mul across comb boundaries and p384_n_inv_into inverts mod n" {
+    let scalars: [str; 10] = [
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffff",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000",
+        "000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000",
+        "000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972",
+        "000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001",
+        "a5f3c19e84726b50d1e2f30415263748596a7b8c9d0eaf1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+    ]
+    let g: EcPoint = ec_curve_gen(EC_P384)
+    for sh in scalars {
+        let raw = hex(sh)
+        let d: [u8; 48] = [0; 48]
+        for i: u64 in 0..48 { d[i] = raw[i] }
+        let got: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+        let want: EcAffine = EcAffine { guard: WipeGuard.new(), x: [0; 6], y: [0; 6] }
+        ec_p384_mul(d, g, true, mut got)
+        ec_p384_mul(d, g, false, mut want)
+        assert ec_int_eq(got.x, want.x) && ec_int_eq(got.y, want.y)
+        ec_disarm_affine(move got)
+        ec_disarm_affine(move want)
+        let kn: [u64; 6] = [0; 6]
+        ec_int_load48(d, mut kn)
+        let km = ec_mod_enter(EC_P384.n, kn)
+        let inv: [u64; 6] = [0; 6]
+        p384_n_inv_into(km, mut inv)
+        assert ec_int_eq(ec_mod_mul(EC_P384.n, km, inv), EC_P384.n.one)
+    }
+    // Edge checks for p384_n_mul / p384_n_sq / p384_n_red6_add near n, n - 1, and 2^384 - 1.
+    let nm1: [u64; 6] = [P384_N[0] - 1, P384_N[1], P384_N[2], P384_N[3], P384_N[4], P384_N[5]]
+    let all_f: [u64; 6] = [0xffffffffffffffffu64; 6]
+    assert ec_int_eq(p384_n_red6_add(P384_N, [0; 6]), [0; 6])
+    assert ec_int_eq(p384_n_red6_add(P384_N, nm1), nm1)
+    assert ec_int_eq(p384_n_add(nm1, nm1), [P384_N[0] - 2, P384_N[1], P384_N[2], P384_N[3], P384_N[4], P384_N[5]])
+    assert ec_int_eq(p384_n_mul(nm1, nm1), ec_mod_mul(EC_P384.n, nm1, nm1))
+    assert ec_int_eq(p384_n_sq(nm1), ec_mod_mul(EC_P384.n, nm1, nm1))
+    assert ec_int_eq(p384_n_mul(all_f, P384_N_RR), ec_mod_mul(EC_P384.n, all_f, P384_N_RR))
+    ec_disarm_point(move g)
+}
+
+test "p384_n_inv_vt matches p384_n_inv_into across edge and pseudorandom scalars" {
+    assert p384_eq6(p384_n_inv_vt([0u64; 6]), [0u64; 6])
+    assert p384_eq6(p384_n_inv_vt(P384_N), [0u64; 6])
+    assert p384_eq6(p384_n_inv_vt([P384_N[0] + 1u64, P384_N[1], P384_N[2], P384_N[3], P384_N[4], P384_N[5]]), [0u64; 6])
+    let cases: [[u64; 6]; 11] = [
+        [1u64, 0, 0, 0, 0, 0],
+        [2u64, 0, 0, 0, 0, 0],
+        [3u64, 0, 0, 0, 0, 0],
+        [0u64, 1, 0, 0, 0, 0],
+        [0u64, 0, 1, 0, 0, 0],
+        [0u64, 0, 0, 1, 0, 0],
+        [0u64, 0, 0, 0, 1, 0],
+        [0u64, 0, 0, 0, 0, 1],
+        [P384_N[0] - 1u64, P384_N[1], P384_N[2], P384_N[3], P384_N[4], P384_N[5]],
+        [P384_N[0] - 2u64, P384_N[1], P384_N[2], P384_N[3], P384_N[4], P384_N[5]],
+        [0x1122334455667789u64, 0x99aabbccddeeff00u64, 0x0123456789abcdefu64, 0xfedcba9876543210u64, 0xdeadbeefcafebabeu64, 0x7fffffffffffffffu64],
+    ]
+    for i in 0..11 {
+        let sc: [u64; 6] = cases[i]
+        let got: [u64; 6] = p384_n_inv_vt(sc)
+        let want: [u64; 6] = [0u64; 6]
+        p384_n_inv_into(p384_n_mul(sc, P384_N_RR), mut want)
+        assert p384_eq6(got, want)
+        assert p384_eq6(p384_n_mul(sc, got), [1u64, 0, 0, 0, 0, 0])
+    }
+    let proof: verify.Proof<()> = verify.check(
+        name: "p384_n_inv_vt_matches_ref",
+        seed: 0xd1b5_4a32_d192_ed03u64,
+        trials: 16u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let w0: u64 = t.uint_span(0u64, std.u64.MAX)
+        let w1: u64 = t.uint_span(0u64, std.u64.MAX)
+        let w2: u64 = t.uint_span(0u64, std.u64.MAX)
+        let w3: u64 = t.uint_span(0u64, std.u64.MAX)
+        let w4: u64 = t.uint_span(0u64, std.u64.MAX)
+        let w5: u64 = t.uint_span(0u64, std.u64.MAX)
+        let sc: [u64; 6] = p384_sub_m_cond([w0, w1, w2, w3, w4, w5], 0u64, P384_N)
+        if p384_eq6(sc, [0u64; 6]) {
+            t.reject()
+            return false
+        }
+        let got: [u64; 6] = p384_n_inv_vt(sc)
+        let want: [u64; 6] = [0u64; 6]
+        p384_n_inv_into(p384_n_mul(sc, P384_N_RR), mut want)
+        if !p384_eq6(got, want) {
+            t.show("stage", "inv_mismatch")
+            t.show("sc0", sc[0]); t.show("sc1", sc[1]); t.show("sc2", sc[2])
+            t.show("sc3", sc[3]); t.show("sc4", sc[4]); t.show("sc5", sc[5])
+            t.show("got0", got[0]); t.show("want0", want[0])
+            return false
+        }
+        let prod: [u64; 6] = p384_n_mul(sc, got)
+        if !p384_eq6(prod, [1u64, 0, 0, 0, 0, 0]) {
+            t.show("stage", "mul_identity")
+            t.show("sc0", sc[0]); t.show("sc1", sc[1]); t.show("sc2", sc[2])
+            t.show("sc3", sc[3]); t.show("sc4", sc[4]); t.show("sc5", sc[5])
+            t.show("prod0", prod[0])
+            return false
+        }
+        true
+    }
+    proof.assert_ok()
+}
+
+test "p384_fe_sqn_into and p384_n_sqn_into preserve out for n=0 and match single squaring for n=1" {
+    let orig: [u64; 6] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64]
+    let f0: [u64; 6] = orig
+    p384_fe_sqn_into(mut f0, 0)
+    assert f0 == orig
+    let f1: [u64; 6] = orig
+    p384_fe_sqn_into(mut f1, 1)
+    assert f1 == p384_fe_sq(orig)
+    let n0: [u64; 6] = orig
+    p384_n_sqn_into(mut n0, 0)
+    assert n0 == orig
+    let n1: [u64; 6] = orig
+    p384_n_sqn_into(mut n1, 1)
+    assert n1 == p384_n_sq(orig)
+}
+
+test "ec_scalar_in_range checks 1 <= k < n with borrow propagation for P-256 and P-384" {
+    let mods: [EcMod; 2] = [EC_P256.n, EC_P384.n]
+    let max_u64 = 0xffffffffffffffffu64
+    for m in mods {
+        assert ec_scalar_in_range(m, [0; 6]) == 0
+        assert ec_scalar_in_range(m, [1, 0, 0, 0, 0, 0]) == 1
+        let below = m.m
+        below[0] -= 1
+        assert ec_scalar_in_range(m, below) == 1
+        assert ec_scalar_in_range(m, m.m) == 0
+        let above = m.m
+        above[0] += 1
+        assert ec_scalar_in_range(m, above) == 0
+        let hi_eq_lo_below = m.m
+        hi_eq_lo_below[1] -= 1
+        hi_eq_lo_below[0] = max_u64
+        assert ec_scalar_in_range(m, hi_eq_lo_below) == 1
+        let hi_eq_lo_above = m.m
+        hi_eq_lo_above[1] += 1
+        hi_eq_lo_above[0] = 0
+        assert ec_scalar_in_range(m, hi_eq_lo_above) == 0
+        let ones: [u64; 6] = [0; 6]
+        for i in 0u64..m.limbs { ones[i] = max_u64 }
+        assert ec_scalar_in_range(m, ones) == 0
+    }
+    let lo_zero_n = EcMod { m: [0, 1, 0, 0, 0, 0], n0: 0, one: [0; 6], rr: [0; 6], limbs: 2 }
+    assert ec_scalar_in_range(lo_zero_n, [max_u64, 0, 0, 0, 0, 0]) == 1
+    assert ec_scalar_in_range(lo_zero_n, [0, 1, 0, 0, 0, 0]) == 0
+    assert ec_scalar_in_range(lo_zero_n, [1, 1, 0, 0, 0, 0]) == 0
+}
+
+priv fn ec_curve_gen(c: EcCurve) -> EcPoint {
+    EcPoint { guard: WipeGuard.new(), x: c.gx, y: c.gy, z: c.p.one }
+}
+
+priv fn ec_wipe_affine(move a: EcAffine) {
+    ec_int_wipe_affine(mut a)
+    ec_disarm_affine(move a)
+}
+
+priv fn ec_mod_leave(m: EcMod, a: [u64; 6]) -> [u64; 6] {
+    ec_mod_mul(m, a, [1, 0, 0, 0, 0, 0])
+}

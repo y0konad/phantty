@@ -1,0 +1,640 @@
+/// Regression and differential parity tests for [[CookieJar]] global eviction ordering,
+/// `Secure` protection, in-place replacement and `Secure` flag flips, expiry pruning,
+/// deletion/slot reuse, queue compaction past slack, `clear`, `clone`, and `Eq`.
+namespace http
+
+priv fn ce_test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([2u8; 16])
+}
+
+/// Reference cookie entry mirroring [[StoredCookie]] fields relevant to eviction and lookup.
+@derive(Copy, Eq)
+priv struct CeRef {
+    priv host_idx: u64,
+    priv name_idx: u64,
+    priv val_id: u64,
+    priv secure: bool,
+    priv has_exp: bool,
+    priv exp_at: i64,
+    priv seq: u64,
+}
+
+priv struct CeModel {
+    priv entries: Vec<CeRef> = [],
+    priv next_seq: u64 = 0u64,
+    priv max_per_domain: u64 = COOKIE_DEFAULT_MAX_PER_DOMAIN,
+    priv max_cookies: u64 = COOKIE_DEFAULT_MAX_COOKIES,
+}
+
+priv fn ce_host(idx: u64) -> str {
+    "h${idx}.example"
+}
+
+priv fn ce_name(idx: u64) -> str {
+    if idx == 0u64 { "c0" } else { "c1" }
+}
+
+priv fn ce_ref_prune(mut m: CeModel, now_secs: i64) {
+    let write: u64 = 0u64
+    for read in 0u64..m.entries.len() {
+        let e: CeRef = m.entries[read]
+        let expired: bool = e.has_exp && e.exp_at <= now_secs
+        if !expired {
+            if write != read {
+                m.entries.swap(write, read)
+            }
+            write += 1u64
+        }
+    }
+    m.entries.truncate(write)
+}
+
+priv fn ce_ref_swap_delete(mut m: CeModel, idx: u64) {
+    let last: u64 = m.entries.len() - 1u64
+    if idx != last {
+        m.entries.swap(idx, last)
+    }
+    m.entries.truncate(last)
+}
+
+priv fn ce_ref_evict(mut m: CeModel, filter_host: bool, host_idx: u64, allow_secure: bool) -> bool {
+    let found: bool = false
+    let best_idx: u64 = 0u64
+    let best_sec: bool = false
+    let best_seq: u64 = 0u64
+    for i in 0u64..m.entries.len() {
+        let e: CeRef = m.entries[i]
+        if filter_host && e.host_idx != host_idx {
+            continue
+        }
+        if e.secure && !allow_secure {
+            continue
+        }
+        let take: bool = !found
+            || (!e.secure && best_sec)
+            || (e.secure == best_sec && e.seq < best_seq)
+        if take {
+            found = true
+            best_idx = i
+            best_sec = e.secure
+            best_seq = e.seq
+        }
+    }
+    if found {
+        ce_ref_swap_delete(mut m, best_idx)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn ce_ref_count_host(m: CeModel, host_idx: u64) -> u64 {
+    let cnt: u64 = 0u64
+    for i in 0u64..m.entries.len() {
+        if m.entries[i].host_idx == host_idx {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+priv fn ce_ref_store(
+    mut m: CeModel,
+    host_idx: u64,
+    name_idx: u64,
+    val_id: u64,
+    is_https: bool,
+    secure: bool,
+    has_exp: bool,
+    exp_at: i64,
+    now_secs: i64,
+) -> bool {
+    if secure && !is_https {
+        return false
+    }
+    let expired: bool = has_exp && exp_at <= now_secs
+    ce_ref_prune(mut m, now_secs)
+    if !is_https {
+        for i in 0u64..m.entries.len() {
+            let e: CeRef = m.entries[i]
+            if e.secure && e.host_idx == host_idx && e.name_idx == name_idx {
+                return false
+            }
+        }
+    }
+    for i in 0u64..m.entries.len() {
+        let e: CeRef = m.entries[i]
+        if e.host_idx == host_idx && e.name_idx == name_idx {
+            if expired {
+                ce_ref_swap_delete(mut m, i)
+                return true
+            }
+            m.entries[i] = CeRef {
+                host_idx,
+                name_idx,
+                val_id,
+                secure,
+                has_exp,
+                exp_at,
+                seq: e.seq,
+            }
+            return true
+        }
+    }
+    if expired {
+        return true
+    }
+    if m.max_per_domain == 0u64 || m.max_cookies == 0u64 {
+        return false
+    }
+    while ce_ref_count_host(m, host_idx) >= m.max_per_domain {
+        if !ce_ref_evict(mut m, true, host_idx, is_https) {
+            return false
+        }
+    }
+    while m.entries.len() >= m.max_cookies {
+        if !ce_ref_evict(mut m, false, 0u64, is_https) {
+            return false
+        }
+    }
+    let seq: u64 = m.next_seq
+    m.next_seq = m.next_seq + 1u64
+    m.entries.push(CeRef { host_idx, name_idx, val_id, secure, has_exp, exp_at, seq })
+    true
+}
+
+priv fn ce_ref_header(m: CeModel, host_idx: u64, is_https: bool, now_secs: i64) -> Option<str> {
+    let picked: Vec<CeRef> = []
+    for i in 0u64..m.entries.len() {
+        let e: CeRef = m.entries[i]
+        if e.host_idx != host_idx { continue }
+        if e.has_exp && e.exp_at <= now_secs { continue }
+        if e.secure && !is_https { continue }
+        picked.push(e)
+    }
+    if picked.is_empty() {
+        return .None
+    }
+    if picked.len() == 2u64 && picked[0u64].seq > picked[1u64].seq {
+        picked.swap(0u64, 1u64)
+    }
+    let out: str = ""
+    for i in 0u64..picked.len() {
+        if i > 0u64 { out.push("; ") }
+        out.push(ce_name(picked[i].name_idx))
+        out.push("=v")
+        out.push("${picked[i].val_id}")
+    }
+    .Some(move out)
+}
+
+priv fn ce_models_match(jar: CookieJar, m: CeModel, host_count: u64, now_secs: i64) -> bool {
+    if jar.len() != m.entries.len() {
+        return false
+    }
+    for h in 0u64..host_count {
+        let host: str = ce_host(h)
+        if jar.cookie_header(host, "/", false, now_secs) != ce_ref_header(m, h, false, now_secs) {
+            return false
+        }
+        if jar.cookie_header(host, "/", true, now_secs) != ce_ref_header(m, h, true, now_secs) {
+            return false
+        }
+    }
+    true
+}
+
+test "cookie evict: global FIFO prefers non-Secure before Secure and respects is_https" {
+    let jar: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits {
+        max_per_domain: 10,
+        max_cookies: 4,
+    })
+    assert jar.store_set_cookie("s0.example", "/", true, "k=1; Secure", 0)
+    assert jar.store_set_cookie("p0.example", "/", false, "k=1", 0)
+    assert jar.store_set_cookie("s1.example", "/", true, "k=1; Secure", 0)
+    assert jar.store_set_cookie("p1.example", "/", false, "k=1", 0)
+    assert jar.len() == 4
+
+    // HTTPS write evicts oldest non-Secure (`p0`), not older `Secure` (`s0`).
+    assert jar.store_set_cookie("s2.example", "/", true, "k=1; Secure", 0)
+    assert jar.cookie_header("p0.example", "/", true, 0) is .None
+    assert jar.cookie_header("s0.example", "/", true, 0) == .Some("k=1")
+    assert jar.cookie_header("p1.example", "/", true, 0) == .Some("k=1")
+
+    // HTTP write evicts the remaining non-Secure (`p1`).
+    assert jar.store_set_cookie("p2.example", "/", false, "k=1", 0)
+    assert jar.cookie_header("p1.example", "/", true, 0) is .None
+
+    // Replace `p2` with a Secure cookie via HTTPS so all 4 slots hold Secure cookies.
+    assert jar.store_set_cookie("p2.example", "/", true, "k=2; Secure", 0)
+    assert jar.len() == 4
+
+    // Non-HTTPS write cannot evict any Secure cookie and returns false without mutating.
+    assert !jar.store_set_cookie("x.example", "/", false, "k=1", 0)
+    assert !jar.store_set_cookie("x.example", "/", false, "k=2", 0)
+    assert jar.len() == 4
+    assert jar.cookie_header("s0.example", "/", true, 0) == .Some("k=1")
+    assert jar.cookie_header("s1.example", "/", true, 0) == .Some("k=1")
+    assert jar.cookie_header("s2.example", "/", true, 0) == .Some("k=1")
+    assert jar.cookie_header("p2.example", "/", true, 0) == .Some("k=2")
+
+    // HTTPS writes evict Secure cookies in exact creation_seq order: s0, then s1, then s2.
+    assert jar.store_set_cookie("s3.example", "/", true, "k=1; Secure", 0)
+    assert jar.cookie_header("s0.example", "/", true, 0) is .None
+    assert jar.cookie_header("s1.example", "/", true, 0) == .Some("k=1")
+
+    assert jar.store_set_cookie("s4.example", "/", true, "k=1; Secure", 0)
+    assert jar.cookie_header("s1.example", "/", true, 0) is .None
+    assert jar.cookie_header("s2.example", "/", true, 0) == .Some("k=1")
+
+    assert jar.store_set_cookie("s5.example", "/", true, "k=1; Secure", 0)
+    assert jar.cookie_header("s2.example", "/", true, 0) is .None
+    assert jar.cookie_header("p2.example", "/", true, 0) == .Some("k=2")
+
+    // Zero-limit boundaries reject inserts cleanly.
+    let z_dom: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 0, max_cookies: 5 })
+    assert !z_dom.store_set_cookie("a.example", "/", true, "k=1", 0)
+    assert z_dom.is_empty()
+}
+
+test "cookie evict: in-place replacement preserves creation_seq and Secure flips keep exact order" {
+    // Plain replacement preserves creation_seq: oldest updated cookie is still evicted first.
+    let j1: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 10, max_cookies: 3 })
+    assert j1.store_set_cookie("a.example", "/", true, "k=1", 0)
+    assert j1.store_set_cookie("b.example", "/", true, "k=1", 0)
+    assert j1.store_set_cookie("c.example", "/", true, "k=1", 0)
+    assert j1.store_set_cookie("a.example", "/", true, "k=updated", 10)
+    assert j1.store_set_cookie("d.example", "/", true, "k=1", 20)
+    assert j1.cookie_header("a.example", "/", true, 20) is .None
+    assert j1.cookie_header("b.example", "/", true, 20) == .Some("k=1")
+    assert j1.cookie_header("c.example", "/", true, 20) == .Some("k=1")
+    assert j1.cookie_header("d.example", "/", true, 20) == .Some("k=1")
+
+    // Flip Secure -> plain: `s0` (seq 0) becomes plain and must be evicted before `p1` (seq 1).
+    let j2: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 10, max_cookies: 3 })
+    assert j2.store_set_cookie("s0.example", "/", true, "k=sec; Secure", 0)
+    assert j2.store_set_cookie("p1.example", "/", false, "k=plain", 0)
+    assert j2.store_set_cookie("s2.example", "/", true, "k=sec; Secure", 0)
+    assert j2.store_set_cookie("s0.example", "/", true, "k=downgraded", 5)
+    assert j2.store_set_cookie("p3.example", "/", false, "k=new", 6)
+    assert j2.cookie_header("s0.example", "/", true, 6) is .None
+    assert j2.cookie_header("p1.example", "/", true, 6) == .Some("k=plain")
+    assert j2.cookie_header("s2.example", "/", true, 6) == .Some("k=sec")
+    assert j2.cookie_header("p3.example", "/", true, 6) == .Some("k=new")
+
+    // Flip plain -> Secure: `p0` (seq 0) is skipped for HTTP eviction, yet evicted before `s2` (seq 2) on HTTPS.
+    let j3: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 10, max_cookies: 3 })
+    assert j3.store_set_cookie("p0.example", "/", true, "k=plain", 0)
+    assert j3.store_set_cookie("p1.example", "/", false, "k=plain", 0)
+    assert j3.store_set_cookie("s2.example", "/", true, "k=sec; Secure", 0)
+    assert j3.store_set_cookie("p0.example", "/", true, "k=upgraded; Secure", 5)
+    assert j3.store_set_cookie("p3.example", "/", false, "k=new", 6)
+    assert j3.cookie_header("p1.example", "/", true, 6) is .None
+    assert j3.cookie_header("p0.example", "/", true, 6) == .Some("k=upgraded")
+
+    assert j3.store_set_cookie("s4.example", "/", true, "k=sec; Secure", 7)
+    assert j3.cookie_header("p3.example", "/", true, 7) is .None
+    assert j3.cookie_header("p0.example", "/", true, 7) == .Some("k=upgraded")
+
+    assert j3.store_set_cookie("s5.example", "/", true, "k=sec; Secure", 8)
+    assert j3.cookie_header("p0.example", "/", true, 8) is .None
+    assert j3.cookie_header("s2.example", "/", true, 8) == .Some("k=sec")
+    assert j3.cookie_header("s4.example", "/", true, 8) == .Some("k=sec")
+    assert j3.cookie_header("s5.example", "/", true, 8) == .Some("k=sec")
+
+    // Flip back and forth (plain -> Secure -> plain) must not double-evict.
+    let j4: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 10, max_cookies: 2 })
+    assert j4.store_set_cookie("a.example", "/", true, "k=0", 0)
+    assert j4.store_set_cookie("b.example", "/", true, "k=1", 0)
+    assert j4.store_set_cookie("a.example", "/", true, "k=2; Secure", 1)
+    assert j4.store_set_cookie("a.example", "/", true, "k=3", 2)
+    assert j4.store_set_cookie("c.example", "/", true, "k=4", 3)
+    assert j4.len() == 2
+    assert j4.cookie_header("a.example", "/", true, 3) is .None
+    assert j4.cookie_header("b.example", "/", true, 3) == .Some("k=1")
+    assert j4.cookie_header("c.example", "/", true, 3) == .Some("k=4")
+    assert j4.store_set_cookie("d.example", "/", true, "k=5", 4)
+    assert j4.len() == 2
+    assert j4.cookie_header("b.example", "/", true, 4) is .None
+    assert j4.cookie_header("c.example", "/", true, 4) == .Some("k=4")
+    assert j4.cookie_header("d.example", "/", true, 4) == .Some("k=5")
+}
+
+test "cookie evict: expiry pruning, Max-Age delete, slot reuse, per-domain evict, and clear" {
+    let jar: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 2, max_cookies: 4 })
+    assert jar.store_set_cookie("a.example", "/", true, "c0=1; Max-Age=10", 0)
+    assert jar.store_set_cookie("b.example", "/", true, "c0=1", 0)
+    assert jar.store_set_cookie("c.example", "/", true, "c0=1; Max-Age=20", 0)
+    assert jar.store_set_cookie("d.example", "/", true, "c0=1", 0)
+
+    // Partial prune removes `a` (t=10) and compacts entries in place, keeping `b`, `c`, `d`.
+    jar.prune_expired(10)
+    assert jar.len() == 3
+
+    // Insert reuses freed slot; stale queue entry for `a` must not evict `e`.
+    assert jar.store_set_cookie("e.example", "/", true, "c0=1", 11)
+    assert jar.len() == 4
+    assert jar.store_set_cookie("f.example", "/", true, "c0=1", 12)
+    assert jar.cookie_header("b.example", "/", true, 12) is .None
+    assert jar.cookie_header("e.example", "/", true, 12) == .Some("c0=1")
+    assert jar.cookie_header("f.example", "/", true, 12) == .Some("c0=1")
+
+    // Deleting via Max-Age=0 turns `c` into a tombstone skipped on the next eviction.
+    assert jar.store_set_cookie("c.example", "/", true, "c0=; Max-Age=0", 13)
+    assert jar.len() == 3
+    assert jar.store_set_cookie("d.example", "/", true, "c1=1", 14)
+    assert jar.len() == 4
+
+    // Per-domain eviction on `d.example` (max_per_domain=2) drops `d/c0`, leaving `e/c0` oldest globally.
+    assert jar.store_set_cookie("d.example", "/", true, "c2=1", 15)
+    assert jar.len() == 4
+    assert jar.cookie_header("d.example", "/", true, 15) == .Some("c1=1; c2=1")
+    assert jar.store_set_cookie("g.example", "/", true, "c0=1", 16)
+    assert jar.cookie_header("e.example", "/", true, 16) is .None
+    assert jar.cookie_header("f.example", "/", true, 16) == .Some("c0=1")
+    assert jar.cookie_header("g.example", "/", true, 16) == .Some("c0=1")
+
+    // Clear resets queue state cleanly while keeping monotonic creation_seq ordering.
+    jar.clear()
+    assert jar.is_empty()
+    assert jar.store_set_cookie("x0.example", "/", true, "k=1", 20)
+    assert jar.store_set_cookie("x1.example", "/", true, "k=1", 20)
+    assert jar.store_set_cookie("x2.example", "/", true, "k=1", 20)
+    assert jar.store_set_cookie("x3.example", "/", true, "k=1", 20)
+    assert jar.store_set_cookie("x4.example", "/", true, "k=1", 20)
+    assert jar.cookie_header("x0.example", "/", true, 20) is .None
+    assert jar.cookie_header("x1.example", "/", true, 20) == .Some("k=1")
+    assert jar.cookie_header("x4.example", "/", true, 20) == .Some("k=1")
+
+    // Prune emptying the entire jar also resets cleanly.
+    let exp_jar: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 5, max_cookies: 2 })
+    assert exp_jar.store_set_cookie("a.example", "/", true, "k=1; Max-Age=5", 0)
+    assert exp_jar.store_set_cookie("b.example", "/", true, "k=1; Max-Age=5", 0)
+    exp_jar.prune_expired(5)
+    assert exp_jar.is_empty()
+    assert exp_jar.store_set_cookie("c.example", "/", true, "k=1", 6)
+    assert exp_jar.store_set_cookie("d.example", "/", true, "k=1", 6)
+    assert exp_jar.store_set_cookie("e.example", "/", true, "k=1", 6)
+    assert exp_jar.cookie_header("c.example", "/", true, 6) is .None
+    assert exp_jar.cookie_header("d.example", "/", true, 6) == .Some("k=1")
+    assert exp_jar.cookie_header("e.example", "/", true, 6) == .Some("k=1")
+}
+
+test "cookie evict: Eq parity across eviction, deletion, and flip histories, plus clone independence" {
+    let lim: CookieJarLimits = CookieJarLimits { max_per_domain: 10, max_cookies: 2 }
+    // `j1` evicts `a` via capacity; `j2` deletes `a` via Max-Age=0 before inserting `c`.
+    // Both leave identical `entries`, `next_seq`, and `limits` with different queue head/tombstone state.
+    let j1: CookieJar = CookieJar.with_key(ce_test_key(), lim)
+    assert j1.store_set_cookie("a.example", "/", true, "k=1", 0)
+    assert j1.store_set_cookie("b.example", "/", true, "k=1", 0)
+    assert j1.store_set_cookie("c.example", "/", true, "k=1", 0)
+
+    let j2: CookieJar = CookieJar.with_key(ce_test_key(), lim)
+    assert j2.store_set_cookie("a.example", "/", true, "k=1", 0)
+    assert j2.store_set_cookie("b.example", "/", true, "k=1", 0)
+    assert j2.store_set_cookie("a.example", "/", true, "k=; Max-Age=0", 0)
+    assert j2.store_set_cookie("c.example", "/", true, "k=1", 0)
+    assert j1 == j2
+
+    // Flip round-trip leaves identical logical state while populating internal flipped heaps.
+    let j3: CookieJar = CookieJar.with_key(ce_test_key(), lim)
+    assert j3.store_set_cookie("a.example", "/", true, "k=1", 0)
+    assert j3.store_set_cookie("a.example", "/", true, "k=1; Secure", 0)
+    assert j3.store_set_cookie("a.example", "/", true, "k=1", 0)
+
+    let j4: CookieJar = CookieJar.with_key(ce_test_key(), lim)
+    assert j4.store_set_cookie("a.example", "/", true, "k=1", 0)
+    assert j3 == j4
+
+    // Cloned jar keeps independent eviction state.
+    let snap: CookieJar = j1.clone()
+    assert snap == j1
+    assert j1.store_set_cookie("d.example", "/", true, "k=1", 0)
+    assert snap != j1
+    assert snap.cookie_header("b.example", "/", true, 0) == .Some("k=1")
+    assert snap.cookie_header("d.example", "/", true, 0) is .None
+    assert j1.cookie_header("b.example", "/", true, 0) is .None
+    assert j1.cookie_header("d.example", "/", true, 0) == .Some("k=1")
+}
+
+test "cookie evict: compaction past slack preserves order under churn, delete loops, and flip loops" {
+    // 1. Steady-state eviction past multiple head compactions.
+    let churn: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 250, max_cookies: 8 })
+    for i in 0u64..200u64 {
+        assert churn.store_set_cookie("h${i}.example", "/", true, "k=${i}", 0)
+    }
+    assert churn.len() == 8
+    for i in 0u64..192u64 {
+        let gone: bool = churn.cookie_header("h${i}.example", "/", true, 0) is .None
+        assert gone
+    }
+    for i in 192u64..200u64 {
+        assert churn.cookie_header("h${i}.example", "/", true, 0) == .Some("k=${i}")
+    }
+
+    // 2. Insert/delete churn without emptying or evicting triggers tombstone compaction.
+    let del: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 10, max_cookies: 3 })
+    assert del.store_set_cookie("anchor.example", "/", true, "k=0", 0)
+    for i in 0u64..160u64 {
+        assert del.store_set_cookie("tmp${i}.example", "/", true, "k=1", 0)
+        assert del.store_set_cookie("tmp${i}.example", "/", true, "k=; Max-Age=0", 0)
+    }
+    assert del.len() == 1
+    assert del.store_set_cookie("n1.example", "/", true, "k=1", 0)
+    assert del.store_set_cookie("n2.example", "/", true, "k=1", 0)
+    assert del.store_set_cookie("n3.example", "/", true, "k=1", 0)
+    assert del.cookie_header("anchor.example", "/", true, 0) is .None
+    assert del.cookie_header("n1.example", "/", true, 0) == .Some("k=1")
+
+    // 3. Repeated Secure flips trigger merge-dedup compaction on both queues.
+    let flip: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 10, max_cookies: 3 })
+    assert flip.store_set_cookie("old.example", "/", true, "k=0", 0)
+    assert flip.store_set_cookie("mid.example", "/", true, "k=1", 0)
+    for _ in 0u64..100u64 {
+        assert flip.store_set_cookie("old.example", "/", true, "k=s; Secure", 0)
+        assert flip.store_set_cookie("old.example", "/", true, "k=p", 0)
+    }
+    // `old` ended plain with seq 0; fill and overflow must evict `old` before `mid`.
+    assert flip.store_set_cookie("new1.example", "/", true, "k=1", 0)
+    assert flip.store_set_cookie("new2.example", "/", true, "k=1", 0)
+    assert flip.cookie_header("old.example", "/", true, 0) is .None
+    assert flip.cookie_header("mid.example", "/", true, 0) == .Some("k=1")
+
+    // 4. Same flip compaction ending Secure keeps `old` protected against HTTP eviction.
+    let flip_s: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 10, max_cookies: 2 })
+    assert flip_s.store_set_cookie("old.example", "/", true, "k=0", 0)
+    assert flip_s.store_set_cookie("mid.example", "/", true, "k=1", 0)
+    for _ in 0u64..100u64 {
+        assert flip_s.store_set_cookie("old.example", "/", true, "k=s; Secure", 0)
+        assert flip_s.store_set_cookie("old.example", "/", true, "k=p", 0)
+    }
+    assert flip_s.store_set_cookie("old.example", "/", true, "k=s; Secure", 0)
+    assert flip_s.store_set_cookie("new1.example", "/", false, "k=1", 0)
+    assert flip_s.cookie_header("mid.example", "/", true, 0) is .None
+    assert flip_s.cookie_header("old.example", "/", true, 0) == .Some("k=s")
+}
+
+test "cookie evict: deterministic differential parity against linear-scan reference model" {
+    let hosts: u64 = 12u64
+    let max_dom: u64 = 2u64
+    let max_all: u64 = 7u64
+    verify.property(name: "cookie_evict_diff_parity", seed: 0x5eed_cafe_1234_5678u64, trials: 1u64, shrink_replays: 64u64) { mut t =>
+        let jar: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits {
+            max_per_domain: max_dom,
+            max_cookies: max_all,
+        })
+        let model: CeModel = CeModel { max_per_domain: max_dom, max_cookies: max_all }
+        let now: i64 = 100i64
+        let ok: bool = true
+
+        for step in 0u64..400u64 {
+            let r0: u64 = t.draw<u64>()
+            now += (r0 % 3u64).to_i64()
+            let op: u64 = (r0 >> 4u64) % 20u64
+            if op == 0u64 {
+                jar.prune_expired(now)
+                ce_ref_prune(mut model, now)
+            } else if op == 1u64 && (r0 >> 10u64) % 10u64 == 0u64 {
+                jar.clear()
+                model.entries.clear()
+            } else {
+                let r1: u64 = t.draw<u64>()
+                let h: u64 = r1 % hosts
+                let nm: u64 = (r1 >> 8u64) % 2u64
+                let is_https: bool = (r1 >> 12u64) % 3u64 != 0u64
+                let secure: bool = (r1 >> 16u64) % 5u64 < 2u64
+                let ttl_kind: u64 = (r1 >> 20u64) % 5u64
+                let hdr: str = "${ce_name(nm)}=v${step}"
+                let has_exp: bool = false
+                let exp_at: i64 = 0i64
+                if ttl_kind == 0u64 {
+                    hdr.push("; Max-Age=0")
+                    has_exp = true
+                    exp_at = std.i64.MIN
+                } else if ttl_kind == 1u64 {
+                    let ttl: u64 = 1u64 + ((r1 >> 24u64) % 12u64)
+                    hdr.push("; Max-Age=${ttl}")
+                    has_exp = true
+                    exp_at = now + ttl.to_i64()
+                }
+                if secure {
+                    hdr.push("; Secure")
+                }
+                let got: bool = jar.store_set_cookie(ce_host(h), "/", is_https, hdr, now)
+                let want: bool = ce_ref_store(mut model, h, nm, step, is_https, secure, has_exp, exp_at, now)
+                if got != want {
+                    if t.tracing {
+                        t.show("pass", 1u64)
+                        t.show("step", step)
+                        t.show("got", got)
+                        t.show("want", want)
+                    }
+                    ok = false
+                    break
+                }
+            }
+            if !ce_models_match(jar, model, hosts, now) {
+                if t.tracing {
+                    t.show("pass", 1u64)
+                    t.show("step", step)
+                    t.show("what", "models_mismatch")
+                }
+                ok = false
+                break
+            }
+        }
+
+        // Second pass: tight capacity with heavy Secure flipping to force flipped-heap compaction.
+        if ok {
+            let f_hosts: u64 = 3u64
+            let f_jar: CookieJar = CookieJar.with_key(ce_test_key(), CookieJarLimits { max_per_domain: 20, max_cookies: 4 })
+            let f_model: CeModel = CeModel { max_per_domain: 20u64, max_cookies: 4u64 }
+            for step in 0u64..260u64 {
+                let r: u64 = t.draw<u64>()
+                let h: u64 = r % f_hosts
+                let nm: u64 = (r >> 8u64) % 2u64
+                let is_https: bool = (r >> 12u64) % 4u64 != 0u64
+                let secure: bool = (r >> 16u64) % 2u64 == 0u64
+                let hdr: str = "${ce_name(nm)}=v${step}"
+                if secure { hdr.push("; Secure") }
+                let got: bool = f_jar.store_set_cookie(ce_host(h), "/", is_https, hdr, 500i64)
+                let want: bool = ce_ref_store(mut f_model, h, nm, step, is_https, secure, false, 0i64, 500i64)
+                if got != want {
+                    if t.tracing {
+                        t.show("pass", 2u64)
+                        t.show("step", step)
+                        t.show("got", got)
+                        t.show("want", want)
+                    }
+                    ok = false
+                    break
+                }
+                if !ce_models_match(f_jar, f_model, f_hosts, 500i64) {
+                    if t.tracing {
+                        t.show("pass", 2u64)
+                        t.show("step", step)
+                        t.show("what", "models_mismatch")
+                    }
+                    ok = false
+                    break
+                }
+            }
+        }
+
+        ok
+    }
+}
+
+test "CookieJar expiry heap prunes staggered and updated expirations while keeping session cookies" {
+    let key = std.crypto.SipKey.from_bytes([9u8; 16])
+    let jar = CookieJar.with_key(key, CookieJarLimits { max_per_domain: 1000u64, max_cookies: 1000u64 })
+    assert jar.store_set_cookie("ex.com", "/", true, "sess=1", 0i64)
+    for i in 1i64..201i64 {
+        assert jar.store_set_cookie("ex.com", "/", true, "c${i}=v; Max-Age=${i}", 0i64)
+    }
+    // Extend c10 from 10 -> 500, then shorten back to 10 (creates stale duplicate node), and shorten c150 -> 5.
+    assert jar.store_set_cookie("ex.com", "/", true, "c10=v2; Max-Age=500", 0i64)
+    assert jar.store_set_cookie("ex.com", "/", true, "c10=v3; Max-Age=10", 0i64)
+    assert jar.store_set_cookie("ex.com", "/", true, "c150=v2; Max-Age=5", 0i64)
+    // Convert c20 to a session cookie (must survive pruning past t=20).
+    assert jar.store_set_cookie("ex.com", "/", true, "c20=s", 0i64)
+
+    jar.prune_expired(5i64)
+    // Expired: c1..c5 plus c150 = 6 removed; remaining = 195.
+    assert jar.len() == 195u64
+    jar.prune_expired(10i64)
+    // Expired: c6..c10 = 5 removed; remaining = 190.
+    assert jar.len() == 190u64
+    jar.prune_expired(200i64)
+    // Only sess and c20 survive.
+    assert jar.len() == 2u64
+    let hdr = jar.cookie_header("ex.com", "/", true, 999i64) ?? ""
+    assert hdr.contains("sess=1") && hdr.contains("c20=s")
+
+    // Oscillating expiry updates on one cookie must deduplicate down to <= 1 node on compaction.
+    let osc = CookieJar.with_key(key)
+    for k in 0i64..200i64 {
+        let ma: i64 = if (k & 1i64) == 0i64 { 10i64 } else { 20i64 }
+        assert osc.store_set_cookie("ex.com", "/", true, "k=v; Max-Age=${ma}", 0i64)
+    }
+    assert osc.expiry_heap.len() <= osc.len() * 2u64 + COOKIE_EVICT_COMPACT_SLACK
+}
+
+test "CookieJar Eq holds after prune_expired regardless of swap-delete expiration order" {
+    let j1 = CookieJar.with_key(ce_test_key())
+    let j2 = CookieJar.with_key(ce_test_key())
+    assert j1.store_set_cookie("ex.com", "/", true, "a=1; Max-Age=10", 0i64)
+    assert j1.store_set_cookie("ex.com", "/", true, "b=1; Max-Age=5", 0i64)
+    assert j1.store_set_cookie("ex.com", "/", true, "c=3", 0i64)
+    assert j1.store_set_cookie("ex.com", "/", true, "d=4", 0i64)
+
+    assert j2.store_set_cookie("ex.com", "/", true, "a=1; Max-Age=5", 0i64)
+    assert j2.store_set_cookie("ex.com", "/", true, "b=1; Max-Age=10", 0i64)
+    assert j2.store_set_cookie("ex.com", "/", true, "c=3", 0i64)
+    assert j2.store_set_cookie("ex.com", "/", true, "d=4", 0i64)
+
+    j1.prune_expired(15i64)
+    j2.prune_expired(15i64)
+    assert j1.len() == 2u64 && j2.len() == 2u64
+    assert j1 == j2
+}

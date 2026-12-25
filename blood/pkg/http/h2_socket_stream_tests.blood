@@ -1,0 +1,741 @@
+namespace http
+
+priv fn h2_sock_headers(port: u16, path: str) -> Vec<H2Field> {
+    [
+        H2Field.new(":method", "POST"),
+        H2Field.new(":scheme", "http"),
+        H2Field.new(":authority", "127.0.0.1:${port}"),
+        H2Field.new(":path", path),
+        H2Field.new("content-type", "application/grpc+proto"),
+        H2Field.new("te", "trailers"),
+    ]
+}
+
+priv fn h2_sock_tls_headers(port: u16, path: str) -> Vec<H2Field> {
+    [
+        H2Field.new(":method", "POST"),
+        H2Field.new(":scheme", "https"),
+        H2Field.new(":authority", "127.0.0.1:${port}"),
+        H2Field.new(":path", path),
+        H2Field.new("content-type", "application/grpc+proto"),
+        H2Field.new("te", "trailers"),
+    ]
+}
+
+priv fn h2_sock_reply() -> Vec<H2Field> {
+    [
+        H2Field.new(":status", "200"),
+        H2Field.new("content-type", "application/grpc+proto"),
+    ]
+}
+
+priv fn h2_sock_client_run(mut sock: http.H2Socket, port: u16, deadline: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let id = sock.open_stream(h2_sock_headers(port, "/socket"), false)?
+        assert id == 1 && sock.queued_out(id) == 0 && sock.send_credit(id) >= 0
+        let got_headers: bool = false
+        let got_data: bool = false
+        let got_trailers: bool = false
+        for _turn in 0..4 {
+            if got_trailers { break }
+            let event = sock.next_stream(deadline)?
+            match event {
+                .Some(H2StreamEvent.Headers { stream: s, headers: h, end_stream }) => {
+                    assert s == id && !end_stream && h2_text(h, ":status")? == "200"
+                    got_headers = true
+                },
+                .Some(H2StreamEvent.Data { stream: s, bytes, end_stream }) => {
+                    assert s == id && !end_stream && std.bytes.eq(bytes.view_of(), b"early")
+                    got_data = true
+                    sock.release_stream_capacity(id, bytes.len())?
+                },
+                .Some(H2StreamEvent.Trailers { stream: s, trailers }) => {
+                    assert s == id && h2_text(trailers, "grpc-status")? == "0"
+                    got_trailers = true
+                },
+                .Some(H2StreamEvent.Informational { .. }) | .Some(H2StreamEvent.Reset { .. }) | .Some(H2StreamEvent.GoAway { .. }) => {
+                    assert false
+                },
+                .None => { break },
+            }
+        }
+        assert got_headers && got_data && got_trailers
+        sock.send_data(id, b"late", true)?
+        sock.flush(deadline)?
+        assert sock.active() == 0
+        Result.Ok(true)
+    } catch { _ => Result.Err { error: "h2_sock_client_run" } }
+}
+
+priv fn h2_sock_client(port: u16) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, HostLookup } {
+    let url: http.Url = try { http.parse_url("http://127.0.0.1:${port}/socket")? } catch { BadUrl { .. } => return Result.Err { error: "parse_url" } }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let sock: http.H2Socket = try { http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)? } catch { _ => return Result.Err { error: "connect" } }
+    let ok = h2_sock_client_run(mut sock, port, deadline)
+    http.H2Socket.close(move sock)
+    ok
+}
+
+priv fn h2_sock_server_run(mut sock: http.H2Socket, deadline: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let first = sock.next_stream(deadline)?
+        match first {
+            .Some(H2StreamEvent.Headers { stream: id, headers, end_stream }) => {
+                assert id == 1 && !end_stream && h2_text(headers, ":path")? == "/socket"
+                sock.send_headers(id, h2_sock_reply(), false)?
+                sock.send_data(id, b"early", false)?
+                sock.send_trailers(id, [H2Field.new("grpc-status", "0")])?
+                sock.flush(deadline)?
+                let next = sock.next_stream(deadline)?
+                match next {
+                    .Some(H2StreamEvent.Data { stream, bytes, end_stream }) => {
+                        assert stream == id && end_stream && std.bytes.eq(bytes.view_of(), b"late")
+                        assert sock.active() == 0
+                        Result.Ok(true)
+                    },
+                    .Some(H2StreamEvent.Informational { .. }) | .Some(H2StreamEvent.Trailers { .. }) | .Some(H2StreamEvent.Headers { .. }) | .Some(H2StreamEvent.Reset { .. }) | .Some(H2StreamEvent.GoAway { .. }) => Result.Ok(false),
+                    .None => Result.Ok(false),
+                }
+            },
+            .Some(H2StreamEvent.Data { .. }) | .Some(H2StreamEvent.Trailers { .. }) | .Some(H2StreamEvent.Informational { .. }) | .Some(H2StreamEvent.Reset { .. }) | .Some(H2StreamEvent.GoAway { .. }) => Result.Ok(false),
+            .None => Result.Ok(false),
+        }
+    } catch { _ => Result.Err { error: "h2_sock_server_run" } }
+}
+
+priv fn h2_sock_server(move fd: std.os.Fd) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let sock: http.H2Socket = try { http.H2Socket.accept(move fd, http.H2Config.streaming())? } catch { _ => return Result.Err { error: "accept" } }
+    let ok = h2_sock_server_run(mut sock, deadline)
+    http.H2Socket.close(move sock)
+    ok
+}
+
+test "HTTP/2 streaming h2c socket end-to-end early response and half-close" {
+    provide { LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let client_task: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork {
+                h2_sock_client(port)
+            }
+            let accepted: Option<std.os.Fd> = try { .Some { value: std.sys.Net.accept(listener)? } } catch { std.sys.IoError { .. } => .None }
+            match accepted {
+                .Some { value: peer } => {
+                    let server_ok: Result<bool, str> = h2_sock_server(move peer)
+                    let joined: Result<Result<bool, str>, std.tasks.NoError> = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client_task)
+                    let client_ok: Result<bool, str> = match joined {
+                        .Ok { value } => value,
+                        .Err { .. } => Result.Err { error: "join" },
+                    }
+                    server_ok == Result.Ok(true) && client_ok == Result.Ok(true)
+                },
+                .None => {
+                    let joined: Result<Result<bool, str>, std.tasks.NoError> = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client_task)
+                    let _ = joined
+                    false
+                },
+            }
+        }
+        assert both
+    }
+}
+
+
+priv fn h2_poll_partial_server_run(mut sock: http.H2Socket, gate: std.sync.Channel<u64>, deadline: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let opened: bool = false
+        let id: u32 = 1
+        for _turn in 0..8 {
+            if opened { break }
+            match sock.poll_stream(deadline)? {
+                .Event(ev) => match ev {
+                    H2StreamEvent.Headers { stream, end_stream, .. } => {
+                        id = stream
+                        assert !end_stream
+                        opened = true
+                    },
+                    H2StreamEvent.Data { .. } | H2StreamEvent.Trailers { .. } | H2StreamEvent.Informational { .. } | H2StreamEvent.Reset { .. } | H2StreamEvent.GoAway { .. } => { assert false; return Result.Ok(false) },
+                },
+                .Progress => (),
+                .Timeout => { assert false; return Result.Ok(false) },
+                .Eof => { return Result.Ok(false) },
+            }
+        }
+        assert opened && id == 1
+        sock.flush(deadline)?
+        sock.send_headers(id, h2_sock_reply(), false)?
+        sock.send_data(id, "partial-body", false)?
+        sock.send_trailers(id, [H2Field.new("grpc-status", "0")])?
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(sock.output.view_of())
+        sock.output.clear()
+        let hlen: u64 = (wire.byte(0).to_u64() << 16) | (wire.byte(1).to_u64() << 8) | wire.byte(2).to_u64()
+        let data_at: u64 = 9u64 + hlen
+        let cut: u64 = data_at + 5u64
+        assert wire.len() > cut && wire.byte(data_at + 3u64) == 0u8
+        let part = std.bytes.Bytes.new()
+        part.push_bytes(wire.view_of()[0..cut])
+        socket_send(mut sock.io, part, 0, deadline)?
+        let _ = try { gate.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(wire.view_of()[cut..wire.len()])
+        socket_send(mut sock.io, rest, 0, deadline)?
+        Result.Ok(true)
+    } catch { _ => Result.Err { error: "h2_poll_partial_server_run" } }
+}
+
+priv fn h2_poll_partial_server(move fd: std.os.Fd, gate: std.sync.Channel<u64>) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let sock: http.H2Socket = try { http.H2Socket.accept(move fd, http.H2Config.streaming())? } catch { _ => return Result.Err { error: "accept" } }
+    let ok = h2_poll_partial_server_run(mut sock, gate, deadline)
+    http.H2Socket.close(move sock)
+    ok
+}
+
+priv fn h2_poll_partial_client_run(mut sock: http.H2Socket, port: u16, gate: std.sync.Channel<u64>, deadline: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let id = sock.open_stream(h2_sock_headers(port, "/partial"), false)?
+        assert id == 1
+        let got_headers: bool = false
+        for _turn in 0..16 {
+            if got_headers { break }
+            match sock.poll_stream(deadline)? {
+                .Event(ev) => match ev {
+                    H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        assert stream == id && !end_stream && h2_text(headers, ":status")? == "200"
+                        got_headers = true
+                    },
+                    H2StreamEvent.Data { .. } | H2StreamEvent.Trailers { .. } | H2StreamEvent.Informational { .. } | H2StreamEvent.Reset { .. } | H2StreamEvent.GoAway { .. } => { assert false; return Result.Ok(false) },
+                },
+                .Progress => (),
+                .Timeout => { assert false; return Result.Ok(false) },
+                .Eof => { return Result.Ok(false) },
+            }
+        }
+        assert got_headers
+        // The remaining five bytes of the DATA frame header are buffered without completing a frame.
+        match sock.poll_stream(deadline)? {
+            .Progress => (),
+            .Event(ev) => { let _ = ev; assert false; return Result.Ok(false) },
+            .Timeout => { assert false; return Result.Ok(false) },
+            .Eof => return Result.Ok(false),
+        }
+        let short = http.read_deadline(std.sys.Clock.now(), 120)
+        let started = std.sys.Clock.now()
+        let timed_out: bool = match sock.poll_stream(short)? {
+            .Timeout => true,
+            .Event(ev) => { let _ = ev; false },
+            .Progress => false,
+            .Eof => false,
+        }
+        let elapsed: u64 = std.sys.Clock.now() - started
+        assert timed_out
+        assert elapsed >= 80_000_000 && elapsed < 2_000_000_000
+        let _ = gate.send(1u64)
+        let payload = std.bytes.Bytes.new()
+        let got_trailers: bool = false
+        for _turn in 0..16 {
+            if got_trailers { break }
+            match sock.poll_stream(deadline)? {
+                .Event(ev) => match ev {
+                    H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        assert stream == id && !end_stream
+                        payload.push_bytes(bytes.view_of())
+                    },
+                    H2StreamEvent.Trailers { stream, trailers } => {
+                        assert stream == id && h2_text(trailers, "grpc-status")? == "0"
+                        got_trailers = true
+                    },
+                    H2StreamEvent.Headers { .. } | H2StreamEvent.Informational { .. } | H2StreamEvent.Reset { .. } | H2StreamEvent.GoAway { .. } => { assert false; return Result.Ok(false) },
+                },
+                .Progress => (),
+                .Timeout => { assert false; return Result.Ok(false) },
+                .Eof => { return Result.Ok(false) },
+            }
+        }
+        assert got_trailers && std.bytes.eq(payload.view_of(), b"partial-body")
+        Result.Ok(true)
+    } catch { _ => Result.Err { error: "h2_poll_partial_client_run" } }
+}
+
+priv fn h2_poll_partial_client(port: u16, gate: std.sync.Channel<u64>) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, HostLookup } {
+    let url: http.Url = try { http.parse_url("http://127.0.0.1:${port}/partial")? } catch { BadUrl { .. } => return Result.Err { error: "parse_url" } }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let sock: http.H2Socket = try { http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)? } catch { _ => return Result.Err { error: "connect" } }
+    let ok = h2_poll_partial_client_run(mut sock, port, gate, deadline)
+    http.H2Socket.close(move sock)
+    ok
+}
+
+test "HTTP/2 streaming h2c poll_stream deadlines partial data and non-destructive timeout" {
+    provide { LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let gate = std.sync.Channel.new<u64>(1u64)
+        let both: bool = scope {
+            let client_task: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork {
+                h2_poll_partial_client(port, gate)
+            }
+            let accepted: Option<std.os.Fd> = try { .Some { value: std.sys.Net.accept(listener)? } } catch { std.sys.IoError { .. } => .None }
+            match accepted {
+                .Some { value: peer } => {
+                    let server_ok: Result<bool, str> = h2_poll_partial_server(move peer, gate)
+                    let joined: Result<Result<bool, str>, std.tasks.NoError> = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client_task)
+                    let client_ok: Result<bool, str> = match joined { .Ok { value } => value, .Err { .. } => Result.Err { error: "join" } }
+                    server_ok == Result.Ok(true) && client_ok == Result.Ok(true)
+                },
+                .None => {
+                    let joined: Result<Result<bool, str>, std.tasks.NoError> = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client_task)
+                    let _ = joined
+                    false
+                },
+            }
+        }
+        let _ = std.sync.Channel.into_vec<u64>(move gate)
+        assert both
+    }
+}
+
+
+/// Flush and consume the peer's opening control frames until its first SETTINGS is applied.
+/// A stream event coalesced with the handshake stays prefetched for the caller's poll loop.
+priv fn h2_poll_warm(mut sock: http.H2Socket, mut first: Option<H2StreamEvent>, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError, H2Error } {
+    sock.flush(deadline)?
+    while !(sock.conn.phase is .Open) {
+        match sock.poll_stream(deadline)? {
+            .Progress => (),
+            .Event(ev) => {
+                first = .Some(move ev)
+                return true
+            },
+            .Timeout => return false,
+            .Eof => return false,
+        }
+    }
+    true
+}
+
+/// Return the handshake's prefetched stream event once, then poll the socket.
+priv fn h2_poll_next(mut sock: http.H2Socket, mut first: Option<H2StreamEvent>, deadline: u64) -> H2Poll
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError, H2Error } {
+    let pending: Option<H2StreamEvent> = std.mem.take(mut first)
+    match pending {
+        .Some(ev) => .Event(move ev),
+        .None => sock.poll_stream(deadline)?,
+    }
+}
+
+priv fn h2_poll_siblings_server_run(mut sock: http.H2Socket, deadline: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let first: Option<H2StreamEvent> = .None
+        assert h2_poll_warm(mut sock, mut first, deadline)?
+        let saw_a_head: bool = false
+        let saw_a_data: bool = false
+        let saw_b_head: bool = false
+        for _turn in 0..32 {
+            if saw_a_head && saw_a_data && saw_b_head { break }
+            match h2_poll_next(mut sock, mut first, deadline)? {
+                .Event(ev) => match ev {
+                    H2StreamEvent.Headers { stream, end_stream, .. } => {
+                        if stream == 1 {
+                            assert !end_stream
+                            saw_a_head = true
+                        } else {
+                            assert stream == 3 && end_stream
+                            saw_b_head = true
+                        }
+                    },
+                    H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        assert stream == 1 && !end_stream && bytes.len() == 128
+                        assert bytes[0] == 'a' && bytes[127] == 'a'
+                        saw_a_data = true
+                    },
+                    H2StreamEvent.Trailers { .. } | H2StreamEvent.Informational { .. } | H2StreamEvent.Reset { .. } | H2StreamEvent.GoAway { .. } => { assert false; return Result.Ok(false) },
+                },
+                .Progress => (),
+                .Timeout => { assert false; return Result.Ok(false) },
+                .Eof => return Result.Ok(false),
+            }
+        }
+        assert saw_a_head && saw_a_data && saw_b_head
+        sock.flush(deadline)?
+        sock.send_headers(3, h2_sock_reply(), false)?
+        sock.send_data(3, "sibling", false)?
+        sock.send_trailers(3, [H2Field.new("grpc-status", "0")])?
+        sock.flush(deadline)?
+        let got_reset: bool = false
+        for _turn in 0..16 {
+            if got_reset { break }
+            match h2_poll_next(mut sock, mut first, deadline)? {
+                .Event(ev) => match ev {
+                    H2StreamEvent.Reset { stream, code } => {
+                        assert stream == 1 && code == 8
+                        got_reset = true
+                    },
+                    H2StreamEvent.Headers { .. } | H2StreamEvent.Data { .. } | H2StreamEvent.Trailers { .. } | H2StreamEvent.Informational { .. } | H2StreamEvent.GoAway { .. } => { assert false; return Result.Ok(false) },
+                },
+                .Progress => (),
+                .Timeout => { assert false; return Result.Ok(false) },
+                .Eof => return Result.Ok(false),
+            }
+        }
+        assert got_reset && sock.active() == 0
+        let got_c: bool = false
+        for _turn in 0..16 {
+            if got_c { break }
+            match h2_poll_next(mut sock, mut first, deadline)? {
+                .Event(ev) => match ev {
+                    H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        assert stream == 5 && end_stream && h2_text(headers, ":path")? == "/c"
+                        got_c = true
+                    },
+                    H2StreamEvent.Data { .. } | H2StreamEvent.Trailers { .. } | H2StreamEvent.Informational { .. } | H2StreamEvent.Reset { .. } | H2StreamEvent.GoAway { .. } => { assert false; return Result.Ok(false) },
+                },
+                .Progress => (),
+                .Timeout => { assert false; return Result.Ok(false) },
+                .Eof => return Result.Ok(false),
+            }
+        }
+        assert got_c
+        sock.flush(deadline)?
+        sock.send_headers(5, h2_sock_reply(), false)?
+        sock.send_trailers(5, [H2Field.new("grpc-status", "0")])?
+        sock.flush(deadline)?
+        Result.Ok(true)
+    } catch { _ => Result.Err { error: "h2_poll_siblings_server_run" } }
+}
+
+priv fn h2_poll_siblings_server(move fd: std.os.Fd) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let cfg = http.H2Config { mode: .Streaming, initial_stream_window: 128 }
+    let sock: http.H2Socket = try { http.H2Socket.accept(move fd, cfg)? } catch { _ => return Result.Err { error: "accept" } }
+    let ok = h2_poll_siblings_server_run(mut sock, deadline)
+    http.H2Socket.close(move sock)
+    ok
+}
+
+priv fn h2_poll_siblings_client_run(mut sock: http.H2Socket, port: u16, deadline: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let first: Option<H2StreamEvent> = .None
+        assert h2_poll_warm(mut sock, mut first, deadline)?
+        let a = sock.open_stream(h2_sock_headers(port, "/a"), false)?
+        assert a == 1
+        let payload: str = std.text.repeat("a", 1000)
+        sock.send_data(a, payload, false)?
+        assert sock.queued_out(a) == 872 && sock.send_credit(a) == 0
+        let b = sock.open_stream(h2_sock_headers(port, "/b"), true)?
+        assert b == 3 && sock.queued_out(b) == 0
+        sock.flush(deadline)?
+        assert sock.queued_out(a) == 872 && sock.send_credit(a) == 0
+        let got_h: bool = false
+        let got_d: bool = false
+        let got_t: bool = false
+        for _turn in 0..32 {
+            if got_t { break }
+            match h2_poll_next(mut sock, mut first, deadline)? {
+                .Event(ev) => match ev {
+                    H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        assert stream == b && !end_stream && h2_text(headers, ":status")? == "200"
+                        got_h = true
+                    },
+                    H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        assert stream == b && !end_stream && std.bytes.eq(bytes.view_of(), b"sibling")
+                        got_d = true
+                    },
+                    H2StreamEvent.Trailers { stream, trailers } => {
+                        assert stream == b && h2_text(trailers, "grpc-status")? == "0"
+                        got_t = true
+                    },
+                    H2StreamEvent.Informational { .. } | H2StreamEvent.Reset { .. } | H2StreamEvent.GoAway { .. } => { assert false; return Result.Ok(false) },
+                },
+                .Progress => (),
+                .Timeout => { assert false; return Result.Ok(false) },
+                .Eof => return Result.Ok(false),
+            }
+        }
+        assert got_h && got_d && got_t
+        assert sock.active() == 1 && sock.queued_out(a) == 872 && sock.send_credit(a) == 0
+        sock.reset(a, .Cancel)
+        assert sock.active() == 0
+        let c = sock.open_stream(h2_sock_headers(port, "/c"), true)?
+        assert c == 5
+        sock.flush(deadline)?
+        let got_c: bool = false
+        for _turn in 0..16 {
+            if got_c { break }
+            match h2_poll_next(mut sock, mut first, deadline)? {
+                .Event(ev) => match ev {
+                    H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        assert stream == c && !end_stream && h2_text(headers, ":status")? == "200"
+                    },
+                    H2StreamEvent.Trailers { stream, trailers } => {
+                        assert stream == c && h2_text(trailers, "grpc-status")? == "0"
+                        got_c = true
+                    },
+                    H2StreamEvent.Data { .. } | H2StreamEvent.Informational { .. } | H2StreamEvent.Reset { .. } | H2StreamEvent.GoAway { .. } => { assert false; return Result.Ok(false) },
+                },
+                .Progress => (),
+                .Timeout => { assert false; return Result.Ok(false) },
+                .Eof => return Result.Ok(false),
+            }
+        }
+        assert got_c && sock.active() == 0
+        Result.Ok(true)
+    } catch { _ => Result.Err { error: "h2_poll_siblings_client_run" } }
+}
+
+priv fn h2_poll_siblings_client(port: u16) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, HostLookup } {
+    let url: http.Url = try { http.parse_url("http://127.0.0.1:${port}/a")? } catch { BadUrl { .. } => return Result.Err { error: "parse_url" } }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let sock: http.H2Socket = try { http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)? } catch { _ => return Result.Err { error: "connect" } }
+    let ok = h2_poll_siblings_client_run(mut sock, port, deadline)
+    http.H2Socket.close(move sock)
+    ok
+}
+
+test "HTTP/2 streaming h2c poll_stream two siblings zero-credit cancel and reuse" {
+    provide { LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let client_task: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork {
+                h2_poll_siblings_client(port)
+            }
+            let accepted: Option<std.os.Fd> = try { .Some { value: std.sys.Net.accept(listener)? } } catch { std.sys.IoError { .. } => .None }
+            match accepted {
+                .Some { value: peer } => {
+                    let server_ok: Result<bool, str> = h2_poll_siblings_server(move peer)
+                    let joined: Result<Result<bool, str>, std.tasks.NoError> = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client_task)
+                    let client_ok: Result<bool, str> = match joined { .Ok { value } => value, .Err { .. } => Result.Err { error: "join" } }
+                    server_ok == Result.Ok(true) && client_ok == Result.Ok(true)
+                },
+                .None => {
+                    let joined: Result<Result<bool, str>, std.tasks.NoError> = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client_task)
+                    let _ = joined
+                    false
+                },
+            }
+        }
+        assert both
+    }
+}
+
+
+priv fn h2_guard_server_run(mut sock: http.H2Socket, deadline: u64, gate: std.sync.Channel<u64>) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let outcome: Result<http.H2Poll, str> = try { Result.Ok(sock.poll_stream(deadline)?) } catch { _ => Result.Err { error: "expected_poll_stream_reject" } }
+    let elapsed: u64 = std.sys.Clock.now() - started
+    let guarded: bool = outcome is .Err(_) && elapsed < 250_000_000
+    let _ = gate.send(1u64)
+    Result.Ok(guarded)
+}
+
+priv fn h2_guard_server(move fd: std.os.Fd, gate: std.sync.Channel<u64>) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), 500)
+    let sock: http.H2Socket = try { http.H2Socket.accept(move fd, http.H2Config {})? } catch { _ => return Result.Err { error: "accept" } }
+    let ok = h2_guard_server_run(mut sock, deadline, gate)
+    http.H2Socket.close(move sock)
+    ok
+}
+
+priv fn h2_guard_client_run(mut sock: http.H2Socket, deadline: u64, gate: std.sync.Channel<u64>) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let outcome: Result<Option<http.H2Event>, str> = try { Result.Ok(sock.next(deadline)?) } catch { _ => Result.Err { error: "expected_next_reject" } }
+    let elapsed: u64 = std.sys.Clock.now() - started
+    let guarded: bool = outcome is .Err(_) && elapsed < 250_000_000
+    let _ = try { gate.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+    Result.Ok(guarded)
+}
+
+priv fn h2_guard_client(port: u16, gate: std.sync.Channel<u64>) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, HostLookup } {
+    let url: http.Url = try { http.parse_url("http://127.0.0.1:${port}/guard")? } catch { BadUrl { .. } => return Result.Err { error: "parse_url" } }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let dial = http.read_deadline(std.sys.Clock.now(), 5000)
+    let sock: http.H2Socket = try { http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), dial)? } catch { _ => return Result.Err { error: "connect" } }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 500)
+    let ok = h2_guard_client_run(mut sock, deadline, gate)
+    http.H2Socket.close(move sock)
+    ok
+}
+
+test "HTTP/2 socket streaming and buffered mode guards fail before I/O" {
+    provide { LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let gate = std.sync.Channel.new<u64>(1u64)
+        let both: bool = scope {
+            let client_task: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork {
+                h2_guard_client(port, gate)
+            }
+            let accepted: Option<std.os.Fd> = try { .Some { value: std.sys.Net.accept(listener)? } } catch { std.sys.IoError { .. } => .None }
+            match accepted {
+                .Some { value: peer } => {
+                    let server_ok: Result<bool, str> = h2_guard_server(move peer, gate)
+                    let joined: Result<Result<bool, str>, std.tasks.NoError> = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client_task)
+                    let client_ok: Result<bool, str> = match joined { .Ok { value } => value, .Err { .. } => Result.Err { error: "join" } }
+                    server_ok == Result.Ok(true) && client_ok == Result.Ok(true)
+                },
+                .None => {
+                    let joined: Result<Result<bool, str>, std.tasks.NoError> = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client_task)
+                    let _ = joined
+                    false
+                },
+            }
+        }
+        let _ = std.sync.Channel.into_vec<u64>(move gate)
+        assert both
+    }
+}
+
+priv fn h2_eager_req() -> H2Message {
+    try { H2Message.request(.Get, Url { scheme: .Http, host: "localhost", port: 80, target: "/" })? } catch { BadUrl { .. } => { assert false; H2Message {} } }
+}
+
+test "HTTP/2 buffered next flushes eagerly before decoding a buffered GoAway" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            // Server SETTINGS + response on stream 1 + GOAWAY(last: 1). The GOAWAY stays
+            // buffered after the first next returns the stream 1 response.
+            let swire = std.bytes.Bytes.new()
+            let peer = H2Conn.open(.Server, H2Config {}, mut swire)
+            let cwire = std.bytes.Bytes.new()
+            let peer_client = H2Conn.open(.Client, H2Config {}, mut cwire)
+            assert peer_client.request(h2_eager_req(), mut cwire)? == 1
+            let sat: u64 = 0
+            assert peer.receive(cwire.view_of(), mut sat, mut swire)? is .Some(H2Event.Message { stream: 1, .. })
+            peer.respond(1, H2Message.response(200, b"ok"), mut swire)?
+            h2_prefix(mut swire, .GoAway, H2Flags.none(), 0, 8)
+            let last: u32 = 1
+            let code: u32 = 0
+            swire.push_u32_le(last.swap_bytes())
+            swire.push_u32_le(code.swap_bytes())
+
+            MockSockCtl.reset(1_000)
+            MockSockCtl.push_recv(move MockRecvStep.Data { bytes: std.slice.to_vec(swire.view_of()), advance_ns: 0 })
+            let client = H2Socket.accept(std.os.from_raw(42), H2Config {})?
+            defer client.close()
+            let opened = H2Conn.open(.Client, H2Config {}, mut client.output)
+            client.conn = opened
+            assert client.conn.request(h2_eager_req(), mut client.output)? == 1
+            let first = client.next(10_000)?
+            assert match move first { .Some(H2Event.Message { stream, .. }) => stream == 1, _ => false }
+            assert client.at < client.input.len()
+
+            // Queue stream 3 while GOAWAY is still buffered. Eager flush must send it before
+            // receive decodes GOAWAY and retires stream 3, using direct send with no poll.
+            assert client.conn.request(h2_eager_req(), mut client.output)? == 3
+            assert client.output.len() > 0
+            MockSockCtl.clear_counts()
+            let second = client.next(10_000)?
+            assert match move second { .Some(H2Event.GoAway { last, code }) => last == 1 && code == 0, _ => false }
+            assert client.output.len() == 0 && client.active() == 0
+            assert MockSockCtl.send_calls() == 1 && MockSockCtl.recv_calls() == 0
+            assert MockSockCtl.poll_modify_calls() == 0 && MockSockCtl.poll_wait_calls() == 0
+
+            // A failed pre-receive flush is terminal before the buffered GOAWAY is decoded:
+            // no decoded GOAWAY event exists to mask, and no GOAWAY state is committed.
+            MockSockCtl.reset(1_000)
+            MockSockCtl.push_recv(move MockRecvStep.Data { bytes: std.slice.to_vec(swire.view_of()), advance_ns: 0 })
+            let bad = H2Socket.accept(std.os.from_raw(43), H2Config {})?
+            defer bad.close()
+            let bad_opened = H2Conn.open(.Client, H2Config {}, mut bad.output)
+            bad.conn = bad_opened
+            assert bad.conn.request(h2_eager_req(), mut bad.output)? == 1
+            let bad_first = bad.next(10_000)?
+            assert match move bad_first { .Some(H2Event.Message { stream, .. }) => stream == 1, _ => false }
+            assert bad.at < bad.input.len()
+            assert bad.conn.request(h2_eager_req(), mut bad.output)? == 3
+            MockSockCtl.clear_counts()
+            MockSockCtl.push_send(MockSendStep.BrokenPipe)
+            let network_error: bool = try {
+                let _ = bad.next(10_000)?
+                false
+            } catch { FetchError.Network { .. } => true, err => fail err }
+            assert network_error
+            assert MockSockCtl.send_calls() == 1 && MockSockCtl.recv_calls() == 0
+            assert bad.conn.phase is .Failed && bad.conn.peer_last is .None
+            assert bad.output.len() == 0 && bad.input.len() == 0
+        }
+    }
+}
+
+test "HTTP/2 clear flush enforces expired deadline, handles WouldBlock and partial writes, and zeroizes on failure" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            // WouldBlock then partial write then remainder.
+            MockSockCtl.reset(1_000)
+            let server = H2Socket.accept(std.os.from_raw(42), H2Config {})?
+            defer server.close()
+            server.flush(10_000)?
+            MockSockCtl.clear_counts()
+            // Empty clear flush succeeds even with an expired deadline and makes no I/O calls.
+            server.flush(0)?
+            assert MockSockCtl.send_calls() == 0 && MockSockCtl.poll_modify_calls() == 0 && MockSockCtl.poll_wait_calls() == 0
+
+            let before = MockSockCtl.sent_bytes().len()
+            server.output.push_bytes(b"abcdef")
+            MockSockCtl.push_send(MockSendStep.WouldBlock { advance_ns: 0 })
+            MockSockCtl.push_send(MockSendStep.Wrote { n: 2, advance_ns: 0 })
+            MockSockCtl.push_send(MockSendStep.Wrote { n: 4, advance_ns: 0 })
+            server.flush(10_000)?
+            assert MockSockCtl.send_calls() == 3 && MockSockCtl.poll_modify_calls() >= 1 && MockSockCtl.poll_wait_calls() >= 1
+            assert server.output.len() == 0
+            let sent = MockSockCtl.sent_bytes()
+            assert std.bytes.eq(sent[before..sent.len()], b"abcdef")
+
+            // Expired deadline on non-empty clear flush aborts and clears without sending.
+            MockSockCtl.reset(1_000)
+            let s_to = H2Socket.accept(std.os.from_raw(43), H2Config {})?
+            defer s_to.close()
+            s_to.input.push_bytes(b"secret")
+            let r_to = try s_to.flush(1_000)
+            assert r_to is .Err(FetchError.Timeout {}) && MockSockCtl.send_calls() == 0 && MockSockCtl.poll_wait_calls() == 0
+            assert s_to.output.len() == 0 && s_to.input.len() == 0 && s_to.conn.phase is .Failed
+
+            // Zero-byte write fails Short and clears.
+            MockSockCtl.reset(1_000)
+            let s_short = H2Socket.accept(std.os.from_raw(44), H2Config {})?
+            defer s_short.close()
+            MockSockCtl.push_send(MockSendStep.Wrote { n: 0, advance_ns: 0 })
+            let r_short = try s_short.flush(10_000)
+            assert r_short is .Err(FetchError.Short {}) && s_short.output.len() == 0 && s_short.conn.phase is .Failed
+
+            // Non-retryable write error fails Network and clears.
+            MockSockCtl.reset(1_000)
+            let s_err = H2Socket.accept(std.os.from_raw(45), H2Config {})?
+            defer s_err.close()
+            MockSockCtl.push_send(MockSendStep.BrokenPipe)
+            let r_err = try s_err.flush(10_000)
+            assert r_err is .Err(FetchError.Network { .. }) && s_err.output.len() == 0 && s_err.conn.phase is .Failed
+        }
+    }
+}

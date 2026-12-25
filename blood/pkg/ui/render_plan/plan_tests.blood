@@ -1,0 +1,504 @@
+namespace ui.render_plan
+
+fn pass_id(index: u32) -> PassId { PassId { index } }
+
+fn sampled(texture: Texture) -> RenderPlan {
+    RenderPlan {
+        device_gen: texture.device_gen
+        passes: [.Color, .External { color: pass_id(0), texture }, .Present(pass_id(1))]
+    }
+}
+
+test "glass samples the correct backdrop and glyphs depend on a real atlas" {
+    let leases = LeaseTracker.new(2, 2, 4)
+    let plan = RenderPlan {
+        device_gen: 3
+        passes: [
+            .Color, .Atlas, .Glyphs { color: pass_id(0), atlas: pass_id(1) },
+            .Backdrop(pass_id(2)), .Glass { color: pass_id(2), backdrop: pass_id(3) },
+            .Present(pass_id(4))
+        ]
+    }
+    assert (try validate(plan, leases)) is .Ok(_)
+    plan.passes[3] = .Backdrop(pass_id(0))
+    assert (try validate(plan, leases)) is .Err(.BadBackdrop)
+    assert (try submit(mut leases, plan)) is .Err(.BadBackdrop)
+    plan.passes[3] = .Backdrop(pass_id(2))
+    plan.passes[2] = .Glyphs { color: pass_id(0), atlas: pass_id(0) }
+    assert (try validate(plan, leases)) is .Err(.BadAtlas)
+    assert (try submit(mut leases, plan)) is .Err(.BadAtlas)
+    plan.passes[2] = .Glyphs { color: pass_id(0), atlas: pass_id(1) }
+    let .Ok(first) = (try submit(mut leases, plan)) else { assert false; return }
+    assert first.serial == 1
+}
+
+test "feedback, cyclic forward reads and absent producers are rejected before encoding" {
+    let leases = LeaseTracker.new(1, 2, 2)
+    let plan = RenderPlan {
+        device_gen: 1
+        passes: [
+            .Color, .Backdrop(pass_id(1)), .Glass { color: pass_id(0), backdrop: pass_id(1) },
+            .Present(pass_id(2))
+        ]
+    }
+    assert (try validate(plan, leases)) is .Err(.Feedback)
+    plan.passes[1] = .Backdrop(pass_id(2))
+    assert (try validate(plan, leases)) is .Err(.ForwardRead)
+    plan.passes[1] = .Backdrop(pass_id(99))
+    assert (try validate(plan, leases)) is .Err(.MissingPass)
+    plan.passes[1] = .Backdrop(pass_id(0))
+    assert (try validate(plan, leases)) is .Ok(_)
+}
+
+test "multisampled scenes require matching depth and exactly one resolve before presentation" {
+    let leases = LeaseTracker.new(1, 2, 2)
+    let plan = RenderPlan {
+        device_gen: 1
+        passes: [.Depth(4), .Scene { depth: pass_id(0), samples: 4 }, .Resolve(pass_id(1)), .Present(pass_id(2))]
+    }
+    assert (try validate(plan, leases)) is .Ok(_)
+    plan.passes[0] = .Depth(2)
+    assert (try validate(plan, leases)) is .Err(.DepthMismatch)
+    plan.passes[0] = .Depth(4)
+    plan.passes.truncate(3)
+    plan.passes[2] = .Present(pass_id(1))
+    assert (try validate(plan, leases)) is .Err(.Unresolved)
+}
+
+test "retired generations await both exact completions through slot reuse and device replacement" {
+    let leases = LeaseTracker.new(2, 2, 2)
+    let bound = leases.bind(4, 1)
+    assert bound is .Some(_)
+    let .Some(old) = bound else { return }
+    let plan = sampled(old)
+    let first = try submit(mut leases, plan)
+    let second = try submit(mut leases, plan)
+    assert first is .Ok(_)
+    assert second is .Ok(_)
+    let .Ok(f1) = first else { return }
+    let .Ok(f2) = second else { return }
+    assert f1 != f2
+    assert leases.retire(old)
+    let fresh = leases.bind(4, 2)
+    assert fresh is .Some(_)
+    let .Some(next) = fresh else { return }
+    assert next.gen != old.gen
+    assert (try submit(mut leases, plan)) is .Err(.StaleTexture)
+    assert !complete(mut leases, Fence { device_gen: 2, ..f1 })
+    assert complete(mut leases, f2)
+    assert !complete(mut leases, f2)
+    assert leases.reclaim() is .None
+    assert complete(mut leases, f1)
+    assert leases.reclaim() == .Some(old)
+    assert leases.reclaim() is .None
+    assert (try validate(sampled(next), leases)) is .Ok(_)
+}
+
+// ---- appended: pass shape, resolves and single-sample scenes ----
+
+fn color_only() -> RenderPlan {
+    RenderPlan {
+        device_gen: 1
+        passes: [.Color, .Present(pass_id(0))]
+    }
+}
+
+test "an empty plan, a missing present, an early present and a repeated present fail" {
+    let leases = LeaseTracker.new(0, 0, 0)
+    let none: Vec<Pass> = []
+    let empty = RenderPlan { device_gen: 1, passes: none }
+    assert (try validate(empty, leases)) is .Err(.BadPresent)
+    let absent = RenderPlan { device_gen: 1, passes: [.Color] }
+    assert (try validate(absent, leases)) is .Err(.BadPresent)
+    let early = RenderPlan { device_gen: 1, passes: [.Color, .Present(pass_id(0)), .Color] }
+    assert (try validate(early, leases)) is .Err(.BadPresent)
+    let twice = RenderPlan {
+        device_gen: 1
+        passes: [.Color, .Present(pass_id(0)), .Present(pass_id(0))]
+    }
+    assert (try validate(twice, leases)) is .Err(.BadPresent)
+    assert (try validate(color_only(), leases)) is .Ok(_)
+}
+
+test "an orphan or duplicate resolve never yields readable color" {
+    let leases = LeaseTracker.new(1, 1, 1)
+    let orphan = RenderPlan {
+        device_gen: 1
+        passes: [.Color, .Resolve(pass_id(0)), .Present(pass_id(0))]
+    }
+    assert (try validate(orphan, leases)) is .Err(.Unresolved)
+    let doubled = RenderPlan {
+        device_gen: 1
+        passes: [
+            .Depth(4), .Scene { depth: pass_id(0), samples: 4 },
+            .Resolve(pass_id(1)), .Resolve(pass_id(1)), .Present(pass_id(2))
+        ]
+    }
+    assert (try validate(doubled, leases)) is .Err(.Unresolved)
+    let lonely = RenderPlan {
+        device_gen: 1
+        passes: [.Depth(4), .Scene { depth: pass_id(0), samples: 4 }, .Present(pass_id(1))]
+    }
+    assert (try validate(lonely, leases)) is .Err(.Unresolved)
+}
+
+test "a single-sample scene is color without a resolve" {
+    let leases = LeaseTracker.new(0, 0, 0)
+    let single = RenderPlan {
+        device_gen: 1
+        passes: [.Depth(1), .Scene { depth: pass_id(0), samples: 1 }, .Present(pass_id(1))]
+    }
+    assert (try validate(single, leases)) is .Ok(_)
+    let needless = RenderPlan {
+        device_gen: 1
+        passes: [
+            .Depth(1), .Scene { depth: pass_id(0), samples: 1 },
+            .Resolve(pass_id(1)), .Present(pass_id(2))
+        ]
+    }
+    assert (try validate(needless, leases)) is .Err(.Unresolved)
+}
+
+test "a zero sample depth, an unpaired depth and a color-less input are rejected" {
+    let leases = LeaseTracker.new(0, 0, 0)
+    let zero = RenderPlan {
+        device_gen: 1
+        passes: [.Depth(0), .Scene { depth: pass_id(0), samples: 0 }, .Present(pass_id(1))]
+    }
+    assert (try validate(zero, leases)) is .Err(.DepthMismatch)
+    let unpaired = RenderPlan {
+        device_gen: 1
+        passes: [.Depth(2), .Color, .Present(pass_id(1))]
+    }
+    assert (try validate(unpaired, leases)) is .Err(.DepthMismatch)
+    let flat = RenderPlan {
+        device_gen: 1
+        passes: [.Color, .Atlas, .Present(pass_id(1))]
+    }
+    assert (try validate(flat, leases)) is .Err(.Unresolved)
+}
+
+// ---- appended: slot reuse, exact fences and atomic capacity ----
+
+test "recreating a tracker on the same device rejects stale textures and completions" {
+    let leases = LeaseTracker.new(1, 1, 1)
+    let .Some(old) = leases.bind(4, 1) else { assert false; return }
+    let .Ok(late) = (try submit(mut leases, sampled(old))) else { assert false; return }
+
+    leases = LeaseTracker.new(1, 1, 1)
+    let .Some(current) = leases.bind(4, 1) else { assert false; return }
+    assert (try submit(mut leases, sampled(old))) is .Err(.StaleTexture)
+    let plan = sampled(current)
+    let before = std.perf.heap_allocs()
+    let .Ok(live) = (try submit(mut leases, plan)) else { assert false; return }
+    assert late.device_gen == live.device_gen && late.serial == live.serial
+    assert late.epoch != live.epoch
+    assert !complete(mut leases, late)
+    assert old.gen == current.gen
+    assert !leases.retire(old)
+    assert leases.retire(current)
+    assert leases.reclaim() is .None
+    assert complete(mut leases, live)
+    assert leases.reclaim() == .Some(current)
+    assert std.perf.heap_allocs() == before
+}
+
+test "exhausted generation and serial counters refuse new work without losing the last lease" {
+    let leases = LeaseTracker.new(2, 2, 2)
+    leases.state.next_gen = std.u64.MAX - 1
+    leases.state.next_serial = std.u64.MAX - 1
+    let .Some(tex) = leases.bind(4, 1) else { assert false; return }
+    assert tex.gen == std.u64.MAX - 1
+    assert leases.bind(5, 1) is .None
+    let plan = sampled(tex)
+    let .Ok(fence) = (try submit(mut leases, plan)) else { assert false; return }
+    assert fence.serial == std.u64.MAX - 1
+    assert (try submit(mut leases, plan)) is .Err(.Capacity)
+    assert leases.retire(tex)
+    assert leases.reclaim() is .None
+    assert complete(mut leases, fence)
+    assert leases.reclaim() == .Some(tex)
+    assert leases.bind(4, 1) is .None
+    assert (try submit(mut leases, color_only())) is .Err(.Capacity)
+}
+
+test "a same-device slot can be rebound while the old generation is still in flight" {
+    let leases = LeaseTracker.new(2, 2, 2)
+    let bound = leases.bind(7, 4)
+    assert bound is .Some(_)
+    let .Some(old) = bound else { return }
+    let pending = try submit(mut leases, sampled(old))
+    assert pending is .Ok(_)
+    assert leases.retire(old)
+    let fresh = leases.bind(7, 4)
+    assert fresh is .Some(_)
+    let .Some(next) = fresh else { return }
+    assert next.slot == old.slot
+    assert next.device_gen == old.device_gen
+    assert next.gen != old.gen
+    assert leases.reclaim() is .None
+    let again = try submit(mut leases, sampled(next))
+    assert again is .Ok(_)
+    let .Ok(fence) = pending else { return }
+    assert complete(mut leases, fence)
+    assert leases.reclaim() == .Some(old)
+    assert leases.reclaim() is .None
+}
+
+test "a foreign device, a bumped generation and a retired texture are all stale" {
+    let leases = LeaseTracker.new(2, 1, 1)
+    let bound = leases.bind(1, 3)
+    assert bound is .Some(_)
+    let .Some(live) = bound else { return }
+    let foreign = RenderPlan {
+        device_gen: 4
+        passes: [.Color, .External { color: pass_id(0), texture: live }, .Present(pass_id(1))]
+    }
+    assert (try validate(foreign, leases)) is .Err(.StaleTexture)
+    let impostor = RenderPlan {
+        device_gen: 3
+        passes: [
+            .Color,
+            .External { color: pass_id(0), texture: Texture { gen: live.gen + 1, ..live } },
+            .Present(pass_id(1))
+        ]
+    }
+    assert (try validate(impostor, leases)) is .Err(.StaleTexture)
+    assert leases.retire(live)
+    assert (try validate(sampled(live), leases)) is .Err(.StaleTexture)
+    assert (try submit(mut leases, sampled(live))) is .Err(.StaleTexture)
+}
+
+test "duplicate external reads take one lease and capacity denial changes nothing" {
+    let leases = LeaseTracker.new(1, 2, 2)
+    let bound = leases.bind(5, 8)
+    assert bound is .Some(_)
+    let .Some(tex) = bound else { return }
+    let plan = RenderPlan {
+        device_gen: 8
+        passes: [
+            .Color,
+            .External { color: pass_id(0), texture: tex },
+            .External { color: pass_id(0), texture: tex },
+            .Composite { color: pass_id(1), source: pass_id(2) },
+            .Present(pass_id(3))
+        ]
+    }
+    assert (try validate(plan, leases)) is .Ok(_)
+    let first = try submit(mut leases, plan)
+    let second = try submit(mut leases, plan)
+    assert first is .Ok(_)
+    assert second is .Ok(_)
+    let denied = try submit(mut leases, plan)
+    assert denied is .Err(.Capacity)
+    assert (try validate(plan, leases)) is .Ok(_)
+    let .Ok(one) = first else { return }
+    assert !complete(mut leases, Fence { serial: 3, ..one })
+    assert complete(mut leases, one)
+    assert (try submit(mut leases, plan)) is .Ok(_)
+}
+
+test "a full texture table blocks bind until reclaim returns a generation" {
+    let leases = LeaseTracker.new(2, 2, 2)
+    let bound = leases.bind(2, 1)
+    assert bound is .Some(_)
+    let .Some(tex) = bound else { return }
+    assert leases.bind(2, 1) is .None
+    assert leases.retire(tex)
+    assert !leases.retire(tex)
+    let fresh = leases.bind(2, 1)
+    assert fresh is .Some(_)
+    let .Some(next) = fresh else { return }
+    assert next.gen != tex.gen
+    assert leases.bind(3, 1) is .None
+    assert leases.reclaim() == .Some(tex)
+    let third = leases.bind(3, 1)
+    assert third is .Some(_)
+    assert leases.reclaim() is .None
+}
+
+test "completion is exact and out of order rather than a high-water mark" {
+    let leases = LeaseTracker.new(1, 4, 4)
+    let bound = leases.bind(0, 2)
+    assert bound is .Some(_)
+    let .Some(tex) = bound else { return }
+    let plan = sampled(tex)
+    let a = try submit(mut leases, plan)
+    let b = try submit(mut leases, plan)
+    let c = try submit(mut leases, plan)
+    assert a is .Ok(_)
+    assert b is .Ok(_)
+    assert c is .Ok(_)
+    let .Ok(fa) = a else { return }
+    let .Ok(fb) = b else { return }
+    let .Ok(fc) = c else { return }
+    assert fa.serial < fb.serial
+    assert fb.serial < fc.serial
+    assert !complete(mut leases, Fence { serial: fc.serial + 1, ..fc })
+    assert !complete(mut leases, Fence { device_gen: 3, ..fc })
+    assert leases.retire(tex)
+    assert leases.reclaim() is .None
+    assert complete(mut leases, fc)
+    assert !complete(mut leases, fc)
+    assert leases.reclaim() is .None
+    assert complete(mut leases, fa)
+    assert leases.reclaim() is .None
+    assert complete(mut leases, fb)
+    assert leases.reclaim() == .Some(tex)
+    assert leases.reclaim() is .None
+    assert !complete(mut leases, fa)
+}
+
+test "warm revalidation and submission keep the reservation and allocate nothing" {
+    let leases = LeaseTracker.new(1, 1, 1)
+    let bound = leases.bind(0, 6)
+    assert bound is .Some(_)
+    let .Some(tex) = bound else { return }
+    let plan = sampled(tex)
+    let warm = try submit(mut leases, plan)
+    assert warm is .Ok(_)
+    let .Ok(seed) = warm else { return }
+    assert complete(mut leases, seed)
+    let before = std.perf.heap_allocs()
+    let round: u64 = 0
+    while round < 32 {
+        let checked = try validate(plan, leases)
+        assert checked is .Ok(_)
+        let sent = try submit(mut leases, plan)
+        assert sent is .Ok(_)
+        let .Ok(fence) = sent else { return }
+        assert complete(mut leases, fence)
+        round += 1
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "a full use table rejects the submission before recording a flight" {
+    let leases = LeaseTracker.new(1, 4, 1)
+    let bound = leases.bind(0, 3)
+    assert bound is .Some(_)
+    let .Some(tex) = bound else { return }
+    let plan = sampled(tex)
+    let first = try submit(mut leases, plan)
+    assert first is .Ok(_)
+    let denied = try submit(mut leases, plan)
+    assert denied is .Err(.Capacity)
+    let .Ok(open) = first else { return }
+    assert !complete(mut leases, Fence { serial: open.serial + 1, ..open })
+    assert complete(mut leases, open)
+    assert (try submit(mut leases, plan)) is .Ok(_)
+}
+
+test "a partial use-table overflow rolls back uses, flights and serial without allocating" {
+    let leases = LeaseTracker.new(3, 4, 3)
+    let .Some(t1) = leases.bind(1, 1) else { assert false; return }
+    let .Some(t2) = leases.bind(2, 1) else { assert false; return }
+    let .Some(t3) = leases.bind(3, 1) else { assert false; return }
+    let seed = sampled(t1)
+    let too_many = RenderPlan {
+        device_gen: 1
+        passes: [
+            .Color,
+            .External { color: pass_id(0), texture: t1 },
+            .External { color: pass_id(1), texture: t2 },
+            .External { color: pass_id(2), texture: t2 },
+            .External { color: pass_id(3), texture: t3 },
+            .Present(pass_id(4))
+        ]
+    }
+    let fits = RenderPlan {
+        device_gen: 1
+        passes: [
+            .Color,
+            .External { color: pass_id(0), texture: t2 },
+            .External { color: pass_id(1), texture: t3 },
+            .External { color: pass_id(2), texture: t2 },
+            .Present(pass_id(3))
+        ]
+    }
+    let .Ok(f1) = (try submit(mut leases, seed)) else { assert false; return }
+    let before = std.perf.heap_allocs()
+    assert (try submit(mut leases, too_many)) is .Err(.Capacity)
+    assert leases.state.uses.len() == 1
+    assert leases.state.uses[0].fence == f1 && leases.state.uses[0].texture == t1
+    assert leases.state.flights.len() == 1 && leases.state.flights[0] == f1
+    assert leases.state.next_serial == f1.serial + 1
+    assert !complete(mut leases, Fence { serial: f1.serial + 1, ..f1 })
+    let .Ok(f2) = (try submit(mut leases, fits)) else { assert false; return }
+    assert f2.serial == f1.serial + 1
+    assert leases.state.uses.len() == 3 && leases.state.flights.len() == 2
+    assert std.perf.heap_allocs() == before
+
+    let zero_uses = LeaseTracker.new(1, 2, 0)
+    let .Some(z) = zero_uses.bind(1, 1) else { assert false; return }
+    let zp = sampled(z)
+    let plain = color_only()
+    let z0 = std.perf.heap_allocs()
+    assert (try submit(mut zero_uses, zp)) is .Err(.Capacity)
+    assert zero_uses.state.uses.len() == 0 && zero_uses.state.flights.len() == 0
+    assert zero_uses.state.next_serial == 1
+    let .Ok(zf) = (try submit(mut zero_uses, plain)) else { assert false; return }
+    assert zf.serial == 1
+    assert std.perf.heap_allocs() == z0
+}
+
+test "reclaim and complete drop entries while preserving remaining order and reservations" {
+    let leases = LeaseTracker.new(4, 4, 4)
+    let .Some(t1) = leases.bind(1, 1) else { assert false; return }
+    let .Some(t2) = leases.bind(2, 1) else { assert false; return }
+    let .Some(t3) = leases.bind(3, 1) else { assert false; return }
+    let .Some(t4) = leases.bind(4, 1) else { assert false; return }
+    let p1 = sampled(t1)
+    let p2 = sampled(t2)
+    let p3 = sampled(t3)
+    let p4 = sampled(t4)
+    let plain = color_only()
+    let .Ok(f1) = (try submit(mut leases, p1)) else { assert false; return }
+    let .Ok(f2) = (try submit(mut leases, p2)) else { assert false; return }
+    let .Ok(f3) = (try submit(mut leases, p3)) else { assert false; return }
+    let .Ok(f4) = (try submit(mut leases, p4)) else { assert false; return }
+    let before = std.perf.heap_allocs()
+    assert complete(mut leases, f2)
+    assert leases.state.flights.len() == 3
+    assert leases.state.flights[0] == f1 && leases.state.flights[1] == f3 && leases.state.flights[2] == f4
+    assert complete(mut leases, f4)
+    assert leases.state.flights.len() == 2
+    assert leases.state.flights[0] == f1 && leases.state.flights[1] == f3
+    assert leases.retire(t1) && leases.retire(t2) && leases.retire(t3) && leases.retire(t4)
+    assert leases.reclaim() == .Some(t2)
+    assert leases.state.bindings.len() == 3
+    assert leases.state.bindings[0].texture == t1
+    assert leases.state.bindings[1].texture == t3
+    assert leases.state.bindings[2].texture == t4
+    assert leases.reclaim() == .Some(t4)
+    assert leases.state.bindings.len() == 2
+    assert leases.state.bindings[0].texture == t1 && leases.state.bindings[1].texture == t3
+    assert complete(mut leases, f1) && complete(mut leases, f3)
+    assert leases.reclaim() == .Some(t1)
+    assert leases.reclaim() == .Some(t3)
+    assert leases.reclaim() is .None
+    assert leases.bind(1, 1) is .Some(_) && leases.bind(2, 1) is .Some(_)
+    assert leases.bind(3, 1) is .Some(_) && leases.bind(4, 1) is .Some(_)
+    assert (try submit(mut leases, plain)) is .Ok(_) && (try submit(mut leases, plain)) is .Ok(_)
+    assert (try submit(mut leases, plain)) is .Ok(_) && (try submit(mut leases, plain)) is .Ok(_)
+    assert std.perf.heap_allocs() == before
+}
+
+test "pairing rejects shared depth and yields to earlier edge errors" {
+    let leases = LeaseTracker.new(0, 0, 0)
+    let shared_depth = RenderPlan {
+        device_gen: 1
+        passes: [
+            .Depth(1),
+            .Scene { depth: pass_id(0), samples: 1 },
+            .Scene { depth: pass_id(0), samples: 1 },
+            .Present(pass_id(2))
+        ]
+    }
+    assert (try validate(shared_depth, leases)) is .Err(.DepthMismatch)
+    let missing_edge = RenderPlan {
+        device_gen: 1
+        passes: [.Depth(2), .Color, .Present(pass_id(9))]
+    }
+    assert (try validate(missing_edge, leases)) is .Err(.MissingPass)
+}

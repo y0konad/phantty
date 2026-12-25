@@ -1,0 +1,8 @@
+/// @derive(http.Api) must refuse explicit view on an extracted parameter: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service ViewParam {
+    @http.get(path: "/{id}")
+    fn show(id: view str) -> str
+}

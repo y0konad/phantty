@@ -1,0 +1,14 @@
+/// @derive(http.Api) must refuse two unannotated body parameters on POST: derive_attr.
+namespace http.refusals
+
+@derive(std.Json)
+pub struct BodyA { a: u64 }
+
+@derive(std.Json)
+pub struct BodyB { b: u64 }
+
+@derive(http.Api)
+pub service AmbiguousBody {
+    @http.post(path: "/")
+    fn create(a: BodyA, b: BodyB) -> str
+}

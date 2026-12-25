@@ -1,0 +1,1114 @@
+/// End-to-end tests for `@derive(http.Api)` (`pkg/http/app/api.blood`, `pkg/http/app/derive_api.blood`).
+namespace http
+
+// ── 1. Hello (Rung 3 -> App -> Exchange -> TestServer) ──────────────────────────────────────
+
+@derive(http.Api)
+pub service ApiHello {
+    /// Returns a greeting with a custom header.
+    @http.get(path: "/")
+    fn index() -> With<str>
+
+    @http.get(path: "/health", public: true)
+    fn health() -> str
+}
+
+priv layer ApiHelloLive: ApiHello {
+    fn index() -> With<str> {
+        With.ok("hello").with_header("X-Service", "hello")
+    }
+    fn health() -> str { "ok" }
+}
+
+// ── 2. Rich CRUD + Query/Header/Cookie/Form/RawBody/Errors/With/Encoded/QUERY ───────────────
+
+@derive(Copy, Eq, Show, http.ParamValue)
+pub enum ApiSort { Asc, Desc }
+
+@derive(http.Query)
+pub struct ApiPage {
+    limit: u64 = 20u64,
+    cursor: Option<str> = .None,
+}
+
+@derive(http.Query)
+pub struct ApiLoginForm {
+    user: str,
+    pass: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApiTodo {
+    id: u64,
+    title: str,
+    tenant: str,
+    sid: str,
+    limit: u64,
+}
+
+@derive(std.Json)
+pub struct ApiCreateTodo {
+    title: str,
+}
+
+@derive(std.Json)
+pub struct ApiSearchReq {
+    needle: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApiHookEcho {
+    sig: str,
+    raw_len: u64,
+    title: str,
+}
+
+pub enum ApiTodoErr {
+    Missing { secret_sql: str },
+    Conflict { id: u64 },
+}
+
+impl Status for ApiTodoErr {
+    fn status(e: Self) -> u16 {
+        match e {
+            ApiTodoErr.Missing { .. } => 404u16,
+            ApiTodoErr.Conflict { .. } => 409u16,
+        }
+    }
+}
+
+priv service ApiOrg {
+    fn name() -> str
+}
+
+priv layer ApiOrgVal(org: str): ApiOrg {
+    fn name() -> str { org.clone() }
+}
+
+@derive(http.Api)
+@http.api(summary: "Todo operations")
+pub service ApiTodos {
+    @http.get(path: "/{id}", summary: "Fetch one todo")
+    @http.query_struct(page)
+    @http.headers(tenant: "X-Tenant")
+    @http.cookies(sid: "sid")
+    fn get(
+        id: u64,
+        done: Option<bool>,
+        sort: Option<ApiSort>,
+        page: ApiPage,
+        tenant: str,
+        sid: Option<str>,
+    ) -> ApiTodo fails { ApiTodoErr, Answered }
+
+    @http.post(path: "/", status: 201)
+    fn create(input: ApiCreateTodo) -> With<ApiTodo> fails { ApiTodoErr }
+
+    @http.delete(path: "/{id}")
+    fn remove(id: u64) -> () fails { ApiTodoErr }
+
+    @http.query(path: "/search")
+    @http.query_params(tags: "tag", q: "q")
+    @http.last_wins(q)
+    fn search(
+        tags: Vec<str>,
+        q: Option<str>,
+        body: ApiSearchReq,
+    ) -> str
+
+    @http.get(path: "/raw")
+    fn raw_bytes() -> Vec<u8>
+
+    @http.get(path: "/files/{name}", encoding: .Encoded)
+    fn file_by_name(name: str) -> str
+
+    @http.post(path: "/upload", body_plan: .Spool, max_body: 4)
+    @http.raw_body(data)
+    fn upload(data: Vec<u8>) -> str
+
+    @http.get(path: "/inspect")
+    @http.request(req)
+    fn inspect(req: Request) -> Response
+}
+
+priv layer ApiTodosLive: ApiTodos {
+    fn get(
+        id: u64,
+        _done: Option<bool>,
+        _sort: Option<ApiSort>,
+        page: ApiPage,
+        tenant: str,
+        sid: Option<str>,
+    ) -> ApiTodo fails { ApiTodoErr, Answered } {
+        if id == 0u64 {
+            fail ApiTodoErr.Missing { secret_sql: "SELECT * FROM secrets" }
+        }
+        if id == 99u64 {
+            fail Answered { answer: Response.text(418u16, "teapot") }
+        }
+        let sid_s: str = match sid { .Some(v) => v.clone(), .None => "" }
+        ApiTodo { id, title: "item-${id}", tenant: tenant.clone(), sid: sid_s, limit: page.limit }
+    }
+
+    fn create(input: ApiCreateTodo) -> With<ApiTodo> fails { ApiTodoErr } {
+        if input.title == "dup" {
+            fail ApiTodoErr.Conflict { id: 7u64 }
+        }
+        let todo = ApiTodo { id: 1u64, title: input.title.clone(), tenant: "t", sid: "", limit: 0u64 }
+        With.created(todo).with_header("Location", "/1")
+    }
+
+    fn remove(id: u64) -> () fails { ApiTodoErr } {
+        if id == 0u64 { fail ApiTodoErr.Missing { secret_sql: "hidden" } }
+    }
+
+    fn search(tags: Vec<str>, q: Option<str>, body: ApiSearchReq) -> str {
+        let joined = std.text.join(tags, ",")
+        let qv = q ?? ""
+        "${joined}|${qv}|${body.needle}"
+    }
+
+    fn raw_bytes() -> Vec<u8> { [65u8, 66u8, 67u8] }
+
+    fn file_by_name(name: str) -> str { name.clone() }
+
+    fn upload(data: Vec<u8>) -> str { "len=${data.len()}" }
+
+    fn inspect(req: Request) -> Response {
+        Response.text(200u16, req.header("X-Echo") ?? "none")
+    }
+}
+
+// ── 3. Mounted Root + Double Mount + Hand-written Rung 2 ApiTable + Form + Dual Raw/JSON ────
+
+@derive(http.Api)
+pub service ApiOrgItems {
+    @http.get(path: "/{id}")
+    fn show(id: u64) -> str
+}
+
+priv layer ApiOrgItemsLive: ApiOrgItems needs { ApiOrg } {
+    fn show(id: u64) -> str {
+        "${ApiOrg.name()}:${id}"
+    }
+}
+
+@derive(Copy)
+priv struct HandRoutes {
+    base_id: u32 = 0u32,
+}
+
+impl ApiTable for HandRoutes {
+    fn layout(base_id: u32, _param_offset: u8) -> (Self, u32) {
+        (HandRoutes { base_id }, http.internal.u32_sat_add(base_id, 1u32))
+    }
+    fn register(mut b: RouterBuilder, base_id: u32) -> (Self, u32) fails { RouteConflict } {
+        let next = http.internal.register_leaf(mut b, Method.Get, "/ping", base_id, RouteKind.Reply, ParamEncoding.Strict, .None, BodyPlan.Discard)?
+        (HandRoutes { base_id }, next)
+    }
+    fn push_endpoints(prefix: str, mut out: Vec<EndpointContract>) {
+        http.internal.push_endpoint(mut out, prefix, EndpointContract { operation: "ping", method: Method.Get, path: "/ping", summary: "Hand-written ping" })
+    }
+}
+
+priv fn hand_handle(mut r: At<HandRoutes>) -> Response {
+    if r.route_id() == r.table.base_id { Response.text(200u16, "pong") } else { http.internal.unmatched(r.req) }
+}
+
+@derive(http.Api)
+@http.api(prefix: "/api", summary: "Root API")
+pub service ApiRoot {
+    @http.post(path: "/login", public: true)
+    @http.form(creds)
+    fn login(creds: ApiLoginForm) -> str
+
+    @http.post(path: "/hook", public: true)
+    @http.headers(sig: "Stripe-Signature")
+    @http.raw_body(raw)
+    fn hook(
+        sig: str,
+        raw: [u8],
+        event: ApiCreateTodo,
+    ) -> ApiHookEcho
+
+    @http.mount(path: "/v1/orgs/{org}/items")
+    fn v1_items(org: str, mut r: At<ApiOrgItems.Routes>) -> Response
+
+    @http.mount(path: "/v2/orgs/{org}/items")
+    fn v2_items(org: str, mut r: At<ApiOrgItems.Routes>) -> Response
+
+    @http.mount(path: "/hand")
+    fn hand(mut r: At<HandRoutes>) -> Response
+
+    @http.get(path: "/*path", public: true)
+    fn spa(path: str) -> str
+}
+
+priv layer ApiRootLive: ApiRoot {
+    fn login(creds: ApiLoginForm) -> str { "${creds.user}:${creds.pass}" }
+    fn hook(sig: str, raw: [u8], event: ApiCreateTodo) -> ApiHookEcho {
+        ApiHookEcho { sig: sig.clone(), raw_len: raw.len(), title: event.title.clone() }
+    }
+    fn v1_items(org: str, mut r: At<ApiOrgItems.Routes>) -> Response {
+        provide { ApiOrgVal("v1-${org}"), ApiOrgItemsLive } { ApiOrgItems.handle(mut r) }
+    }
+    fn v2_items(org: str, mut r: At<ApiOrgItems.Routes>) -> Response {
+        provide { ApiOrgVal("v2-${org}"), ApiOrgItemsLive } { ApiOrgItems.handle(mut r) }
+    }
+    fn hand(mut r: At<HandRoutes>) -> Response { hand_handle(mut r) }
+    fn spa(path: str) -> str { "spa:${path}" }
+}
+
+test "derive(http.Api) Hello serves via App, Exchange, TestServer with HEAD and 404/405" {
+    provide { ApiHelloLive, ApiHello.App, http.Exchange.FromApp } {
+        let srv: TestServer = TestServer.new()?
+        let r1 = srv.get("/")
+        assert r1.status == 200u16
+        assert r1.body_text()? == "hello"
+        assert r1.header("X-Service") == .Some("hello")
+
+        let r2 = srv.get("/health")
+        assert r2.status == 200u16
+        assert r2.body_text()? == "ok"
+
+        let r3 = srv.call(TestReq.head("/health"))
+        assert r3.status == 200u16
+        assert r3.body_text()? == ""
+
+        let r4 = srv.call(TestReq.post("/health"))
+        assert r4.status == 405u16
+
+        let r5 = srv.get("/nope")
+        assert r5.status == 404u16
+    }
+
+    let rb: RouterBuilder = RouterBuilder.new()
+    let (tbl, next_id) = ApiHello.Routes.register(mut rb, 0u32)?
+    assert tbl.base_id == 0u32 && next_id == 2u32
+}
+
+test "derive(http.Api) Todos extracts params, headers, cookies, bodies, maps errors, and enforces Spool" {
+    provide { ApiTodosLive, ApiTodos.App } {
+        let r1 = call_req(
+            TestReq.get("/42?done=true&sort=Desc&limit=5")
+                .header("X-Tenant", "acme")
+                .header("Cookie", "sid=xyz")
+        )
+        assert r1.status == 200u16
+        let todo: ApiTodo = r1.json<ApiTodo>()?
+        assert todo.id == 42u64 && todo.tenant == "acme" && todo.sid == "xyz" && todo.limit == 5u64
+
+        // Domain error does not leak internal secret_sql payload.
+        let r_miss = call_req(TestReq.get("/0").header("X-Tenant", "acme"))
+        assert r_miss.status == 404u16
+        let miss_body = r_miss.body_text()?
+        assert !std.text.contains(miss_body, "secrets")
+
+        // Answered pass-through.
+        let r_tea = call_req(TestReq.get("/99").header("X-Tenant", "acme"))
+        assert r_tea.status == 418u16
+        assert r_tea.body_text()? == "teapot"
+
+        // Missing required header -> 400.
+        let r_hdr = call_req(TestReq.get("/42"))
+        assert r_hdr.status == 400u16
+
+        // Bad path int -> 404; forbidden %2F under .Strict -> 400.
+        assert call_req(TestReq.get("/abc").header("X-Tenant", "acme")).status == 404u16
+        assert call_req(TestReq.get("/a%2Fb").header("X-Tenant", "acme")).status == 400u16
+
+        // POST 201 With<T> + conflict 409 + invalid JSON 422.
+        let r_cr = call_req(TestReq.post("/").json(ApiCreateTodo { title: "buy milk" }))
+        assert r_cr.status == 201u16
+        assert r_cr.header("Location") == .Some("/1")
+        assert call_req(TestReq.post("/").json(ApiCreateTodo { title: "dup" })).status == 409u16
+        assert call_req(TestReq.post("/").body_json("{bad")).status == 422u16
+
+        // DELETE -> default 204.
+        assert call_req(TestReq.delete("/5")).status == 204u16
+
+        // QUERY with Vec query + last_wins + JSON body.
+        let r_q = call_req(TestReq.new(Method.Query, "/search?tag=a&tag=b&q=first&q=second").json(ApiSearchReq { needle: "hi" }))
+        assert r_q.status == 200u16
+        assert r_q.body_text()? == "a,b|second|hi"
+
+        // Vec<u8> bytes response + .Encoded %2F + Request escape hatch.
+        let r_raw = call_req(TestReq.get("/raw"))
+        assert r_raw.status == 200u16 && r_raw.body_text()? == "ABC"
+
+        let r_enc = call_req(TestReq.get("/files/dir%2Fdoc.txt"))
+        assert r_enc.status == 200u16 && r_enc.body_text()? == "dir/doc.txt"
+
+        let r_ins = call_req(TestReq.get("/inspect").header("X-Echo", "ping"))
+        assert r_ins.status == 200u16 && r_ins.body_text()? == "ping"
+
+        // Spool max_body: 4 enforced pre-body (5 bytes -> 413, 4 bytes -> 200).
+        assert call_req(TestReq.post("/upload").body_text("12345")).status == 413u16
+        let r_up = call_req(TestReq.post("/upload").body_text("1234"))
+        assert r_up.status == 200u16 && r_up.body_text()? == "len=4"
+    }
+}
+
+test "derive(http.Api) percent signs decode once in paths and stay verbatim in headers and cookies" {
+    provide { ApiTodosLive, ApiTodos.App } {
+        let r_once = call_req(TestReq.get("/files/100%2520"))
+        assert r_once.status == 200u16 && r_once.body_text()? == "100%20"
+
+        let r_escaped = call_req(TestReq.get("/files/%25ZZ"))
+        assert r_escaped.status == 200u16 && r_escaped.body_text()? == "%ZZ"
+
+        let r_plain = call_req(
+            TestReq.get("/42")
+                .header("X-Tenant", "100%20%ZZ")
+                .header("Cookie", "sid=100%20%ZZ")
+        )
+        assert r_plain.status == 200u16
+        let todo: ApiTodo = r_plain.json<ApiTodo>()?
+        assert todo.tenant == "100%20%ZZ"
+        assert todo.sid == "100%20%ZZ"
+    }
+}
+
+test "derive(http.Api) Root supports double-mount, hand ApiTable, form, dual raw/JSON, contract, and Url.of" {
+    provide { ApiRootLive, ApiRoot.App } {
+        let r_login = call_req(TestReq.post("/api/login").body_text("user=kit&pass=ok%21"))
+        assert r_login.status == 200u16 && r_login.body_text()? == "kit:ok!"
+
+        let payload = "{\"title\":\"paid\"}"
+        let r_hook = call_req(TestReq.post("/api/hook").header("Stripe-Signature", "t=1").body_json(payload))
+        assert r_hook.status == 200u16
+        let echo: ApiHookEcho = r_hook.json<ApiHookEcho>()?
+        assert echo == ApiHookEcho { sig: "t=1", raw_len: payload.len(), title: "paid" }
+
+        // Double-mounted same API under distinct prefixes with outer {org} captured.
+        let r_v1 = call_req(TestReq.get("/api/v1/orgs/acme/items/7"))
+        assert r_v1.status == 200u16 && r_v1.body_text()? == "v1-acme:7"
+
+        let r_v2 = call_req(TestReq.get("/api/v2/orgs/beta/items/9"))
+        assert r_v2.status == 200u16 && r_v2.body_text()? == "v2-beta:9"
+
+        // Hand-written Rung 2 ApiTable mounted inside Rung 3 Root.
+        let r_hand = call_req(TestReq.get("/api/hand/ping"))
+        assert r_hand.status == 200u16 && r_hand.body_text()? == "pong"
+
+        // Catch-all SPA fallback does not swallow /api/v1/...
+        let r_spa = call_req(TestReq.get("/api/docs/intro.html"))
+        assert r_spa.status == 200u16 && r_spa.body_text()? == "spa:docs/intro.html"
+    }
+
+    // Contract merging & OpenAPI.
+    let c: ApiContract = ApiRoot.contract()
+    assert c.name == "ApiRoot" && c.prefix == "/api" && c.summary == "Root API"
+    assert c.endpoints.len() == 6u64
+    assert c.endpoints[0].operation == "login" && c.endpoints[0].is_public
+    assert c.endpoints[2].path == "/api/v1/orgs/{org}/items/{id}"
+    assert c.endpoints[3].path == "/api/v2/orgs/{org}/items/{id}"
+    assert c.endpoints[4].path == "/api/hand/ping"
+    let oa: str = c.openapi()
+    assert std.text.contains(oa, "/api/v1/orgs/{org}/items/{id}")
+
+    let hc: ApiContract = ApiHello.contract()
+    assert hc.endpoints[0].summary == "Returns a greeting with a custom header."
+    assert hc.endpoints[1].is_public
+
+    // Reverse URL building with strict RFC 3986 + dot-segment encoding.
+    let ru = ApiRoot.Url {}
+    let iu = ApiOrgItems.Url {}
+    let sub = iu.of(ApiOrgItems.Route.Show { id: 42u64 })
+    assert sub == "/42"
+    assert ru.of(ApiRoot.Route.V1Items { org: "a/b", rest: sub }) == "/api/v1/orgs/a%2Fb/items/42"
+    assert ru.of(ApiRoot.Route.Spa { path: "a/../b c" }) == "/api/a/%2E%2E/b%20c"
+
+    let tu = ApiTodos.Url { prefix: "/app" }
+    let turl = tu.of(ApiTodos.Route.Get {
+        id: 5u64,
+        done: .Some(true),
+        sort: .Some(ApiSort.Asc),
+        page: ApiPage { limit: 10u64, cursor: .Some("c 1") },
+    })
+    assert turl == "/app/5?done=true&sort=asc&limit=10&cursor=c%201"
+    assert tu.of(ApiTodos.Route.Search { tags: [], q: .None }) == "/app/search"
+    assert tu.of(ApiTodos.Route.Get { id: 5u64, done: .None, sort: .None, page: ApiPage { limit: 10u64, cursor: .None } }) == "/app/5?limit=10"
+    assert ru.of(ApiRoot.Route.V1Items { org: "a", rest: "/42?x=1&y=2" }) == "/api/v1/orgs/a/items/42?x=1&y=2"
+    // Protocol-relative // prevention on wildcard and root mount join.
+    assert ru.of(ApiRoot.Route.Spa { path: "/evil.com/x" }) == "/api/evil.com/x"
+    assert http.internal.url_join_mount("/", "//evil.com/x?a=1") == "/evil.com/x?a=1"
+    assert http.internal.url_join_mount("//evil.com", "") == "/evil.com"
+    assert http.internal.url_join("/", "/evil.com") == "/evil.com"
+    assert http.internal.url_join("", "//evil.com") == "/evil.com"
+    let w_root: str = "/"
+    http.internal.url_wildcard<str>(mut w_root, "/evil.com")
+    assert w_root == "/evil.com"
+}
+
+@derive(Copy, Eq, Show)
+pub struct ApiRateErr {
+    retry_after: u64,
+}
+
+impl Status for ApiRateErr {
+    fn status(_e: Self) -> u16 { 429u16 }
+}
+
+@derive(http.Api)
+pub service ApiExtras {
+    @http.get(path: "/ping")
+    @http.cookies(sid)
+    @http.last_wins(mode)
+    @http.request(head)
+    fn ping(mode: Option<str>, sid: Option<str>, head: RequestHead) -> With<()> fails { ApiTodoErr, ApiRateErr }
+
+    @http.post(path: "/explicit", status: 202)
+    @http.body(payload)
+    fn explicit_body(payload: ApiCreateTodo) -> str
+}
+
+priv layer ApiExtrasLive: ApiExtras {
+    fn ping(mode: Option<str>, sid: Option<str>, head: RequestHead) -> With<()> fails { ApiTodoErr, ApiRateErr } {
+        let m: str = mode ?? ""
+        if m == "miss" { fail ApiTodoErr.Missing { secret_sql: "nope" } }
+        if m == "rate" { fail ApiRateErr { retry_after: 5u64 } }
+        let s: str = sid ?? "none"
+        let meth: str = if head.method is Method.Get { "GET" } else { "OTHER" }
+        With.new(204u16, ()).with_header("X-Echo", "${m}:${s}:${meth}")
+    }
+    fn explicit_body(payload: ApiCreateTodo) -> str { payload.title.clone() }
+}
+
+test "derive(http.Api) supports bare cookie flag, implicit last_wins, RequestHead, With<()>, multi-error, and @http.body" {
+    provide { ApiExtrasLive, ApiExtras.App } {
+        let r1 = call_req(TestReq.get("/ping?mode=a&mode=b").header("Cookie", "sid=c9"))
+        assert r1.status == 204u16
+        assert r1.header("X-Echo") == .Some("b:c9:GET")
+
+        assert call_req(TestReq.get("/ping?mode=miss")).status == 404u16
+        assert call_req(TestReq.get("/ping?mode=rate")).status == 429u16
+
+        let r2 = call_req(TestReq.post("/explicit").json(ApiCreateTodo { title: "queued" }))
+        assert r2.status == 202u16 && r2.body_text()? == "queued"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApiTupleErr {
+    Code(u16),
+}
+
+impl Status for ApiTupleErr {
+    fn status(e: Self) -> u16 {
+        match e { ApiTupleErr.Code(c) => c }
+    }
+}
+
+@derive(http.Api)
+pub service ApiR2Checks {
+    @http.post(path: "/big", body_plan: .Spool, max_body: 1000)
+    @http.raw_body(data)
+    fn big(data: Vec<u8>) -> str
+
+    @http.get(path: "/typed")
+    @http.headers(num: "X-Num")
+    @http.cookies(tok: "tok")
+    fn typed(num: u64, tok: Option<u64>, q: Option<str>) -> str fails { ApiTupleErr, ApiRateErr }
+
+    @http.post(path: "/form")
+    @http.form(creds)
+    fn form_in(creds: ApiLoginForm) -> str
+
+    @http.get(path: "/head-only")
+    @http.request(h)
+    fn head_only(h: RequestHead) -> str
+
+    @http.post(path: "/pipe-cap", body_plan: .Pipe)
+    @http.request(req)
+    fn pipe_cap(req: Request) -> str
+}
+
+priv layer ApiR2ChecksLive: ApiR2Checks {
+    fn big(data: Vec<u8>) -> str { "n=${data.len()}" }
+    fn typed(num: u64, _tok: Option<u64>, _q: Option<str>) -> str fails { ApiTupleErr, ApiRateErr } {
+        if num == 1u64 { fail ApiTupleErr.Code(410u16) }
+        if num == 2u64 { fail ApiRateErr { retry_after: 1u64 } }
+        "ok"
+    }
+    fn form_in(creds: ApiLoginForm) -> str { creds.user.clone() }
+    fn head_only(_h: RequestHead) -> str { "ok" }
+    fn pipe_cap(_req: Request) -> str { "ok" }
+}
+
+test "derive(http.Api) R2: Spool clamps to Config.max_body, redacts 400 values, tuple err, wildcard leading /, App param prefix" {
+    provide { ApiR2ChecksLive, ApiR2Checks.App, http.Exchange.FromApp } {
+        // Spool max_body=1000 must clamp to Config.max_body=6 while buffered in RAM.
+        let srv: TestServer = TestServer.new(Config { max_body: 6u64 })?
+        assert srv.call(TestReq.post("/big").body_text("123456")).status == 200u16
+        assert srv.call(TestReq.post("/big").body_text("1234567")).status == 413u16
+        assert srv.call(TestReq.post("/pipe-cap").body_text("123456")).status == 200u16
+        assert srv.call(TestReq.post("/pipe-cap").body_text("1234567")).status == 413u16
+
+        // Invalid header/cookie values must NOT be echoed into 400 ProblemDetails.
+        let rh = call_req(TestReq.get("/typed").header("X-Num", "SECRET_HDR_99"))
+        assert rh.status == 400u16
+        let rh_txt = rh.body_text()?
+        assert !std.text.contains(rh_txt, "SECRET_HDR_99")
+
+        let rc = call_req(TestReq.get("/typed").header("X-Num", "3").header("Cookie", "tok=SECRET_CK_88"))
+        assert rc.status == 400u16
+        let rc_txt = rc.body_text()?
+        assert !std.text.contains(rc_txt, "SECRET_CK_88")
+
+        // Form error says "form field" rather than "query parameter".
+        let rf = call_req(TestReq.post("/form").body_text("user=only"))
+        assert rf.status == 400u16
+        let rf_txt = rf.body_text()?
+        assert std.text.contains(rf_txt, "form field")
+
+        // Tuple enum variant as non-final error in multi-error fails.
+        assert call_req(TestReq.get("/typed").header("X-Num", "1")).status == 410u16
+        assert call_req(TestReq.get("/typed").header("X-Num", "2")).status == 429u16
+
+        // GET with RequestHead stays BodyPlan.Discard (rejects non-empty body with 413).
+        assert call_req(TestReq.get("/head-only")).status == 200u16
+        assert call_req(TestReq.get("/head-only").body_text("x")).status == 413u16
+
+        // Standalone {T}.App.routes refuses parameterized prefix (use @http.mount instead).
+        let rb: RouterBuilder = RouterBuilder.new()
+        rb.push_prefix("/tenants/{tid}")?
+        let refused_pfx: bool = (try App.routes(mut rb)) is .Err(_)
+        assert refused_pfx
+    }
+
+    // Wildcard: single trailing slash allowed, leading/double slashes rejected with 404.
+    provide { ApiRootLive, ApiRoot.App } {
+        assert call_req(TestReq.get("/api/docs/")).status == 200u16
+        assert call_req(TestReq.get("/api/docs//")).status == 404u16
+        assert call_req(TestReq.get("/api//")).status == 404u16
+        assert call_req(TestReq.get("/api//etc/passwd")).status == 404u16
+    }
+    // Attacker-supplied query and form keys are not echoed on malformed value escapes.
+    provide { ApiR2ChecksLive, ApiR2Checks.App } {
+        let rq = call_req(TestReq.get("/typed?SECRET_QKEY_77=%ZZ").header("X-Num", "3"))
+        assert rq.status == 400u16
+        assert !std.text.contains(rq.body_text()?, "SECRET_QKEY_77")
+        let rfk = call_req(TestReq.post("/form").body_text("SECRET_FKEY_66=%ZZ"))
+        assert rfk.status == 400u16
+        assert !std.text.contains(rfk.body_text()?, "SECRET_FKEY_66")
+    }
+}
+
+// ── 4. Per-op Url shorthands + Option B Client + edge cases ──────────────────────────────────
+
+/// Edge fixture for generated client URL joining, cookie accumulation, header order, receiver
+/// name collisions, and unfiltered raw responses.
+@derive(http.Api)
+@http.api(prefix: "/edge")
+pub service ApiClientEdge {
+    @http.get(path: "/")
+    @http.cookies(first: "ca", second: "cb")
+    @http.request(req)
+    fn root(
+        c: Option<str>,
+        u: Option<str>,
+        first: Option<str>,
+        second: Option<str>,
+        req: Request,
+    ) -> str
+
+    @http.post(path: "/form")
+    @http.form(creds)
+    @http.headers(ct: "Content-Type")
+    @http.request(req)
+    fn form_ct(creds: ApiLoginForm, ct: str, req: Request) -> str
+
+    @http.get(path: "/teapot", kind: .Reply)
+    fn teapot() -> Response
+
+    @http.get(path: "/blob")
+    fn blob() -> With<Vec<u8>>
+
+    @http.head(path: "/blob-head")
+    fn blob_head() -> With<()>
+
+    @http.get(path: "/cookie-merge")
+    @http.headers(raw_cookie: "Cookie")
+    @http.cookies(sid: "sid")
+    @http.request(req)
+    fn cookie_merge(raw_cookie: Option<str>, sid: Option<str>, req: Request) -> str
+}
+
+priv layer ApiClientEdgeLive: ApiClientEdge {
+    fn root(
+        c: Option<str>,
+        u: Option<str>,
+        first: Option<str>,
+        second: Option<str>,
+        req: Request,
+    ) -> str {
+        let cs: str = c ?? ""
+        let us: str = u ?? ""
+        let fs: str = first ?? ""
+        let ss: str = second ?? ""
+        let ck: str = req.header("Cookie") ?? ""
+        "${cs}|${us}|${fs}|${ss}|${ck}"
+    }
+
+    fn form_ct(creds: ApiLoginForm, _ct: str, req: Request) -> str {
+        let ct_h: str = req.header("Content-Type") ?? "none"
+        "${creds.user}:${ct_h}"
+    }
+
+    fn teapot() -> Response {
+        Response.text(418u16, "edge-teapot")
+    }
+
+    fn blob() -> With<Vec<u8>> {
+        let data: Vec<u8> = [7u8, 8u8]
+        With.ok(data).with_header("X-Blob", "yes")
+    }
+
+    fn blob_head() -> With<()> {
+        With.new(200u16, ()).with_header("X-Head", "1")
+    }
+
+    fn cookie_merge(_raw_cookie: Option<str>, _sid: Option<str>, req: Request) -> str {
+        req.header("Cookie") ?? "none"
+    }
+}
+
+test "derive(http.Api) per-op Url shorthands match Url.of" {
+    let hu = ApiHello.Url {}
+    assert hu.index() == "/"
+    assert hu.health() == "/health"
+    assert hu.index() == hu.of(ApiHello.Route.Index)
+    assert hu.health() == hu.of(ApiHello.Route.Health)
+
+    let tu = ApiTodos.Url { prefix: "/app" }
+    let page = ApiPage { limit: 10u64, cursor: .Some("c 1") }
+    let tget = tu.get(5u64, .Some(true), .Some(ApiSort.Asc), page)
+    assert tget == "/app/5?done=true&sort=asc&limit=10&cursor=c%201"
+    assert tget == tu.of(ApiTodos.Route.Get {
+        id: 5u64,
+        done: .Some(true),
+        sort: .Some(ApiSort.Asc),
+        page: ApiPage { limit: 10u64, cursor: .Some("c 1") },
+    })
+    let empty_tags: Vec<str> = []
+    assert tu.search(empty_tags, .None) == "/app/search"
+    assert tu.search(empty_tags, .None) == tu.of(ApiTodos.Route.Search { tags: [], q: .None })
+    assert tu.raw_bytes() == "/app/raw"
+    assert tu.raw_bytes() == tu.of(ApiTodos.Route.RawBytes)
+    assert tu.file_by_name("dir/doc.txt") == "/app/files/dir%2Fdoc.txt"
+    assert tu.get(5u64, .None, .None, ApiPage { limit: 10u64, cursor: .None })
+        == tu.of(ApiTodos.Route.Get {
+            id: 5u64,
+            done: .None,
+            sort: .None,
+            page: ApiPage { limit: 10u64, cursor: .None },
+        })
+
+    let ru = ApiRoot.Url {}
+    let iu = ApiOrgItems.Url {}
+    assert iu.show(42u64) == "/42"
+    assert iu.show(42u64) == iu.of(ApiOrgItems.Route.Show { id: 42u64 })
+    assert ru.v1_items("a/b", iu.show(42u64)) == "/api/v1/orgs/a%2Fb/items/42"
+    assert ru.v1_items("a/b", iu.show(42u64)) == ru.of(ApiRoot.Route.V1Items { org: "a/b", rest: iu.show(42u64) })
+    assert ru.spa("a/../b c") == "/api/a/%2E%2E/b%20c"
+    assert ru.spa("a/../b c") == ru.of(ApiRoot.Route.Spa { path: "a/../b c" })
+    assert ru.spa("/evil.com/x") == "/api/evil.com/x"
+    assert ru.spa("/evil.com/x") == ru.of(ApiRoot.Route.Spa { path: "/evil.com/x" })
+    assert ru.hand("/ping") == "/api/hand/ping"
+    assert ru.hand("/ping") == ru.of(ApiRoot.Route.Hand { rest: "/ping" })
+    assert ru.login() == "/api/login"
+    assert ru.login() == ru.of(ApiRoot.Route.Login)
+
+    let eu = ApiClientEdge.Url { prefix: "/app" }
+    assert eu.root(.Some("cv"), .Some("uv")) == eu.of(ApiClientEdge.Route.Root { c: .Some("cv"), u: .Some("uv") })
+    assert eu.root(.Some("cv"), .Some("uv")) == "/app/edge?c=cv&u=uv"
+}
+
+test "derive(http.Api) Hello Client round-trips With<str> and str over Call.Loopback" {
+    provide { ApiHelloLive, ApiHello.App } {
+        provide { http.Call.Loopback } {
+            let c = ApiHello.Client { base: "http://local" }
+            let w: With<str> = c.index()?
+            assert w.status == 200u16
+            assert w.header("X-Service") == .Some("hello")
+            assert w.body == "hello"
+            assert c.health()? == "ok"
+
+            let slash = ApiHello.Client { base: "http://local/" }
+            let w2: With<str> = slash.index()?
+            assert w2.status == 200u16 && w2.body == "hello"
+            assert slash.health()? == "ok"
+        }
+    }
+}
+
+test "derive(http.Api) Todos Client round-trips bodies, headers, cookies, queries, and errors" {
+    provide { ApiTodosLive, ApiTodos.App } {
+        provide { http.Call.Loopback } {
+            let c = ApiTodos.Client { base: "http://local" }
+
+            let todo: ApiTodo = c.get(
+                42u64,
+                .Some(true),
+                .Some(ApiSort.Desc),
+                ApiPage { limit: 5u64, cursor: .None },
+                "acme",
+                .Some("xyz"),
+            )?
+            assert todo.id == 42u64 && todo.tenant == "acme" && todo.sid == "xyz" && todo.limit == 5u64
+
+            assert (try c.get(0u64, .None, .None, ApiPage { limit: 20u64, cursor: .None }, "acme", .None)) is .Err(ClientError.Response { status: 404u16, kind: ResponseError.Status, .. })
+            assert (try c.get(99u64, .None, .None, ApiPage { limit: 20u64, cursor: .None }, "acme", .None)) is .Err(ClientError.Response { status: 418u16, kind: ResponseError.Status, .. })
+
+            let created: With<ApiTodo> = c.create(ApiCreateTodo { title: "buy milk" })?
+            assert created.status == 201u16
+            assert created.header("Location") == .Some("/1")
+            assert created.body == ApiTodo { id: 1u64, title: "buy milk", tenant: "t", sid: "", limit: 0u64 }
+
+            let _ = c.remove(5u64)?
+
+            let tags: Vec<str> = ["a", "b"]
+            let searched: str = c.search(tags, .Some("second"), ApiSearchReq { needle: "hi" })?
+            assert searched == "a,b|second|hi"
+
+            let bytes: Vec<u8> = c.raw_bytes()?
+            assert bytes.len() == 3u64 && bytes[0u64] == 65u8 && bytes[1u64] == 66u8 && bytes[2u64] == 67u8
+
+            let payload: Vec<u8> = [49u8, 50u8, 51u8, 52u8]
+            let up: str = c.upload(payload)?
+            assert up == "len=4"
+
+            let resp: ClientResponse = c.inspect()?
+            assert resp.status == 200u16
+            assert resp.text()? == "none"
+        }
+    }
+}
+
+test "derive(http.Api) Root Client covers form, dual raw/JSON hook, mounts, and SPA wildcard" {
+    provide { ApiRootLive, ApiRoot.App } {
+        provide { http.Call.Loopback } {
+            let root = ApiRoot.Client { base: "http://local" }
+
+            let logged: str = root.login(ApiLoginForm { user: "kit", pass: "ok!" })?
+            assert logged == "kit:ok!"
+
+            let raw_text: str = "{\"title\":\"paid\"}"
+            let raw_len: u64 = raw_text.len()
+            let raw_bytes: [u8] = raw_text
+            let echo: ApiHookEcho = root.hook("t=1", raw_bytes)?
+            assert echo == ApiHookEcho { sig: "t=1", raw_len: raw_len, title: "paid" }
+
+            let child_base: str = root.v1_items("acme")
+            assert child_base == "http://local/api/v1/orgs/acme/items"
+            let org_client = ApiOrgItems.Client { base: child_base }
+            let shown: str = org_client.show(7u64)?
+            assert shown == "v1-acme:7"
+
+            let encoded_base: str = root.v1_items("a/b")
+            assert encoded_base == "http://local/api/v1/orgs/a%2Fb/items"
+
+            assert root.hand() == "http://local/api/hand"
+
+            let spa_body: str = root.spa("docs/intro.html")?
+            assert spa_body == "spa:docs/intro.html"
+        }
+    }
+}
+
+test "derive(http.Api) Extras Client omits RequestHead and sends explicit body" {
+    provide { ApiExtrasLive, ApiExtras.App } {
+        provide { http.Call.Loopback } {
+            let c = ApiExtras.Client { base: "http://local" }
+            let w: With<()> = c.ping(.Some("ok"), .Some("s1"))?
+            assert w.status == 204u16
+            assert w.header("X-Echo") == .Some("ok:s1:GET")
+
+            let body: str = c.explicit_body(ApiCreateTodo { title: "hi" })?
+            assert body == "hi"
+        }
+    }
+}
+
+test "derive(http.Api) Client edge cases: collisions, cookies, header order, raw response, and errors" {
+    provide { ApiClientEdgeLive, ApiClientEdge.App } {
+        provide { http.Call.Loopback } {
+            let c = ApiClientEdge.Client { base: "http://local" }
+            let echoed: str = c.root(.Some("cv"), .Some("uv"), .Some("1"), .Some("2"))?
+            assert echoed == "cv|uv|1|2|ca=1; cb=2"
+
+            let form_out: str = c.form_ct(ApiLoginForm { user: "kit", pass: "x" }, "application/vnd.custom+form")?
+            assert form_out == "kit:application/vnd.custom+form"
+
+            let raw_resp: ClientResponse = c.teapot()?
+            assert raw_resp.status == 418u16
+            assert raw_resp.text()? == "edge-teapot"
+
+            let blob: With<Vec<u8>> = c.blob()?
+            assert blob.status == 200u16
+            assert blob.header("X-Blob") == .Some("yes")
+            assert blob.body.len() == 2u64 && blob.body[0u64] == 7u8 && blob.body[1u64] == 8u8
+
+            let head: With<()> = c.blob_head()?
+            assert head.status == 200u16
+            assert head.header("X-Head") == .Some("1")
+
+            let ec: ApiContract = ApiClientEdge.contract()
+            assert ec.endpoints.len() == 6u64
+            assert ec.endpoints[2].operation == "teapot" && ec.endpoints[2].route_kind == RouteKind.Reply
+
+            assert (try c.form_ct(ApiLoginForm { user: "kit", pass: "x" }, "bad\r\n")) is .Err(ClientError.Request { kind: RequestError.InvalidHeader { .. }, .. })
+            assert (try c.root(.None, .None, .Some("x; admin=1"), .None)) is .Err(ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { .. } }, .. })
+            assert (try c.root(.None, .None, .Some("a b"), .None)) is .Err(ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { .. } }, .. })
+            assert (try c.root(.None, .None, .Some("\"x\""), .None)) is .Err(ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { .. } }, .. })
+            assert (try c.root(.None, .None, .Some("a,b"), .None)) is .Err(ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { .. } }, .. })
+            assert (try c.root(.None, .None, .Some("a\\b"), .None)) is .Err(ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { .. } }, .. })
+            assert (try c.root(.None, .None, .Some("é"), .None)) is .Err(ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { .. } }, .. })
+
+            let merged_empty: str = c.cookie_merge(.Some(""), .Some("new"))?
+            assert merged_empty == "sid=new"
+            let merged_trail: str = c.cookie_merge(.Some("a=1;"), .Some("new"))?
+            assert merged_trail == "a=1; sid=new"
+            let merged_dup: str = c.cookie_merge(.Some("sid=old; a=1; sid=old2"), .Some("new"))?
+            assert merged_dup == "a=1; sid=new"
+            let merged_none: str = c.cookie_merge(.None, .Some("new"))?
+            assert merged_none == "sid=new"
+            let merged_long: str = c.cookie_merge(.Some("k00=vxxxx; k01=vxxxx; k02=vxxxx; k03=vxxxx; k04=vxxxx; k05=vxxxx; k06=vxxxx; k07=vxxxx; k08=vxxxx; k09=vxxxx; k10=vxxxx; k11=vxxxx; k12=vxxxx; k13=vxxxx; k14=vxxxx; k15=vxxxx; k16=vxxxx; k17=vxxxx; k18=vxxxx; k19=vxxxx; k20=vxxxx; k21=vxxxx; k22=vxxxx; k23=vxxxx"), .Some("new"))?
+            assert merged_long.len() > 128u64
+            assert merged_long == "k00=vxxxx; k01=vxxxx; k02=vxxxx; k03=vxxxx; k04=vxxxx; k05=vxxxx; k06=vxxxx; k07=vxxxx; k08=vxxxx; k09=vxxxx; k10=vxxxx; k11=vxxxx; k12=vxxxx; k13=vxxxx; k14=vxxxx; k15=vxxxx; k16=vxxxx; k17=vxxxx; k18=vxxxx; k19=vxxxx; k20=vxxxx; k21=vxxxx; k22=vxxxx; k23=vxxxx; sid=new"
+
+            let off_none: bool = try {
+                let _ = c.cookie_merge(.None, .Some("ab;c"))?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { name, at, .. } }, .. } =>
+                        name == "Cookie" && at == 6u64,
+                    _ => false,
+                },
+            }
+            assert off_none
+            let off_existing: bool = try {
+                let _ = c.cookie_merge(.Some("a=1"), .Some("ab;c"))?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { name, at, .. } }, .. } =>
+                        name == "Cookie" && at == 11u64,
+                    _ => false,
+                },
+            }
+            assert off_existing
+            let off_replaced: bool = try {
+                let _ = c.cookie_merge(.Some("sid=old"), .Some("ab;c"))?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { name, at, .. } }, .. } =>
+                        name == "Cookie" && at == 6u64,
+                    _ => false,
+                },
+            }
+            assert off_replaced
+            let off_middle_replace: bool = try {
+                let _ = c.cookie_merge(.Some("a=1; sid=old; b=2"), .Some("ab;c"))?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { name, at, .. } }, .. } =>
+                        name == "Cookie" && at == 16u64,
+                    _ => false,
+                },
+            }
+            assert off_middle_replace
+
+            let bad_json_resp: ClientResponse = ClientResponse {
+                status: 200u16,
+                body: std.bytes.of_str("{\"id\":oops}"),
+            }
+            let bad_json_ok: bool = try {
+                let _ = With.from_client_json<ApiTodo>(move bad_json_resp)?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Response { status, body, kind: ResponseError.Decode { .. }, .. } =>
+                        status == 200u16 && body.view_of().eq(b"{\"id\":oops}"),
+                    _ => false,
+                },
+            }
+            assert bad_json_ok
+
+            // Invalid UTF-8 body fails With.from_client_text and preserves status, headers, and raw bytes.
+            let bad_text_hdrs: ClientHeaders = ClientHeaders.new()
+            bad_text_hdrs.set("X-Trace", "keep-me")?
+            let bad_text_bytes: Vec<u8> = [0xffu8, 0xfeu8]
+            let bad_text_resp: ClientResponse = ClientResponse {
+                status: 200u16,
+                headers: move bad_text_hdrs,
+                body: move bad_text_bytes,
+            }
+            let bad_text_ok: bool = try {
+                let _ = With.from_client_text(move bad_text_resp)?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Response { status, headers, body, kind: ResponseError.Decode { .. }, .. } =>
+                        status == 200u16
+                            && body.view_of().eq([0xffu8, 0xfeu8])
+                            && (headers.get("X-Trace") ?? "") == "keep-me",
+                    _ => false,
+                },
+            }
+            assert bad_text_ok
+
+            let bad_query_base = ApiClientEdge.Client { base: "http://local?x=1" }
+            assert (try bad_query_base.teapot()) is .Err(ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. })
+
+            let bad_frag_base = ApiClientEdge.Client { base: "http://local#frag" }
+            assert (try bad_frag_base.teapot()) is .Err(ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. })
+        }
+    }
+}
+
+test "derive(http.Api) client_mount_base joins origins, paths, and protocol-relative paths" {
+    assert http.internal.client_mount_base("http://local", "/") == "http://local/"
+    assert http.internal.client_mount_base("http://local/api", "/") == "http://local/api"
+    assert http.internal.client_mount_base("http://local/api/", "/") == "http://local/api"
+    assert http.internal.client_mount_base("http://local", "//evil.com") == "http://local/evil.com"
+    assert http.internal.client_mount_base("//evil.com/a://b", "/x") == "/evil.com/a://b/x"
+    assert http.internal.client_mount_base("/a://b", "/") == "/a://b"
+    assert http.internal.client_mount_base("http://local/api//", "/x") == "http://local/api/x"
+    assert http.internal.client_mount_base("http://local///", "/") == "http://local/"
+    assert http.internal.client_mount_base("/api//", "/x") == "/api/x"
+    assert http.internal.client_mount_base("/api//", "/") == "/api"
+    assert http.internal.client_mount_base("///", "/x") == "/x"
+    assert http.internal.client_mount_base("http://local/api", "//evil.com") == "http://local/api/evil.com"
+    assert http.internal.client_mount_base("/api", "//evil.com") == "/api/evil.com"
+    assert http.internal.client_mount_base("", "//evil.com") == "/evil.com"
+    assert http.internal.client_mount_base("http://local/api//", "/x?a=1") == "http://local/api/x?a=1"
+    assert http.internal.client_mount_base("http://local/api", "///") == "http://local/api"
+    assert http.internal.client_mount_base("/api", "//?a=1") == "/api?a=1"
+}
+
+// ── 5. Client edge coverage: raw [u8] auto-borrow, form+raw, HEAD (), JSON decode, receiver collisions ──
+
+@derive(http.Api)
+pub service ApiColLeaf {
+    @http.get(path: "/{c}")
+    fn col(c: str, c_self: str, c_self_0: str) -> str
+}
+
+priv layer ApiColLeafLive: ApiColLeaf {
+    fn col(c: str, c_self: str, c_self_0: str) -> str {
+        "${c}|${c_self}|${c_self_0}"
+    }
+}
+
+@derive(http.Api)
+@http.api(prefix: "/more")
+pub service ApiClientMore {
+    @http.post(path: "/form-raw")
+    @http.form(creds)
+    @http.raw_body(raw)
+    @http.request(req)
+    fn form_raw(creds: ApiLoginForm, raw: [u8], req: Request) -> str
+
+    @http.post(path: "/raw-ct")
+    @http.headers(ct: "Content-Type")
+    @http.raw_body(raw)
+    @http.request(req)
+    fn raw_ct(ct: str, raw: view [u8], req: Request) -> str
+
+    @http.head(path: "/head-empty")
+    fn head_empty() -> ()
+
+    @http.get(path: "/bad-json")
+    fn bad_json() -> ApiCreateTodo
+
+    @http.mount(path: "/inner/{u}")
+    fn inner(u: str, mut r: At<ApiColLeaf.Routes>) -> Response
+}
+
+priv layer ApiClientMoreLive: ApiClientMore {
+    fn form_raw(creds: ApiLoginForm, raw: [u8], req: Request) -> str {
+        let ct: str = req.header("Content-Type") ?? "none"
+        let body: str = std.bytes.to_str(raw) ?? ""
+        "${creds.user}|${creds.pass}|${body}|${ct}"
+    }
+
+    fn raw_ct(ct: str, raw: view [u8], req: Request) -> str {
+        let h: str = req.header("Content-Type") ?? "none"
+        let body: str = std.bytes.to_str(raw) ?? ""
+        "${ct}|${h}|${body}"
+    }
+
+    fn head_empty() -> () { () }
+
+    fn bad_json() -> ApiCreateTodo { ApiCreateTodo { title: "ok" } }
+
+    fn inner(u: str, mut r: At<ApiColLeaf.Routes>) -> Response {
+        let _ = u
+        provide { ApiColLeafLive } { ApiColLeaf.handle(mut r) }
+    }
+}
+
+priv layer BadJsonOverrideApp: App needs { App } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        App.routes(mut b)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if std.bytes.eq(req.path(), "/more/bad-json") {
+            return Response.text(200u16, "{not json")
+        }
+        App.handle(mut req)
+    }
+}
+
+test "derive(http.Api) Client covers raw [u8] auto-borrow, form+raw default CT, raw CT override, unit HEAD, and receiver collisions" {
+    provide { ApiClientMoreLive, ApiClientMore.App } {
+        provide { http.Call.Loopback } {
+            let c = ApiClientMore.Client { base: "http://local" }
+
+            let form_raw_vec: Vec<u8> = std.bytes.of_str("user=kit&pass=ok%21")
+            let form_raw_out: str = c.form_raw(form_raw_vec)?
+            assert form_raw_out == "kit|ok!|user=kit&pass=ok%21|application/x-www-form-urlencoded"
+
+            let raw_ct_vec: Vec<u8> = std.bytes.of_str("abc")
+            let raw_ct_out: str = c.raw_ct("application/vnd.raw+bin", raw_ct_vec)?
+            assert raw_ct_out == "application/vnd.raw+bin|application/vnd.raw+bin|abc"
+
+            let _ = c.head_empty()?
+
+            let valid: ApiCreateTodo = c.bad_json()?
+            assert valid.title == "ok"
+
+            let mu = ApiClientMore.Url {}
+            assert mu.inner("uv", "/leaf") == "/more/inner/uv/leaf"
+            let child_base: str = c.inner("uv")
+            assert child_base == "http://local/more/inner/uv"
+            let leaf_client = ApiColLeaf.Client { base: child_base }
+            let col_out: str = leaf_client.col("cv", "sv", "z0")?
+            assert col_out == "cv|sv|z0"
+            let lu = ApiColLeaf.Url { prefix: "/more" }
+            assert lu.col("cv", "sv", "z0") == "/more/cv?c_self=sv&c_self_0=z0"
+        }
+    }
+
+    provide { ApiClientMoreLive, ApiClientMore.App, BadJsonOverrideApp } {
+        provide { http.Call.Loopback } {
+            let c = ApiClientMore.Client { base: "http://local" }
+            let decode_failed: bool = try {
+                let _ = c.bad_json()?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Response { status, kind: ResponseError.Decode { .. }, .. } => status == 200u16,
+                    _ => false,
+                },
+            }
+            assert decode_failed
+        }
+    }
+}

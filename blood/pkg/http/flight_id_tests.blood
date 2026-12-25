@@ -1,0 +1,37 @@
+/// Cross-namespace tests for [[http.FlightId]] encapsulation and omitted [[http.Outcome]] defaults.
+namespace http.tests
+
+test "FlightId.new defaults to zero and preserves a caller tag" {
+    let default_id: http.FlightId = http.FlightId.new()
+    assert default_id.raw() == 0u64
+    assert http.FlightId.new(0u64).raw() == 0u64
+    assert http.FlightId.new(42u64).raw() == 42u64
+}
+
+test "Outcome variants omit flight and default it to zero" {
+    let pull = http.Outcome.Pull { head: http.ResponseHead.new(200u16) }
+    match pull {
+        .Pull { flight, .. } => assert flight.raw() == 0u64,
+        _ => assert false,
+    }
+    let sse = http.Outcome.Sse { head: http.ResponseHead.new(200u16) }
+    match sse {
+        .Sse { flight, .. } => assert flight.raw() == 0u64,
+        _ => assert false,
+    }
+    let pipe = http.Outcome.Pipe { upstream: http.ClientRequest.get("http://local/") }
+    match pipe {
+        .Pipe { flight, .. } => assert flight.raw() == 0u64,
+        _ => assert false,
+    }
+    let upgrade = http.Outcome.Upgrade { head: http.ResponseHead.new(101u16) }
+    match upgrade {
+        .Upgrade { flight, .. } => assert flight.raw() == 0u64,
+        _ => assert false,
+    }
+}
+
+test "FlightId equality compares raw tags" {
+    assert http.FlightId.new(7u64) == http.FlightId.new(7u64)
+    assert http.FlightId.new(7u64) != http.FlightId.new()
+}

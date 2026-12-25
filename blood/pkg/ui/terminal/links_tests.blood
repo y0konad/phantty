@@ -1,0 +1,377 @@
+namespace ui.terminal.links_tests
+
+test "safe URI schemes allow only http, https, file and mailto, case-insensitively" {
+    assert ui.terminal.is_safe_uri_scheme("http://example.com")
+    assert ui.terminal.is_safe_uri_scheme("https://example.com/a")
+    assert ui.terminal.is_safe_uri_scheme("file:///tmp/a.txt")
+    assert ui.terminal.is_safe_uri_scheme("mailto:kit@example.com")
+    assert ui.terminal.is_safe_uri_scheme("HTTPS://EXAMPLE.COM")
+    assert !ui.terminal.is_safe_uri_scheme("javascript:alert(1)")
+    assert !ui.terminal.is_safe_uri_scheme("JaVaScRiPt:alert(1)")
+    assert !ui.terminal.is_safe_uri_scheme("data:text/html,<b>x</b>")
+    assert !ui.terminal.is_safe_uri_scheme("vbscript:msgbox(1)")
+    assert !ui.terminal.is_safe_uri_scheme("ftp://example.com/file")
+    assert !ui.terminal.is_safe_uri_scheme("")
+    assert !ui.terminal.is_safe_uri_scheme("http://example.com\nnext")
+    assert !ui.terminal.is_safe_uri_scheme("http://example.com\x07bell")
+}
+
+test "balanced parentheses URLs and trailing punctuation trim cleanly" {
+    let line: str = "(https://example.com/a_(b))."
+    let out: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(line, "/repo", mut out)
+    assert out.len() == 1u64
+    let .Some(link) = out.get_cloned(0u64) else { assert false; return }
+    let want: str = "https://example.com/a_(b)"
+    assert link.start_byte == 1u64 && link.end_byte == 1u64 + want.len()
+    match link.target {
+        ui.terminal.LinkTarget.Url(url) => assert url == want
+        _ => assert false
+    }
+
+    let punct: str = "see https://example.com/path.,;:!? now"
+    let out2: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(punct, "/repo", mut out2)
+    assert out2.len() == 1u64
+    let .Some(link2) = out2.get_cloned(0u64) else { assert false; return }
+    match link2.target {
+        ui.terminal.LinkTarget.Url(url) => assert url == "https://example.com/path"
+        _ => assert false
+    }
+
+    let quoted: str = "\"https://example.com/x\"."
+    let out3: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(quoted, "/repo", mut out3)
+    assert out3.len() == 1u64
+    let .Some(link3) = out3.get_cloned(0u64) else { assert false; return }
+    match link3.target {
+        ui.terminal.LinkTarget.Url(url) => assert url == "https://example.com/x"
+        _ => assert false
+    }
+}
+
+test "dangerous schemes produce no links and URLs are never re-matched as paths" {
+    let bad: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links("javascript:alert(1)", "/repo", mut bad)
+    assert bad.len() == 0u64
+    let bad2: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links("data:text/html,<b>x</b>", "/repo", mut bad2)
+    assert bad2.len() == 0u64
+    let bad3: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links("vbscript:msgbox(1)", "/repo", mut bad3)
+    assert bad3.len() == 0u64
+
+    let url: str = "http://host:8080/path"
+    let out: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(url, "/repo", mut out)
+    assert out.len() == 1u64
+    let .Some(link) = out.get_cloned(0u64) else { assert false; return }
+    match link.target {
+        ui.terminal.LinkTarget.Url(found) => assert found == url
+        _ => assert false
+    }
+    assert link.start_byte == 0u64 && link.end_byte == url.len()
+
+    let file_url: str = "open file:///tmp/a.txt now"
+    let out2: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(file_url, "/repo", mut out2)
+    assert out2.len() == 1u64
+    let .Some(link2) = out2.get_cloned(0u64) else { assert false; return }
+    match link2.target {
+        ui.terminal.LinkTarget.Url(found) => assert found == "file:///tmp/a.txt"
+        _ => assert false
+    }
+}
+
+test "path colon, parenthesized and Python traceback forms resolve against cwd" {
+    let line: str = "pkg/vt/ops.blood:42:9"
+    let out: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(line, "/repo", mut out)
+    assert out.len() == 1u64
+    let .Some(link) = out.get_cloned(0u64) else { assert false; return }
+    assert link.start_byte == 0u64 && link.end_byte == line.len()
+    match link.target {
+        ui.terminal.LinkTarget.File { path, line: line_no, col } => {
+            assert path == "/repo/pkg/vt/ops.blood"
+            assert line_no is .Some(ln) && ln == 42u64
+            assert col is .Some(cn) && cn == 9u64
+        }
+        _ => assert false
+    }
+
+    let abs_line: str = "/abs/path.rs:10"
+    let out_abs: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(abs_line, "/repo", mut out_abs)
+    assert out_abs.len() == 1u64
+    let .Some(abs_link) = out_abs.get_cloned(0u64) else { assert false; return }
+    match abs_link.target {
+        ui.terminal.LinkTarget.File { path, line: line_no, col } => {
+            assert path == "/abs/path.rs"
+            assert line_no is .Some(ln) && ln == 10u64
+            assert col is .None
+        }
+        _ => assert false
+    }
+
+    let dot_line: str = "./foo.ts:3"
+    let out_dot: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(dot_line, "/repo", mut out_dot)
+    assert out_dot.len() == 1u64
+    let .Some(dot_link) = out_dot.get_cloned(0u64) else { assert false; return }
+    match dot_link.target {
+        ui.terminal.LinkTarget.File { path, line: line_no, col } => {
+            assert path == "/repo/foo.ts"
+            assert line_no is .Some(ln) && ln == 3u64
+            assert col is .None
+        }
+        _ => assert false
+    }
+
+    let paren_line: str = "src/a.ts(12,4)"
+    let out_p: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(paren_line, "/proj", mut out_p)
+    assert out_p.len() == 1u64
+    let .Some(p_link) = out_p.get_cloned(0u64) else { assert false; return }
+    match p_link.target {
+        ui.terminal.LinkTarget.File { path, line: line_no, col } => {
+            assert path == "/proj/src/a.ts"
+            assert line_no is .Some(ln) && ln == 12u64
+            assert col is .Some(cn) && cn == 4u64
+        }
+        _ => assert false
+    }
+
+    let paren_one: str = "src/a.ts(12)"
+    let out_p1: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(paren_one, "/proj", mut out_p1)
+    assert out_p1.len() == 1u64
+    let .Some(p1_link) = out_p1.get_cloned(0u64) else { assert false; return }
+    match p1_link.target {
+        ui.terminal.LinkTarget.File { path, line: line_no, col } => {
+            assert path == "/proj/src/a.ts"
+            assert line_no is .Some(ln) && ln == 12u64
+            assert col is .None
+        }
+        _ => assert false
+    }
+
+    let py_line: str = "File \"foo/bar.py\", line 9"
+    let out_py: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(py_line, "/proj", mut out_py)
+    assert out_py.len() == 1u64
+    let .Some(py_link) = out_py.get_cloned(0u64) else { assert false; return }
+    assert py_link.start_byte == 0u64 && py_link.end_byte == py_line.len()
+    match py_link.target {
+        ui.terminal.LinkTarget.File { path, line: line_no, col } => {
+            assert path == "/proj/foo/bar.py"
+            assert line_no is .Some(ln) && ln == 9u64
+            assert col is .None
+        }
+        _ => assert false
+    }
+}
+
+test "OSC 7 file URI cwds strip hosts and decode spaces" {
+    assert ui.terminal.strip_file_uri_cwd("file://mac/home/alice/repo") == "/home/alice/repo"
+    assert ui.terminal.strip_file_uri_cwd("file://localhost/home/alice/repo") == "/home/alice/repo"
+    assert ui.terminal.strip_file_uri_cwd("file:///home/alice/repo") == "/home/alice/repo"
+    assert ui.terminal.strip_file_uri_cwd("file://mac/home/alice/My%20Proj") == "/home/alice/My Proj"
+    assert ui.terminal.strip_file_uri_cwd("/plain/path") == "/plain/path"
+
+    let line: str = "pkg/vt/ops.blood:42:9"
+    let out: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(line, "file://mac/home/alice/repo", mut out)
+    assert out.len() == 1u64
+    let .Some(link) = out.get_cloned(0u64) else { assert false; return }
+    match link.target {
+        ui.terminal.LinkTarget.File { path, line: line_no, col } => {
+            assert path == "/home/alice/repo/pkg/vt/ops.blood"
+            assert line_no is .Some(ln) && ln == 42u64
+            assert col is .Some(cn) && cn == 9u64
+        }
+        _ => assert false
+    }
+}
+
+test "multiple links on one line are sorted and never overlap" {
+    let line: str = "see https://example.com/a and pkg/vt/ops.blood:7:2 plus src/a.ts(12,4)"
+    let out: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(line, "/repo", mut out)
+    assert out.len() == 3u64
+    assert out[0u64].start_byte < out[1u64].start_byte
+    assert out[1u64].start_byte < out[2u64].start_byte
+    assert out[0u64].end_byte <= out[1u64].start_byte
+    assert out[1u64].end_byte <= out[2u64].start_byte
+    let .Some(l0) = out.get_cloned(0u64) else { assert false; return }
+    let .Some(l1) = out.get_cloned(1u64) else { assert false; return }
+    let .Some(l2) = out.get_cloned(2u64) else { assert false; return }
+    match l0.target {
+        ui.terminal.LinkTarget.Url(url) => assert url == "https://example.com/a"
+        _ => assert false
+    }
+    match l1.target {
+        ui.terminal.LinkTarget.File { path, line: line_no, col } => {
+            assert path == "/repo/pkg/vt/ops.blood"
+            assert line_no is .Some(ln) && ln == 7u64
+            assert col is .Some(cn) && cn == 2u64
+        }
+        _ => assert false
+    }
+    match l2.target {
+        ui.terminal.LinkTarget.File { path, line: line_no, col } => {
+            assert path == "/repo/src/a.ts"
+            assert line_no is .Some(ln) && ln == 12u64
+            assert col is .Some(cn) && cn == 4u64
+        }
+        _ => assert false
+    }
+}
+
+test "degenerate tokens are rejected" {
+    let out: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(":1 42 123:4 12:34", "/repo", mut out)
+    assert out.len() == 0u64
+    let out2: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links("   ...   ", "/repo", mut out2)
+    assert out2.len() == 0u64
+}
+
+test "detect_link_at finds hits and misses" {
+    let line: str = "go https://example.com/x now"
+    let url: str = "https://example.com/x"
+    let start: u64 = 3u64
+    let end: u64 = start + url.len()
+    let hit = ui.terminal.detect_link_at(line, "/repo", start)
+    let .Some(link) = hit else { assert false; return }
+    match link.target {
+        ui.terminal.LinkTarget.Url(found) => assert found == url
+        _ => assert false
+    }
+    let hit2 = ui.terminal.detect_link_at(line, "/repo", start + 4u64)
+    assert hit2 is .Some(_)
+    assert ui.terminal.detect_link_at(line, "/repo", 0u64) is .None
+    assert ui.terminal.detect_link_at(line, "/repo", end) is .None
+    assert ui.terminal.detect_link_at(line, "/repo", line.len() - 1u64) is .None
+
+    let path_line: str = "err pkg/a.blood:5:1!"
+    let phit = ui.terminal.detect_link_at(path_line, "/repo", 6u64)
+    let .Some(plink) = phit else { assert false; return }
+    match plink.target {
+        ui.terminal.LinkTarget.File { path, line: line_no, col } => {
+            assert path == "/repo/pkg/a.blood"
+            assert line_no is .Some(ln) && ln == 5u64
+            assert col is .Some(cn) && cn == 1u64
+        }
+        _ => assert false
+    }
+    assert ui.terminal.detect_link_at(path_line, "/repo", 0u64) is .None
+    assert ui.terminal.detect_link_at(path_line, "/repo", path_line.len() - 1u64) is .None
+}
+
+test "percent decoding handles hex and UTF-8 and rejects NUL control and invalid UTF-8" {
+    assert ui.terminal.strip_file_uri_cwd("file://host/home/alice/a%23b%2Fc") == "/home/alice/a#b/c"
+    assert ui.terminal.strip_file_uri_cwd("file:///tmp/caf%C3%A9") == "/tmp/café"
+    assert ui.terminal.strip_file_uri_cwd("file:///tmp/bad%00path") == ""
+    assert ui.terminal.strip_file_uri_cwd("file:///tmp/bad%0Apath") == ""
+    assert ui.terminal.strip_file_uri_cwd("file:///tmp/bad%FFutf8") == ""
+}
+
+test "file links reject host:port and label:num and allow trailing diagnostic colons" {
+    let rej: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links("connect localhost:8080 error:12 warn:3 foo(12)", "/repo", mut rej)
+    assert rej.len() == 0u64
+
+    let diag: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links("src/a.c:12:4: error: expected ';'", "/repo", mut diag)
+    assert diag.len() == 1u64
+    let .Some(l0) = diag.get_cloned(0u64) else { assert false; return }
+    assert l0.start_byte == 0u64 && l0.end_byte == 12u64
+    match l0.target {
+        ui.terminal.LinkTarget.File { path, line, col } => {
+            assert path == "/repo/src/a.c" && line == .Some(12u64) && col == .Some(4u64)
+        }
+        _ => assert false,
+    }
+
+    let diag2: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links("main.rs:9: warning", "/repo", mut diag2)
+    assert diag2.len() == 1u64
+    let .Some(l1) = diag2.get_cloned(0u64) else { assert false; return }
+    assert l1.start_byte == 0u64 && l1.end_byte == 9u64
+}
+
+test "detect_link_at matches detect_links across every offset and handles lazy cwd and mixed case" {
+    let line: str = "see HTTPS://EXAMPLE.COM/a and ./src/Main.RS:12:3 and /abs/file.ts(7) and File \"rel/app.py\", line 42 end"
+    let cwd: str = "FILE://host/repo/sub%20dir/"
+    let all: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links(line, cwd, mut all)
+    assert all.len() == 4u64
+
+    let off: u64 = 0u64
+    while off <= line.len() {
+        let want: Option<ui.terminal.DetectedLink> = .None
+        for link in all {
+            if off >= link.start_byte && off < link.end_byte {
+                want = .Some(link.clone())
+                break
+            }
+        }
+        assert ui.terminal.detect_link_at(line, cwd, off) == want
+        off += 1u64
+    }
+    assert ui.terminal.detect_link_at(line, cwd, std.u64.MAX) is .None
+    assert ui.terminal.is_safe_uri_scheme("MaIlTo:dev@example.com")
+    assert ui.terminal.is_safe_uri_scheme("HTTP://example.com")
+    assert !ui.terminal.is_safe_uri_scheme("1http://example.com")
+
+    // Plain line without links and absolute-only link leave cwd resolution lazy.
+    let none_out: Vec<ui.terminal.DetectedLink> = Vec.new<ui.terminal.DetectedLink>()
+    ui.terminal.detect_links("no links here at all", "file://host/unused%20cwd", mut none_out)
+    assert none_out.len() == 0u64
+    assert ui.terminal.detect_link_at("at /abs/foo.blood:9 now", "file://host/unused%20cwd", 5u64) is .Some(_)
+}
+
+test "dot-slash paths stay relative while unprefixed rooted paths and drive cwds stay rooted" {
+    let cases: [(str, str, str); 28] = [
+        (".//a.c:12", "/home/u", "/home/u/a.c"),
+        (".///./a.c:12", "/home/u", "/home/u/a.c"),
+        ("././/a.c:12", "/", "/a.c"),
+        ("./~foo.ts:1", "/home/u", "/home/u/~foo.ts"),
+        (".//~foo.ts:1", "/home/u", "/home/u/~foo.ts"),
+        ("./\\foo.ts:1", "/home/u", "/home/u/\\foo.ts"),
+        ("File \"./C:/foo.py\", line 1", "/home/u", "/home/u/C:/foo.py"),
+        ("File \"./C:\\foo.py\", line 1", "/home/u", "/home/u/C:\\foo.py"),
+        ("./~foo.ts:1", "", "./~foo.ts"),
+        ("File \"./C:/foo.py\", line 1", "", "./C:/foo.py"),
+        ("File \"./C:\", line 1", "", "./C:"),
+        ("File \"./C:foo.py\", line 1", "", "./C:foo.py"),
+        ("File \".//C:foo.py\", line 1", "", "./C:foo.py"),
+        ("File \"./C:foo.py\", line 1", "file://host/bad\npath", "./C:foo.py"),
+        ("File \"./C:foo.py\", line 1", "/home/u", "/home/u/C:foo.py"),
+        (".//a.c:12", "", "a.c"),
+        ("a.c:12", ".//proj///", "proj/a.c"),
+        ("a.c:12", ".//~proj", "./~proj/a.c"),
+        ("a.c:12", "./C:/", "./C:/a.c"),
+        ("a.c:12", ".//C:///", "./C:/a.c"),
+        ("a.c:12", "./C:", "./C:/a.c"),
+        ("a.c:12", "./C:sub", "./C:sub/a.c"),
+        ("a.c:12", ".///", "./a.c"),
+        // Unprefixed paths stay unjoined; an unprefixed drive cwd stays rooted.
+        ("/abs/a.c:1", "/home/u", "/abs/a.c"),
+        ("~/a.c:1", "/home/u", "~/a.c"),
+        ("File \"C:/a.py\", line 1", "/home/u", "C:/a.py"),
+        ("File \"C:foo.py\", line 1", "", "C:foo.py"),
+        ("a.c:12", "C:/", "C:/a.c"),
+    ]
+    for i in 0u64..cases.len() {
+        let (line, cwd, want) = cases[i]
+        let out: Vec<ui.terminal.DetectedLink> = Vec.new()
+        ui.terminal.detect_links(line, cwd, mut out)
+        assert out.len() == 1u64
+        let .Some(link) = out.get_cloned(0u64) else { assert false; return }
+        match link.target {
+            .File { path, .. } => assert path == want,
+            _ => assert false,
+        }
+    }
+}

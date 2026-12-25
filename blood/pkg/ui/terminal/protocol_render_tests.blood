@@ -1,0 +1,802 @@
+/// End-to-end headless tests wiring `pkg/vt` protocol features (Kitty graphics, `U+10EEEE`
+/// placeholders, animations, `ESC _ 25a1` custom glyphs, `DECDWL`/`DECDHL`, extended OSC, and
+/// tmux control mode) through `PaneState` and `view_pane`.
+namespace ui.terminal
+
+priv const prt_TRIANGLE_GLYF_B64: str = "AAEAZABkA4QDhAACAAABAQEB9P5wAyADhPzgAAA="
+
+priv struct PrtApp {
+    pane: PaneState,
+}
+
+priv fn prt_app_draw(app: PrtApp, mut v: ui.View<u8>) {
+    view_pane(app.pane, mut v)
+}
+
+priv fn prt_approx(a: f32, b: f32) -> bool {
+    let d: f32 = a - b
+    d >= -0.05 && d <= 0.05
+}
+
+priv fn prt_metrics(scale: f32) -> CellMetrics {
+    CellMetrics {
+        cell_w: 10.0,
+        cell_h: 20.0,
+        ascent: 15.0,
+        descent: 5.0,
+        pad_x: 4.0,
+        pad_y: 6.0,
+        scale_factor: scale,
+    }
+}
+
+priv fn prt_feed_bytes(mut s: PaneState, data: [u8], now_ns: u64, mut actions: Vec<PaneAction>) {
+    s.feed(data, now_ns, mut actions)
+}
+
+priv fn prt_feed_str(mut s: PaneState, text: str, now_ns: u64, mut actions: Vec<PaneAction>) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    s.feed(b.view_of(), now_ns, mut actions)
+}
+
+priv fn prt_feed_kitty_raw(mut s: PaneState, ctrl: str, payload: [u8], now_ns: u64) {
+    let b64: str = std.text.with_capacity(payload.len() * 2u64 + 4u64)
+    if payload.len() > 0u64 {
+        std.enc.push_base64(mut b64, payload, payload.len(), std.enc.Base64.Standard)
+    }
+    let seq: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctrl.len() + b64.len() + 8u64)
+    seq.push_str("\x1b_G")
+    seq.push_str(ctrl)
+    if b64.len() > 0u64 {
+        seq.push_byte(';')
+        seq.push_str(b64)
+    }
+    seq.push_str("\x1b\\")
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.feed(seq.view_of(), now_ns, mut actions)
+}
+
+priv fn prt_solid_rgba(pixels: u64, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(pixels * 4u64)
+    let i: u64 = 0u64
+    while i < pixels {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+        i += 1u64
+    }
+    out
+}
+
+priv fn prt_sync_fake(mut s: PaneState, mut next_id: u32) -> (u64, u64, u64) {
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    s.plan_media_sync(mut ops)
+    let uploads: u64 = 0u64
+    let replaces: u64 = 0u64
+    let releases: u64 = 0u64
+    let results: Vec<MediaUploadResult> = Vec.new<MediaUploadResult>()
+    for op in move ops {
+        match move op {
+            .Upload { slot_key, .. } => {
+                let id: ui.ImageId = ui.ImageId { raw: next_id }
+                next_id += 1u32
+                uploads += 1u64
+                results.push(MediaUploadResult { slot_key, image_id: id })
+            }
+            .Replace { slot_key, image_id, .. } => {
+                replaces += 1u64
+                results.push(MediaUploadResult { slot_key, image_id })
+            }
+            .Release { .. } => {
+                releases += 1u64
+            }
+        }
+    }
+    if uploads > 0u64 || replaces > 0u64 || releases > 0u64 {
+        s.commit_media_sync(results.view_of())
+    }
+    (uploads, replaces, releases)
+}
+
+priv fn prt_step(move s: PaneState) -> (PrtApp, ui.Scene<u8>, ui.Window) {
+    let w: ui.Scene<u8> = ui.Scene.open<u8>(512u64, 400.0, 200.0)
+    w.prefer(.Instant)
+    let sh: ui.Window = ui.Window.headless(.Dark)
+    let app: PrtApp = PrtApp { pane: move s }
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 10.0 }, prt_app_draw)
+    (move app, move w, move sh)
+}
+
+test "view_pane emits bg/fg Kitty ImageInst layers, sets overlay flag, and demotes on overlays" {
+    let s: PaneState = PaneState.new(6u64, 20u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let px: Vec<u8> = prt_solid_rgba(4u64, 255u8, 40u8, 80u8, 255u8)
+    prt_feed_kitty_raw(mut s, "a=T,i=1,f=32,s=2,v=2,c=2,r=1,z=-1,C=1,q=2", px.view_of(), 10u64)
+    prt_feed_kitty_raw(mut s, "a=T,i=2,f=32,s=2,v=2,c=3,r=2,z=1,C=1,q=2", px.view_of(), 20u64)
+    assert s.has_pending_media_sync()
+
+    let next_id: u32 = 10u32
+    let (up, rep, rel) = prt_sync_fake(mut s, mut next_id)
+    assert up == 2u64 && rep == 0u64 && rel == 0u64
+    assert !s.has_pending_media_sync()
+
+    let (app, w, sh) = prt_step(move s)
+    assert sh.core.fb.images.len() == 2u64
+    let im_bg: ui.engine.ImageInst = sh.core.fb.images[0u64]
+    let im_fg: ui.engine.ImageInst = sh.core.fb.images[1u64]
+    assert im_bg.image == 10u32 && (im_bg.flags & ui.engine.QUAD_OVERLAY) == 0u32
+    assert im_fg.image == 11u32 && (im_fg.flags & ui.engine.QUAD_OVERLAY) == ui.engine.QUAD_OVERLAY
+    let rb = std.simd.f32x4.to_array(im_bg.rect)
+    assert prt_approx(rb[0u64], 4.0) && prt_approx(rb[1u64], 6.0)
+    assert prt_approx(rb[2u64], 20.0) && prt_approx(rb[3u64], 20.0)
+    let rf = std.simd.f32x4.to_array(im_fg.rect)
+    assert prt_approx(rf[2u64], 30.0) && prt_approx(rf[3u64], 40.0)
+
+    // Opening SafePaste demotes foreground Kitty images out of the modal overlay pass.
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    app.pane.handle_input(PaneInput.Paste("echo a\necho b\n\x03"), 30u64, mut actions)
+    assert app.pane.overlay is Overlay.SafePaste(_)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 10.0 }, prt_app_draw)
+    assert sh.core.fb.images.len() == 2u64
+    assert (sh.core.fb.images[0u64].flags & ui.engine.QUAD_OVERLAY) == 0u32
+    assert (sh.core.fb.images[1u64].flags & ui.engine.QUAD_OVERLAY) == 0u32
+
+    // Opening Find also demotes foreground Kitty images out of the modal overlay pass.
+    app.pane.overlay = Overlay.None
+    app.pane.set_find_query("x")
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 10.0 }, prt_app_draw)
+    assert (sh.core.fb.images[1u64].flags & ui.engine.QUAD_OVERLAY) == 0u32
+
+    // Dismissing overlays restores QUAD_OVERLAY; plan_release_media frees both slots and marks resync needed.
+    app.pane.overlay = Overlay.None
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 10.0 }, prt_app_draw)
+    assert (sh.core.fb.images[1u64].flags & ui.engine.QUAD_OVERLAY) == ui.engine.QUAD_OVERLAY
+    let rel_ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    app.pane.plan_release_media(mut rel_ops)
+    assert rel_ops.len() == 2u64
+    assert app.pane.media_cache.len() == 0u64
+    assert app.pane.has_pending_media_sync()
+    w.close()
+}
+
+test "view_pane suppresses U+10EEEE virtual placeholder glyphs while drawing the sliced image" {
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let px: Vec<u8> = prt_solid_rgba(32u64, 30u8, 160u8, 220u8, 255u8)
+    prt_feed_kitty_raw(mut s, "a=t,i=7,f=32,s=8,v=4,q=2", px.view_of(), 10u64)
+    let empty: Vec<u8> = Vec.new<u8>()
+    prt_feed_kitty_raw(mut s, "a=p,i=7,p=2,U=1,c=2,r=1,z=0,q=2", empty.view_of(), 20u64)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("\x1b[38;5;7m\x1b[58;5;2m")
+    let _ = buf.push_scalar(KITTY_PLACEHOLDER_CP)
+    let _ = buf.push_scalar(0x0305u32)
+    let _ = buf.push_scalar(0x0305u32)
+    let _ = buf.push_scalar(KITTY_PLACEHOLDER_CP)
+    buf.push_str("\x1b[0mZ")
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_bytes(mut s, buf.view_of(), 30u64, mut actions)
+
+    let next_id: u32 = 1u32
+    let (up, _, _) = prt_sync_fake(mut s, mut next_id)
+    assert up == 1u64
+
+    let (_, w, sh) = prt_step(move s)
+    assert sh.core.fb.images.len() == 1u64
+    // Only the trailing "Z" emits a text run; the two U+10EEEE placeholders are suppressed.
+    assert sh.core.fb.runs.len() == 1u64
+    let rr = std.simd.f32x4.to_array(sh.core.fb.runs[0u64].rect)
+    assert prt_approx(rr[0u64], 24.0)
+    w.close()
+}
+
+test "PaneState tick advances Kitty animation in place via Replace and delete releases slot" {
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let px1: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+    let px2: Vec<u8> = [0u8, 255u8, 0u8, 255u8]
+    let empty: Vec<u8> = Vec.new<u8>()
+    prt_feed_kitty_raw(mut s, "a=T,i=5,f=32,s=1,v=1,c=1,r=1,C=1,q=2", px1.view_of(), 100u64)
+    prt_feed_kitty_raw(mut s, "a=f,i=5,f=32,s=1,v=1,z=40,q=2", px2.view_of(), 110u64)
+    prt_feed_kitty_raw(mut s, "a=a,i=5,r=1,z=40,s=3,q=2", empty.view_of(), 120u64)
+
+    let next_id: u32 = 50u32
+    let (u0, r0, d0) = prt_sync_fake(mut s, mut next_id)
+    assert u0 == 1u64 && r0 == 0u64 && d0 == 0u64
+
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let t0: u64 = 1_000_000_000u64
+    s.tick(t0, mut actions)
+    let .Some(dl) = s.next_animation_deadline_ns() else { assert false; return }
+    assert dl > t0
+
+    s.tick(dl + 1_000_000u64, mut actions)
+    assert s.has_pending_media_sync()
+    let (u1, r1, d1) = prt_sync_fake(mut s, mut next_id)
+    assert u1 == 0u64 && r1 == 1u64 && d1 == 0u64
+    assert s.media_cache.len() == 1u64
+
+    // Delete all placements & image data -> rev bumps and slot is released.
+    prt_feed_kitty_raw(mut s, "a=d,d=A,q=2", empty.view_of(), dl + 2_000_000u64)
+    assert s.has_pending_media_sync()
+    let (u2, r2, d2) = prt_sync_fake(mut s, mut next_id)
+    assert u2 == 0u64 && r2 == 0u64 && d2 == 1u64
+    assert s.media_cache.len() == 0u64
+
+    // Non-cell-dirty transmit-only mutation (a=t) advances kitty_revision and is noticed by feed.
+    let rev_before: u64 = s.term.kitty_revision()
+    prt_feed_kitty_raw(mut s, "a=t,i=9,f=32,s=1,v=1,q=2", px1.view_of(), dl + 3_000_000u64)
+    assert s.term.kitty_revision() > rev_before
+    assert s.media.kitty_rev == s.term.kitty_revision()
+}
+
+test "custom glyph renders fallback spans pre-sync, GPU image post-sync, honors width=2 and scale" {
+    let base: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    base.set_metrics(prt_metrics(1.0), 14.0)
+    let a0: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut base, "  A", 10u64, mut a0)
+    let (_, wb, shb) = prt_step(move base)
+    let base_quads: u64 = shb.core.fb.quads.len()
+    wb.close()
+
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let seq: std.bytes.Bytes = std.bytes.Bytes.new()
+    seq.push_str("\x1b_25a1;r;cp=e123;width=2;")
+    seq.push_str(prt_TRIANGLE_GLYF_B64)
+    seq.push_str("\x1b\\\u{e123}A")
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_bytes(mut s, seq.view_of(), 20u64, mut actions)
+    assert s.media.glyph_entries.len() == 1u64
+    assert s.has_pending_media_sync()
+
+    // Pre-sync: fallback paint_rect spans emitted; trailing "A" sits at col 2 (x = 4 + 20 = 24).
+    let (app, w, sh) = prt_step(move s)
+    assert sh.core.fb.images.len() == 0u64
+    assert sh.core.fb.quads.len() > base_quads
+    assert sh.core.fb.runs.len() == 1u64
+    let ra = std.simd.f32x4.to_array(sh.core.fb.runs[0u64].rect)
+    assert prt_approx(ra[0u64], 24.0)
+
+    // Post-sync: custom glyph renders as a single GPU ImageInst spanning 2 * cw x ch.
+    let next_id: u32 = 20u32
+    let (up, rep, rel) = prt_sync_fake(mut app.pane, mut next_id)
+    assert up == 1u64 && rep == 0u64 && rel == 0u64
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 10.0 }, prt_app_draw)
+    assert sh.core.fb.images.len() == 1u64
+    assert sh.core.fb.images[0u64].image == 20u32
+    let rg = std.simd.f32x4.to_array(sh.core.fb.images[0u64].rect)
+    assert prt_approx(rg[0u64], 4.0) && prt_approx(rg[2u64], 20.0) && prt_approx(rg[3u64], 20.0)
+    assert sh.core.fb.runs.len() == 1u64
+    let ra2 = std.simd.f32x4.to_array(sh.core.fb.runs[0u64].rect)
+    assert prt_approx(ra2[0u64], 24.0)
+
+    // Changing DPI scale invalidates and plans a 2x-dimension glyph upload.
+    app.pane.set_metrics(prt_metrics(2.0), 14.0)
+    assert app.pane.has_pending_media_sync()
+    let ops2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    app.pane.plan_media_sync(mut ops2)
+    let saw_40x40: bool = false
+    let oi: u64 = 0u64
+    while oi < ops2.len() {
+        if ops2[oi] is .Upload { width, height, .. } && width == 40u32 && height == 40u32 {
+            saw_40x40 = true
+        }
+        oi += 1u64
+    }
+    assert saw_40x40
+
+    // Direct glyph clear is detected on empty feed via glyph_revision.
+    app.pane.term.sink.glyphs.clear_all()
+    let empty: Vec<u8> = Vec.new<u8>()
+    prt_feed_bytes(mut app.pane, empty.view_of(), 30u64, mut actions)
+    assert app.pane.media.glyph_entries.len() == 0u64
+    assert app.pane.has_pending_media_sync()
+    w.close()
+}
+
+test "same-row cached custom glyph followed by unsynced fallback custom glyph renders both" {
+    let base: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    base.set_metrics(prt_metrics(1.0), 14.0)
+    let a0: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut base, "   A", 10u64, mut a0)
+    let (_, wb, shb) = prt_step(move base)
+    let base_quads: u64 = shb.core.fb.quads.len()
+    wb.close()
+
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let def1: std.bytes.Bytes = std.bytes.Bytes.new()
+    def1.push_str("\x1b_25a1;r;cp=e123;width=2;")
+    def1.push_str(prt_TRIANGLE_GLYF_B64)
+    def1.push_str("\x1b\\\u{e123}")
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_bytes(mut s, def1.view_of(), 20u64, mut actions)
+    let (app, w, sh) = prt_step(move s)
+    let next_id: u32 = 30u32
+    let (up, rep, rel) = prt_sync_fake(mut app.pane, mut next_id)
+    assert up == 1u64 && rep == 0u64 && rel == 0u64
+
+    // Define a second custom glyph without syncing, then print cached + unsynced + "A" on one row.
+    let def2: std.bytes.Bytes = std.bytes.Bytes.new()
+    def2.push_str("\x1b_25a1;r;cp=e124;width=1;")
+    def2.push_str(prt_TRIANGLE_GLYF_B64)
+    def2.push_str("\x1b\\\r\u{e123}\u{e124}A")
+    prt_feed_bytes(mut app.pane, def2.view_of(), 30u64, mut actions)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 10.0 }, prt_app_draw)
+    assert sh.core.fb.images.len() == 1u64
+    assert sh.core.fb.images[0u64].image == 30u32
+    let rg = std.simd.f32x4.to_array(sh.core.fb.images[0u64].rect)
+    assert prt_approx(rg[0u64], 4.0) && prt_approx(rg[2u64], 20.0) && prt_approx(rg[3u64], 20.0)
+    assert sh.core.fb.quads.len() > base_quads
+    assert sh.core.fb.runs.len() == 1u64
+    let ra = std.simd.f32x4.to_array(sh.core.fb.runs[0u64].rect)
+    assert prt_approx(ra[0u64], 34.0)
+    w.close()
+}
+
+test "DECDWL and DECDHL scale width, font size, slide bottom half, and remap pointer columns" {
+    let s: PaneState = PaneState.new(5u64, 20u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s, "\x1b#6AB\r\n\x1b#3Hi\r\n\x1b#4Hi\r\nAB", 10u64, mut actions)
+    assert s.snap.rows[0u64].line_size is vt.LineSize.DoubleWidth
+    assert s.snap.rows[1u64].line_size is vt.LineSize.DoubleHeightTop
+    assert s.snap.rows[2u64].line_size is vt.LineSize.DoubleHeightBottom
+    assert s.snap.rows[3u64].line_size is vt.LineSize.Single
+
+    let (app, w, sh) = prt_step(move s)
+    // Row 0: 2 per-cell runs ("A" at 4, "B" at 24); Row 1: 2 runs @ 28pt; Row 2: 2 runs @ 28pt shifted by -20 (0 slides); Row 3: 1 run ("AB") @ 14pt.
+    assert sh.core.fb.runs.len() == 7u64
+    let r0a = std.simd.f32x4.to_array(sh.core.fb.runs[0u64].rect)
+    let r0b = std.simd.f32x4.to_array(sh.core.fb.runs[1u64].rect)
+    assert prt_approx(r0a[0u64], 4.0) && prt_approx(r0b[0u64], 24.0)
+    assert sh.core.fb.runs[0u64].size_milli == 224u16
+    assert sh.core.fb.runs[2u64].size_milli == 448u16
+    assert sh.core.fb.runs[4u64].size_milli == 448u16
+    assert sh.core.fb.runs[6u64].size_milli == 224u16
+    assert w.slab.v.decl.slides.len() == 0u64
+    assert prt_approx(std.simd.f32x2.to_array(sh.core.fb.runs[2u64].shift)[1u64], 0.0)
+    assert prt_approx(std.simd.f32x2.to_array(sh.core.fb.runs[4u64].shift)[1u64], -20.0)
+    assert prt_approx(std.simd.f32x2.to_array(sh.core.fb.runs[5u64].shift)[1u64], -20.0)
+
+    // Pointer click at raw col 2 on DECDWL row 0 maps to logical col 1; on Single row 3 stays col 2.
+    app.pane.handle_input(PaneInput.PointerDown { button: .Left, col: 2u64, row: 0u64, x_pt: 24.0, y_pt: 10.0, clicks: .Single, mods: vt.KeyMods.none() }, 20u64, mut actions)
+    if app.pane.drag is DragState.LocalSelecting { anchor, .. } {
+        assert anchor.col == 1u64
+    } else {
+        assert false
+    }
+    app.pane.handle_input(PaneInput.PointerUp { button: .Left, col: 2u64, row: 0u64, x_pt: 24.0, y_pt: 10.0, mods: vt.KeyMods.none() }, 21u64, mut actions)
+    app.pane.handle_input(PaneInput.PointerDown { button: .Left, col: 2u64, row: 3u64, x_pt: 24.0, y_pt: 70.0, clicks: .Single, mods: vt.KeyMods.none() }, 22u64, mut actions)
+    if app.pane.drag is DragState.LocalSelecting { anchor, .. } {
+        assert anchor.col == 2u64
+    } else {
+        assert false
+    }
+    w.close()
+}
+
+test "extended OSC selection colors, iTerm2 cwd/copy, Kitty notifications, and tmux -CC forward cleanly" {
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s, "abcdef\x1b]17;#112233\x07\x1b]19;#445566\x1b\\\x1b]17;?\x07\x1b]19;?\x1b\\", 10u64, mut actions)
+    assert s.selection_bg_override == .Some(Srgb { r: 0x11u8, g: 0x22u8, b: 0x33u8 })
+    assert s.selection_fg_override == .Some(Srgb { r: 0x44u8, g: 0x55u8, b: 0x66u8 })
+    let saw_17: bool = false
+    let saw_19: bool = false
+    for act in move actions {
+        if act is PaneAction.SendBytes(b) {
+            let txt: str = b.to_str() ?? ""
+            if txt == "\x1b]17;rgb:1111/2222/3333\x07" { saw_17 = true }
+            if txt == "\x1b]19;rgb:4444/5555/6666\x1b\\" { saw_19 = true }
+        }
+    }
+    assert saw_17 && saw_19
+
+    // Selecting "bc" with selection_fg_override splits the ASCII run into 3 segments ("a", "bc", "def").
+    s.term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(0u64, 1u64),
+        focus: vt.AbsPoint.new(0u64, 2u64),
+        kind: .Char,
+    })
+    let a_sel: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s, "", 15u64, mut a_sel)
+    let (app, w, sh) = prt_step(move s)
+    assert sh.core.fb.runs.len() == 3u64
+    let s_back: PaneState = move app.pane
+    w.close()
+
+    // Reset OSC 117/119, then OSC 21 selection_background set + queries.
+    let a2: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s_back, "\x1b]117\x07\x1b]119\x1b\\", 20u64, mut a2)
+    assert s_back.selection_bg_override is .None
+    assert s_back.selection_fg_override is .None
+
+    let a3: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s_back, "\x1b]21;selection_background=#aabbcc;selection_foreground=?;selection_background=?\x1b\\", 30u64, mut a3)
+    assert s_back.selection_bg_override == .Some(Srgb { r: 0xAAu8, g: 0xBBu8, b: 0xCCu8 })
+    let saw_21: bool = false
+    for act in move a3 {
+        if act is PaneAction.SendBytes(b) {
+            let txt: str = b.to_str() ?? ""
+            if txt.contains("selection_foreground=") && txt.contains("selection_background=rgb:aaaa/bbbb/cccc") {
+                saw_21 = true
+            }
+        }
+    }
+    assert saw_21
+
+    // iTerm2 CurrentDir, valid Copy (plus unpadded), malformed base64, invalid UTF-8.
+    let a4: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(
+        mut s_back,
+        "\x1b]1337;CurrentDir=/work/demo\x07\x1b]1337;Copy=:aGVsbG8=\x07\x1b]1337;Copy=:!!!\x07\x1b]1337;Copy=:/+8=\x07",
+        40u64,
+        mut a4,
+    )
+    let saw_cwd: bool = false
+    let copy_count: u64 = 0u64
+    let copied_hello: bool = false
+    for act in move a4 {
+        match move act {
+            .CwdChanged(d) => { if d == "/work/demo" { saw_cwd = true } }
+            .CopyText(t) => {
+                copy_count += 1u64
+                if t == "hello" { copied_hello = true }
+            }
+            _ => {}
+        }
+    }
+    assert saw_cwd && s_back.snap_cwd == "/work/demo"
+    assert copy_count == 1u64 && copied_hello
+
+    // OSC 99 notification and tmux -CC control event are forwarded.
+    let a5: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s_back, "\x1b]99;i=n1:d=1:p=title;Build done\x1b\\\x1bP1000p%output %1 hi\r\n\x1b\\", 50u64, mut a5)
+    let saw_notif: bool = false
+    let saw_tmux: bool = false
+    for act in move a5 {
+        match move act {
+            .OscExt(vt.OscExtEvent.KittyNotification { notification, .. }) => {
+                if notification.done && notification.id == "n1" && notification.payload == "Build done" {
+                    saw_notif = true
+                }
+            }
+            .TmuxControl(_) => { saw_tmux = true }
+            _ => {}
+        }
+    }
+    assert saw_notif && saw_tmux
+}
+
+test "plain ASCII pane incurs zero pending media sync, images, slides, or animation deadlines" {
+    let s: PaneState = PaneState.new(6u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s, "hello world\r\nsecond line", 10u64, mut actions)
+    assert !s.has_pending_media_sync()
+    assert s.next_animation_deadline_ns() is .None
+    assert s.media.draws.len() == 0u64
+    assert s.media.glyph_entries.len() == 0u64
+    assert s.media_cache.len() == 0u64
+    s.tick(20_000_000u64, mut actions)
+    assert s.next_animation_deadline_ns() is .None
+    let (_, w, sh) = prt_step(move s)
+    assert sh.core.fb.images.len() == 0u64
+    assert w.slab.v.decl.slides.len() == 0u64
+    w.close()
+}
+
+test "DEC 2026 sync hold pauses media sync and stages selection color overrides until release" {
+    let s: PaneState = PaneState.new(6u64, 20u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let px: Vec<u8> = prt_solid_rgba(4u64, 255u8, 0u8, 0u8, 255u8)
+    prt_feed_kitty_raw(mut s, "a=T,i=1,f=32,s=2,v=2,C=1,q=2", px.view_of(), 10u64)
+    let next_id: u32 = 1u32
+    let (u0, _, _) = prt_sync_fake(mut s, mut next_id)
+    assert u0 == 1u64 && !s.has_pending_media_sync()
+
+    // Enter DEC 2026, update selection colors, query OSC 21, and replace Kitty image 1 with image 2.
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(
+        mut s,
+        "\x1b[?2026h\x1b]17;#112233\x07\x1b]19;#445566\x07\x1b]21;selection_background=?\x1b\\\x1b_Ga=d,d=I,i=1,q=2\x1b\\",
+        20u64,
+        mut acts,
+    )
+    prt_feed_kitty_raw(mut s, "a=T,i=2,f=32,s=2,v=2,C=1,q=2", px.view_of(), 25u64)
+
+    // Published overrides and media sync stay frozen while held; OSC 21 query sees staged live color.
+    assert s.selection_bg_override is .None
+    assert s.selection_fg_override is .None
+    assert !s.has_pending_media_sync()
+    let held_ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    s.plan_media_sync(mut held_ops)
+    assert held_ops.len() == 0u64 && s.media_cache.len() == 1u64
+
+    let saw_live_21: bool = false
+    for act in move acts {
+        if act is PaneAction.SendBytes(b) {
+            let txt: str = b.to_str() ?? ""
+            if txt.contains("selection_background=rgb:11/22/33") || txt.contains("selection_background=rgb:1111/2222/3333") {
+                saw_live_21 = true
+            }
+        }
+    }
+    assert saw_live_21
+
+    // Exiting DEC 2026 publishes selection colors and unlocks media sync.
+    let acts2: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s, "\x1b[?2026l", 30u64, mut acts2)
+    assert s.selection_bg_override == .Some(Srgb { r: 0x11u8, g: 0x22u8, b: 0x33u8 })
+    assert s.selection_fg_override == .Some(Srgb { r: 0x44u8, g: 0x55u8, b: 0x66u8 })
+    assert s.has_pending_media_sync()
+    let (u1, _, d1) = prt_sync_fake(mut s, mut next_id)
+    assert u1 == 1u64 && d1 == 1u64
+}
+
+test "Kitty direct placement preserves natural size and aspect ratio after resize_with_pixels" {
+    let s: PaneState = PaneState.new(6u64, 20u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    s.term.resize_with_pixels(vt.GridSize { rows: 6u64, cols: 20u64 }, .Some(vt.PixelSize.new(200u32, 120u32)))
+    let px4x4: Vec<u8> = prt_solid_rgba(16u64, 10u8, 20u8, 30u8, 255u8)
+    let px4x8: Vec<u8> = prt_solid_rgba(32u64, 10u8, 20u8, 30u8, 255u8)
+    prt_feed_kitty_raw(mut s, "a=T,i=1,f=32,s=4,v=4,C=1,q=2", px4x4.view_of(), 10u64)
+    prt_feed_kitty_raw(mut s, "a=T,i=2,f=32,s=4,v=8,c=2,C=1,q=2", px4x8.view_of(), 20u64)
+    prt_feed_kitty_raw(mut s, "a=T,i=3,f=32,s=4,v=4,r=1,C=1,q=2", px4x4.view_of(), 30u64)
+    assert s.media.draws.len() == 3u64
+    assert prt_approx(s.media.draws[0u64].w_pt, 4.0) && prt_approx(s.media.draws[0u64].h_pt, 4.0)
+    assert prt_approx(s.media.draws[1u64].w_pt, 20.0) && prt_approx(s.media.draws[1u64].h_pt, 40.0)
+    assert prt_approx(s.media.draws[2u64].w_pt, 20.0) && prt_approx(s.media.draws[2u64].h_pt, 20.0)
+}
+
+test "off-screen Kitty animation clears tracker and skips advancing frames" {
+    let s: PaneState = PaneState.new(3u64, 10u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let px: Vec<u8> = prt_solid_rgba(1u64, 255u8, 0u8, 0u8, 255u8)
+    prt_feed_kitty_raw(mut s, "a=T,i=1,f=32,s=1,v=1,C=1,q=2", px.view_of(), 10u64)
+    prt_feed_kitty_raw(mut s, "a=f,i=1,f=32,s=1,v=1,z=10,q=2", px.view_of(), 11u64)
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s, "\x1b_Ga=a,i=1,s=3,r=1,z=10,q=2\x1b\\", 12u64, mut acts)
+    s.tick(1_000_000u64, mut acts)
+    assert s.media.draws.len() == 1u64
+    assert s.next_animation_deadline_ns() is .Some(_)
+
+    // Scroll the image completely off-screen into scrollback.
+    prt_feed_str(mut s, "\r\n\r\n\r\n\r\n\r\n\r\n", 2_000_000u64, mut acts)
+    assert s.media.draws.len() == 0u64
+    let frame_before: u32 = s.term.sink.kitty.images[0u64].current_frame
+    s.tick(50_000_000u64, mut acts)
+    assert s.next_animation_deadline_ns() is .None
+    assert s.term.sink.kitty.images[0u64].current_frame == frame_before
+}
+
+test "odd-width DECDWL uses floor effective cols and clamps pointer columns" {
+    let s: PaneState = PaneState.new(4u64, 7u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    // Leave col 6 of row 1 blank so the block cursor sits on an empty cell rather than splitting row 1's run.
+    prt_feed_str(mut s, "ABCDEFG\x1b#6\r\n123456", 10u64, mut acts)
+    // 7 cols -> effective 3 visible cells on DECDWL (0, 1, 2).
+    assert se_remap_col_for_size(7u64, .DoubleWidth, 6u64) == 2u64
+    assert se_remap_col_for_size(7u64, .DoubleWidth, 5u64) == 2u64
+    assert se_remap_ptr_col(s, 0u64, 6u64) == 2u64
+    assert se_term_row_line_size(s.term, 0u64) is vt.LineSize.DoubleWidth
+    assert se_term_row_line_size(s.term, 1u64) is vt.LineSize.Single
+    let (_, w, sh) = prt_step(move s)
+    // Row 0 emits 3 per-cell runs ("A" @ 4, "B" @ 24, "C" @ 44); row 1 emits 1 ASCII run ("123456").
+    assert sh.core.fb.runs.len() == 4u64
+    assert prt_approx(std.simd.f32x4.to_array(sh.core.fb.runs[0u64].rect)[0u64], 4.0)
+    assert prt_approx(std.simd.f32x4.to_array(sh.core.fb.runs[1u64].rect)[0u64], 24.0)
+    assert prt_approx(std.simd.f32x4.to_array(sh.core.fb.runs[2u64].rect)[0u64], 44.0)
+    w.close()
+}
+
+test "custom glyph layout uses stored snapshot cell width after registration changes or clear" {
+    let s: PaneState = PaneState.new(4u64, 10u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    // Print U+E010 before registering -> stored width is 1, so X is at col 1.
+    prt_feed_str(mut s, "\u{e010}X", 10u64, mut acts)
+    assert s.snap_wide_pua.len() == 0u64
+    // Register U+E010 with width=2 afterwards -> existing cell stays width 1.
+    let reg2: std.bytes.Bytes = std.bytes.Bytes.new()
+    reg2.push_str("\x1b_25a1;r;cp=e010;width=2;")
+    reg2.push_str(prt_TRIANGLE_GLYF_B64)
+    reg2.push_str("\x1b\\")
+    prt_feed_bytes(mut s, reg2.view_of(), 20u64, mut acts)
+    assert s.snap_wide_pua.len() == 0u64
+    let cs0: Vec<u64> = Vec.new<u64>()
+    let ce0: Vec<u64> = Vec.new<u64>()
+    let br0: Vec<u64> = Vec.new<u64>()
+    let txt0: str = ""
+    snap_row_text_and_cols(s.snap.rows[0u64], 0u64, 10u64, s.snap_width_method, s.snap_unmerged_ri.view_of(), s.snap_wide_pua.view_of(), mut txt0, mut br0, mut cs0, mut ce0)
+    assert txt0 == "\u{e010}X" && cs0[3u64] == 1u64
+
+    // Print U+E010 on row 1 while registered width=2 -> stored width is 2, Y is at col 2.
+    prt_feed_str(mut s, "\r\n\u{e010}Y", 30u64, mut acts)
+    assert s.snap_wide_pua.len() == 1u64
+    let next_id: u32 = 1u32
+    let _ = prt_sync_fake(mut s, mut next_id)
+
+    // Re-register with width=1 and then clear -> row 1 cell retains stored width 2, and sync releases glyph textures.
+    let reg1: std.bytes.Bytes = std.bytes.Bytes.new()
+    reg1.push_str("\x1b_25a1;r;cp=e010;width=1;")
+    reg1.push_str(prt_TRIANGLE_GLYF_B64)
+    reg1.push_str("\x1b\\\x1b_25a1;c\x1b\\")
+    prt_feed_bytes(mut s, reg1.view_of(), 40u64, mut acts)
+    assert s.snap_wide_pua.len() == 1u64
+    let cs1: Vec<u64> = Vec.new<u64>()
+    let ce1: Vec<u64> = Vec.new<u64>()
+    let br1: Vec<u64> = Vec.new<u64>()
+    let txt1: str = ""
+    snap_row_text_and_cols(s.snap.rows[1u64], 1u64, 10u64, s.snap_width_method, s.snap_unmerged_ri.view_of(), s.snap_wide_pua.view_of(), mut txt1, mut br1, mut cs1, mut ce1)
+    assert txt1 == "\u{e010}Y" && cs1[3u64] == 2u64
+    assert s.has_pending_media_sync()
+    let (_, _, rel) = prt_sync_fake(mut s, mut next_id)
+    assert rel > 0u64
+}
+
+test "DEC 2026 safety timeout unlocks media sync for republished frame" {
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let px: Vec<u8> = prt_solid_rgba(4u64, 0u8, 255u8, 0u8, 255u8)
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s, "\x1b[?2026h", 1_000u64, mut acts)
+    prt_feed_kitty_raw(mut s, "a=T,i=1,f=32,s=2,v=2,C=1,q=2", px.view_of(), 2_000u64)
+    assert !s.has_pending_media_sync()
+
+    // Advance past 1 s safety timeout -> snapshot republishes and media sync becomes allowed.
+    s.tick(2_000_000_000u64, mut acts)
+    assert s.term.modes().sync_output
+    assert s.has_pending_media_sync()
+    // Follow-up plain text read during the same hold sets snap_dirty without mutating media revisions;
+    // the timeout-published media sync must remain allowed.
+    prt_feed_str(mut s, "plain text", 2_000_001_000u64, mut acts)
+    assert s.has_pending_media_sync()
+    let next_id: u32 = 1u32
+    let (up, _, _) = prt_sync_fake(mut s, mut next_id)
+    assert up == 1u64
+}
+
+test "hidden Kitty animation stays paused even while a static Kitty image is visible" {
+    let s: PaneState = PaneState.new(4u64, 10u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let px: Vec<u8> = prt_solid_rgba(1u64, 255u8, 0u8, 0u8, 255u8)
+    prt_feed_kitty_raw(mut s, "a=T,i=1,f=32,s=1,v=1,C=1,q=2", px.view_of(), 10u64)
+    prt_feed_kitty_raw(mut s, "a=f,i=1,f=32,s=1,v=1,z=10,q=2", px.view_of(), 11u64)
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s, "\x1b_Ga=a,i=1,s=3,r=1,z=10,q=2\x1b\\", 12u64, mut acts)
+    s.tick(1_000_000u64, mut acts)
+    assert s.next_animation_deadline_ns() is .Some(_)
+
+    // Switch to alt screen and place a visible static image 2; primary animation 1 is hidden.
+    prt_feed_str(mut s, "\x1b[?1049h", 2_000_000u64, mut acts)
+    prt_feed_kitty_raw(mut s, "a=T,i=2,f=32,s=1,v=1,C=1,q=2", px.view_of(), 2_000_001u64)
+    assert s.media.draws.len() == 1u64
+    let f_before: u32 = s.term.sink.kitty.images[0u64].current_frame
+    s.tick(50_000_000u64, mut acts)
+    assert s.next_animation_deadline_ns() is .None
+    assert s.term.sink.kitty.images[0u64].current_frame == f_before
+}
+
+test "set_metrics seeds terminal pixel_size and OSC 19 query respects wire order before OSC 10" {
+    let s: PaneState = PaneState.new(5u64, 20u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    assert s.term.pixel_size() == .Some(vt.PixelSize.new(200u32, 100u32))
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    // Set fg to #112233, query OSC 19;?, then change fg to #aabbcc in one feed buffer.
+    prt_feed_str(mut s, "\x1b]10;#112233\x07\x1b]19;?\x07\x1b]10;#aabbcc\x07\x1b]19;?\x07", 10u64, mut acts)
+    let replies: Vec<str> = Vec.new<str>()
+    for act in move acts {
+        if act is PaneAction.SendBytes(b) {
+            replies.push(b.to_str() ?? "")
+        }
+    }
+    assert replies.len() == 2u64
+    assert replies[0u64] == "\x1b]19;rgb:1111/2222/3333\x07"
+    assert replies[1u64] == "\x1b]19;rgb:aaaa/bbbb/cccc\x07"
+}
+
+test "combining mark on width-2 custom PUA preserves 2-col layout width" {
+    let s: PaneState = PaneState.new(3u64, 10u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    let seq: std.bytes.Bytes = std.bytes.Bytes.new()
+    seq.push_str("\x1b_25a1;r;cp=e020;width=2;")
+    seq.push_str(prt_TRIANGLE_GLYF_B64)
+    seq.push_str("\x1b\\\u{e020}\u{0301}Z")
+    prt_feed_bytes(mut s, seq.view_of(), 10u64, mut acts)
+    assert s.snap_wide_pua.len() == 1u64
+    let (_, w, sh) = prt_step(move s)
+    // Custom glyph renders inline at col 0..2; trailing "Z" sits at col 2 (x = 4 + 20 = 24).
+    assert sh.core.fb.runs.len() == 1u64
+    assert prt_approx(std.simd.f32x4.to_array(sh.core.fb.runs[0u64].rect)[0u64], 24.0)
+    w.close()
+}
+
+test "due animation does not re-dirty DEC 2026 timeout snapshot before sync, and fallback memoization marks pane dirty" {
+    let s: PaneState = PaneState.new(4u64, 10u64, .Dark)
+    s.set_metrics(prt_metrics(1.0), 14.0)
+    let px: Vec<u8> = prt_solid_rgba(1u64, 255u8, 0u8, 0u8, 255u8)
+    prt_feed_kitty_raw(mut s, "a=T,i=1,f=32,s=1,v=1,C=1,q=2", px.view_of(), 10u64)
+    prt_feed_kitty_raw(mut s, "a=f,i=1,f=32,s=1,v=1,z=10,q=2", px.view_of(), 11u64)
+    let acts: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut s, "\x1b_Ga=a,i=1,s=3,r=1,z=10,q=2\x1b\\", 12u64, mut acts)
+    s.tick(1_000_000u64, mut acts)
+    let nid: u32 = 1u32
+    let _ = prt_sync_fake(mut s, mut nid)
+
+    // Enter DEC 2026 and add a second image; at the 1 s timeout, animation is due too,
+    // yet has_pending_media_sync must remain true until the host syncs.
+    prt_feed_str(mut s, "\x1b[?2026h", 2_000_000u64, mut acts)
+    prt_feed_kitty_raw(mut s, "a=T,i=2,f=32,s=1,v=1,C=1,q=2", px.view_of(), 2_000_001u64)
+    assert !s.has_pending_media_sync()
+    s.tick(2_000_000_000u64, mut acts)
+    assert s.has_pending_media_sync()
+    let (u1, _, _) = prt_sync_fake(mut s, mut nid)
+    assert u1 == 1u64
+
+    // Rejected glyph upload triggers follow-up fallback-only pass that marks `dirty = true`.
+    let g: PaneState = PaneState.new(3u64, 10u64, .Dark)
+    g.set_metrics(prt_metrics(1.0), 14.0)
+    let seq: std.bytes.Bytes = std.bytes.Bytes.new()
+    seq.push_str("\x1b_25a1;r;cp=e030;")
+    seq.push_str(prt_TRIANGLE_GLYF_B64)
+    seq.push_str("\x1b\\\u{e030}")
+    prt_feed_bytes(mut g, seq.view_of(), 10u64, mut acts)
+    let ops1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    g.plan_media_sync(mut ops1)
+    assert ops1.len() == 1u64
+    if ops1[0u64] is .Upload { slot_key, .. } {
+        g.commit_media_sync([MediaUploadResult { slot_key, image_id: ui.ImageId.none() }])
+    }
+    assert g.has_pending_media_sync()
+    g.dirty = false
+    let ops2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    g.plan_media_sync(mut ops2)
+    assert ops2.len() == 0u64 && !g.has_pending_media_sync() && g.dirty
+
+    // RIS between OSC 10 and OSC 19;? resets live foreground in wire order.
+    let r: PaneState = PaneState.new(3u64, 10u64, .Dark)
+    let ra: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(mut r, "\x1b]10;#112233\x07\x1bc\x1b]19;?\x07", 10u64, mut ra)
+    let saw_not_112233: bool = false
+    for act in move ra {
+        if act is PaneAction.SendBytes(b) {
+            let txt: str = b.to_str() ?? ""
+            if txt.starts_with("\x1b]19;rgb:") {
+                assert txt != "\x1b]19;rgb:1111/2222/3333\x07"
+                saw_not_112233 = true
+            }
+        }
+    }
+    assert saw_not_112233
+
+    // rn_collect_want_glyphs keeps failed glyphs so the planner's fingerprint stays stable across passes.
+    let fs: PaneState = PaneState.new(2u64, 8u64, .Dark)
+    fs.set_metrics(prt_metrics(1.0), 14.0)
+    let fseq: std.bytes.Bytes = std.bytes.Bytes.new()
+    fseq.push_str("\x1b_25a1;r;cp=e040;")
+    fseq.push_str(prt_TRIANGLE_GLYF_B64)
+    fseq.push_str("\x1b\\\u{e040}")
+    let fa: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_bytes(mut fs, fseq.view_of(), 10u64, mut fa)
+    let w_before: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    rn_collect_want_glyphs(fs, mut w_before)
+    assert w_before.len() == 1u64
+    fs.media_cache.failed_decode.push(km_glyph_raster_key(w_before[0u64].tex_key))
+    let w_after: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    rn_collect_want_glyphs(fs, mut w_after)
+    assert w_after.len() == 1u64 && w_after[0u64].tex_key == w_before[0u64].tex_key
+    let fops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    fs.plan_media_sync(mut fops)
+    assert fops.len() == 0u64
+}

@@ -1,0 +1,8 @@
+/// @derive(http.Api) must refuse a body-bearing @http.head operation: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service HeadBodyApi {
+    @http.head(path: "/item")
+    fn check() -> str
+}

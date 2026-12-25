@@ -1,0 +1,274 @@
+/// `form`: form bodies decoded, `Cookie` headers read, and session cookies signed and verified.
+/// Plain text and bytes, so no socket and no layer is needed.
+namespace http
+
+/// A form field's value, or `?missing` so an assert names a missing key as one.
+priv fn form_got(pairs: Vec<(str, str)>, key: str) -> str {
+    match Form.get_cloned(pairs, key) {
+        Option.Some { value } => value,
+        Option.None => "?missing",
+    }
+}
+
+/// A `Form.get_view` value, or `?missing`.
+priv fn form_looked(pairs: [(str, str)], key: str) -> str {
+    match Form.get_view(pairs, key) {
+        Option.Some { value } => value.to_owned(),
+        Option.None => "?missing",
+    }
+}
+
+/// A cookie's value, or `?missing`.
+priv fn form_cookie(header: str, name: str) -> str {
+    match Cookie.get(header, name) {
+        Option.Some { value } => value,
+        Option.None => "?missing",
+    }
+}
+
+/// A `Set-Cookie` line, or `?refused`.
+priv fn form_line(name: str, value: str, attrs: CookieOptions) -> str {
+    match Cookie.format(name, value, attrs) {
+        Option.Some(line) => line,
+        Option.None => "?refused",
+    }
+}
+
+/// `s` with the hex digit at `at` changed to another: a one-digit tamper.
+priv fn form_flip(s: str, at: u64) -> str {
+    let out: str = ""
+    out.push(s[0..at])
+    out.push(if s.byte(at) == 48 { "1" } else { "0" })
+    out.push(s[at + 1..s.len])
+    out
+}
+
+test "a form body decodes + as space and %XX as its byte, and no = is an empty value" {
+    let pairs: Vec<(str, str)> = Form.parse("a=1&b=two+words&c=%C3%A9&d=%2B+%25&empty=&flag")
+    assert pairs.len() == 6
+    assert form_got(pairs, "a") == "1"
+    assert form_got(pairs, "b") == "two words"
+    assert form_got(pairs, "c") == "é"
+    assert form_got(pairs, "d") == "+ %"
+    assert Form.get_cloned(pairs, "empty") is Option.Some(e) && e == ""
+    assert Form.get_cloned(pairs, "flag") is Option.Some(f) && f == ""
+    assert Form.get_cloned(pairs, "missing") is Option.None
+}
+
+test "empty fields are skipped and an empty body has no fields" {
+    assert Form.parse("").len() == 0
+    assert Form.parse("&&&").len() == 0
+    assert Form.parse("a=1&&b=2").len() == 2
+    assert form_got(Form.parse("a=1&=&b=2"), "a") == "1"
+    assert form_got(Form.parse("a=1&&b=2"), "b") == "2"
+}
+
+test "a field with a malformed escape or invalid UTF-8 is kept exactly as sent" {
+    let pairs: Vec<(str, str)> = Form.parse("x=100%&y=%zz&z=%2&u=%FF")
+    assert form_got(pairs, "x") == "100%"
+    assert form_got(pairs, "y") == "%zz"
+    assert form_got(pairs, "z") == "%2"
+    assert form_got(pairs, "u") == "%FF"
+}
+
+test "one parsed form answers four keys repeatedly through Form.get_cloned and Form.get_view" {
+    let pairs: Vec<(str, str)> = Form.parse("title=a&notes=b&priority=high&status=open")
+    assert form_got(pairs, "title") == "a"
+    assert form_got(pairs, "notes") == "b"
+    assert form_got(pairs, "priority") == "high"
+    assert form_got(pairs, "status") == "open"
+    assert form_got(pairs, "title") == "a"
+    assert form_looked(pairs, "title") == "a"
+    assert form_looked(pairs, "notes") == "b"
+    assert form_looked(pairs, "priority") == "high"
+    assert form_looked(pairs, "status") == "open"
+    assert form_looked(pairs, "title") == "a"
+    assert Form.get_cloned(pairs, "status") is Option.Some(s) && s == "open"
+    assert Form.get_view(pairs, "status") is Option.Some(ls) && ls == "open"
+}
+
+test "Form.get_view takes the first duplicate, keeps an empty value and decodes escapes" {
+    let pairs: Vec<(str, str)> = Form.parse("dup=first&dup=second&empty=&enc=a%2Bb+c%25&flag")
+    assert form_looked(pairs, "dup") == "first"
+    assert form_got(pairs, "dup") == "first"
+    assert Form.get_view(pairs, "missing") is Option.None
+    assert Form.get_cloned(pairs, "missing") is Option.None
+    assert Form.get_view(pairs, "empty") is Option.Some(le) && le == ""
+    assert Form.get_cloned(pairs, "empty") is Option.Some(ge) && ge == ""
+    assert form_looked(pairs, "flag") == ""
+    assert form_got(pairs, "flag") == ""
+    assert form_looked(pairs, "enc") == "a+b c%"
+    assert form_got(pairs, "enc") == "a+b c%"
+}
+
+test "Cookie.get reads the first pair named, trims and unquotes it, and matches names exactly" {
+    let header: str = "a=1;  session=abc123 ; q=\"x y\"; empty="
+    assert form_cookie(header, "a") == "1"
+    assert form_cookie(header, "session") == "abc123"
+    assert form_cookie(header, "q") == "x y"
+    assert Cookie.get(header, "empty") is Option.Some(e) && e == ""
+    assert Cookie.get(header, "Session") is Option.None
+    assert Cookie.get(header, "missing") is Option.None
+    assert Cookie.get(header, "a=1") is Option.None
+    assert Cookie.get("", "a") is Option.None
+    assert Cookie.get("a", "a") is Option.None
+}
+
+test "Cookie.format writes the strict defaults and the attributes asked for" {
+    assert form_line("sid", "abc123", CookieOptions {}) == "sid=abc123; Path=/; SameSite=Lax; Secure; HttpOnly"
+    let attrs: CookieOptions = CookieOptions { max_age: Option.Some(3600), same_site: SameSite.None, http_only: false, path: "/app" }
+    assert form_line("sid", "abc", attrs) == "sid=abc; Path=/app; Max-Age=3600; SameSite=None; Secure"
+}
+
+test "a Set-Cookie name, value or path with CR, LF or ; is refused, never an injected line" {
+    assert Cookie.format("si\rd", "abc", CookieOptions {}) is Option.None
+    assert Cookie.format("sid", "a;b", CookieOptions {}) is Option.None
+    assert Cookie.format("sid", "a\r\nX: y", CookieOptions {}) is Option.None
+    assert Cookie.format("sid", "\"quoted\"", CookieOptions {}) is Option.None
+    assert Cookie.format("sid", "abc", CookieOptions { path: "/a;b" }) is Option.None
+    assert Cookie.format("sid", "abc", CookieOptions { path: "relative" }) is Option.None
+    assert Cookie.format("", "abc", CookieOptions {}) is Option.None
+    assert Cookie.format("s id", "abc", CookieOptions {}) is Option.None
+    assert Cookie.format("s=d", "abc", CookieOptions {}) is Option.None
+}
+
+test "a signed cookie round-trips its exact payload, UTF-8 included" {
+    let key: Vec<u8> = std.bytes.of_str("sesame")
+    let secret: [u8] = key.view_of()
+    let payload: str = "user=7;role=admin"
+    let signed: str = Cookie.sign(secret, payload)
+    assert signed.len == 2 * payload.len + 1 + 64
+    assert Cookie.verify(secret, signed) is Option.Some(p) && p == payload
+    let text: str = Cookie.sign(secret, "naïve→世界")
+    assert Cookie.verify(secret, text) is Option.Some(u) && u == "naïve→世界"
+    assert Cookie.format("sid", signed, CookieOptions {}) is Option.Some(line) && line.len > signed.len
+}
+
+test "one flipped bit in a signed cookie is refused, and so is a wrong secret or payload" {
+    let key: Vec<u8> = std.bytes.of_str("sesame")
+    let secret: [u8] = key.view_of()
+    let pepper: Vec<u8> = std.bytes.of_str("pepper")
+    let other_secret: [u8] = pepper.view_of()
+    let signed: str = Cookie.sign(secret, "uid=42")
+    let forged: str = Cookie.sign(other_secret, "uid=42")
+    assert Cookie.verify(other_secret, signed) is Option.None
+    assert Cookie.verify(secret, forged) is Option.None
+    let last_flip: str = form_flip(signed, signed.len - 1)
+    let first_flip: str = form_flip(signed, 0)
+    assert Cookie.verify(secret, last_flip) is Option.None
+    assert Cookie.verify(secret, first_flip) is Option.None
+    assert Cookie.verify(secret, signed) is Option.Some(p) && p == "uid=42"
+}
+
+test "a cookie that is not the shape Cookie.sign wrote is refused" {
+    let key: Vec<u8> = std.bytes.of_str("sesame")
+    let secret: [u8] = key.view_of()
+    let none: [u8] = []
+    assert Cookie.sign(none, "x") == ""
+    assert Cookie.verify(none, "x") is Option.None
+    assert Cookie.verify(secret, "") is Option.None
+    assert Cookie.verify(secret, "no-dot") is Option.None
+    assert Cookie.verify(secret, ".0123") is Option.None
+    assert Cookie.verify(secret, "abc.") is Option.None
+    let empty: str = Cookie.sign(secret, "")
+    assert Cookie.verify(secret, empty) is Option.Some(p) && p == ""
+}
+
+test "Cookie.verify rejects malformed hex, bad tag lengths, and non-UTF-8 signed bytes across exit paths" {
+    let key: Vec<u8> = std.bytes.of_str("sesame")
+    let secret: [u8] = key.view_of()
+    let zeros: str = std.text.repeat("0", 64u64)
+    assert Cookie.verify(secret, "abc.${zeros}") is Option.None
+    assert Cookie.verify(secret, "61.${std.text.repeat("0", 63u64)}") is Option.None
+    assert Cookie.verify(secret, "61.${std.text.repeat("0", 65u64)}") is Option.None
+    // Non-hex body and partially-decoded non-hex tag (both trigger the decode-error branch before Arena exit).
+    assert Cookie.verify(secret, "zz.${zeros}") is Option.None
+    assert Cookie.verify(secret, "61.${std.text.repeat("ab", 16u64)}zz${std.text.repeat("cd", 15u64)}") is Option.None
+    assert Cookie.verify(secret, ".${std.text.repeat("ab", 31u64)}zz") is Option.None
+    // Valid signature over a non-UTF-8 payload exercises the post-Arena UTF-8 failure path.
+    let bad_utf8: [u8; 1] = [0xffu8]
+    let derived: [u8; 32] = std.hash.blake3_derive_key("blood http cookie sign v1", secret)
+    let raw_tag: [u8; 32] = std.hash.blake3_keyed(derived, bad_utf8)
+    let bad_signed: str = "ff.${std.enc.hex_32(raw_tag)}"
+    assert Cookie.verify(secret, bad_signed) is Option.None
+    // Valid signed cookies still verify deterministically after failing paths and across secrets.
+    let signed: str = Cookie.sign(secret, "sid=99")
+    assert signed == Cookie.sign(secret, "sid=99")
+    assert Cookie.verify(secret, signed) is Option.Some(p) && p == "sid=99"
+    let long_secret_str: str = std.text.repeat("k", 2048u64)
+    let long_secret_vec: Vec<u8> = std.bytes.of_str(long_secret_str)
+    let long_payload: str = std.text.repeat("p", 2048u64)
+    let long_signed: str = Cookie.sign(long_secret_vec.view_of(), long_payload)
+    assert Cookie.verify(long_secret_vec.view_of(), long_signed) is Option.Some(lp) && lp == long_payload
+    assert Cookie.verify(secret, long_signed) is Option.None
+}
+
+
+test "Cookie.format checks every byte of short and long cookie values" {
+    let pad: str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_.~!#%&'()*+/:<=>?@[]^{|}"
+    for at in [0u64, 31u64, 32u64, 63u64, 64u64, 79u64] {
+        for b: u64 in 0..128 {
+            let v: str = ""
+            v.push(pad[0..at])
+            v.push_byte(b.to_u8())
+            v.push(pad[at..pad.len])
+            let ok: bool = b == 33 || (b >= 35 && b <= 43) || (b >= 45 && b <= 58) || (b >= 60 && b <= 91) || (b >= 93 && b <= 126)
+            assert (Cookie.format("sid", v, CookieOptions {}) is Option.Some { .. }) == ok
+        }
+    }
+    let wide: str = ""
+    wide.push(pad)
+    wide.push("é")
+    assert Cookie.format("sid", wide, CookieOptions {}) is Option.None
+}
+
+test "Cookie.format writes a long name, value and path with every attribute" {
+    let pad: str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_.~!#%&'()*+/:<=>?@[]^{|}"
+    let path: str = "/"
+    path.push(pad)
+    let want: str = ""
+    want.push("sid=")
+    want.push(pad)
+    want.push("; Path=")
+    want.push(path)
+    want.push("; Max-Age=3600; SameSite=Strict; Secure; HttpOnly")
+    let attrs: CookieOptions = CookieOptions { max_age: Option.Some(3600), same_site: SameSite.Strict, path: path }
+    assert form_line("sid", pad, attrs) == want
+}
+
+test "Cookie.format enforces RFC 6265 token cookie names" {
+    assert Cookie.format("sid_1-a.b", "ok", CookieOptions {}) is Option.Some { .. }
+    for bad in ["a/b", "a:b", "a(b)", "a)b", "a@b", "a?b", "a{b}", "a[b]", "a<b", "a>b"] {
+        assert Cookie.format(bad, "ok", CookieOptions {}) is Option.None
+    }
+}
+test "Cookie.format validates long names via token_end and cookie_safe across boundary lengths" {
+    let attrs = http.CookieOptions { path: "/", max_age: .None, same_site: .Lax, secure: false, http_only: false }
+    let lens: [u64; 8] = [0u64, 1u64, 15u64, 16u64, 31u64, 32u64, 63u64, 65u64]
+    for n in lens {
+        let val: str = std.text.repeat("a", n)
+        assert http.Cookie.format("sid", val, attrs) is Option.Some
+        if n > 0u64 {
+            let nm: str = std.text.repeat("k", n)
+            assert http.Cookie.format(nm, val, attrs) is Option.Some
+            // Invalid token byte at start and end of name.
+            assert http.Cookie.format(" ${nm}", val, attrs) is Option.None
+            assert http.Cookie.format("${nm}=", val, attrs) is Option.None
+            assert http.Cookie.format("${nm}(", val, attrs) is Option.None
+            // Non-ASCII UTF-8 inside the first 16/32 bytes of value.
+            assert http.Cookie.format("sid", "é${val}", attrs) is Option.None
+        }
+    }
+    let long_name: str = "${std.text.repeat("x", 40u64)}-${std.text.repeat("y", 40u64)}"
+    assert http.Cookie.format(long_name, "ok", attrs) is Option.Some
+    let bad_mid: str = "${std.text.repeat("x", 40u64)}/${std.text.repeat("y", 40u64)}"
+    assert http.Cookie.format(bad_mid, "ok", attrs) is Option.None
+}
+
+test "Cookie.format rejects SameSite=None without Secure and accepts it with Secure" {
+    assert Cookie.format("sid", "abc", CookieOptions { same_site: SameSite.None, secure: false }) is Option.None
+    assert Cookie.format("sid", "abc", CookieOptions { same_site: SameSite.None, secure: false, http_only: false }) is Option.None
+    assert Cookie.format("sid", "abc", CookieOptions { same_site: SameSite.Lax, secure: false }) is Option.Some { .. }
+    assert Cookie.format("sid", "abc", CookieOptions { same_site: SameSite.Strict, secure: false }) is Option.Some { .. }
+    assert form_line("sid", "abc", CookieOptions { same_site: SameSite.None, secure: true }) == "sid=abc; Path=/; SameSite=None; Secure; HttpOnly"
+}

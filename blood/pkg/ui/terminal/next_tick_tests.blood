@@ -1,0 +1,152 @@
+/// Unit tests for `PaneState.next_tick_deadline_ns` (pure deadline mirror of `PaneState.tick`).
+namespace ui.terminal
+
+priv fn ntt_feed(mut s: PaneState, text: str, now_ns: u64) {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.feed(bytes.view_of(), now_ns, mut actions)
+}
+
+test "next_tick_deadline_ns tracks blink phase, idle stop, and unfocused restore" {
+    let s: PaneState = PaneState.new(24u64, 80u64, .Dark)
+    s.focused = true
+    s.cursor_blink_on = true
+    s.last_activity_ns = 1_000_000_000u64
+    s.blink_epoch_ns = 1_000_000_000u64
+    s.snap_dirty = false
+    s.deferred_find_flush = false
+    s.find_dirty = false
+    s.compress_pending = false
+
+    assert s.next_tick_deadline_ns(1_000_000_000u64) == .Some(1_530_000_000u64)
+    assert s.next_tick_deadline_ns(1_200_000_000u64) == .Some(1_530_000_000u64)
+    // Past first toggle while still on -> due immediately.
+    assert s.next_tick_deadline_ns(1_530_000_000u64) == .Some(1_530_000_000u64)
+
+    // Near the 60 s idle stop (61 s), clamps to idle_stop instead of overshooting.
+    s.blink_epoch_ns = 60_800_000_000u64
+    assert s.next_tick_deadline_ns(60_800_000_000u64) == .Some(61_000_000_000u64)
+
+    // Past 60 s idle stop with cursor on -> None; with cursor off -> immediate.
+    assert s.next_tick_deadline_ns(61_000_000_000u64) == .None
+    s.cursor_blink_on = false
+    assert s.next_tick_deadline_ns(61_000_000_000u64) == .Some(61_000_000_000u64)
+
+    // Unfocused with cursor off -> immediate; with cursor on -> None.
+    s.focused = false
+    assert s.next_tick_deadline_ns(1_100_000_000u64) == .Some(1_100_000_000u64)
+    s.cursor_blink_on = true
+    assert s.next_tick_deadline_ns(1_100_000_000u64) == .None
+}
+
+test "next_tick_deadline_ns covers sync hold, find debounce, resize, snap, and compression" {
+    let s: PaneState = PaneState.new(24u64, 80u64, .Dark)
+    s.focused = false
+    s.cursor_blink_on = true
+    s.snap_dirty = false
+    s.deferred_find_flush = false
+    s.find_dirty = false
+    s.compress_pending = false
+    assert s.next_tick_deadline_ns(10_000_000_000u64) == .None
+
+    // DEC 2026 sync hold (1 s) ignores find_dirty while held.
+    s.sync_hold_since_ns = .Some(10_000_000_000u64)
+    s.find_dirty = true
+    s.find_dirty_since_ns = 10_000_000_000u64
+    s.overlay = Overlay.Find(FindBar { query: "hi", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: false })
+    assert s.next_tick_deadline_ns(10_000_000_000u64) == .Some(11_000_000_000u64)
+
+    // Once hold clears, find debounce (50 ms) is active inside Overlay.Find.
+    s.sync_hold_since_ns = .None
+    assert s.next_tick_deadline_ns(10_010_000_000u64) == .Some(10_050_000_000u64)
+
+    // Outside Overlay.Find, stale find_dirty clears immediately.
+    s.overlay = Overlay.None
+    assert s.next_tick_deadline_ns(10_010_000_000u64) == .Some(10_010_000_000u64)
+    s.find_dirty = false
+
+    // Pending snapshot / deferred find flush without sync hold -> immediate.
+    s.snap_dirty = true
+    assert s.next_tick_deadline_ns(10_010_000_000u64) == .Some(10_010_000_000u64)
+    s.snap_dirty = false
+    s.deferred_find_flush = true
+    assert s.next_tick_deadline_ns(10_010_000_000u64) == .Some(10_010_000_000u64)
+    s.deferred_find_flush = false
+
+    // Debounced resize (50 ms).
+    s.pending_resize = .Some(vt.GridSize { rows: 30u64, cols: 100u64 })
+    s.pending_resize_at_ns = .Some(10_020_000_000u64)
+    assert s.next_tick_deadline_ns(10_010_000_000u64) == .Some(10_070_000_000u64)
+    s.pending_resize = .None
+    s.pending_resize_at_ns = .None
+
+    // Idle scrollback compression: max(last_activity + IDLE_COMPRESS_NS, last_compress + 20 ms).
+    s.compress_pending = true
+    s.last_activity_ns = 10_000_000_000u64
+    s.last_compress_ns = .None
+    assert s.next_tick_deadline_ns(10_000_000_000u64) == .Some(10_000_000_000u64 + IDLE_COMPRESS_NS)
+    s.last_compress_ns = .Some(10_000_000_000u64 + IDLE_COMPRESS_NS)
+    assert s.next_tick_deadline_ns(10_000_000_000u64 + IDLE_COMPRESS_NS) == .Some(10_000_000_000u64 + IDLE_COMPRESS_NS + 20_000_000u64)
+
+    // Verify sync hold entered via DEC 2026 escape produces the expected 1 s deadline.
+    s.compress_pending = false
+    ntt_feed(mut s, "\x1b[?2026hhello", 20_000_000_000u64)
+    assert s.next_tick_deadline_ns(20_000_000_000u64) == .Some(21_000_000_000u64)
+}
+test "next_tick_deadline_ns avoids u64 overflow, respects sync_output, and checks drag scroll headroom" {
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    s.snap_dirty = false
+    s.deferred_find_flush = false
+    s.find_dirty = false
+    s.compress_pending = false
+
+    // Near u64.MAX with blink_epoch_ns = 0 must saturate without trapping.
+    s.focused = true
+    s.blink_epoch_ns = 0u64
+    s.last_activity_ns = std.u64.MAX
+    s.cursor_blink_on = ((std.u64.MAX / 530_000_000u64) % 2u64) == 0u64
+    assert s.next_tick_deadline_ns(std.u64.MAX) == .Some(std.u64.MAX)
+
+    // snap_dirty while term.modes.sync_output is true (without sync_hold_since_ns) must not spin.
+    s.focused = false
+    s.cursor_blink_on = true
+    s.term.modes.sync_output = true
+    s.snap_dirty = true
+    assert s.next_tick_deadline_ns(1_000u64) == .None
+    s.term.modes.sync_output = false
+    s.snap_dirty = false
+
+    // Drag edge auto-scroll suppressed when there is no scrollback headroom in the drag direction.
+    s.view_h_pt = 100.0
+    s.drag_last_y_pt = 2.0
+    s.drag = DragState.LocalSelecting {
+        anchor: vt.AbsPoint { abs_row: 0u64, col: 0u64 },
+        anchor_row_id: vt.RowId.new(0u64),
+        screen: s.term.modes().screen,
+        kind: .Char,
+        moved: true,
+        drag_moved_ptr: true,
+    }
+    assert s.next_tick_deadline_ns(1_000u64) == .None
+    s.drag_last_y_pt = 98.0
+    assert s.next_tick_deadline_ns(1_000u64) == .None
+
+    // Once scrollback exists, top-edge drag is due; bottom-edge drag still needs cur_off > 0.
+    ntt_feed(mut s, "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n", 1_000u64)
+    assert s.term.scrollback_len() > 0u64
+    s.snap_dirty = false
+    s.compress_pending = false
+    s.drag = DragState.LocalSelecting {
+        anchor: vt.AbsPoint { abs_row: 0u64, col: 0u64 },
+        anchor_row_id: vt.RowId.new(0u64),
+        screen: s.term.modes().screen,
+        kind: .Char,
+        moved: true,
+        drag_moved_ptr: true,
+    }
+    s.drag_last_y_pt = 2.0
+    assert s.next_tick_deadline_ns(1_000u64) == .Some(1_000u64)
+    s.drag_last_y_pt = 98.0
+    assert s.next_tick_deadline_ns(1_000u64) == .None
+}

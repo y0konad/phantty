@@ -1,0 +1,911 @@
+/// Tests for `server/duplex.blood`, `server/server.blood`, `server/tls_transport.blood`, and
+/// async `Outcome.Pull` in `server/exchange.blood`: linear `Duplex` buffered-prefix draining,
+/// `needs_recv`, `into_fd` trimming, `ServerHandle` atomic state lifecycle and
+/// `applied_generation`, `BoundServer.bind` ephemeral port-0 resolution, `close` without running
+/// (with same-port rebind), early shutdown before `run`, `SIGHUP` reload + `RouteConflict`
+/// retention, `SIGTERM` signal drain, idle pre-sleep `reload()` with `tick_ms: None` and cross-task
+/// `shutdown()`/`wait()`, `SseHub` ownership and release, deterministic loopback TCP serving,
+/// `bind_unix` + `run_unix` (and `run` mismatch rejection), async `Outcome.Pull` resumption
+/// (`PullStep.Wait` + `ServerHandle.wake()`), and TLS 1.3 `BoundServer.run_tls`.
+namespace http
+
+priv layer MinimalServerEx: Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/ok", 1u32)?
+    }
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        Outcome.Reply(Response.text(200u16, "ok"))
+    }
+}
+
+priv layer StopAfterReplyEx(handle: ServerHandle): Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/ok", 1u32)?
+    }
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        handle.shutdown()
+        Outcome.Reply(Response.text(200u16, "ok"))
+    }
+}
+
+priv service ReloadMode {
+    fn next_compile() -> u64
+    fn reset(v: u64)
+}
+
+priv layer ReloadModeMem: ReloadMode {
+    let val: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn next_compile() -> u64 { val.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn reset(v: u64) { val.store(v, std.sync.Ordering.Release) }
+}
+
+priv layer ReloadableEx(handle: ServerHandle): Exchange needs { ReloadMode } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        let step: u64 = ReloadMode.next_compile()
+        if step == 0u64 {
+            b.add(Method.Get, "/v1", 1u32)?
+        } else if step == 1u64 {
+            b.add(Method.Get, "/v2", 2u32)?
+        } else {
+            b.add(Method.Get, "/dup", 3u32)?
+            b.add(Method.Get, "/dup", 4u32)?
+        }
+    }
+    fn handle(_meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        let id: u32 = req.route_id()
+        if id == 1u32 {
+            Outcome.Reply(Response.text(200u16, "v1"))
+        } else if id == 2u32 {
+            handle.shutdown()
+            Outcome.Reply(Response.text(200u16, "v2"))
+        } else {
+            handle.shutdown()
+            Outcome.Reply(Response.status(404u16))
+        }
+    }
+}
+
+priv layer StopAfterTwoTicks(handle: ServerHandle): Ticker {
+    fn on_tick(_now_ms: u64) -> TickAction {
+        if handle.generation() == 0u64 {
+            let _ = handle.reload()
+            TickAction.Continue
+        } else {
+            TickAction.Stop
+        }
+    }
+}
+
+priv fn duplex_bytes_eq(b: std.bytes.Bytes, want: str) -> bool {
+    match (try std.bytes.to_str(b)) {
+        .Ok(s) => s == want,
+        .Err(_) => false,
+    }
+}
+
+priv fn duplex_tcp_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = listen_on(LOOPBACK, 0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+    let server: std.os.Fd = match (try std.sys.Net.accept(listener)) {
+        .Ok(fd) => move fd,
+        .Err(err) => { std.sys.Net.close_quiet(move client); fail err },
+    }
+    (move server, move client)
+}
+
+priv fn read_all_reply(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    while reply.len() < 512u64 {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut reply, 512u64 - reply.len())?
+        if got == 0u64 { break }
+    }
+    std.bytes.to_str(reply.view_of())?
+}
+
+test "Duplex preserves buffered prefix across reads, reports needs_recv, trims on into_fd, and closes cleanly" {
+    let id: ConnId = ConnId { slot: 3u32, gen: 7u32 }
+    provide { std.sys.Net.Live } {
+        let init_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        init_buf.push_str("hello-ws")
+        let (a, b): (std.os.Fd, std.os.Fd) = duplex_tcp_pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let nb_ok: bool = (try std.sys.Net.set_nonblocking(a, true)) is .Ok(())
+        let d0: Duplex = Duplex.from_fd(id, move a, move init_buf)
+        assert nb_ok
+        assert d0.id() == id
+        assert !d0.is_tls()
+        assert d0.alpn() is .None
+        assert !d0.wants_write()
+        assert !d0.needs_recv()
+        assert d0.fd() >= 0i32
+        assert d0.buffered_len() == 8u64
+        assert d0.buffered_view().len == 8u64
+
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (d1, f0): (Duplex, DuplexFlow) = d0.read(mut out, 0u64)
+        assert f0 is DuplexFlow.Moved { n: 0u64 }
+        assert d1.buffered_len() == 8u64
+
+        let (d2, f1): (Duplex, DuplexFlow) = d1.read(mut out, 5u64)
+        assert f1 is DuplexFlow.Moved { n: 5u64 }
+        assert duplex_bytes_eq(out, "hello")
+        assert d2.buffered_len() == 3u64
+        assert !d2.needs_recv()
+
+        let (d3, wf): (Duplex, DuplexFlow) = d2.write("ping")
+        assert wf is DuplexFlow.Moved { n: 4u64 }
+        let (d4, fl): (Duplex, DuplexFlush) = d3.flush()
+        assert fl is DuplexFlush.Done
+        let peer_in: std.bytes.Bytes = std.bytes.Bytes.new()
+        while peer_in.len() < 4u64 {
+            let pn: u64 = (try std.sys.Net.recv_upto(b, mut peer_in, 4u64 - peer_in.len())).ok() ?? 0u64
+            if pn == 0u64 { break }
+        }
+        assert duplex_bytes_eq(peer_in, "ping")
+
+        let (d5, f2): (Duplex, DuplexFlow) = d4.read(mut out, 16u64)
+        assert f2 is DuplexFlow.Moved { n: 3u64 }
+        assert duplex_bytes_eq(out, "hello-ws")
+        assert d5.buffered_len() == 0u64
+        assert d5.needs_recv()
+
+        let (d6, f3): (Duplex, DuplexFlow) = d5.read(mut out, 16u64)
+        assert f3 is DuplexFlow.Blocked
+
+        let sent_ok: bool = (try std.sys.Net.send(b, "tail")) is .Ok(())
+        assert sent_ok
+        let d7: Duplex = loop (cur: Duplex = move d6, tries: u64 = 0u64) {
+            if out.len() >= 12u64 || tries >= 1000u64 { break move cur }
+            let (nxt, fl): (Duplex, DuplexFlow) = cur.read(mut out, 16u64)
+            match fl {
+                DuplexFlow.Moved { .. } | DuplexFlow.Blocked => {
+                    if out.len() >= 12u64 { break move nxt }
+                    er_sleep_ms(1u64)
+                    continue(move nxt, tries + 1u64)
+                },
+                DuplexFlow.Ended | DuplexFlow.Failed { .. } => break move nxt,
+            }
+        }
+        assert duplex_bytes_eq(out, "hello-wstail")
+
+        let sd: DuplexShutdown = d7.shutdown_write()
+        assert sd is DuplexShutdown.Plain { .. }
+        let eof_n: u64 = (try std.sys.Net.recv_upto(b, mut peer_in, 16u64)).ok() ?? 99u64
+        assert eof_n == 0u64
+        sd.close()
+
+        // Verify into_fd trims already-consumed buffered prefix.
+        let (c, e): (std.os.Fd, std.os.Fd) = duplex_tcp_pair()?
+        defer std.sys.Net.close_quiet(move e)
+        let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf2.push_str("abcdef")
+        let t0: Duplex = Duplex.from_fd(id, move c, move buf2)
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (t1, _): (Duplex, DuplexFlow) = t0.read(mut tmp, 2u64)
+        let (raw_fd, rem): (std.os.Fd, std.bytes.Bytes) = t1.into_fd()
+        defer std.sys.Net.close_quiet(move raw_fd)
+        assert duplex_bytes_eq(rem, "cdef")
+    }
+}
+
+test "BoundServer resolves ephemeral port 0, guards readiness after shutdown, and supports reload/tick stop" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, WorkerLane.None, PipeLane.None } {
+        // 1. Bind port 0 and close without running; immediately rebind the same port.
+        let (s0, h0): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+        defer h0.release()
+        let port0: u16 = s0.port()
+        assert port0 > 0u16
+        assert h0.port() == port0
+        assert !h0.addr().is_unix()
+        assert !h0.is_ready()
+        assert !h0.is_done()
+        assert !h0.wait_timeout(0u64)
+        s0.close()
+        assert h0.is_done()
+        assert !h0.is_ready()
+        assert !h0.is_stopping()
+        assert h0.wait_timeout(0u64)
+        let (s0b, h0b): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { port: port0 })?
+        defer h0b.release()
+        s0b.close()
+
+        // 2. Shutdown before run() drains immediately and blocks set_ready(true) via CAS.
+        let (s1, h1): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 100u64 })?
+        defer h1.release()
+        h1.set_ready(true)
+        assert h1.is_ready()
+        h1.shutdown()
+        assert h1.is_stopping()
+        assert !h1.is_ready()
+        h1.set_ready(true)
+        assert !h1.is_ready()
+        provide { MinimalServerEx, Ticker.None, SseHub.None } {
+            s1.run()?
+        }
+        assert h1.is_done()
+        assert !h1.is_ready()
+
+        // 3. Reload bumps generation and Ticker.on_tick Stop cleanly terminates run().
+        let (s2, h2): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {
+            tick_ms: Option.Some(1u64),
+            drain_ms: 100u64,
+        })?
+        defer h2.release()
+        let h2_tick: ServerHandle = h2.share()
+        defer h2_tick.release()
+        provide { MinimalServerEx, StopAfterTwoTicks(h2_tick), SseHub.None } {
+            s2.run()?
+        }
+        assert h2.generation() == 1u64
+        assert h2.applied_generation() == 1u64
+        assert h2.is_done()
+        assert !h2.is_ready()
+    }
+}
+
+priv layer SwapAndFailTicker(handle: ServerHandle): Ticker {
+    fn on_tick(_now_ms: u64) -> TickAction {
+        if handle.generation() == 1u64 {
+            // Next compile hits step 2 (duplicate /dup -> RouteConflict); applied_generation stays 1.
+            let _ = handle.reload()
+            TickAction.Continue
+        } else {
+            TickAction.Stop
+        }
+    }
+}
+
+test "BoundServer.run_on_signals applies early SIGHUP with tick_ms=None and retains router on RouteConflict" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, ReloadModeMem, WorkerLane.None, PipeLane.None } {
+        // 1. Initial compile registers /v1 (step 0); pre-queued SIGHUP with tick_ms=None reloads
+        //    /v2 (step 1) before wait_until sleeps, so GET /v2 succeeds with 200.
+        ReloadMode.reset(0u64)
+        let watcher: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Hup, std.sys.Signal.Term])?
+        defer { watcher.close() ?? () }
+        std.sys.Signals.Test.inject(std.sys.Signal.Hup)
+        let (srv, handle): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 100u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let client: std.os.Fd = match (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)) {
+            .Ok(fd) => move fd,
+            .Err(err) => { srv.close(); fail err },
+        }
+        defer std.sys.Net.close_quiet(move client)
+        if (try std.sys.Net.send(client, "GET /v2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")) is .Err(err) {
+            srv.close()
+            fail err
+        }
+        let h_ex: ServerHandle = handle.share()
+        defer h_ex.release()
+        provide { ReloadableEx(h_ex), Ticker.None, SseHub.None } {
+            srv.run_on_signals(watcher)?
+        }
+        let text: str = read_all_reply(client)?
+        assert std.text.contains(text, "HTTP/1.1 200 OK")
+        assert std.text.contains(text, "\r\n\r\nv2")
+        assert handle.generation() == 1u64
+        assert handle.applied_generation() == 1u64
+
+        // 2. Reload hitting RouteConflict advances generation to 2 while keeping applied_generation at 1.
+        ReloadMode.reset(0u64)
+        let w2: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Hup, std.sys.Signal.Term])?
+        defer { w2.close() ?? () }
+        std.sys.Signals.Test.inject(std.sys.Signal.Hup)
+        let (s2, h2): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { tick_ms: Option.Some(1u64), drain_ms: 50u64 })?
+        defer h2.release()
+        let h2_ex: ServerHandle = h2.share()
+        defer h2_ex.release()
+        let h2_tk: ServerHandle = h2.share()
+        defer h2_tk.release()
+        provide { ReloadableEx(h2_ex), SwapAndFailTicker(h2_tk), SseHub.None } {
+            s2.run_on_signals(w2)?
+        }
+        assert h2.generation() == 2u64
+        assert h2.applied_generation() == 1u64
+    }
+}
+
+test "BoundServer rejects foreign SseHub, serves TCP deterministically, and rejects TCP/Unix run mismatch" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, SseHub.Memory(SseHubConfig { max_pending_per_conn: 8u64 }), WorkerLane.None, PipeLane.None } {
+        provide { MinimalServerEx, Ticker.None } {
+            // 1. Foreign-owned SseHub fails closed; handle still flips done.
+            assert SseHub.claim_reactor(777u64)
+            let (s_bad, h_bad): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+            defer h_bad.release()
+            let rejected: bool = try {
+                s_bad.run()?
+                false
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => true,
+                err => fail err,
+            }
+            assert rejected
+            assert h_bad.is_done()
+            assert !h_bad.is_ready()
+            SseHub.release_reactor(777u64)
+
+            // 2. TCP BoundServer rejects run_unix.
+            let (s_mm, h_mm): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+            defer h_mm.release()
+            let mm_tcp: bool = try {
+                s_mm.run_unix()?
+                false
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => true,
+                err => fail err,
+            }
+            assert mm_tcp && h_mm.is_done()
+        }
+
+        // 3. Deterministic loopback TCP GET /ok (handler shuts down after replying; zero tick race).
+        let (s_ok, h_ok): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 100u64 })?
+        defer h_ok.release()
+        let port: u16 = s_ok.port()
+        let client: std.os.Fd = match (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)) {
+            .Ok(fd) => move fd,
+            .Err(err) => { s_ok.close(); fail err },
+        }
+        defer std.sys.Net.close_quiet(move client)
+        if (try std.sys.Net.send(client, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")) is .Err(err) {
+            s_ok.close()
+            fail err
+        }
+        let h_ex: ServerHandle = h_ok.share()
+        defer h_ex.release()
+        provide { StopAfterReplyEx(h_ex), Ticker.None } {
+            s_ok.run()?
+        }
+        let text: str = read_all_reply(client)?
+        assert std.text.contains(text, "HTTP/1.1 200 OK")
+        assert std.text.contains(text, "\r\n\r\nok")
+        assert h_ok.is_done()
+
+        // 4. SseHub claim is released on exit.
+        assert SseHub.claim_reactor(888u64)
+        SseHub.release_reactor(888u64)
+
+        // 5. Unix-domain bind_unix rejects run() and serves GET /ok via run_unix() (skipped on ENOSYS).
+        let sock_path: str = "/tmp/blood-http-srv-${std.sys.Process.pid()}-${std.sync.next_unique_id()}.sock"
+        let _ = (try std.sys.Fs.remove(sock_path)).ok()
+        let bound_u: Option<(BoundServer, ServerHandle)> = try {
+            Option.Some(BoundServer.bind_unix(sock_path, ServerConfig { drain_ms: 100u64 })?)
+        } catch {
+            err => if errno_of(err) == std.os.ENOSYS { Option.None } else { fail err },
+        }
+        if move bound_u is .Some((su_bad, hu_bad)) {
+            defer { let _ = (try std.sys.Fs.remove(sock_path)).ok() }
+            defer hu_bad.release()
+            assert su_bad.port() == 0u16 && su_bad.addr().is_unix()
+            let mm_u: bool = try {
+                provide { MinimalServerEx, Ticker.None } { su_bad.run()? }
+                false
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => true,
+                err => fail err,
+            }
+            assert mm_u && hu_bad.is_done()
+            let _ = (try std.sys.Fs.remove(sock_path)).ok()
+
+            let (su, hu): (BoundServer, ServerHandle) = BoundServer.bind_unix(sock_path, ServerConfig { drain_ms: 100u64 })?
+            defer hu.release()
+            let uc: std.os.Fd = match (try std.sys.Unix.connect(sock_path)) {
+                .Ok(fd) => move fd,
+                .Err(err) => { su.close(); fail err },
+            }
+            defer std.sys.Net.close_quiet(move uc)
+            if (try std.sys.Net.send(uc, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")) is .Err(err) {
+                su.close()
+                fail err
+            }
+            let hu_ex: ServerHandle = hu.share()
+            defer hu_ex.release()
+            provide { StopAfterReplyEx(hu_ex), Ticker.None } {
+                su.run_unix()?
+            }
+            let utext: str = read_all_reply(uc)?
+            assert std.text.contains(utext, "HTTP/1.1 200 OK")
+            assert std.text.contains(utext, "\r\n\r\nok")
+            assert hu.is_done()
+        }
+    }
+}
+
+// ── SIGTERM signal drain + idle cross-task reload() + shutdown()/wait() ─────────────────────
+
+test "BoundServer.run_on_signals drains on SIGTERM and idle reload() applies with tick_ms=None" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, WorkerLane.None, PipeLane.None } {
+        // 1. Pre-queued SIGTERM triggers graceful drain without any client traffic or ticker.
+        let wt: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Hup, std.sys.Signal.Term])?
+        defer { wt.close() ?? () }
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let (st, ht): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 50u64 })?
+        defer ht.release()
+        provide { MinimalServerEx, Ticker.None, SseHub.None } {
+            st.run_on_signals(wt)?
+        }
+        assert ht.is_stopping()
+        assert ht.is_done()
+        assert !ht.is_ready()
+
+        // 2. Cross-task idle reload() triggered after is_ready() with tick_ms=None (and NO queued client traffic)
+        //    must wake and apply; companion task waits for applied_generation==1,
+        //    then calls shutdown() and wait(), and immediately rebinds the same port.
+        let (si, hi): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 50u64 })?
+        defer hi.release()
+        let port_i: u16 = si.port()
+        let hi_ctrl: ServerHandle = hi.share()
+        defer hi_ctrl.release()
+        let (srv_ok, ctrl_ok): (bool, bool) = scope {
+            let t_ctrl = fork {
+                let deadline: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+                while !hi_ctrl.is_ready() && std.sys.Clock.now() < deadline {
+                    er_sleep_ms(1u64)
+                }
+                let _ = hi_ctrl.reload()
+                let applied: bool = false
+                while std.sys.Clock.now() < deadline {
+                    if hi_ctrl.applied_generation() >= 1u64 {
+                        applied = true
+                        break
+                    }
+                    er_sleep_ms(1u64)
+                }
+                hi_ctrl.shutdown()
+                let waited: bool = hi_ctrl.wait_timeout(2_000_000_000u64)
+                let rebound: bool = if waited {
+                    match (try BoundServer.bind(ServerConfig { port: port_i })) {
+                        .Ok((sb, hb)) => { sb.close(); hb.release(); true },
+                        .Err(_) => false,
+                    }
+                } else {
+                    false
+                }
+                applied && waited && rebound
+            }
+            let s_res: bool = provide { MinimalServerEx, Ticker.None, SseHub.None } {
+                let r: Option<()> = try si.run()
+                r is .Some(())
+            }
+            let c_res: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_ctrl) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            (s_res, c_res)
+        }
+        assert srv_ok && ctrl_ok
+    }
+}
+
+// ── Async Outcome.Pull (PullStep.Wait + ServerHandle.wake() resumption) ─────────────────────
+
+priv service PullGate {
+    fn stage() -> u64
+    fn set_stage(v: u64)
+    fn close_count() -> u64
+    fn note_close(clean: bool)
+    fn last_clean() -> bool
+}
+
+priv layer PullGateMem: PullGate {
+    let st: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let closes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let clean: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
+    fn stage() -> u64 { st.load(std.sync.Ordering.Acquire) }
+    fn set_stage(v: u64) { st.store(v, std.sync.Ordering.Release) }
+    fn close_count() -> u64 { closes.load(std.sync.Ordering.Acquire) }
+    fn note_close(ok: bool) {
+        clean.store(if ok { 1u8 } else { 0u8 }, std.sync.Ordering.Release)
+        let _ = closes.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    }
+    fn last_clean() -> bool { clean.load(std.sync.Ordering.Acquire) != 0u8 }
+}
+
+priv layer AsyncPullEx: Exchange needs { PullGate } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/pull", 1u32)?
+        b.add(Method.Get, "/ok", 2u32)?
+        b.add(Method.Get, "/upg", 3u32)?
+        b.add(Method.Get, "/spin", 4u32)?
+        b.add(Method.Get, "/pull-empty", 5u32)?
+    }
+    fn handle(meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        if meta.route_id == 1u32 {
+            let head: ResponseHead = (try ResponseHead.ok().with_content_type("text/plain")).ok() ?? ResponseHead.ok()
+            Outcome.Pull { head, flight: FlightId.new(7u64) }
+        } else if meta.route_id == 4u32 {
+            Outcome.Pull { head: ResponseHead.ok(), flight: FlightId.new(8u64) }
+        } else if meta.route_id == 5u32 {
+            Outcome.Pull { head: ResponseHead.ok(), flight: FlightId.new(10u64) }
+        } else if meta.route_id == 2u32 {
+            Outcome.Reply(Response.text(200u16, "tls-ok"))
+        } else if meta.route_id == 3u32 {
+            let head: ResponseHead = ResponseHead.new(101u16)
+            Outcome.Upgrade { head, flight: FlightId.new(9u64) }
+        } else {
+            Outcome.Reply(Response.status(404u16))
+        }
+    }
+    fn pull(_meta: RequestMeta, flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        if flight.raw() == 8u64 { return PullStep.More }
+        let s: u64 = PullGate.stage()
+        if flight.raw() == 10u64 {
+            if s == 1u64 {
+                PullGate.set_stage(2u64)
+                out.push_str("hello-10")
+                return PullStep.Wait
+            } else if s == 2u64 {
+                return PullStep.Wait
+            }
+            return PullStep.Done
+        }
+        if s == 0u64 {
+            PullGate.set_stage(1u64)
+            out.push_str("part1:")
+            PullStep.Wait
+        } else if s == 1u64 {
+            PullStep.Wait
+        } else {
+            out.push_str("part2")
+            PullStep.Done
+        }
+    }
+    fn on_close(_meta: RequestMeta, reason: StreamCloseReason) {
+        PullGate.note_close(reason is StreamCloseReason.Closed)
+    }
+}
+
+test "async Outcome.Pull suspends on PullStep.Wait and resumes on ServerHandle.wake()" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, PullGateMem, WorkerLane.None, PipeLane.None } {
+        let (srv, handle): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 500u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: ServerHandle = handle.share()
+        defer h_cli.release()
+        let (srv_ok, body): (bool, str) = scope {
+            let t_cli = fork {
+                let res: str = try {
+                    let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+                    defer std.sys.Net.close_quiet(move c)
+                    std.sys.Net.send(c, "GET /pull HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                    let deadline: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+                    while PullGate.stage() < 1u64 && std.sys.Clock.now() < deadline {
+                        er_sleep_ms(1u64)
+                    }
+                    // Allow wait_until to park before triggering shutdown + wake so we also verify
+                    // graceful drain keeps an active async Pull open until PullStep.Done.
+                    er_sleep_ms(10u64)
+                    h_cli.shutdown()
+                    er_sleep_ms(10u64)
+                    PullGate.set_stage(2u64)
+                    h_cli.wake()
+                    read_all_reply(c)?
+                } catch {
+                    std.sys.IoError { .. } => "io-err",
+                    std.Malformed { .. } => "utf8-err",
+                }
+                h_cli.shutdown()
+                res
+            }
+            let s_res: bool = provide { AsyncPullEx, Ticker.None, SseHub.None } {
+                let r: Option<()> = try srv.run()
+                r is .Some(())
+            }
+            let c_res: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => "task-err",
+            }
+            (s_res, c_res)
+        }
+        assert srv_ok
+        assert std.text.contains(body, "HTTP/1.1 200 OK")
+        assert std.text.contains(body, "part1:")
+        assert std.text.contains(body, "part2")
+        assert std.text.contains(body, "0\r\n\r\n")
+        assert PullGate.close_count() == 1u64
+        assert PullGate.last_clean()
+    }
+}
+
+// ── TLS 1.3 BoundServer.run_tls (ALPN http/1.1 + GET /ok + Upgrade 501 fail-closed) ─────────
+
+priv fn srv_tls_exchange_once(port: u16, req_bytes: str, seed_tag: u8) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let .Some(hs) = sock_test_connect_tls_hs(port, ["http/1.1"], seed_tag) else { return "no-hs" }
+    let dl: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+    let cs: Socket = Socket.handshake(move hs, dl)?
+    defer cs.close_before(dl)
+    cs.flush(dl)?
+    let raw: [u8] = req_bytes
+    cs.write_all(raw, dl)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out.len() < 1024u64 {
+        let n: u64 = cs.read(mut out, 1024u64 - out.len(), dl)?
+        if n == 0u64 { break }
+    }
+    std.bytes.to_str(out.view_of())?
+}
+
+test "BoundServer.run_tls serves TLS 1.3 HTTP/1.1 and fails closed on Upgrade" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, PullGateMem, WorkerLane.None, PipeLane.None } {
+        let tls_srv: tls.TlsServer = sock_test_server(["http/1.1"], 71u8)?
+        let (srv, handle): (BoundServer, ServerHandle) = try {
+            BoundServer.bind(ServerConfig { drain_ms: 200u64 })?
+        } catch {
+            err => { tls_srv.close(); fail err },
+        }
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: ServerHandle = handle.share()
+        defer h_cli.release()
+        let (srv_ok, r_ok, r_upg): (bool, str, str) = scope {
+            let t_cli = fork {
+                let a: str = try {
+                    srv_tls_exchange_once(port, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 72u8)?
+                } catch {
+                    std.sys.IoError { .. } => "io",
+                    std.io.TooLong { .. } => "long",
+                    std.Malformed { .. } => "utf8",
+                    tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => "tls",
+                }
+                let b: str = try {
+                    srv_tls_exchange_once(port, "GET /upg HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", 73u8)?
+                } catch {
+                    std.sys.IoError { .. } => "io",
+                    std.io.TooLong { .. } => "long",
+                    std.Malformed { .. } => "utf8",
+                    tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => "tls",
+                }
+                h_cli.shutdown()
+                (a, b)
+            }
+            let s_res: bool = provide { AsyncPullEx, Ticker.None, SseHub.None } {
+                let r: Option<()> = try srv.run_tls(move tls_srv)
+                r is .Some(())
+            }
+            let (ra, rb): (str, str) = match std.tasks.Task.join<(str, str), std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => ("task-err", "task-err"),
+            }
+            (s_res, ra, rb)
+        }
+        assert srv_ok
+        assert std.text.contains(r_ok, "HTTP/1.1 200 OK")
+        assert std.text.contains(r_ok, "\r\n\r\ntls-ok")
+        assert std.text.contains(r_upg, "HTTP/1.1 501")
+    }
+}
+
+priv fn srv_tls_r2_client(port: u16, h_cli: ServerHandle) -> bool
+    needs { PullGate, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let rdl: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+    while !h_cli.is_ready() && std.sys.Clock.now() < rdl { er_sleep_ms(1u64) }
+    // Sleep longer than handshake_timeout_ms (1 s) while idle; fresh connection must still succeed.
+    er_sleep_ms(1_050u64)
+    // Connection A closes immediately (enters Phase.Closing with linger_ms=40).
+    let ra: str = srv_tls_exchange_once(port, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 82u8)?
+    if !std.text.contains(ra, "tls-ok") { return false }
+    // Open connection B (reusing A's fd if A closed early) and stay open past linger_ms (40 ms) and
+    // handshake_timeout_ms (1 s): neither may close a connection whose handshake is done.
+    let .Some(hs_b) = sock_test_connect_tls_hs(port, ["http/1.1"], 83u8) else { return false }
+    let dl_b: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+    let cb: Socket = Socket.handshake(move hs_b, dl_b)?
+    defer cb.close_before(dl_b)
+    cb.flush(dl_b)?
+    er_sleep_ms(1_050u64)
+    let req_b: [u8] = "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    cb.write_all(req_b, dl_b)?
+    let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out_b.len() < 1024u64 {
+        let n: u64 = cb.read(mut out_b, 1024u64 - out_b.len(), dl_b)?
+        if n == 0u64 { break }
+    }
+    let rb: str = std.bytes.to_str(out_b.view_of())?
+    if !std.text.contains(rb, "tls-ok") { return false }
+    // HTTP/1.0 async Pull ending with an empty PullStep.Done over TLS must send close_notify (not TlsError.Truncated).
+    PullGate.set_stage(1u64)
+    let .Some(hs_p) = sock_test_connect_tls_hs(port, ["http/1.1"], 85u8) else { return false }
+    let dl_p: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+    let cp: Socket = Socket.handshake(move hs_p, dl_p)?
+    defer cp.close_before(dl_p)
+    cp.flush(dl_p)?
+    let req_p: [u8] = "GET /pull-empty HTTP/1.0\r\nHost: localhost\r\n\r\n"
+    cp.write_all(req_p, dl_p)?
+    let pdl: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+    while PullGate.stage() < 2u64 && std.sys.Clock.now() < pdl { er_sleep_ms(1u64) }
+    er_sleep_ms(10u64)
+    PullGate.set_stage(3u64)
+    h_cli.wake()
+    let out_p: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out_p.len() < 1024u64 {
+        let n: u64 = cp.read(mut out_p, 1024u64 - out_p.len(), dl_p)?
+        if n == 0u64 { break }
+    }
+    let rp: str = std.bytes.to_str(out_p.view_of())?
+    if !std.text.contains(rp, "hello-10") { return false }
+    // Disallowed ALPN ("h2") must fail closed (never return "tls-ok").
+    let .Some(hs_h2) = sock_test_connect_tls_hs(port, ["h2"], 84u8) else { return false }
+    let h2_rejected: bool = try {
+        let dl_h2: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+        let ch: Socket = Socket.handshake(move hs_h2, dl_h2)?
+        defer ch.close_before(dl_h2)
+        let req_h: [u8] = "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        ch.write_all(req_h, dl_h2)?
+        let ob: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = ch.read(mut ob, 256u64, dl_h2)?
+        n == 0u64
+    } catch {
+        std.sys.IoError { .. } => true,
+        tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => true,
+    }
+    if !h2_rejected { return false }
+    // Silent TCP client sending no ClientHello must be closed by handshake_timeout_ms (1 s), well before idle_ms (5 s).
+    let silent: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+    defer std.sys.Net.close_quiet(move silent)
+    let t0: u64 = std.sys.Clock.now()
+    let sbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got_n: u64 = std.sys.Net.recv_upto(silent, mut sbuf, 16u64) ?? 1u64
+    let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+    got_n == 0u64 && elapsed_ms < 4_000u64
+}
+
+test "BoundServer.run_tls R2: idle past handshake_timeout, silent timeout, linger FD reuse, ALPN reject, and spin Pull" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, PullGateMem, WorkerLane.None, PipeLane.None } {
+        // 1. Overlapping TLS connections past linger_ms + idle past handshake_timeout_ms + silent peer timeout + disallowed ALPN.
+        let tls_srv: tls.TlsServer = sock_test_server(["http/1.1", "h2"], 81u8)?
+        let (srv, handle): (BoundServer, ServerHandle) = try {
+            BoundServer.bind(ServerConfig {
+                config: Config { idle_ms: 5_000u64, linger_ms: 40u64 },
+                // A busy machine can take more than 100 ms over an honest handshake.
+                handshake_timeout_ms: 1_000u64,
+                drain_ms: 500u64,
+            })?
+        } catch {
+            err => { tls_srv.close(); fail err },
+        }
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: ServerHandle = handle.share()
+        defer h_cli.release()
+        let (srv_ok, all_ok): (bool, bool) = scope {
+            let t_cli = fork {
+                let res: bool = try {
+                    srv_tls_r2_client(port, h_cli)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.io.TooLong { .. } => false,
+                    std.Malformed { .. } => false,
+                    tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+                }
+                h_cli.shutdown()
+                res
+            }
+            let s_res: bool = provide { AsyncPullEx, Ticker.None, SseHub.None } {
+                let r: Option<()> = try srv.run_tls(move tls_srv)
+                r is .Some(())
+            }
+            let c_res: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            (s_res, c_res)
+        }
+        assert srv_ok && all_ok
+    }
+
+    // 2. Repeated 0-byte PullStep.More aborts cleanly instead of spinning (and reports non-clean on_close).
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, PullGateMem, WorkerLane.None, PipeLane.None } {
+        let (srv, handle): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 500u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: ServerHandle = handle.share()
+        defer h_cli.release()
+        let (srv_ok, body): (bool, str) = scope {
+            let t_cli = fork {
+                let res: str = try {
+                    let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+                    defer std.sys.Net.close_quiet(move c)
+                    std.sys.Net.send(c, "GET /spin HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                    read_all_reply(c)?
+                } catch {
+                    std.sys.IoError { .. } => "io",
+                    std.Malformed { .. } => "utf8",
+                }
+                h_cli.shutdown()
+                res
+            }
+            let s_res: bool = provide { AsyncPullEx, Ticker.None, SseHub.None } {
+                let r: Option<()> = try srv.run()
+                r is .Some(())
+            }
+            let c_res: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => "task-err",
+            }
+            (s_res, c_res)
+        }
+        assert srv_ok
+        assert !std.text.contains(body, "0\r\n\r\n")
+        assert !PullGate.last_clean()
+    }
+}
+
+test "BoundServer rejects foreign WorkerLane without releasing it and rolls back its own claim on foreign PipeLane" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Unix.Live,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.Tasks.Deterministic,
+        http.LiteralLookup,
+        SseHub.Memory(SseHubConfig { max_pending_per_conn: 8u64 }),
+        MinimalServerEx,
+        Ticker.None,
+    } {
+        let foreign_worker: u64 = std.sync.next_unique_id()
+        let probe_worker: u64 = std.sync.next_unique_id()
+        let foreign_pipe: u64 = std.sync.next_unique_id()
+        let probe_pipe: u64 = std.sync.next_unique_id()
+        let reclaim_worker: u64 = std.sync.next_unique_id()
+
+        // 1. Foreign WorkerLane claim fails closed and is left untouched by BoundServer.run.
+        let p1: WorkerPool = WorkerPool.new(WorkerConfig { offload: OffloadOptions { max_in_flight: 1u64 } })?
+        defer p1.release()
+        provide { WorkerLane.FromPool(p1), PipeLane.None } {
+            let claimed_777: bool = WorkerLane.claim_reactor(foreign_worker, OffloadWake.none())
+            defer { if claimed_777 { WorkerLane.release_reactor(foreign_worker) } }
+            assert claimed_777
+            let (s1, h1): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+            defer h1.release()
+            let rejected: bool = try {
+                s1.run()?
+                false
+            } catch {
+                std.sys.IoError { kind, path } => kind is std.sys.IoKind.Invalid && path == "WorkerLane is already bound to another Reactor, draining a released Reactor, or closed",
+                err => fail err,
+            }
+            assert rejected
+            assert h1.is_done()
+            assert !h1.is_ready()
+            assert !WorkerLane.claim_reactor(probe_worker, OffloadWake.none())
+        }
+
+        // 2. Free WorkerLane plus foreign PipeLane claim: BoundServer.run rolls back its WorkerLane claim.
+        let p2: WorkerPool = WorkerPool.new(WorkerConfig { offload: OffloadOptions { max_in_flight: 1u64 } })?
+        defer p2.release()
+        let pcfg: PipeConfig = PipeConfig {
+            client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+            max_in_flight: 8u64,
+        }
+        provide { WorkerLane.FromPool(p2), http.PipeLane.Live(pcfg) } {
+            let poll: std.sys.Poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poll) }
+            let claimed_pipe: bool = PipeLane.claim_reactor(foreign_pipe)
+            defer { if claimed_pipe { PipeLane.release_reactor(foreign_pipe, mut poll) } }
+            assert claimed_pipe
+            let (s2, h2): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+            defer h2.release()
+            let rejected: bool = try {
+                s2.run()?
+                false
+            } catch {
+                std.sys.IoError { kind, path } => kind is std.sys.IoKind.Invalid && path == "PipeLane is already bound to another Reactor",
+                err => fail err,
+            }
+            assert rejected
+            assert h2.is_done()
+            assert !h2.is_ready()
+            assert !PipeLane.claim_reactor(probe_pipe)
+            let reclaimed: bool = WorkerLane.claim_reactor(reclaim_worker, OffloadWake.none())
+            defer { if reclaimed { WorkerLane.release_reactor(reclaim_worker) } }
+            assert reclaimed
+        }
+    }
+}

@@ -1,0 +1,332 @@
+namespace tls
+
+/// Which AES-GCM a vector runs through: the production bit-sliced circuit or the scalar,
+/// test-only reference (aes_soft_tests.blood).
+@derive(Copy)
+pub enum GcmImpl { Native, Soft }
+
+pub fn gcm_seal_by(imp: GcmImpl, key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) {
+    match imp {
+        GcmImpl.Native => aes_gcm_seal(key, nonce, aad, plain, mut out)
+        GcmImpl.Soft => soft_gcm_seal(key, nonce, aad, plain, mut out)
+    }
+}
+
+pub fn gcm_open_by(imp: GcmImpl, key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { BadTag } {
+    match imp {
+        GcmImpl.Native => aes_gcm_open(key, nonce, aad, sealed, mut out)?
+        GcmImpl.Soft => soft_gcm_open(key, nonce, aad, sealed, mut out)?
+    }
+}
+
+/// Whether `imp` seals `plain` to `sealed` (ciphertext then tag) and opens `sealed`
+/// to `plain`. The key is 16 or 32 bytes.
+pub fn gcm_case(imp: GcmImpl, key: str, nonce: str, aad: str, plain: str, sealed: str) -> bool {
+    let k: Vec<u8> = hex(key)
+    let a: Vec<u8> = hex(aad)
+    let p: Vec<u8> = hex(plain)
+    let s: Vec<u8> = hex(sealed)
+    let out = std.bytes.Bytes.new()
+    let back = std.bytes.Bytes.new()
+    let opened: bool = {
+        gcm_seal_by(imp, k.view_of(), hex12(nonce), a.view_of(), p.view_of(), mut out)
+        try {
+            gcm_open_by(imp, k.view_of(), hex12(nonce), a.view_of(), s.view_of(), mut back)?
+            true
+        } catch { BadTag { .. } => false }
+    }
+    opened && holds_hex(out, sealed) && holds_hex(back, plain)
+}
+
+/// Whether `imp` refuses to open `sealed`, leaving the output buffer as it was.
+pub fn gcm_refused(imp: GcmImpl, key: str, nonce: str, aad: str, sealed: str) -> bool {
+    let k: Vec<u8> = hex(key)
+    let a: Vec<u8> = hex(aad)
+    let s: Vec<u8> = hex(sealed)
+    let back = hex_bytes("5a5a")
+    let refused: bool = try {
+        gcm_open_by(imp, k.view_of(), hex12(nonce), a.view_of(), s.view_of(), mut back)?
+        false
+    } catch { BadTag { .. } => true }
+    refused && holds_hex(back, "5a5a")
+}
+
+/// `gcm_case` through an `AeadKey`, for any of the three algorithms.
+pub fn aead_case(alg: AeadAlg, key: str, nonce: str, aad: str, plain: str, sealed: str) -> bool {
+    let kb: Vec<u8> = hex(key)
+    let a: Vec<u8> = hex(aad)
+    let p: Vec<u8> = hex(plain)
+    let s: Vec<u8> = hex(sealed)
+    let out = std.bytes.Bytes.new()
+    let back = std.bytes.Bytes.new()
+    let opened: bool = {
+        let k = AeadKey.new(alg, kb.view_of())
+        k.seal(hex12(nonce), a.view_of(), p.view_of(), mut out)
+        let ok: bool = try {
+            k.open(hex12(nonce), a.view_of(), s.view_of(), mut back)?
+            true
+        } catch { BadTag { .. } => false }
+        k.wipe()
+        ok
+    }
+    opened && holds_hex(out, sealed) && holds_hex(back, plain)
+}
+
+/// `gcm_refused` through an `AeadKey`.
+pub fn aead_refused(alg: AeadAlg, key: str, nonce: str, aad: str, sealed: str) -> bool {
+    let kb: Vec<u8> = hex(key)
+    let a: Vec<u8> = hex(aad)
+    let s: Vec<u8> = hex(sealed)
+    let back = hex_bytes("5a5a")
+    let refused: bool = {
+        let k = AeadKey.new(alg, kb.view_of())
+        let bad: bool = try {
+            k.open(hex12(nonce), a.view_of(), s.view_of(), mut back)?
+            false
+        } catch { BadTag { .. } => true }
+        k.wipe()
+        bad
+    }
+    refused && holds_hex(back, "5a5a")
+}
+
+/// Seals `n` bytes of a fixed pattern (byte i is 7i + 3) and says whether the output is `n` + 16
+/// bytes ending in `tag`, and opens to the pattern again: a whole record's worth without quoting it.
+pub fn aead_ramp_case(alg: AeadAlg, key: str, nonce: str, aad: str, n: u64, tag: str) -> bool {
+    let kb: Vec<u8> = hex(key)
+    let a: Vec<u8> = hex(aad)
+    let p: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0..n { p.push(((i * 7 + 3) % 256).to_u8()) }
+    let out = std.bytes.Bytes.new()
+    let back = std.bytes.Bytes.new()
+    {
+        let k = AeadKey.new(alg, kb.view_of())
+        k.seal(hex12(nonce), a.view_of(), p.view_of(), mut out)
+        let opened: bool = try {
+            k.open(hex12(nonce), a.view_of(), out.view_of(), mut back)?
+            true
+        } catch { BadTag { .. } => false }
+        k.wipe()
+        let same: bool = back.len() == n && std.slice.eq(back.view_of(), p.view_of())
+        opened && same && out.len() == n + 16 && is_hex(out.view_of()[n..n + 16], tag)
+    }
+}
+
+/// Every AES-GCM vector of the package through `imp`: 0 when all hold, else the number
+/// of the first that does not. One list, so the test implementation (aes_soft_tests.blood) and the
+/// production implementation (aes_gcm_tests.blood) answer for the same vectors.
+pub fn gcm_first_failure(imp: GcmImpl) -> u64 {
+    // The test cases of the GCM specification (McGrew and Viega), AES-128 then AES-256.
+    if !gcm_case(imp, "00000000000000000000000000000000", "000000000000000000000000", "", "", "58e2fccefa7e3061367f1d57a4e7455a") { return 1 }
+    if !gcm_case(imp, "00000000000000000000000000000000", "000000000000000000000000", "", "00000000000000000000000000000000", "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf") { return 2 }
+    if !gcm_case(imp, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f59854d5c2af327cd64a62cf35abd2ba6fab4") { return 3 }
+    if !gcm_case(imp, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47") { return 4 }
+    if !gcm_case(imp, "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000", "", "", "530f8afbc74536b9a963b4f1c4cb738b") { return 13 }
+    if !gcm_case(imp, "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000", "", "00000000000000000000000000000000", "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919") { return 14 }
+    if !gcm_case(imp, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255", "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015adb094dac5d93471bdec1a502270e3cc6c") { return 15 }
+    if !gcm_case(imp, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b") { return 16 }
+    // Wycheproof's valid vectors with a 96-bit nonce; a failure answers 1000 + its tcId.
+    if !gcm_case(imp, "5b9604fe14eadba931b0ccf34843dab9", "028318abc1824029138141a2", "", "001d0c231287c1182784554ca3a21908", "26073cc1d851beff176384dc9896d5ff0a3ea7a5487cb5f7d70fb6c58d038554") { return 1001 } // 1  [Ktv]
+    if !gcm_case(imp, "5b9604fe14eadba931b0ccf34843dab9", "921d2507fa8007b7bd067d34", "00112233445566778899aabbccddeeff", "001d0c231287c1182784554ca3a21908", "49d8b9783e911913d87094d1f63cc7651e348ba07cca2cf04c618cb4d43a5b92") { return 1002 } // 2  [Ktv]
+    if !gcm_case(imp, "aa023d0478dcb2b2312498293d9a9129", "0432bc49ac34412081288127", "aac39231129872a2", "2035af313d1346ab00154fea78322105", "eea945f3d0f98cc0fbab472a0cf24e874bb9b4812519dadf9e1232016d068133") { return 1003 } // 3  [Ktv]
+    if !gcm_case(imp, "bedcfb5a011ebc84600fcb296c15af0d", "438a547a94ea88dce46c6c85", "", "", "960247ba5cde02e41a313c4c0136edc3") { return 1004 } // 4  [Pseudorandom]
+    if !gcm_case(imp, "384ea416ac3c2f51a76e7d8226346d4e", "b30c084727ad1c592ac21d12", "", "35", "547c1e4ae88bb27e5638343cb9fd3f6337") { return 1005 } // 5  [Pseudorandom]
+    if !gcm_case(imp, "cae31cd9f55526eb038241fc44cac1e5", "b5e006ded553110e6dc56529", "", "d10989f2c52e94ad", "a036ead03193903f3b626940e0e9f0cbea8e18c437fd6011") { return 1006 } // 6  [Pseudorandom]
+    if !gcm_case(imp, "dd6197cd63c963919cf0c273ef6b28bf", "ecb0c42f7000ef0e6f95f24d", "", "4dcc1485365866e25ac3f2ca6aba97", "8a9992388e735f80ee18f4a63c10ad1486a91cccf92c9a5b00f7b0e034891c") { return 1007 } // 7  [Pseudorandom]
+    if !gcm_case(imp, "ffdf4228361ea1f8165852136b3480f7", "0e1666f2dc652f7708fb8f0d", "", "25b12e28ac0ef6ead0226a3b2288c800", "f7bd379d130477176b8bb3cb23dbbbaa1ee6513ce30c7873f59dd4350a588f42") { return 1008 } // 8  [Pseudorandom]
+    if !gcm_case(imp, "00112233445566778899aabbccddeeff", "000000000000000000000000", "", "ebd4a3e10cf6d41c50aeae007563b072", "f62d84d649e56bc8cfedc5d74a51e2f7ffffffffffffffffffffffffffffffff") { return 1039 } // 39 special case [SpecialCase]
+    if !gcm_case(imp, "00112233445566778899aabbccddeeff", "ffffffffffffffffffffffff", "", "d593c4d8224f1b100c35e4f6c4006543", "431f31e6840931fd95f94bf88296ff6900000000000000000000000000000000") { return 1040 } // 40 special case [SpecialCase]
+    if !gcm_case(imp, "92ace3e348cd821092cd921aa3546374299ab46209691bc28b8752d17f123c20", "00112233445566778899aabb", "00000000ffffffff", "00010203040506070809", "e27abdd2d2a53d2f136b9a4a2579529301bcfb71c78d4060f52c") { return 1091 } // 91  [Ktv]
+    if !gcm_case(imp, "29d3a44f8723dc640239100c365423a312934ac80239212ac3df3421a2098123", "00112233445566778899aabb", "aabbccddeeff", "", "2a7d77fa526b8250cb296078926b5020") { return 1092 } // 92  [Ktv]
+    if !gcm_case(imp, "80ba3192c803ce965ea371d5ff073cf0f43b6a2ab576b208426e11409c09b9b0", "4da5bf8dfd5852c1ea12379d", "", "", "4771a7c404a472966cea8f73c8bfe17a") { return 1093 } // 93  [Pseudorandom]
+    if !gcm_case(imp, "cc56b680552eb75008f5484b4cb803fa5063ebd6eab91f6ab6aef4916a766273", "99e23ec48985bccdeeab60f1", "", "2a", "06633c1e9703ef744ffffb40edf9d14355") { return 1094 } // 94  [Pseudorandom]
+    if !gcm_case(imp, "51e4bf2bad92b7aff1a4bc05550ba81df4b96fabf41c12c7b00e60e48db7e152", "4f07afedfdc3b6c2361823d3", "", "be3308f72a2c6aed", "cf332a12fdee800b602e8d7c4799d62c140c9bb834876b09") { return 1095 } // 95  [Pseudorandom]
+    if !gcm_case(imp, "67119627bd988eda906219e08c0d0d779a07d208ce8a4fe0709af755eeec6dcb", "68ab7fdbf61901dad461d23c", "", "51f8c1f731ea14acdb210a6d973e07", "43fc101bff4b32bfadd3daf57a590eec04aacb7148a8b8be44cb7eaf4efa69") { return 1096 } // 96  [Pseudorandom]
+    if !gcm_case(imp, "59d4eafb4de0cfc7d3db99a8f54b15d7b39f0acc8da69763b019c1699f87674a", "2fcb1b38a99e71b84740ad9b", "", "549b365af913f3b081131ccb6b825588", "f58c16690122d75356907fd96b570fca28752c20153092818faba2a334640d6e") { return 1097 } // 97  [Pseudorandom]
+    if !gcm_case(imp, "00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f", "000000000000000000000000", "", "561008fa07a68f5c61285cd013464eaf", "23293e9b07ca7d1b0cae7cc489a973b3ffffffffffffffffffffffffffffffff") { return 1128 } // 128 special case [SpecialCase]
+    if !gcm_case(imp, "00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f", "ffffffffffffffffffffffff", "", "c6152244cea1978d3e0bc274cf8c0b3b", "7cb6fc7c6abc009efe9551a99f36a42100000000000000000000000000000000") { return 1129 } // 129 special case [SpecialCase]
+    0
+}
+
+/// Every AES-GCM forgery of the package through `imp`: 0 when all are refused, else the
+/// number of the first that was opened.
+pub fn gcm_first_refusal_missed(imp: GcmImpl) -> u64 {
+    // Test case 4 with one bit off in the tag, the ciphertext, the additional data and the nonce.
+    if !gcm_refused(imp, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a46") { return 1 }
+    if !gcm_refused(imp, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "43831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47") { return 2 }
+    if !gcm_refused(imp, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad3", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47") { return 3 }
+    if !gcm_refused(imp, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf889", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47") { return 4 }
+    // Too short to hold a tag.
+    if !gcm_refused(imp, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "c94fbc3221a5db94fae95ae7121a47") { return 5 }
+    if !gcm_refused(imp, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "") { return 6 }
+    // Wycheproof's modified tags; a miss answers 1000 + its tcId.
+    if !gcm_refused(imp, "000102030405060708090a0b0c0d0e0f", "505152535455565758595a5b", "", "eb156d081ed6b6b55f4612f021d87b39d9847dbc326a06e988c77ad3863e6083") { return 1041 } // 41 Flipped bit 0 in tag [ModifiedTag]
+    if !gcm_refused(imp, "000102030405060708090a0b0c0d0e0f", "505152535455565758595a5b", "", "eb156d081ed6b6b55f4612f021d87b39da847dbc326a06e988c77ad3863e6083") { return 1042 } // 42 Flipped bit 1 in tag [ModifiedTag]
+    if !gcm_refused(imp, "000102030405060708090a0b0c0d0e0f", "505152535455565758595a5b", "", "eb156d081ed6b6b55f4612f021d87b3958847dbc326a06e988c77ad3863e6083") { return 1043 } // 43 Flipped bit 7 in tag [ModifiedTag]
+    if !gcm_refused(imp, "000102030405060708090a0b0c0d0e0f", "505152535455565758595a5b", "", "eb156d081ed6b6b55f4612f021d87b39d8857dbc326a06e988c77ad3863e6083") { return 1044 } // 44 Flipped bit 8 in tag [ModifiedTag]
+    if !gcm_refused(imp, "000102030405060708090a0b0c0d0e0f", "505152535455565758595a5b", "", "eb156d081ed6b6b55f4612f021d87b39d8847d3c326a06e988c77ad3863e6083") { return 1045 } // 45 Flipped bit 31 in tag [ModifiedTag]
+    if !gcm_refused(imp, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "505152535455565758595a5b", "", "b2061457c0759fc1749f174ee1ccadfa9de8fef6d8ab1bf1bf887232eab590dd") { return 1130 } // 130 Flipped bit 0 in tag [ModifiedTag]
+    if !gcm_refused(imp, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "505152535455565758595a5b", "", "b2061457c0759fc1749f174ee1ccadfa9ee8fef6d8ab1bf1bf887232eab590dd") { return 1131 } // 131 Flipped bit 1 in tag [ModifiedTag]
+    if !gcm_refused(imp, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "505152535455565758595a5b", "", "b2061457c0759fc1749f174ee1ccadfa1ce8fef6d8ab1bf1bf887232eab590dd") { return 1132 } // 132 Flipped bit 7 in tag [ModifiedTag]
+    if !gcm_refused(imp, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "505152535455565758595a5b", "", "b2061457c0759fc1749f174ee1ccadfa9ce9fef6d8ab1bf1bf887232eab590dd") { return 1133 } // 133 Flipped bit 8 in tag [ModifiedTag]
+    if !gcm_refused(imp, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "505152535455565758595a5b", "", "b2061457c0759fc1749f174ee1ccadfa9ce8fe76d8ab1bf1bf887232eab590dd") { return 1134 } // 134 Flipped bit 31 in tag [ModifiedTag]
+    0
+}
+
+test "an AeadKey says which algorithm it is" {
+    let k16: Vec<u8> = hex("000102030405060708090a0b0c0d0e0f")
+    let k32: Vec<u8> = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    {
+        let a128 = AeadKey.new(AeadAlg.Aes128Gcm, k16.view_of())
+        assert a128.alg() == AeadAlg.Aes128Gcm
+        a128.wipe()
+        let a256 = AeadKey.new(AeadAlg.Aes256Gcm, k32.view_of())
+        assert a256.alg() == AeadAlg.Aes256Gcm
+        a256.wipe()
+        let cc = AeadKey.new(AeadAlg.ChaCha20Poly1305, k32.view_of())
+        assert cc.alg() == AeadAlg.ChaCha20Poly1305
+        cc.wipe()
+    }
+}
+
+test "an AeadKey seals and opens ChaCha20-Poly1305 without touching AES (RFC 8439 §2.8.2)" {
+    // A ChaCha20-Poly1305 key is that algorithm and never expands AES round keys or GHASH's H.
+    let k32: Vec<u8> = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let cc = AeadKey.new(AeadAlg.ChaCha20Poly1305, k32.view_of())
+    assert cc.alg() == AeadAlg.ChaCha20Poly1305
+    assert cc.aes.is_wiped() && cc.aes.rounds() == 0u8
+    let sealed = std.bytes.Bytes.new()
+    cc.seal(hex12("070000004041424344454647"), "aad", "msg", mut sealed)
+    assert cc.aes.is_wiped() && cc.aes.rounds() == 0u8
+    cc.wipe()
+    assert aead_case(AeadAlg.ChaCha20Poly1305, "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e", "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+    assert aead_refused(AeadAlg.ChaCha20Poly1305, "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600690")
+    assert aead_refused(AeadAlg.ChaCha20Poly1305, "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", "e10b594f09e26a7e902ecbd0600691")
+    assert aead_refused(AeadAlg.ChaCha20Poly1305, "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", "")
+}
+
+test "an AeadKey seals and opens AES-128-GCM and AES-256-GCM (GCM specification test cases)" {
+    assert aead_case(AeadAlg.Aes128Gcm, "00000000000000000000000000000000", "000000000000000000000000", "", "", "58e2fccefa7e3061367f1d57a4e7455a") // GCM specification test case 1
+    assert aead_case(AeadAlg.Aes128Gcm, "00000000000000000000000000000000", "000000000000000000000000", "", "00000000000000000000000000000000", "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf") // GCM specification test case 2
+    assert aead_case(AeadAlg.Aes128Gcm, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f59854d5c2af327cd64a62cf35abd2ba6fab4") // GCM specification test case 3
+    assert aead_case(AeadAlg.Aes128Gcm, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47") // GCM specification test case 4
+    assert aead_case(AeadAlg.Aes256Gcm, "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000", "", "", "530f8afbc74536b9a963b4f1c4cb738b") // GCM specification test case 13
+    assert aead_case(AeadAlg.Aes256Gcm, "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000", "", "00000000000000000000000000000000", "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919") // GCM specification test case 14
+    assert aead_case(AeadAlg.Aes256Gcm, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255", "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015adb094dac5d93471bdec1a502270e3cc6c") // GCM specification test case 15
+    assert aead_case(AeadAlg.Aes256Gcm, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b") // GCM specification test case 16
+    // Test case 4 with one bit off in the tag, and cut too short to hold one.
+    assert aead_refused(AeadAlg.Aes128Gcm, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a46")
+    assert aead_refused(AeadAlg.Aes128Gcm, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "c94fbc3221a5db94fae95ae7121a47")
+}
+
+test "an AeadKey seals a whole record's worth, and every length around a block" {
+    // 2^14 + 256 bytes is the most one record puts through an AEAD (RFC 8446 §5.2), and what a
+    // `GCM_MAX_LEN` holds. The tag covers every byte, so it stands for the whole ciphertext.
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 16640, "2339942c93fb717af74454c8d418acb5")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 16640, "1cf629086305bc97d6f33391ce5f46d9")
+    assert aead_ramp_case(AeadAlg.ChaCha20Poly1305, "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 16640, "2778ab13cf61b615d0d45cc06525ac64")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 0, "cd283bb85dbb30cedb520a94bb472d75")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 1, "520c1aa6b025a49b85a753e2e1a3a65c")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 15, "08731d4f5b8f8ad2170bd6687bc6bc9f")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 16, "25e3de03fa5b30a8a1bb8995267f7167")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 17, "f707e46d0f40c4b887ff21e854743f3d")
+}
+
+test "an AeadKey refuses more than a record's worth" {
+    // One byte over what a record may hold cannot be a record: refused before any AEAD runs.
+    let big: Vec<u8> = Vec.filled(16640 + 16 + 1, 0u8)
+    let k16: Vec<u8> = hex("000102030405060708090a0b0c0d0e0f")
+    let k32: Vec<u8> = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let out = hex_bytes("5a5a")
+    let aes = AeadKey.new(AeadAlg.Aes128Gcm, k16.view_of())
+    let refused_aes: bool = try {
+        aes.open(hex12("070000004041424344454647"), "", big.view_of(), mut out)?
+        false
+    } catch { BadTag { .. } => true }
+    aes.wipe()
+    assert refused_aes
+    let chacha = AeadKey.new(AeadAlg.ChaCha20Poly1305, k32.view_of())
+    let refused_chacha: bool = try {
+        chacha.open(hex12("070000004041424344454647"), "", big.view_of(), mut out)?
+        false
+    } catch { BadTag { .. } => true }
+    chacha.wipe()
+    assert refused_chacha
+    assert holds_hex(out, "5a5a")
+}
+
+
+test "AeadKey.zeroize and aead_refill overwrite inline key storage directly in place" {
+    let k16a: Vec<u8> = hex("000102030405060708090a0b0c0d0e0f")
+    let k16b: Vec<u8> = hex("f0e0d0c0b0a090807060504030201001")
+    let k32a: Vec<u8> = hex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+    let k32b: Vec<u8> = hex("a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0")
+    let nonce: [u8; 12] = hex12("070000004041424344454647")
+    let a128: AeadKey = AeadKey.new(AeadAlg.Aes128Gcm, k16a.view_of())
+    assert std.bytes.eq(a128.key[0..16], k16a.view_of())
+    for i: u64 in 16..32 { assert a128.key[i] == 0u8 }
+    let old_ct = std.bytes.Bytes.new()
+    a128.seal(nonce, "aad", "msg", mut old_ct)
+    aead_refill(mut a128, k16b.view_of())
+    assert std.bytes.eq(a128.key[0..16], k16b.view_of())
+    for i: u64 in 16..32 { assert a128.key[i] == 0u8 }
+    let plain = std.bytes.Bytes.new()
+    let old_rejected: bool = try { a128.open(nonce, "aad", old_ct.view_of(), mut plain)?; false } catch { BadTag { .. } => true }
+    assert old_rejected
+    a128.zeroize()
+    for i: u64 in 0..32 { assert a128.key[i] == 0u8 }
+    tls.internal.disarm_aead_key(move a128)
+
+    let a256: AeadKey = AeadKey.new(AeadAlg.Aes256Gcm, k32a.view_of())
+    assert std.bytes.eq(a256.key, k32a.view_of())
+    aead_refill(mut a256, k32b.view_of())
+    assert std.bytes.eq(a256.key, k32b.view_of())
+    a256.zeroize()
+    for i: u64 in 0..32 { assert a256.key[i] == 0u8 }
+    tls.internal.disarm_aead_key(move a256)
+
+    let cc: AeadKey = AeadKey.new(AeadAlg.ChaCha20Poly1305, k32a.view_of())
+    aead_refill(mut cc, k32b.view_of())
+    assert std.bytes.eq(cc.key, k32b.view_of())
+    cc.zeroize()
+    for i: u64 in 0..32 { assert cc.key[i] == 0u8 }
+    tls.internal.disarm_aead_key(move cc)
+}
+
+test "zeroized ChaCha20-Poly1305 AeadKey rejects open even for all-zero-key ciphertext" {
+    let z = std.bytes.Bytes.new()
+    let nonce: [u8; 12] = [1u8; 12]
+    let zero_key: [u8; 32] = [0u8; 32]
+    let zk = AeadKey.new(AeadAlg.ChaCha20Poly1305, zero_key)
+    zk.seal(nonce, "aad", "hi", mut z)
+    zk.zeroize()
+    let plain = std.bytes.Bytes.new()
+    let rejected: bool = try { zk.open(nonce, "aad", z.view_of(), mut plain)?; false } catch { BadTag { .. } => true }
+    aead_refill(mut zk, zero_key)
+    let reopened: bool = try { zk.open(nonce, "aad", z.view_of(), mut plain)?; true } catch { BadTag { .. } => false }
+    zk.zeroize()
+    tls.internal.disarm_aead_key(move zk)
+    assert rejected && reopened && std.bytes.eq(plain.view_of(), "hi")
+}
+
+test "aead_chacha_seal_spans matches one-shot across 256/257/2047/2048/2049 tier edges" {
+    let key: [u8; 32] = [0x5Au8; 32]
+    let nonce: [u8; 12] = [0xA5u8; 12]
+    let aad: str = "tls-aead-edge"
+    let ak = AeadKey.new(AeadAlg.ChaCha20Poly1305, key)
+    defer { ak.zeroize(); tls.internal.disarm_aead_key(move ak) }
+    let lens: [u64; 5] = [256u64, 257u64, 2047u64, 2048u64, 2049u64]
+    for total in lens {
+        let full: Vec<u8> = []
+        for i in 0..total { full.push(((i * 31u64 + 7u64) & 0xFFu64).to_u8()) }
+        let fv: [u8] = full.view_of()
+        let out_spans = std.bytes.Bytes.new()
+        let out_one = std.bytes.Bytes.new()
+        aead_chacha_seal_spans(key, nonce, aad, fv[0..17], fv[17..(total - 1u64)], fv[(total - 1u64)..total], mut out_spans)?
+        ak.seal(nonce, aad, fv, mut out_one)
+        assert std.bytes.eq(out_spans.view_of(), out_one.view_of())
+        let plain = std.bytes.Bytes.new()
+        ak.open(nonce, aad, out_spans.view_of(), mut plain)?
+        assert std.bytes.eq(plain.view_of(), fv)
+    }
+}

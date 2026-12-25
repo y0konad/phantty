@@ -1,0 +1,1353 @@
+/// Real non-blocking socket ownership and I/O tests for tlsio.
+namespace tls.io;
+
+priv const LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+priv fn hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+priv fn seed(n: u8) -> [u8; 32] { [n; 32] }
+priv fn now() -> std.time.Timestamp { std.time.Timestamp { ns: 1800000000i64 * 1000000000 } }
+
+priv fn server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw_key: Vec<u8> = hex(KEY)
+    let key: tls.ServerKey = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
+    std.crypto.Wipe.wipe_in_place(mut raw_key)
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [hex(LEAF)], key, names: ["example.test"] }],
+        fallback: .Some(0),
+        alpn: ["h2"],
+    })?
+}
+
+priv fn client_cfg() -> tls.ClientConfig fails { tls.CertRejected } {
+    let roots = tls.TrustStore.new()
+    let root: Vec<u8> = hex(ROOT)
+    roots.insert_der(root.view_of())?
+    tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: ["http/1.1", "h2"] }
+}
+
+/// Returns listener, client, server; all three remain owned by the caller.
+priv fn pair() -> (std.os.Fd, std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    let port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close(move listener) ?? ()
+            fail err
+        }
+    }
+    let client: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+    } catch {
+        err => {
+            std.sys.Net.close(move listener) ?? ()
+            fail err
+        }
+    }
+    let accepted: std.os.Fd = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close(move listener) ?? ()
+            std.sys.Net.close(move client) ?? ()
+            fail err
+        }
+    }
+    let configured: Result<u64, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.set_nonblocking(accepted, true)?
+        Result.Ok(0)
+    } catch {
+        err => Result.Err(err)
+    }
+    match configured {
+        Result.Ok(_) => (listener, client, accepted)
+        Result.Err(err) => {
+            std.sys.Net.close(move listener) ?? ()
+            std.sys.Net.close(move client) ?? ()
+            std.sys.Net.close(move accepted) ?? ()
+            fail err
+        }
+    }
+}
+
+priv fn recv_once(fd: std.os.Fd, mut got: std.bytes.Bytes) -> u64 needs { std.sys.Net } {
+    std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0
+}
+
+priv fn want_waiting(move d: Drive) -> Handshake needs { std.sys.Net } fails { HandshakeError } {
+    match move d {
+        Drive.Waiting { hs } => hs
+        Drive.Open { stream } => {
+            stream.close()
+            fail HandshakeError.Io
+        }
+    }
+}
+
+priv fn want_open(move d: Drive) -> Stream needs { std.sys.Net, std.sys.Clock } fails { HandshakeError, tls.Error } {
+    loop (cur: Drive = d, left: u64 = 1024) {
+        match move cur {
+            Drive.Open { stream } => break stream
+            Drive.Waiting { hs } => {
+                if left == 0 {
+                    hs.close()
+                    fail HandshakeError.Io
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(hs.advance()?, left - 1)
+            }
+        }
+    }
+}
+
+priv fn read_ready(move s: Stream, mut plain: std.bytes.Bytes) -> (Stream, Flow) needs { std.sys.Net, std.sys.Clock } {
+    loop (cur: Stream = s, left: u64 = 1024) {
+        let (next, flow): (Stream, Flow) = cur.read(mut plain)
+        if !(flow is Flow.Blocked) || left == 0 { break (next, flow) }
+        std.sys.Clock.sleep(std.time.millis(1))
+        continue(next, left - 1)
+    }
+}
+
+priv fn connected() -> (Stream, Stream) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { HandshakeError, tls.Error, tls.ServerConfigError, tls.CertRejected, std.sys.IoError } {
+    let (listener, client_fd, server_fd) = pair()?
+    let identity: tls.TlsServer = try {
+        server()?
+    } catch {
+        err => {
+            std.sys.Net.close(move listener) ?? ()
+            std.sys.Net.close(move client_fd) ?? ()
+            std.sys.Net.close(move server_fd) ?? ()
+            fail err
+        }
+    }
+    let cfg: tls.ClientConfig = try {
+        client_cfg()?
+    } catch {
+        err => {
+            identity.close()
+            std.sys.Net.close(move listener) ?? ()
+            std.sys.Net.close(move client_fd) ?? ()
+            std.sys.Net.close(move server_fd) ?? ()
+            fail err
+        }
+    }
+    std.sys.Net.close(move listener) ?? ()
+    let client = tls.Client.from_config(move cfg)
+    let client_hs: Handshake = Handshake.from_client_manual(client, move client_fd, seed(7), now())
+    client.close()
+    let server_hs: Handshake = Handshake.server_manual(identity, move server_fd, seed(9))
+    identity.close()
+    let client_wait: Handshake = try {
+        want_waiting(client_hs.advance()?)?
+    } catch {
+        err => {
+            server_hs.close()
+            fail err
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(1))
+    let server_wait: Handshake = try {
+        want_waiting(server_hs.advance()?)?
+    } catch {
+        err => {
+            client_wait.close()
+            fail err
+        }
+    }
+    let client: Stream = try {
+        want_open(client_wait.advance()?)?
+    } catch {
+        err => {
+            server_wait.close()
+            fail err
+        }
+    }
+    let server: Stream = try {
+        want_open(server_wait.advance()?)?
+    } catch {
+        err => {
+            client.close()
+            fail err
+        }
+    }
+    (client, server)
+}
+
+/// One mocked socket call: move at most `max` bytes and return short, fail with `code`, or do
+/// the real I/O.
+@derive(Copy)
+priv enum WireStep { Short { max: u64 }, Error { code: i32 }, Full }
+
+priv shareable service WireBpCtrl {
+    fn plan(steps: [WireStep]);
+    fn next() -> WireStep;
+}
+
+priv layer WireBpState: WireBpCtrl {
+    let pending: std.sync.Shared<std.sync.Mutex<Vec<WireStep>>> = std.sync.Shared.new_mutex<Vec<WireStep>>([])
+    fn plan(steps: [WireStep]) {
+        pending.with_mutex(|mut queue: Vec<WireStep>| {
+            queue.clear()
+            for step in steps { queue.push(step) }
+            queue.reverse()
+        })
+    }
+    fn next() -> WireStep {
+        pending.with_mutex(|mut queue: Vec<WireStep>| -> WireStep { queue.pop() ?? .Full })
+    }
+}
+
+priv shareable service WireRealNet {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError };
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError };
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError };
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError };
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError };
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart from {} fails { std.sys.IoError };
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError };
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError };
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError };
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError };
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError };
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError };
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError };
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError };
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError };
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError };
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError };
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError };
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError };
+}
+
+priv layer WireRealNetSys: WireRealNet needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.connect(addr, timeout)? }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { std.sys.Net.connect_start(addr)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } { std.sys.Net.try_sendfile_os(fd, file, offset, len)? }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, spare)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { std.sys.Net.recv_from(fd, mut into, max)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.close(move fd)? }
+}
+
+priv layer WireBpNet: std.sys.Net needs { WireRealNet, WireBpCtrl } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { WireRealNet.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { WireRealNet.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { WireRealNet.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { WireRealNet.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { WireRealNet.connect(addr, timeout)? }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { WireRealNet.connect_start(addr)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { WireRealNet.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { WireRealNet.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { WireRealNet.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { WireRealNet.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let take: u64 = match WireBpCtrl.next() {
+            .Short(max) if max < tx.len() - from => max,
+            .Error(code) => fail std.sys.io_of(code, "wire test"),
+            _ => return WireRealNet.send_from(fd, tx, from)?,
+        }
+        let sub = std.bytes.Bytes.with_capacity(take)
+        sub.push_bytes(tx.view_of()[from..(from + take)])
+        WireRealNet.send_from(fd, sub, 0)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let total: u64 = a.len + b.len;
+        match WireBpCtrl.next() {
+            .Error(code) => fail std.sys.io_of(code, "wire test"),
+            .Short(max) if max < total => {
+                let a_take: u64 = if a.len < max { a.len } else { max };
+                let b_left: u64 = max - a_take;
+                let b_take: u64 = if b.len < b_left { b.len } else { b_left };
+                let a_part: [u8] = if a_take == 0u64 { b"" } else { a[0u64..a_take] };
+                let b_part: [u8] = if b_take == 0u64 { b"" } else { b[0u64..b_take] };
+                WireRealNet.send_vectored2(fd, a_part, b_part)?
+            },
+            .Short(_) | .Full => WireRealNet.send_vectored2(fd, a, b)?,
+        }
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { Option.None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        match WireBpCtrl.next() {
+            .Error(code) => fail std.sys.io_of(code, "wire test"),
+            .Short(max) => {
+                // Read through a buffer of exactly `max` bytes: the rest stays queued for a later call.
+                let chunk = std.bytes.Bytes.with_capacity(max)
+                let n = WireRealNet.recv_upto(fd, mut chunk, max)?
+                into.push_bytes(chunk.view_of())
+                n
+            }
+            .Full => WireRealNet.recv_upto(fd, mut into, spare)?,
+        }
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { WireRealNet.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        match WireBpCtrl.next() {
+            .Error(code) => fail std.sys.io_of(code, "wire test"),
+            .Short(_) | .Full => WireRealNet.shutdown_write(fd)?,
+        }
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { WireRealNet.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { WireRealNet.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { WireRealNet.recv_from(fd, mut into, max)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { WireRealNet.close(move fd)? }
+}
+
+test "wire flush preserves backpressure and partial reads" {
+    provide { std.sys.Net.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                WireBpCtrl.plan([.Short(137), .Error(std.os.EAGAIN), .Short(509), .Error(std.os.EAGAIN)])
+                let (listener, client_fd, server_fd) = pair()?
+                defer { std.sys.Net.close(move listener) ?? () }
+                defer { std.sys.Net.close(move server_fd) ?? () }
+                let payload: Vec<u8> = Vec.with_capacity<u8>(4096)
+                for i in 0..4096 {
+                    payload.push(((i * 31 + 17) % 251).to_u8())
+                }
+                let wire: Wire = Wire.new(move client_fd)
+                defer { wire.close() }
+                wire.tx.push_bytes(payload.view_of())
+                assert wire.flush() == Flush.Pending
+                assert wire.sent > 0 && wire.sent < payload.len()
+                assert wire.flush() == Flush.Pending
+                let got = std.bytes.Bytes.new()
+                while got.len() < payload.len() {
+                    let _ = wire.flush()
+                    let _ = recv_once(server_fd, mut got)
+                }
+                assert wire.tx.len() == 0 && wire.sent == 0
+                assert got.view_of().eq(payload.view_of())
+            }
+        }
+    }
+}
+
+test "wire preserves EINTR from Net on send and receive" {
+    provide { std.sys.Net.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (listener, client_fd, server_fd) = pair()?
+                defer { std.sys.Net.close(move listener) ?? () }
+                defer { std.sys.Net.close(move server_fd) ?? () }
+                let wire = Wire.new(move client_fd)
+                defer wire.close()
+                wire.tx.push_str("abc")
+                WireBpCtrl.plan([.Error(std.os.EINTR), .Error(std.os.EINTR)])
+                let interrupted = tls.Error.Io { fault: std.sys.io_of(std.os.EINTR, "wire test") }
+                assert wire.drain() is .Err(send_error) && send_error == interrupted
+                assert wire.wants_write()
+                assert wire.receive() is .Failed(recv_error) && recv_error == interrupted
+            }
+        }
+    }
+}
+
+test "shutdown resumes across backpressure until peer sees close_notify and reports send failure" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                WireBpCtrl.plan([.Error(std.os.EAGAIN), .Short(5), .Error(std.os.EAGAIN), .Full])
+                let c1 = match client.shutdown_write() {
+                    .Pending { closing } => closing,
+                    other => { let _ = other.close(); server.close(); assert false; return },
+                }
+                assert c1.wants_write()
+                let c2 = match c1.finish() {
+                    .Pending { closing } => closing,
+                    other => { let _ = other.close(); server.close(); assert false; return },
+                }
+                assert c2.wants_write()
+                assert c2.finish().close() == Flush.Done
+                let got = std.bytes.Bytes.new()
+                let (server, ended) = read_ready(server, mut got)
+                assert ended == Flow.Ended
+                WireBpCtrl.plan([.Error(std.os.EPIPE)])
+                assert server.shutdown_write().close() == Flush.Failed {
+                    error: tls.Error.Io { fault: std.sys.io_of(std.os.EPIPE, "wire test") }
+                }
+            }
+        }
+    }
+}
+
+test "a blocked write accepts no plaintext until the previous record drains" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                WireBpCtrl.plan([.Error(std.os.EAGAIN), .Error(std.os.EAGAIN)])
+                let (client, first) = client.write("first")
+                assert first == .Moved(5)
+                assert client.wants_write()
+                let (client, blocked) = client.write("second")
+                assert blocked == .Blocked
+                assert client.wire.drain() == .Ok(true)
+                assert !client.wants_write()
+                let (client, retry) = client.write("second")
+                assert retry == .Moved(6)
+                let got = std.bytes.Bytes.new()
+                let (server, first_read) = read_ready(server, mut got)
+                assert first_read == .Moved(5)
+                let (server, second_read) = read_ready(server, mut got)
+                assert second_read == .Moved(6)
+                assert got.view_of().eq("firstsecond")
+                client.close()
+                server.close()
+            }
+        }
+    }
+}
+
+test "a quiet slowloris consumes no input and times out" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let identity: tls.TlsServer = server()?
+        defer identity.close()
+        let (listener, client_fd, server_fd) = pair()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        defer { std.sys.Net.close(move client_fd) ?? () }
+        let hs: Handshake = Handshake.server(identity, move server_fd, seed(3), 100, 10)
+        let quiet: Handshake = want_waiting(hs.drive(100)?)?
+        let quiet2: Handshake = want_waiting(quiet.drive(101)?)?
+        assert quiet2.wire.rx.len() == 0 && quiet2.wire.tx.len() == 0
+        let outcome: Result<u64, HandshakeError> = try {
+            let d: Drive = quiet2.drive(110)?
+            match move d {
+                Drive.Open { stream } => {
+                    stream.close()
+                    Result.Ok(0)
+                }
+                Drive.Waiting { hs } => {
+                    hs.close()
+                    Result.Ok(0)
+                }
+            }
+        } catch {
+            err => Result.Err(err)
+        }
+        assert outcome == Result.Err(HandshakeError.Timeout)
+    }
+}
+
+test "advance captures ALPN on both streams and a read preserves it" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        assert client.alpn == .Some("h2") && server.alpn == .Some("h2")
+        let (client, sent) = client.write("hello")
+        assert sent == Flow.Moved { n: 5 }
+        let got = std.bytes.Bytes.new()
+        let (server, received) = read_ready(server, mut got)
+        assert received == Flow.Moved { n: 5 } && got.view_of().eq("hello")
+        assert server.alpn == .Some("h2") && client.alpn == .Some("h2")
+        server.close()
+        client.close()
+    }
+}
+
+test "a non-blocking client and server handshake exchange data and close_notify" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        let (client_live, sent): (Stream, Flow) = client.write("mqtt")
+        assert sent == Flow.Moved { n: 4 }
+        let got = std.bytes.Bytes.new()
+        let (server_live, received): (Stream, Flow) = read_ready(server, mut got)
+        assert received == Flow.Moved { n: 4 }
+        assert got.view_of().eq("mqtt")
+        // The client closes its write side with close_notify; the server reads Ended, but its
+        // own write side stays open (RFC 8446 §6.1) and still accepts the response.
+        client_live.session.close_notify(mut client_live.wire.tx)
+        assert client_live.wire.flush() == Flush.Done
+        let (server_live, ended): (Stream, Flow) = read_ready(server_live, mut got)
+        assert ended == Flow.Ended && server_live.peer_closed
+        let (server_live, reply): (Stream, Flow) = server_live.write("pong")
+        assert reply == Flow.Moved { n: 4 }
+        assert !server_live.wants_write() && server_live.session.is_alive()
+        assert server_live.shutdown_write().close() == Flush.Done
+        client_live.wire.close()
+    }
+}
+
+test "a half-closed server still delivers queued application data before shutdown" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        // After the peer's close_notify the local write side is still open.
+        server.peer_closed = true
+        let (server, sent) = server.write("queued")
+        assert sent == Flow.Moved { n: 6 }
+        let got = std.bytes.Bytes.new()
+        let (client, received) = read_ready(client, mut got)
+        assert received == Flow.Moved { n: 6 }
+        assert got.view_of().eq("queued")
+        assert server.shutdown_write().close() == Flush.Done
+        let (client, ended) = read_ready(client, mut got)
+        assert ended == Flow.Ended
+        client.close()
+    }
+}
+
+test "an empty application record is progress before data, not EOF" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        // Put both records in one read independent of TCP delivery timing.
+        server.wire.rx.reserve(tls.sealed_len(0) + tls.sealed_len(4))
+        assert client.session.seal_empty(mut server.wire.rx).is_ok()
+        assert client.session.seal("next", mut server.wire.rx).is_ok()
+        let got = std.bytes.Bytes.new()
+        let (server, received) = server.read(mut got)
+        assert received == Flow.Moved { n: 4 }
+        assert got.view_of().eq("next")
+
+        assert client.session.seal_empty(mut server.wire.rx).is_ok()
+        let (server, waiting) = server.read(mut got)
+        assert waiting == Flow.Blocked && server.wire.rx.len() == 0
+        client.close()
+        server.close()
+    }
+}
+
+test "a corrupted record closes only its own stream and later writes fail" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        let (good_client, good_server) = try {
+            connected()?
+        } catch {
+            err => {
+                client.close()
+                server.close()
+                fail err
+            }
+        }
+        let record = std.bytes.Bytes.new()
+        record.reserve(tls.sealed_len(6))
+        assert client.session.seal("forged", mut record).is_ok()
+        record.set(record.len() - 1, record.byte(record.len() - 1) ^ 1)
+        client.wire.tx.push_bytes(record.view_of())
+        assert !(client.wire.flush() is Flush.Failed { .. })
+        let got = std.bytes.Bytes.new()
+        let (server_dead, failed) = read_ready(server, mut got)
+        assert std.text.show(failed).contains("BadRecordMac")
+        assert failed == Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.BadRecordMac, at: tls.Phase.Connected } }
+        // The rejected record is dropped, so a caller sees no stale complete frame in rx.
+        assert server_dead.wire.rx.len() == 0 && server_dead.wire.needs_recv()
+        let alert: Option<tls.Alert> = match move failed {
+            Flow.Failed { error } => error.alert(),
+            _ => Option.None,
+        }
+        assert alert == Option.Some(tls.Alert.BadRecordMac)
+        let (server_dead, write_failed) = server_dead.write("queued")
+        assert write_failed == Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } }
+        assert server_dead.shutdown_write().close() == Flush.Failed {
+            error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected }
+        }
+        client.close()
+
+        let (good_client, sent) = good_client.write("alive")
+        assert sent == Flow.Moved { n: 5 }
+        let (good_server, received) = read_ready(good_server, mut got)
+        assert received == Flow.Moved { n: 5 }
+        assert got.view_of().eq("alive")
+        good_client.close()
+        good_server.close()
+    }
+}
+
+test "TCP EOF without close_notify is truncation" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        let filler: std.os.Fd = try {
+            std.sys.Net.socket(.V4, std.sys.SockKind.Stream)?
+        } catch {
+            err => {
+                client.close()
+                server.close()
+                fail err
+            }
+        }
+        let old_raw: i32 = client.borrow_fd().raw_fd()
+        client.close()
+        let reused: std.os.Fd = try {
+            std.sys.Net.socket(.V4, std.sys.SockKind.Stream)?
+        } catch {
+            err => {
+                std.sys.Net.close(move filler) ?? ()
+                server.close()
+                fail err
+            }
+        }
+        assert reused.borrow().raw_fd() == old_raw
+        std.sys.Net.close(move reused) ?? ()
+        std.sys.Net.close(move filler) ?? ()
+        let got = std.bytes.Bytes.new()
+        let (server_live, outcome): (Stream, Flow) = read_ready(server, mut got)
+        assert outcome == Flow.Failed { error: tls.Error.Truncated { at: tls.Phase.Connected } }
+        server_live.close()
+    }
+}
+
+priv fn advance_failure(move hs: Handshake) -> Option<tls.Error> needs { std.sys.Net, std.sys.Clock } {
+    loop (cur: Handshake = move hs, left: u64 = 32) {
+        let progress = try { cur.advance()? } catch { err => return .Some(err) }
+        match move progress {
+            .Waiting(next) => {
+                if left == 0 { next.close(); break .None }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1)
+            }
+            .Open(stream) => { stream.close(); break .None }
+        }
+    }
+}
+
+test "raw numeric DNS references send no ClientHello over loopback" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        for host in ["0x7f000001", "127.0.0.0x1", "127.0x.0x.0x1"] {
+            let cfg = client_cfg()?
+            cfg.server_name = tls.ServerName.Dns { name: host.clone() }
+            let (listener, client_fd, server_fd) = pair()?
+            defer { std.sys.Net.close(move listener) ?? () }
+            defer { std.sys.Net.close(move server_fd) ?? () }
+            let hs = Handshake.client_manual(move cfg, move client_fd, seed(7), now())
+            assert advance_failure(move hs) == .Some(tls.Error.Protocol { rule: tls.Rule.IllegalParameter, at: tls.Phase.ClientHello })
+            std.sys.Net.set_nonblocking(server_fd, false)?
+            let got = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(server_fd, mut got, 65536)? == 0
+        }
+    }
+}
+
+test "advance preserves the socket failure sending ClientHello" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let cfg = client_cfg()?
+        let (listener, client_fd, server_fd) = pair()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        defer { std.sys.Net.close(move server_fd) ?? () }
+        let hs = Handshake.client_manual(move cfg, move client_fd, seed(7), now())
+        try { std.sys.Net.shutdown_write(hs.wire.fd)? } catch { err => { hs.close(); fail err } }
+        assert advance_failure(move hs) == .Some(tls.Error.Io { fault: std.sys.io_of(std.os.EPIPE, "") })
+    }
+}
+
+test "a stream write forwards the actual socket fault" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        defer server.close()
+        try { std.sys.Net.shutdown_write(client.wire.fd)? } catch { err => { client.close(); fail err } }
+        let (client, sent) = client.write("hello")
+        assert sent == Flow.Failed(tls.Error.Io { fault: std.sys.io_of(std.os.EPIPE, "") })
+        client.close()
+    }
+}
+
+test "advance reports the rule and phase for a malformed record" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let identity = server()?
+        defer identity.close()
+        let (listener, client_fd, server_fd) = pair()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        defer { std.sys.Net.close(move client_fd) ?? () }
+        let hs = Handshake.server_manual(identity, move server_fd, seed(4))
+        hs.wire.rx.push_str("GET /")
+        assert advance_failure(move hs) == .Some(tls.Error.Protocol { rule: tls.Rule.BadRecord, at: tls.Phase.ClientHello })
+    }
+}
+
+test "advance reports the pending phase on TCP EOF" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let identity = server()?
+        defer identity.close()
+        let (listener, client_fd, server_fd) = pair()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        std.sys.Net.close(move client_fd) ?? ()
+        let hs = Handshake.server_manual(identity, move server_fd, seed(4))
+        assert advance_failure(move hs) == .Some(tls.Error.Truncated { at: tls.Phase.ClientHello })
+    }
+}
+
+priv fn expected_handshake_error(move hs: Handshake) -> HandshakeError needs { std.sys.Net, std.sys.Clock } {
+    loop (cur: Handshake = move hs, left: u64 = 32) {
+        let progress: Drive = try {
+            cur.drive(2)?
+        } catch {
+            err => break err
+        }
+        match move progress {
+            Drive.Waiting { hs: next } => {
+                if left == 0 {
+                    next.close()
+                    break HandshakeError.Io
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1)
+            }
+            Drive.Open { stream } => {
+                stream.close()
+                break HandshakeError.Io
+            }
+        }
+    }
+}
+
+test "at time zero drive waits with a live deadline and rejects a manual handshake" {
+    provide { std.sys.Net.Live } {
+        let identity = server()?
+        defer identity.close()
+        let (listener, client_fd, server_fd) = pair()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let hs = Handshake.server_manual(identity, move server_fd, seed(4))
+        let timed = Handshake.server(identity, move client_fd, seed(5), 0, 1)
+        let waiting = try { want_waiting(timed.drive(0)?)? } catch {
+            err => { hs.close(); fail err }
+        }
+        defer waiting.close()
+        assert try {
+            let unexpected = want_waiting(hs.drive(0)?)?
+            unexpected.close()
+            false
+        } catch {
+            err => err == HandshakeError.Timeout
+        }
+    }
+}
+
+test "plaintext during a server handshake is a protocol error" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let identity: tls.TlsServer = server()?
+        defer identity.close()
+        let (listener, client_fd, server_fd) = pair()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        defer { std.sys.Net.close(move client_fd) ?? () }
+        let hs: Handshake = Handshake.server(identity, move server_fd, seed(4), 0, 1000)
+        let sent: Result<u64, std.sys.IoError> = try {
+            std.sys.Net.send(client_fd, "GET / HTTP/1.1\r\n\r\n")?
+            Result.Ok(0)
+        } catch {
+            err => Result.Err(err)
+        }
+        if sent is Result.Err(_) {
+            hs.close()
+            fail HandshakeError.Io
+        }
+        let outcome: HandshakeError = try {
+            let waiting: Handshake = want_waiting(hs.drive(1)?)?
+            expected_handshake_error(waiting)
+        } catch {
+            err => err
+        }
+        assert outcome == HandshakeError.Protocol
+    }
+}
+
+priv fn send_bytewise(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } {
+    for byte in bytes {
+        std.sys.Net.send(fd, [byte]) ?? ()
+    }
+}
+
+/// Waits, up to a second, for the socket to hold `want` bytes: a reader that plans short reads
+/// never races the bytes a peer has already written.
+priv fn wait_readable(fd: std.os.Fd, want: u64) needs { std.sys.Net, std.sys.Clock } {
+    loop (left: u64 = 1024) {
+        let ready: u64 = std.sys.Net.readable(fd) ?? 0
+        if ready >= want || left == 0 { break () }
+        std.sys.Clock.sleep(std.time.millis(1))
+        continue(left - 1)
+    }
+}
+
+test "partial records request more input and handled output is flushed" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (listener, client_fd, server_fd) = pair()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        defer { std.sys.Net.close(move server_fd) ?? () }
+        let wire: Wire = Wire.new(move client_fd)
+        defer { wire.close() }
+        wire.rx.push_bytes([0x16, 0x03, 0x03, 0x00])
+        assert wire.needs_recv()
+        send_bytewise(server_fd, [0x04, 1, 2, 3, 4])
+        let reads: u64 = 0
+        while wire.needs_recv() && reads < 1024 {
+            if wire.receive() is Flow.Blocked { std.sys.Clock.sleep(std.time.millis(1)) }
+            reads += 1
+        }
+        assert reads > 0 && !wire.needs_recv()
+    }
+}
+
+test "application records work in bytewise writes and close_notify drains" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        let record = std.bytes.Bytes.new()
+        record.reserve(tls.sealed_len(4))
+        client.session.seal("mqtt", mut record)
+        send_bytewise(client.wire.fd, record.view_of())
+        let got = std.bytes.Bytes.new()
+        let (server_live, received): (Stream, Flow) = read_ready(server, mut got)
+        assert received == Flow.Moved { n: 4 }
+        assert got.view_of().eq("mqtt")
+        assert server_live.shutdown_write().close() == Flush.Done
+        let (client_end, ended): (Stream, Flow) = read_ready(client, mut got)
+        assert ended == Flow.Ended
+        assert client_end.wire.tx.len() == 0 && client_end.wire.sent == 0
+        client_end.close()
+    }
+}
+
+test "a backpressured reciprocal KeyUpdate is coalesced and buffered records still drain" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                // Nothing this client appends reaches the socket: every send meets EAGAIN.
+                let blocked: Vec<WireStep> = Vec.with_capacity<WireStep>(256)
+                for _ in 0..256 { blocked.push(.Error(std.os.EAGAIN)) }
+                WireBpCtrl.plan(blocked.view_of())
+                // The peer asks for a key update, then sends one byte behind it.
+                let incoming = std.bytes.Bytes.new()
+                incoming.reserve(1024)
+                assert server.session.update_keys(.Requested, mut incoming).is_ok()
+                assert server.session.seal("x", mut incoming).is_ok()
+                client.wire.rx.push_bytes(incoming.view_of())
+                let got = std.bytes.Bytes.new()
+                // One answer to the request, and the data behind it is delivered in the same call.
+                let (client, first) = client.read(mut got)
+                assert first == Flow.Moved { n: 1 } && got.view_of().eq("x")
+                let queued: u64 = client.wire.tx.len()
+                assert queued > 0 && client.wants_write()
+                // Seven more requests, each followed by data, all while the answer cannot flush.
+                let more = std.bytes.Bytes.new()
+                more.reserve(4096)
+                for _ in 0..7 {
+                    assert server.session.update_keys(.Requested, mut more).is_ok()
+                    assert server.session.seal("y", mut more).is_ok()
+                }
+                client.wire.rx.push_bytes(more.view_of())
+                loop (cur: Stream = client, left: u64 = 7) {
+                    if left == 0 {
+                        assert cur.wire.tx.len() == queued
+                        assert cur.wire.rx.len() == 0
+                        assert got.len() == 8
+                        cur.close()
+                        break ()
+                    }
+                    let before: u64 = got.len()
+                    let (next, flow) = cur.read(mut got)
+                    assert flow == Flow.Moved { n: 1 } && got.len() == before + 1
+                    continue(next, left - 1)
+                }
+                server.close()
+            }
+        }
+    }
+}
+
+test "a reciprocal KeyUpdate is answered again after backpressured writes seal and drain" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                let got = std.bytes.Bytes.new()
+                // The peer asks for an update, and the socket refuses this client's answer.
+                let asked = std.bytes.Bytes.new()
+                asked.reserve(tls.sealed_len(5))
+                assert server.session.update_keys(.Requested, mut asked).is_ok()
+                client.wire.rx.push_bytes(asked.view_of())
+                // One refused send for the answer, one refused read after it: `tx` starts empty.
+                WireBpCtrl.plan([.Error(std.os.EAGAIN), .Error(std.os.EAGAIN)])
+                let (client, first) = client.read(mut got)
+                assert first == Flow.Blocked && got.len() == 0
+                // One answer, sealed under the old write key and still undrained.
+                let answer: u64 = client.wire.tx.len()
+                assert answer > 0 && client.wants_write()
+                assert client.wire.drain() == .Ok(true)
+                assert !client.wants_write()
+                // A write the socket takes only in part: four bytes out, the tail held back.
+                WireBpCtrl.plan([.Short(4), .Error(std.os.EAGAIN)])
+                let (client, sent) = client.write("hello")
+                assert sent == Flow.Moved { n: 5 }
+                assert client.wants_write() && client.wire.sent == 4
+                let held: u64 = client.wire.tx.len() - client.wire.sent
+                // The peer asks again while "hello"'s tail is still queued. The answer sealed
+                // behind it was ended by `seal`, so this request needs one of its own.
+                let again = std.bytes.Bytes.new()
+                again.reserve(tls.sealed_len(5))
+                assert server.session.update_keys(.Requested, mut again).is_ok()
+                client.wire.rx.push_bytes(again.view_of())
+                WireBpCtrl.plan([.Error(std.os.EAGAIN), .Error(std.os.EAGAIN), .Error(std.os.EAGAIN)])
+                let (client, waiting) = client.read(mut got)
+                assert waiting == Flow.Blocked && got.len() == 0
+                assert client.wire.tx.len() - client.wire.sent == held + answer
+                // A writable socket drains the tail and both answers, then takes a second write
+                // under the key the peer's last request moved to.
+                let (client, accepted) = client.write("world")
+                assert accepted == Flow.Moved { n: 5 }
+                assert !client.wants_write()
+                assert client.wire.rx.len() == 0
+                // The peer opens them in order: its answer, "hello", its answer, "world".
+                let plain = std.bytes.Bytes.new()
+                let (server, one) = read_ready(server, mut plain)
+                assert one == Flow.Moved { n: 5 } && plain.view_of().eq("hello")
+                let (server, two) = read_ready(server, mut plain)
+                assert two == Flow.Moved { n: 5 } && plain.view_of().eq("helloworld")
+                assert server.wire.rx.len() == 0
+                assert server.session.is_alive() && client.session.is_alive()
+                client.close()
+                server.close()
+            }
+        }
+    }
+}
+
+test "TCP EOF fails the session closed for reads, writes and shutdown" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        // The client goes away without a close_notify: a cut, not an end.
+        client.close()
+        let got = std.bytes.Bytes.new()
+        let (server, truncated) = read_ready(server, mut got)
+        assert truncated == Flow.Failed { error: tls.Error.Truncated { at: tls.Phase.Connected } }
+        assert !server.session.is_alive()
+        let (server, refused) = server.write("late")
+        assert refused == Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } }
+        let (server, again) = server.read(mut got)
+        assert again == Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } }
+        // No close_notify can go out under keys that no longer exist.
+        assert server.shutdown_write().close() == Flush.Failed {
+            error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected }
+        }
+    }
+}
+
+test "one Stream.read completes a record split across socket reads" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                let record = std.bytes.Bytes.new()
+                record.reserve(tls.sealed_len(5))
+                assert server.session.seal("hello", mut record).is_ok()
+                assert record.len() > 8
+                // The handshake left nothing queued, so the plan below is all receive steps.
+                assert !client.wants_write()
+                // The first eight bytes have already arrived; the rest comes three bytes at a time.
+                client.wire.rx.push_bytes(record.view_of()[0..8])
+                send_bytewise(server.wire.fd, record.view_of()[8..record.len()])
+                // The rest is in the socket before the plan runs: `.Full` never waits on the last
+                // byte arriving, which loopback delivery under load would otherwise race.
+                wait_readable(client.wire.fd, record.len() - 8)
+                WireBpCtrl.plan([.Short(3), .Short(3), .Full])
+                let got = std.bytes.Bytes.new()
+                let (client, flow) = client.read(mut got)
+                assert flow == Flow.Moved { n: 5 }
+                assert got.view_of().eq("hello")
+                assert client.session.is_alive() && client.wire.rx.len() == 0
+                client.close()
+                server.close()
+            }
+        }
+    }
+}
+
+test "a partial header followed by TCP EOF is truncation in one read" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        // Four header bytes and a peer that then vanishes without a close_notify: the first
+        // receive takes them, the record stays partial, and the second receive finds EOF.
+        assert client.wire.rx.len() == 0
+        std.sys.Net.send(server.wire.fd, [0x17, 0x03, 0x03, 0x00]) ?? ()
+        server.close()
+        wait_readable(client.wire.fd, 4)
+        // Let the FIN behind the data reach this side of the loopback before the single read.
+        std.sys.Clock.sleep(std.time.millis(1))
+        let got = std.bytes.Bytes.new()
+        let (client, flow) = client.read(mut got)
+        assert flow == Flow.Failed { error: tls.Error.Truncated { at: tls.Phase.Connected } }
+        assert !client.session.is_alive() && client.wire.rx.len() == 0
+        assert client.wire.tx.len() == 0 && client.wire.sent == 0
+        client.close()
+    }
+}
+
+test "wire flush preserves the exact socket failure" {
+    provide { std.sys.Net.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (listener, client_fd, server_fd) = pair()?
+                defer { std.sys.Net.close(move listener) ?? () }
+                defer { std.sys.Net.close(move server_fd) ?? () }
+                let wire = Wire.new(move client_fd)
+                defer wire.close()
+                wire.tx.push_str("abc")
+                WireBpCtrl.plan([.Error(std.os.ECONNRESET)])
+                assert wire.flush() == Flush.Failed {
+                    error: tls.Error.Io { fault: std.sys.io_of(std.os.ECONNRESET, "wire test") }
+                }
+                assert wire.wants_write()
+            }
+        }
+    }
+}
+
+test "a peer close whose queued drain fails reports the socket error and fails closed" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                defer { client.wire.close() }
+                client.session.close_notify(mut client.wire.tx)
+                assert client.wire.tx.len() > 0
+                server.wire.rx.push_bytes(client.wire.tx.view_of())
+                server.wire.tx.push_str("queued")
+                WireBpCtrl.plan([.Error(std.os.EAGAIN), .Error(std.os.ECONNRESET)])
+                let got = std.bytes.Bytes.new()
+                let (server, failed) = server.read(mut got)
+                assert failed == Flow.Failed(tls.Error.Io {
+                    fault: std.sys.io_of(std.os.ECONNRESET, "wire test"),
+                })
+                assert !server.session.is_alive()
+                assert server.wire.tx.len() == 0 && server.wire.rx.len() == 0 && server.wire.sent == 0
+                server.close()
+            }
+        }
+    }
+}
+
+test "a failed write fails the session closed so a retry cannot repeat plaintext" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                defer server.close()
+                WireBpCtrl.plan([.Error(std.os.EPIPE)])
+                let (client, failed) = client.write("hello")
+                assert failed == Flow.Failed(tls.Error.Io {
+                    fault: std.sys.io_of(std.os.EPIPE, "wire test"),
+                })
+                assert !client.session.is_alive()
+                assert client.wire.tx.len() == 0 && client.wire.sent == 0 && !client.wants_write()
+                let (client, retry) = client.write("hello")
+                assert retry == Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } }
+                client.close()
+            }
+        }
+    }
+}
+
+test "a receive failure fails the session closed" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                defer client.close()
+                WireBpCtrl.plan([.Error(std.os.ECONNRESET)])
+                let got = std.bytes.Bytes.new()
+                let (server, failed) = server.read(mut got)
+                assert failed == Flow.Failed(tls.Error.Io {
+                    fault: std.sys.io_of(std.os.ECONNRESET, "wire test"),
+                })
+                assert !server.session.is_alive()
+                assert server.wire.rx.len() == 0 && server.wire.tx.len() == 0 && server.wire.sent == 0
+                server.close()
+            }
+        }
+    }
+}
+
+test "a peer close discards trailing bytes coalesced behind close_notify" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        let records: std.bytes.Bytes = std.bytes.Bytes.new()
+        records.reserve(tls.sealed_len(5) + tls.sealed_len(2) + 16)
+        assert client.session.seal("hello", mut records).is_ok()
+        client.session.close_notify(mut records)
+        // A record after close_notify must be ignored (RFC 8446 §6.1), complete or not.
+        records.push_bytes([0x17, 0x03, 0x03, 0x00, 0x08, 1, 2, 3, 4])
+        server.wire.rx.push_bytes(records.view_of())
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (server, first) = server.read(mut got)
+        assert first == Flow.Moved { n: 5 } && got.view_of().eq("hello")
+        let (server, ended) = server.read(mut got)
+        assert ended == Flow.Ended && server.peer_closed
+        assert server.wire.rx.len() == 0 && server.wire.needs_recv()
+        server.close()
+        // close_notify consumed the client session; only its wire is left to release.
+        client.wire.close()
+    }
+}
+
+test "a failed socket shutdown_write fails the close with its fault" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                defer server.close()
+                // close_notify drains first; then the kernel refuses the write-side shutdown.
+                WireBpCtrl.plan([.Full, .Error(std.os.EPIPE)])
+                assert client.shutdown_write().close() == Flush.Failed {
+                    error: tls.Error.Io { fault: std.sys.io_of(std.os.EPIPE, "wire test") }
+                }
+            }
+        }
+    }
+}
+
+test "a stream flush fails the session closed on a send error" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                defer server.close()
+                client.wire.tx.push_str("queued ciphertext")
+                WireBpCtrl.plan([.Error(std.os.EPIPE)])
+                assert client.flush() == Flush.Failed {
+                    error: tls.Error.Io { fault: std.sys.io_of(std.os.EPIPE, "wire test") }
+                }
+                assert !client.session.is_alive()
+                assert client.wire.tx.len() == 0 && client.wire.sent == 0 && !client.wants_write()
+                client.close()
+            }
+        }
+    }
+}
+
+test "a buffered read fails the session closed on a drain error" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                defer client.close()
+                server.wire.tx.push_str("queued")
+                WireBpCtrl.plan([.Error(std.os.ECONNRESET)])
+                let got: std.bytes.Bytes = std.bytes.Bytes.new()
+                let (server, failed) = server.read_buffered(mut got)
+                assert failed == Flow.Failed(tls.Error.Io {
+                    fault: std.sys.io_of(std.os.ECONNRESET, "wire test"),
+                })
+                assert !server.session.is_alive()
+                assert server.wire.rx.len() == 0 && server.wire.tx.len() == 0 && server.wire.sent == 0
+                server.close()
+            }
+        }
+    }
+}
+
+test "sealed Wire, Handshake, and Stream accessors track buffers and release fds" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (listener, cfd, sfd) = pair()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let w = Wire.new(move cfd)
+        let peer = Wire.new(move sfd)
+        assert w.pending_write() == 0 && w.sent_bytes() == 0 && w.buffered_read() == 0
+        w.queue_write(b"ping")
+        assert w.pending_write() == 4 && w.wants_write()
+        assert w.flush() == Flush.Done
+        assert w.pending_write() == 0 && w.sent_bytes() == 0 && !w.wants_write()
+
+        let got = std.bytes.Bytes.new()
+        let deadline_ok = false
+        for _ in 0..1024 {
+            if (peer.readable() ?? 0) > 0 && peer.receive() is Flow.Moved { .. } {
+                assert peer.buffered_read() > 0
+                peer.take_read(mut got)
+                if got.len() >= 4 { deadline_ok = true; break }
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert deadline_ok && got.view_of().eq(b"ping") && peer.buffered_read() == 0
+
+        peer.queue_read(b"abc")
+        assert peer.buffered_read() == 3
+        peer.clear_read()
+        assert peer.buffered_read() == 0
+
+        let _ = w.half_close() ?? ()
+        let raw_c = w.into_fd()
+        std.sys.Net.close(move raw_c) ?? ()
+        peer.close()
+
+        let cfg = client_cfg()?
+        let (l2, h_cfd, h_sfd) = pair()?
+        std.sys.Net.close(move l2) ?? ()
+        let hs = Handshake.client_manual(move cfg, move h_cfd, seed(1), now())
+        assert hs.pending_write() == 0 && hs.buffered_read() == 0
+        hs.close()
+        std.sys.Net.close(move h_sfd) ?? ()
+
+        let (client, server) = connected()?
+        assert client.is_alive() && !client.peer_closed() && client.alpn() == .Some("h2")
+        assert client.pending_write() == 0 && client.sent_bytes() == 0 && client.buffered_read() == 0
+        assert client.needs_recv() && (client.readable() ?? 1) == 0
+
+        let client_wire = client.close_notify()
+        assert client_wire.pending_write() > 0
+        assert client_wire.flush() == Flush.Done
+        client_wire.close()
+
+        let sink = std.bytes.Bytes.new()
+        let (server, flow) = read_ready(move server, mut sink)
+        assert flow == Flow.Ended && server.peer_closed()
+        let raw_s = server.into_fd()
+        std.sys.Net.close(move raw_s) ?? ()
+    }
+}
+
+test "wire_compact_tx bounds tx prefix while preserving sent_bytes and unsent order" {
+    provide { std.sys.Net.Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let w = Wire.new(move l)
+        // Below minimum floor even with tx_at == rem: no compaction.
+        let half_lo: u64 = WIRE_TX_COMPACT_MIN - 1
+        for i in 0u64..(half_lo * 2) { w.tx.push_byte(((i * 31 + 7) & 0xff).to_u8()) }
+        w.tx_at = half_lo
+        w.sent = half_lo
+        wire_compact_tx(mut w)
+        let ok_below = w.tx_at == half_lo && w.tx.len() == half_lo * 2 && w.sent_bytes() == half_lo
+
+        // At minimum floor with tx_at == rem: compacts exactly.
+        clear_wire(mut w)
+        let total: u64 = WIRE_TX_COMPACT_MIN * 2
+        for i in 0u64..total { w.tx.push_byte(((i * 31 + 7) & 0xff).to_u8()) }
+        w.tx_at = WIRE_TX_COMPACT_MIN
+        w.sent = WIRE_TX_COMPACT_MIN
+        wire_compact_tx(mut w)
+        let ok_eq = w.tx_at == 0 && w.sent_bytes() == WIRE_TX_COMPACT_MIN && w.pending_write() == WIRE_TX_COMPACT_MIN && w.tx.len() == WIRE_TX_COMPACT_MIN
+        let v0 = w.tx.view_of()
+        for i in 0u64..WIRE_TX_COMPACT_MIN {
+            let orig = WIRE_TX_COMPACT_MIN + i
+            if v0[i] != ((orig * 31 + 7) & 0xff).to_u8() { ok_eq = false }
+        }
+
+        // At minimum floor with rem == tx_at + 1 (tx_at < rem): no compaction yet.
+        clear_wire(mut w)
+        for i in 0u64..total { w.tx.push_byte(((i * 31 + 7) & 0xff).to_u8()) }
+        w.tx.push_byte(0xeeu8)
+        w.tx_at = WIRE_TX_COMPACT_MIN
+        w.sent = WIRE_TX_COMPACT_MIN
+        wire_compact_tx(mut w)
+        let ok_half = w.tx_at == WIRE_TX_COMPACT_MIN && w.tx.len() == total + 1
+
+        // Advance one byte so tx_at > rem: compacts, resets tx_at, preserves sent_bytes and tail.
+        w.tx_at = WIRE_TX_COMPACT_MIN + 1
+        w.sent = WIRE_TX_COMPACT_MIN + 1
+        wire_compact_tx(mut w)
+        let ok_gt = w.tx_at == 0 && w.sent_bytes() == WIRE_TX_COMPACT_MIN + 1 && w.pending_write() == WIRE_TX_COMPACT_MIN
+        let v1 = w.tx.view_of()
+        for i in 0u64..(WIRE_TX_COMPACT_MIN - 1) {
+            let orig = WIRE_TX_COMPACT_MIN + 1 + i
+            if v1[i] != ((orig * 31 + 7) & 0xff).to_u8() { ok_gt = false }
+        }
+        if v1[WIRE_TX_COMPACT_MIN - 1] != 0xeeu8 { ok_gt = false }
+
+        // Second compaction cycle keeps cumulative sent_bytes monotonic.
+        for i in 0u64..WIRE_TX_COMPACT_MIN { w.tx.push_byte((i & 0xff).to_u8()) }
+        w.tx_at = WIRE_TX_COMPACT_MIN + 100
+        w.sent += WIRE_TX_COMPACT_MIN + 100
+        let expect_sent = w.sent
+        wire_compact_tx(mut w)
+        let ok_c2 = w.tx_at == 0 && w.sent_bytes() == expect_sent && w.pending_write() == WIRE_TX_COMPACT_MIN - 100 && w.tx.byte(0) == 100u8
+
+        // clear_wire clears nonzero tx_at and sent.
+        w.tx_at = 7
+        clear_wire(mut w)
+        let ok_clr = w.tx.len() == 0 && w.tx_at == 0 && w.sent_bytes() == 0 && !w.wants_write()
+        w.close()
+        assert ok_below && ok_eq && ok_half && ok_gt && ok_c2 && ok_clr
+    }
+}
+
+test "Wire.drain compacts under sustained backpressure and preserves byte stream" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (l, cfd, sfd) = pair()?
+        defer { std.sys.Net.close(move l) ?? () }
+        let w = Wire.new(move cfd)
+        let peer = Wire.new(move sfd)
+        let chunk: Vec<u8> = Vec.with_capacity(8192)
+        for _ in 0u64..8192 { chunk.push(0u8) }
+        let seq_q: u64 = 0
+        let seq_r: u64 = 0
+        let ok = true
+        let blocked = false
+        let prev_sent: u64 = 0
+        let got = std.bytes.Bytes.new()
+        while seq_q < 32u64 * 1024 * 1024 {
+            for i in 0u64..8192 { chunk[i] = (((seq_q + i) * 131 + 17) & 0xff).to_u8() }
+            w.queue_write(chunk.view_of())
+            seq_q += 8192
+            match w.flush() {
+                Flush.Done => { prev_sent = 0 }
+                Flush.Pending => { blocked = true; prev_sent = w.sent_bytes(); break }
+                Flush.Failed { .. } => { ok = false; break }
+            }
+        }
+        let target_pending = w.pending_write() + 8192
+        let max_tx_len: u64 = 0
+        let max_bound: u64 = target_pending * 3 + WIRE_TX_COMPACT_MIN * 2
+        if blocked && ok {
+            for _ in 0u64..64 {
+                if w.pending_write() < target_pending + 8192 {
+                    for i in 0u64..8192 { chunk[i] = (((seq_q + i) * 131 + 17) & 0xff).to_u8() }
+                    w.queue_write(chunk.view_of())
+                    seq_q += 8192
+                }
+                let _ = peer.receive()
+                if peer.buffered_read() > 0 {
+                    got.clear()
+                    peer.take_read(mut got)
+                    let gv = got.view_of()
+                    for i in 0u64..gv.len {
+                        if gv[i] != (((seq_r + i) * 131 + 17) & 0xff).to_u8() { ok = false }
+                    }
+                    seq_r += gv.len
+                }
+                match w.flush() {
+                    Flush.Pending => {
+                        if w.sent_bytes() < prev_sent { ok = false }
+                        if !(w.tx_at < WIRE_TX_COMPACT_MIN || w.tx_at < w.pending_write()) { ok = false }
+                        if w.tx.len() > max_tx_len { max_tx_len = w.tx.len() }
+                        prev_sent = w.sent_bytes()
+                    }
+                    Flush.Done => { prev_sent = 0 }
+                    Flush.Failed { .. } => { ok = false; break }
+                }
+            }
+        }
+        let done_ok = false
+        for _ in 0u64..4096 {
+            if w.flush() is Flush.Failed { .. } { ok = false; break }
+            let _ = peer.receive()
+            if peer.buffered_read() > 0 {
+                got.clear()
+                peer.take_read(mut got)
+                let gv = got.view_of()
+                for i in 0u64..gv.len {
+                    if gv[i] != (((seq_r + i) * 131 + 17) & 0xff).to_u8() { ok = false }
+                }
+                seq_r += gv.len
+            }
+            if !w.wants_write() && seq_r == seq_q { done_ok = true; break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let end_ok = w.sent_bytes() == 0 && w.tx_at == 0 && w.tx.len() == 0 && max_tx_len <= max_bound
+        w.close()
+        peer.close()
+        assert blocked && ok && done_ok && end_ok
+    }
+}

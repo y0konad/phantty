@@ -1,0 +1,518 @@
+/// Regression tests for HTTP/2 pending-body sent-cursor resets and accounting.
+namespace http
+
+priv fn h2_send_post(path: str, body: [u8]) -> H2Message {
+    let req = try { H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: path.clone() })? } catch { BadUrl { .. } => { assert false; H2Message {} } }
+    req.headers.push(H2Field.new("content-length", "${body.len()}"))
+    if body.len() > 0 { req.body.push_bytes(body) }
+    req
+}
+
+test "HTTP/2 buffered client multiplexes POST requests without and with trailers" {
+    let (client, server) = h2_pair_with(H2Config {}, H2Config {})?
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+
+    // Request 1: single-frame POST without trailers stays half-closed awaiting response.
+    let s1 = client.request(h2_send_post("/one", b"hello"), mut c2s)?
+    assert client.stream_pending(s1) == 0
+    assert client.queued_out(s1) == 0
+    let .Some(slot1) = h2_find(client, s1) else { assert false; return }
+    assert client.streams[slot1].outgoing is .Complete
+    assert client.streams[slot1].sent == 0
+
+    // Request 2: single-frame POST with a trailer while stream 1 is still half-closed.
+    let req2 = h2_send_post("/two", b"world!")
+    req2.trailers.push(H2Field.new("x-check", "ok"))
+    let s2 = client.request(move req2, mut c2s)?
+    assert client.stream_pending(s2) == 0
+    assert client.queued_out(s2) == 0
+    let .Some(slot2) = h2_find(client, s2) else { assert false; return }
+    assert client.streams[slot2].outgoing is .Complete
+    assert client.streams[slot2].sent == 0
+
+    // Request 3: confirm stream 2 (with trailers) also left no stale sent cursor.
+    let s3 = client.request(h2_send_post("/three", b"third"), mut c2s)?
+    assert client.stream_pending(s3) == 0
+    assert client.active() == 3
+
+    // Server receives all three requests cleanly.
+    let at: u64 = 0
+    let .Some(.Message { stream: r1, message: m1 }) = server.receive(c2s.view_of(), mut at, mut s2c)? else { assert false; return }
+    let .Some(.Message { stream: r2, message: m2 }) = server.receive(c2s.view_of(), mut at, mut s2c)? else { assert false; return }
+    let .Some(.Message { stream: r3, message: m3 }) = server.receive(c2s.view_of(), mut at, mut s2c)? else { assert false; return }
+    assert at == c2s.len()
+    assert r1 == s1 && std.bytes.eq(m1.body.view_of(), b"hello")
+    assert r2 == s2 && std.bytes.eq(m2.body.view_of(), b"world!") && h2_text(m2.trailers, "x-check")? == "ok"
+    assert r3 == s3 && std.bytes.eq(m3.body.view_of(), b"third")
+}
+
+test "HTTP/2 buffered client resets sent cursor after multi-frame and window-stalled flush" {
+    // 20 KiB stream window forces both a 16 KiB frame split and a partial-window flush for 40 KiB.
+    let server_cfg = H2Config { initial_stream_window: 20_000, connection_window: 65_535 }
+    let (client, server) = h2_pair_with(H2Config {}, server_cfg)?
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+
+    let body1 = std.bytes.Bytes.zeroed(40_000)
+    let raw1 = body1.slice_mut(0, 40_000)
+    for i in 0..40_000 { raw1[i] = ((i * 13 + 7) & 0xff).to_u8() }
+    let req1 = h2_send_post("/big", body1.view_of())
+    req1.trailers.push(H2Field.new("x-tail", "done"))
+    let s1 = client.request(move req1, mut c2s)?
+    assert client.stream_pending(s1) == 20_000
+    assert client.queued_out(s1) == 20_000
+
+    // Pump WINDOW_UPDATEs without sending a response until stream 1 finishes transmitting.
+    let got1: bool = false
+    for _round in 0..16 {
+        if c2s.len() > 0 {
+            let at: u64 = 0
+            while at < c2s.len() {
+                if server.receive(c2s.view_of(), mut at, mut s2c)? is .Some(.Message { stream, message }) {
+                    assert stream == s1
+                    assert std.bytes.eq(message.body.view_of(), body1.view_of())
+                    assert h2_text(message.trailers, "x-tail")? == "done"
+                    got1 = true
+                }
+            }
+            c2s.clear()
+        }
+        if s2c.len() > 0 {
+            let at: u64 = 0
+            while at < s2c.len() {
+                assert client.receive(s2c.view_of(), mut at, mut c2s)? is .None
+            }
+            s2c.clear()
+        }
+        if got1 && client.stream_pending(s1) == 0 && c2s.len() == 0 { break }
+    }
+    assert got1
+    assert client.stream_pending(s1) == 0
+    assert client.queued_out(s1) == 0
+    let .Some(slot1) = h2_find(client, s1) else { assert false; return }
+    assert client.streams[slot1].outgoing is .Complete
+    assert client.streams[slot1].sent == 0
+
+    // Immediately send a second POST before any response arrives for stream 1.
+    let s2 = client.request(h2_send_post("/after", b"ok"), mut c2s)?
+    assert client.stream_pending(s2) == 0
+    let at: u64 = 0
+    let .Some(.Message { stream: r2, message: m2 }) = server.receive(c2s.view_of(), mut at, mut s2c)? else { assert false; return }
+    assert r2 == s2 && std.bytes.eq(m2.body.view_of(), b"ok")
+}
+
+test "HTTP/2 buffered server resets sent cursor when response finishes on half-open request" {
+    let client_cfg = H2Config { initial_stream_window: 16, connection_window: 65_535 }
+    let server_cfg = H2Config { initial_stream_window: 16, connection_window: 65_535 }
+    let (client, server) = h2_pair_with(client_cfg, server_cfg)?
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+
+    // Stream 1 stalls mid-body so the server keeps incoming open (.Body).
+    let s1 = client.request(h2_send_post("/half", b"0123456789abcdef0123456789abcdef"), mut c2s)?
+    // Streams 3 and 5 complete immediately so the server can answer them with respond / respond_data.
+    let s3 = client.request(h2_get(), mut c2s)?
+    let s5 = client.request(h2_get(), mut c2s)?
+
+    let at: u64 = 0
+    let .Some(.Message { stream: r3, .. }) = server.receive(c2s.view_of(), mut at, mut s2c)? else { assert false; return }
+    let .Some(.Message { stream: r5, .. }) = server.receive(c2s.view_of(), mut at, mut s2c)? else { assert false; return }
+    assert at == c2s.len()
+    assert r3 == s3 && r5 == s5
+    s2c.clear()
+
+    // Finish a buffered server response on stream 1 while its incoming side is still open.
+    let .Some(slot1) = h2_find(server, s1) else { assert false; return }
+    let early = H2Message.response(200, b"early-reply")
+    early.trailers.push(H2Field.new("x-early", "yes"))
+    h2_enqueue(mut server, slot1, move early, mut s2c)
+
+    let .Some(slot1_after) = h2_find(server, s1) else { assert false; return }
+    assert !(server.streams[slot1_after].incoming is .Complete)
+    assert server.streams[slot1_after].outgoing is .Complete
+    assert server.streams[slot1_after].sent == 0
+    assert server.stream_pending(s1) == 0
+    assert server.queued_out(s1) == 0
+    assert server.can_respond_body(1024)
+
+    // Enqueue a second buffered response and a window-queued respond_data chunk (will_queue > 0).
+    server.respond(s3, H2Message.response(200, b"second"), mut s2c)?
+    server.respond_head(s5, [H2Field.new(":status", "200"), H2Field.new("content-length", "32")], false, mut s2c)?
+    server.respond_data(s5, b"abcdefghijklmnopqrstuvwxyz012345", true, mut s2c)?
+    assert server.stream_pending(s5) == 16
+}
+
+test "HTTP/2 buffered requests at exact max_buffered cap free budget on completion" {
+    // Immediate completion: full 16-byte cap is freed as soon as stream 1 finishes sending.
+    let client_cfg = H2Config { max_body: 16, max_buffered: 16 }
+    let (client, _server) = h2_pair_with(client_cfg, H2Config {})?
+    let c2s = std.bytes.Bytes.new()
+
+    let s1 = client.request(h2_send_post("/cap1", b"0123456789abcdef"), mut c2s)?
+    assert client.stream_pending(s1) == 0
+    let s2 = client.request(h2_send_post("/cap2", b"fedcba9876543210"), mut c2s)?
+    assert client.stream_pending(s2) == 0
+
+    // Window-blocked: unsent bytes count against max_buffered until drained, then release fully.
+    let (c2, srv2) = h2_pair_with(client_cfg, H2Config { initial_stream_window: 8 })?
+    let w_c2s = std.bytes.Bytes.new()
+    let w_s2c = std.bytes.Bytes.new()
+
+    let b1 = c2.request(h2_send_post("/blk1", b"0123456789abcdef"), mut w_c2s)?
+    assert c2.stream_pending(b1) == 8
+    // 8 unsent + 9 new = 17 > 16 must fail EnhanceYourCalm.
+    assert (try c2.request(h2_send_post("/over", b"123456789"), mut w_c2s)) is .Err(H2Error { code: .EnhanceYourCalm, .. })
+
+    // Deliver the first 8 bytes so the server returns WINDOW_UPDATE(8) and b1 finishes flushing.
+    let at: u64 = 0
+    assert srv2.receive(w_c2s.view_of(), mut at, mut w_s2c)? is .None
+    w_c2s.clear()
+    at = 0
+    assert c2.receive(w_s2c.view_of(), mut at, mut w_c2s)? is .None
+    assert c2.stream_pending(b1) == 0
+
+    // Full 16-byte budget is available again before any response to b1 arrives.
+    let b2 = c2.request(h2_send_post("/blk2", b"fedcba9876543210"), mut w_c2s)?
+    assert c2.stream_pending(b2) == 8
+}
+
+test "HTTP/2 pending-body compaction replaces and wipes consumed prefix only at 64 KiB" {
+    let body: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
+    body.push_bytes(b"abcdefghijkl")
+    let s = H2Stream {
+        id: 1u32,
+        send_window: 0i64,
+        sent: 65_535u64,
+        pending: H2Message { body: move body },
+    }
+
+    // One byte below the threshold leaves the cursor and body untouched.
+    assert h2_compact_pending(mut s) == 0u64
+    assert s.sent == 65_535u64
+    assert s.pending.body.len() == 65_548u64
+
+    // At 64 KiB the consumed prefix is replaced while the 12-byte tail survives intact.
+    s.sent = 65_536u64
+    assert h2_unsent(s) == 12u64
+    assert h2_compact_pending(mut s) == 65_536u64
+    assert s.sent == 0u64
+    assert s.pending.body.len() == 12u64
+    assert std.bytes.eq(s.pending.body.view_of(), b"abcdefghijkl")
+
+    // A fully sent body clears without compacting or leaving a stale cursor.
+    let done_body: Vec<u8> = Vec.filled<u8>(65_536u64, 0x5au8)
+    let done = H2Stream {
+        id: 3u32,
+        send_window: 0i64,
+        sent: 65_536u64,
+        pending: H2Message { body: move done_body },
+    }
+    assert h2_unsent(done) == 0u64
+    assert h2_compact_pending(mut done) == 65_536u64
+    assert done.sent == 0u64 && done.pending.body.len() == 0u64
+
+    // Defer compaction above 64 KiB while more than half remains unsent (amortized O(N)).
+    let big: Vec<u8> = Vec.filled<u8>(196_608u64, 0x33u8)
+    big.push_bytes(b"tail")
+    let st = H2Stream {
+        id: 5u32,
+        send_window: 0i64,
+        sent: 65_536u64,
+        pending: H2Message { body: move big },
+    }
+    assert h2_compact_pending(mut st) == 0u64
+    assert st.sent == 65_536u64
+    st.sent = 98_306u64
+    assert h2_compact_pending(mut st) == 98_306u64
+    assert st.sent == 0u64
+    assert st.pending.body.len() == 98_306u64
+    let tv = st.pending.body.view_of()
+    assert std.bytes.eq(tv[tv.len - 4u64..tv.len], b"tail")
+}
+
+test "HTTP/2 h2_clear_pending_body wipes without allocating; h2_set_pending and h2_drop preserve accounting" {
+    let (_, conn) = h2_pair(H2Config {})?
+    let b1: Vec<u8> = []
+    b1.push_bytes(b"secret-pending-body-1")
+    let _ = h2_stream_push(mut conn, H2Stream {
+        id: 1u32,
+        send_window: 0i64,
+        sent: 7u64,
+        message: H2Message { headers: [H2Field.new("authorization", "Bearer tok1")] },
+        pending: H2Message { body: move b1, trailers: [H2Field.new("x-sig", "sig1")] },
+    })
+    let allocs0: u64 = std.perf.heap_allocs()
+    h2_clear_pending_body(mut conn.streams[0])
+    assert std.perf.heap_allocs() == allocs0
+    assert conn.streams[0].pending.body.len() == 0u64
+    assert conn.streams[0].sent == 0u64 && conn.streams[0].pending.trailers.len() == 1u64
+    // Refilling within the previous 21-byte length allocates nothing, confirming capacity is kept.
+    let allocs_refill: u64 = std.perf.heap_allocs()
+    conn.streams[0].pending.body.push_bytes(b"012345678901234567890")
+    assert std.perf.heap_allocs() == allocs_refill
+    assert conn.streams[0].pending.body.len() == 21u64
+
+    // Empty pending body (cap == 0) stays zero-alloc.
+    let empty_s = H2Stream { id: 99u32, send_window: 0i64 }
+    let allocs1: u64 = std.perf.heap_allocs()
+    h2_clear_pending_body(mut empty_s)
+    assert std.perf.heap_allocs() == allocs1 && empty_s.pending.body.len() == 0u64
+
+    // h2_set_pending wipes previous pending state before installing the replacement.
+    let b2: Vec<u8> = []
+    b2.push_bytes(b"next-secret")
+    h2_set_pending(mut conn.streams[0], H2Message { body: move b2 })
+    conn.queued_send_total = 11u64
+    assert conn.streams[0].pending.body.len() == 11u64 && conn.streams[0].pending.trailers.len() == 0u64
+    assert conn.streams[0].sent == 0u64
+
+    // Push 5 more streams (6 total, above the linear-scan threshold) so h2_drop exercises the hash
+    // index update on swap_remove while decrementing queued_send_total before wiping.
+    let tail_id: u32 = 11u32
+    for sid in [3u32, 5u32, 7u32, 9u32, tail_id] {
+        let payload: Vec<u8> = []
+        if sid == tail_id { payload.push_bytes(b"stay-alive") }
+        let _ = h2_stream_push(mut conn, H2Stream { id: sid, send_window: 0i64, pending: H2Message { body: move payload } })
+    }
+    assert conn.queued_send_total == 21u64 && conn.streams.len() == 6u64
+    h2_drop(mut conn, 0u64)
+    assert conn.queued_send_total == 10u64
+    assert conn.streams.len() == 5u64 && conn.streams[0].id == tail_id
+    assert h2_find(conn, 1u32) is .None && h2_find(conn, tail_id) is .Some(0u64)
+    assert std.bytes.eq(conn.streams[0].pending.body.view_of(), b"stay-alive")
+}
+
+test "HTTP/2 buffered client rejects TRACE with body, positive content-length, or sensitive headers" {
+    let (client, server) = h2_pair_with(H2Config {}, H2Config {})?
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let url = Url { scheme: .Http, host: "localhost", port: 80, target: "/trace" }
+
+    // Non-empty body rejected (with or without content-length).
+    let with_body = H2Message.request(.Trace, url)?
+    with_body.body.push_bytes(b"payload")
+    assert (try client.request(move with_body, mut c2s)) is .Err(H2Error { code: .Protocol, .. })
+
+    let with_cl = H2Message.request(.Trace, url)?
+    with_cl.headers.push(H2Field.new("content-length", "4"))
+    with_cl.body.push_bytes(b"body")
+    assert (try client.request(move with_cl, mut c2s)) is .Err(H2Error { code: .Protocol, .. })
+
+    let with_cl_only = H2Message.request(.Trace, url)?
+    with_cl_only.headers.push(H2Field.new("content-length", "1"))
+    assert (try client.request(move with_cl_only, mut c2s)) is .Err(H2Error { code: .Protocol, .. })
+
+    // Trailers rejected on TRACE.
+    let with_trailer = H2Message.request(.Trace, url)?
+    with_trailer.trailers.push(H2Field.new("x-note", "1"))
+    assert (try client.request(move with_trailer, mut c2s)) is .Err(H2Error { code: .Protocol, .. })
+
+    // Sensitive headers (lowercase and mixed-case) and transfer-encoding rejected.
+    for bad_name in ["authorization", "Authorization", "proxy-authorization", "Proxy-Authorization", "cookie", "COOKIE", "transfer-encoding"] {
+        let bad = H2Message.request(.Trace, url)?
+        bad.headers.push(H2Field.new(bad_name, "secret"))
+        assert (try client.request(move bad, mut c2s)) is .Err(H2Error { code: .Protocol, .. })
+    }
+    assert client.active() == 0 && c2s.len() == 0
+
+    // Clean TRACE and TRACE with content-length: 0 succeed.
+    let ok1 = H2Message.request(.Trace, url)?
+    ok1.headers.push(H2Field.new("x-probe", "1"))
+    let s1 = client.request(move ok1, mut c2s)?
+    let ok2 = H2Message.request(.Trace, url)?
+    ok2.headers.push(H2Field.new("content-length", "0"))
+    let s2 = client.request(move ok2, mut c2s)?
+    assert client.active() == 2
+
+    let at: u64 = 0
+    let .Some(.Message { stream: r1, .. }) = server.receive(c2s.view_of(), mut at, mut s2c)? else { assert false; return }
+    let .Some(.Message { stream: r2, .. }) = server.receive(c2s.view_of(), mut at, mut s2c)? else { assert false; return }
+    assert r1 == s1 && r2 == s2 && at == c2s.len()
+}
+
+test "SETTINGS_INITIAL_WINDOW_SIZE coalesces repeated entries and preserves overflow precedence" {
+    let cfg = H2Config { mode: .Streaming, max_streams: 16u32, max_body: 262_144u64, max_buffered: 524_288u64, max_idle_frames: 64u64 }
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let client = H2Conn.open(.Client, cfg, mut c2s)
+    let server = H2Conn.open(.Server, cfg, mut s2c)
+    let at: u64 = 0
+    let _ = server.receive_stream(c2s.view_of(), mut at, mut s2c)?
+    c2s.clear(); at = 0
+    let _ = client.receive_stream(s2c.view_of(), mut at, mut c2s)?
+    c2s.clear()
+    let req = H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: "/w" })?
+    let sid = client.open_stream(move req.headers, false, mut c2s)?
+    c2s.clear()
+    let slot = h2_find(client, sid) ?? 0u64
+    let orig_win = client.streams[slot].send_window
+    let orig_peer = client.peer_window
+
+    let sf = std.bytes.Bytes.new()
+    h2_prefix(mut sf, .Settings, H2Flags.none(), 0u32, 24u64)
+    for v in [0u32, 100_000u32, 32_768u32, 80_000u32] {
+        sf.push_byte(0u8); sf.push_byte(4u8); sf.push_u32_be(v)
+    }
+    at = 0
+    let _ = client.receive_stream(sf.view_of(), mut at, mut c2s)?
+    assert c2s.len() == 9u64
+    assert client.peer_window == 80_000
+    assert client.streams[slot].send_window == orig_win + (80_000 - orig_peer)
+
+    let wu = std.bytes.Bytes.new()
+    h2_control(mut wu, .WindowUpdate, sid, 10u32)
+    at = 0
+    let _ = client.receive_stream(wu.view_of(), mut at, mut c2s)?
+
+    let sf_ov = std.bytes.Bytes.new()
+    h2_prefix(mut sf_ov, .Settings, H2Flags.none(), 0u32, 12u64)
+    sf_ov.push_byte(0u8); sf_ov.push_byte(4u8); sf_ov.push_u32_be(H2_MAX_WINDOW.to_u32())
+    sf_ov.push_byte(0u8); sf_ov.push_byte(4u8); sf_ov.push_u32_be(80_000u32)
+    at = 0
+    assert (try { let _ = client.receive_stream(sf_ov.view_of(), mut at, mut c2s)?; false } catch { e => e.code is .FlowControl })
+}
+
+test "SETTINGS transient window overflow precedes Protocol error on keys 2 and 5" {
+    for bad_key in [2u8, 5u8] {
+        let cfg = H2Config { mode: .Streaming, max_streams: 8u32, max_body: 65_536u64, max_buffered: 131_072u64, max_idle_frames: 32u64 }
+        let c2s = std.bytes.Bytes.new()
+        let s2c = std.bytes.Bytes.new()
+        let client = H2Conn.open(.Client, cfg, mut c2s)
+        let server = H2Conn.open(.Server, cfg, mut s2c)
+        let at: u64 = 0
+        let _ = server.receive_stream(c2s.view_of(), mut at, mut s2c)?
+        c2s.clear(); at = 0
+        let _ = client.receive_stream(s2c.view_of(), mut at, mut c2s)?
+        c2s.clear()
+        let req = H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: "/p" })?
+        let sid = client.open_stream(move req.headers, false, mut c2s)?
+        let wu = std.bytes.Bytes.new()
+        h2_control(mut wu, .WindowUpdate, sid, 1u32)
+        at = 0
+        let _ = client.receive_stream(wu.view_of(), mut at, mut c2s)?
+        let sf = std.bytes.Bytes.new()
+        h2_prefix(mut sf, .Settings, H2Flags.none(), 0u32, 12u64)
+        sf.push_byte(0u8); sf.push_byte(4u8); sf.push_u32_be(H2_MAX_WINDOW.to_u32())
+        sf.push_byte(0u8); sf.push_byte(bad_key); sf.push_u32_be(if bad_key == 2u8 { 2u32 } else { 100u32 })
+        at = 0
+        assert (try { let _ = client.receive_stream(sf.view_of(), mut at, mut c2s)?; false } catch { e => e.code is .FlowControl })
+    }
+}
+
+test "idle-stream WINDOW_UPDATE flushes sibling after h2_refund_conn_credit" {
+    let cfg = H2Config { mode: .Streaming, max_streams: 16u32, max_body: 262_144u64, max_buffered: 524_288u64, max_idle_frames: 64u64 }
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let client = H2Conn.open(.Client, cfg, mut c2s)
+    let server = H2Conn.open(.Server, cfg, mut s2c)
+    let at: u64 = 0
+    let _ = server.receive_stream(c2s.view_of(), mut at, mut s2c)?
+    c2s.clear(); at = 0
+    let _ = client.receive_stream(s2c.view_of(), mut at, mut c2s)?
+    c2s.clear()
+    let r1 = H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: "/r1" })?
+    let r3 = H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: "/r3" })?
+    let r5 = H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: "/r5" })?
+    let s1 = client.open_stream(move r1.headers, false, mut c2s)?
+    let s3 = client.open_stream(move r3.headers, false, mut c2s)?
+    let s5 = client.open_stream(move r5.headers, false, mut c2s)?
+    let fill: Vec<u8> = Vec.filled(65_535u64, 65u8)
+    client.send_data(s1, fill.view_of(), false, mut c2s)?
+    assert client.send_window == 0
+    c2s.clear()
+    let sib: Vec<u8> = Vec.filled(1024u64, 66u8)
+    client.send_data(s3, sib.view_of(), false, mut c2s)?
+    assert c2s.len() == 0u64 && client.queued_send_total == 1024u64
+    h2_refund_conn_credit(mut client, s1, 4096u64)
+    assert c2s.len() == 0u64 && client.send_window == 4096
+    let wu = std.bytes.Bytes.new()
+    h2_control(mut wu, .WindowUpdate, s5, 1u32)
+    at = 0
+    let _ = client.receive_stream(wu.view_of(), mut at, mut c2s)?
+    assert c2s.len() == 9u64 + 1024u64
+    assert h2_unsent(client.streams[h2_find(client, s3) ?? 0u64]) == 0u64
+}
+
+test "direct gRPC OK replies reset idle_frames counter" {
+    let cfg = H2Config { mode: .Streaming, max_streams: 16u32, max_body: 65_536u64, max_buffered: 131_072u64, max_idle_frames: 64u64 }
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let client = H2Conn.open(.Client, cfg, mut c2s)
+    let server = H2Conn.open(.Server, cfg, mut s2c)
+    let at: u64 = 0
+    let _ = server.receive_stream(c2s.view_of(), mut at, mut s2c)?
+    c2s.clear(); at = 0
+    let _ = client.receive_stream(s2c.view_of(), mut at, mut c2s)?
+    c2s.clear(); at = 0
+    let _ = server.receive_stream(c2s.view_of(), mut at, mut s2c)?
+    c2s.clear(); s2c.clear()
+
+    // send_grpc_ok
+    let r1 = H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: "/pkg.S/M" })?
+    let sid1 = client.open_stream(move r1.headers, true, mut c2s)?
+    at = 0
+    let _ = server.receive_stream(c2s.view_of(), mut at, mut s2c)?
+    c2s.clear()
+    server.idle_frames = 50u64
+    assert server.send_grpc_ok(sid1, b"ok", mut s2c)?
+    assert server.idle_frames == 0u64
+
+    // finish_grpc_ok_into
+    let r2 = H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: "/pkg.S/M" })?
+    let sid2 = client.open_stream(move r2.headers, true, mut c2s)?
+    at = 0
+    let _ = server.receive_stream(c2s.view_of(), mut at, mut s2c)?
+    c2s.clear()
+    let .Some(pos) = server.begin_grpc_ok_into(sid2, mut s2c)? else { assert false; return }
+    s2c.push_bytes(b"ok")
+    server.idle_frames = 42u64
+    assert server.finish_grpc_ok_into(sid2, pos, mut s2c)?
+    assert server.idle_frames == 0u64
+}
+
+test "send_data on stream with zero window still flushes sibling after h2_refund_conn_credit" {
+    let cfg = H2Config { mode: .Streaming, max_streams: 16u32, max_body: 262_144u64, max_buffered: 524_288u64, max_idle_frames: 64u64 }
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let client = H2Conn.open(.Client, cfg, mut c2s)
+    let server = H2Conn.open(.Server, cfg, mut s2c)
+    let at: u64 = 0
+    let _ = server.receive_stream(c2s.view_of(), mut at, mut s2c)?
+    c2s.clear(); at = 0
+    let _ = client.receive_stream(s2c.view_of(), mut at, mut c2s)?
+    c2s.clear()
+    let r1 = H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: "/1" })?
+    let r3 = H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: "/3" })?
+    let s1 = client.open_stream(move r1.headers, false, mut c2s)?
+    let s3 = client.open_stream(move r3.headers, false, mut c2s)?
+    let fill: Vec<u8> = Vec.filled(65_535u64, 65u8)
+    client.send_data(s1, fill.view_of(), false, mut c2s)?
+    assert client.send_window == 0
+    c2s.clear()
+    // Queue s3 behind c.send_window == 0.
+    let sib: Vec<u8> = Vec.filled(512u64, 66u8)
+    client.send_data(s3, sib.view_of(), false, mut c2s)?
+    assert c2s.len() == 0u64
+    // Open s5 with zero stream window after shrinking peer initial window to 0.
+    let sf = std.bytes.Bytes.new()
+    h2_prefix(mut sf, .Settings, H2Flags.none(), 0u32, 6u64)
+    sf.push_byte(0u8); sf.push_byte(4u8); sf.push_u32_be(0u32)
+    at = 0
+    let _ = client.receive_stream(sf.view_of(), mut at, mut c2s)?
+    c2s.clear()
+    let r5 = H2Message.request(.Post, Url { scheme: .Http, host: "localhost", port: 80, target: "/5" })?
+    let s5 = client.open_stream(move r5.headers, false, mut c2s)?
+    c2s.clear()
+    // Refund conn credit and raise s3 stream window (s1 is 0 after initial window drop + 65535 sent).
+    let wu3 = std.bytes.Bytes.new()
+    h2_control(mut wu3, .WindowUpdate, s3, 65_535u32)
+    at = 0
+    let _ = client.receive_stream(wu3.view_of(), mut at, mut c2s)?
+    assert c2s.len() == 0u64
+    h2_refund_conn_credit(mut client, s1, 4096u64)
+    // Enqueue 1 byte on window-0 s5: must still flush s3 because pending_flush is set.
+    client.send_data(s5, b"x", false, mut c2s)?
+    assert c2s.len() == 9u64 + 512u64
+    assert !client.pending_flush
+}

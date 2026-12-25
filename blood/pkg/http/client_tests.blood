@@ -1,0 +1,528 @@
+namespace http
+
+priv fn reply_of(raw: str, head_only: bool) -> http.Reply fails { http.BadReply, http.BodyTooLarge } {
+    reply_of_bounded(raw, head_only, http.MAX_REPLY_BODY)?
+}
+
+/// `raw` parsed with `max_body` as the reader's own cap.
+priv fn reply_of_bounded(raw: str, head_only: bool, max_body: u64) -> http.Reply fails { http.BadReply, http.BodyTooLarge } {
+    provide { Arena } {
+        let rx: [u8] = std.slice.new<u8>(raw.len, 0)
+        for i in 0..raw.len { rx[i] = raw.byte(i); }
+        http.parse_reply_bounded(rx, head_only, max_body)?
+    }
+}
+
+priv fn body_is(r: http.Reply, want: str) -> bool {
+    try { http.body_text(r)? == want } catch { std.Malformed { .. } => false }
+}
+
+priv fn reply_bad(raw: str) -> bool {
+    try { let _ = reply_of(raw, false)?; false } catch { http.BadReply { .. } => true, http.BodyTooLarge { .. } => false }
+}
+
+test "urls split into scheme host port and target, and https parses as its own scheme" {
+    let a: http.Url = http.parse_url("http://api.example.com:8443/v1/x?y=1")?
+    let b: http.Url = http.parse_url("http://localhost:8080")?
+    let bad: u64 = try { http.parse_url("ftp://x/")?; 0 } catch { http.BadUrl { url: _ } => 1 }
+    let no_host: u64 = try { http.parse_url("http:///x")?; 0 } catch { http.BadUrl { url: _ } => 1 }
+    let bad_port: u64 = try { http.parse_url("http://h:99999/")?; 0 } catch { http.BadUrl { url: _ } => 1 }
+    let tls: http.Url = http.parse_url("https://api.example.com/v1/x")?
+    assert a.scheme == Scheme.Http && a.host == "api.example.com" && a.port == 8443 && a.target == "/v1/x?y=1"
+        && b.scheme == Scheme.Http && b.host == "localhost" && b.port == 8080 && b.target == "/"
+        && tls.scheme == Scheme.Https && tls.host == "api.example.com" && tls.port == 443u16 && tls.target == "/v1/x"
+        && bad + no_host + bad_port == 3
+}
+
+/// An `https` URL parses, so the refusal that keeps this client cleartext is `request_text`'s: it names
+/// the host and port a TLS client would need instead of writing plain bytes to `:443`.
+test "a request text refuses an https url as unsupported TLS" {
+    let tls: u64 = try {
+        let u: http.Url = http.parse_url("https://api.example.com:8443/v1/x")?
+        let _ = http.request_text(http.Method.Get, u, "", "")?
+        0
+    } catch {
+        http.NoTls { host, port } => if host == "api.example.com" && port == 8443u16 { 1 } else { 0 },
+        http.BadUrl { .. } => 2,
+    }
+    assert tls == 1
+}
+
+test "replies frame by length chunks or close" {
+    let sized: http.Reply = reply_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A:  b \r\n\r\nhelloEXTRA", false)?
+    let chunked: http.Reply = reply_of("HTTP/1.1 201 Created\r\nTransfer-Encoding: Chunked\r\n\r\n5;ext=1\r\nhello\r\n7\r\n, world\r\n0\r\nTrailer: x\r\n\r\n", false)?
+    let closed: http.Reply = reply_of("HTTP/1.0 404 Not Found\r\n\r\nnope", false)?
+    let head: http.Reply = reply_of("HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n", true)?
+    let x_a: str = try { http.reply_header(sized, "x-a")? } catch { NotFound {} => "missing" }
+    assert sized.status == 200 && body_is(sized, "hello") && x_a == "b"
+        && chunked.status == 201 && body_is(chunked, "hello, world")
+        && closed.status == 404 && body_is(closed, "nope")
+        && head.body.len() == 0
+        && reply_bad("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc")
+        && reply_bad("SSH-2.0-OpenSSH\r\n\r\n")
+}
+
+/// `request_text` writes one closing request: the request line, `Host` with the port only when it
+/// is not the scheme's, the caller's headers, and a `Content-Length` for a body.
+test "a request text carries its headers, body and one closing request" {
+    let u: http.Url = http.parse_url("http://api.example.com/v1/q")?
+    let want: str = "POST /v1/q HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: blood\r\nAccept: */*\r\nConnection: close\r\nAuthorization: Bearer t\r\nContent-Length: 2\r\n\r\n{}"
+    assert http.request_text(http.Method.Post, u, "Authorization: Bearer t\r\n", "{}")? == want
+    let u2: http.Url = http.parse_url("http://localhost:8080/health")?
+    assert http.request_text(http.Method.Get, u2, "", "")?.contains("Host: localhost:8080\r\n")
+}
+
+/// A caller that names its own `Accept` sends exactly that line: the default `*/*` is added
+/// only when no `Accept` is already there (any case, and only that header name).
+test "a caller Accept header replaces the default instead of sending two" {
+    let u: http.Url = http.Url { scheme: Scheme.Http, host: "api.example.com", port: 80, target: "/x" }
+    let json: str = http.request_text(http.Method.Get, u, "Accept: application/json\r\n", "")?
+    let mixed: str = http.request_text(http.Method.Get, u, "aCcEpT: text/plain\r\n", "")?
+    let lookalike: str = http.request_text(http.Method.Get, u, "X-Accept: text/plain\r\n", "")?
+    let sse: str = http.request_text_accept(http.Method.Get, u, "text/event-stream", "Accept: text/event-stream\r\n", "")?
+    assert std.text.count(json, "Accept: application/json\r\n") == 1
+    assert std.text.count(json, "Accept: */*") == 0
+    assert std.text.count(mixed, "aCcEpT: text/plain\r\n") == 1
+    assert std.text.count(mixed, "Accept: */*") == 0
+    assert std.text.count(lookalike, "Accept: */*") == 1
+    assert std.text.count(sse, "Accept: text/event-stream\r\n") == 1
+    assert std.text.count(sse, "Accept: */*") == 0
+}
+
+test "a caller User-Agent header replaces the default instead of sending two" {
+    let u: http.Url = http.Url { scheme: Scheme.Http, host: "127.0.0.1", port: 8099, target: "/" }
+    let def: str = http.request_text(http.Method.Get, u, "", "")?
+    assert def.contains("User-Agent: blood\r\n") && def.contains("Accept: */*\r\n")
+    let exact: str = http.request_text(http.Method.Get, u, "User-Agent: my-app/1.0\r\n", "")?
+    assert exact == "GET / HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nAccept: */*\r\nConnection: close\r\nUser-Agent: my-app/1.0\r\n\r\n"
+    let lower: str = http.request_text(http.Method.Get, u, "user-agent: lower/1.0\r\n", "")?
+    let mixed: str = http.request_text(http.Method.Get, u, "uSeR-AgEnT: mixed/1.0\r\n", "")?
+    let empty: str = http.request_text(http.Method.Get, u, "User-Agent: \r\n", "")?
+    assert std.text.count(lower, "User-Agent: blood") == 0 && std.text.count(lower, "user-agent: lower/1.0\r\n") == 1
+    assert std.text.count(mixed, "User-Agent: blood") == 0 && std.text.count(mixed, "uSeR-AgEnT: mixed/1.0\r\n") == 1
+    assert std.text.count(empty, "User-Agent: blood") == 0 && std.text.count(empty, "User-Agent: \r\n") == 1
+    let both_u: http.Url = http.Url { scheme: Scheme.Http, host: "api.example.com", port: 80, target: "/x" }
+    let both: str = http.request_text(http.Method.Get, both_u, "User-Agent: my-app/1.0\r\nAccept: application/json\r\n", "")?
+    assert both == "GET /x HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\nUser-Agent: my-app/1.0\r\nAccept: application/json\r\n\r\n"
+    let acc: str = http.request_text(http.Method.Get, both_u, "Accept: application/json\r\n", "")?
+    assert acc.contains("User-Agent: blood\r\n") && !acc.contains("Accept: */*")
+    for look in ["X-User-Agent: x/1\r\n", "User-Agent-2: x/1\r\n", "User_Agent: x/1\r\n"] {
+        assert http.request_text(http.Method.Get, both_u, look, "")?.contains("User-Agent: blood\r\n")
+    }
+    let req1: ClientRequest = ClientRequest.get("http://127.0.0.1:8099/").with_header("User-Agent", "first/1.0")?
+    let req2: ClientRequest = req1.with_header("user-agent", "second/2.0")?
+    let hdrs: str = client_fetch_headers_str(req2)?
+    let req_url: http.Url = http.parse_url("http://127.0.0.1:8099/")?
+    let req_head: str = http.format_request_head(req2.method, req_url, "*/*", hdrs, 0u64, false)?
+    assert req_head == "GET / HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nAccept: */*\r\nConnection: close\r\nuser-agent: second/2.0\r\n\r\n"
+    client_request_zeroize(mut req2)
+    let ka: str = http.format_request_head(http.Method.Get, u, "*/*", "User-Agent: my-app/1.0\r\n", 0u64, true)?
+    assert ka == "GET / HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nAccept: */*\r\nConnection: keep-alive\r\nUser-Agent: my-app/1.0\r\n\r\n"
+    let tls_u: http.Url = http.parse_url("https://api.example.com/x")?
+    let tls_wire: str = http.request_text_tls(http.Method.Get, tls_u, "User-Agent: tls-app/1.0\r\n", "")?
+    assert std.text.count(tls_wire, "User-Agent: blood") == 0 && std.text.count(tls_wire, "User-Agent: tls-app/1.0\r\n") == 1
+}
+
+test "a reply that names both framings or two lengths that disagree is refused" {
+    assert reply_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!")
+    assert body_is(reply_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello", false)?, "hello")
+}
+
+test "chunked framing refuses junk after a size and impossible sizes" {
+    assert reply_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5x\r\nhello\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFF\r\nhi\r\n0\r\n\r\n")
+    assert body_is(reply_of("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n0\r\n\r\n", false)?, "hello")
+}
+
+test "a reply header line with a bare LF or a non-token name is refused" {
+    assert reply_bad("HTTP/1.1 200 OK\r\nX-A: a\nInjected: 1\r\nContent-Length: 0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nBad Name: v\r\nContent-Length: 0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nnocolon\r\nContent-Length: 0\r\n\r\n")
+    assert reply_bad("HTTP/1.9 200 OK\r\nContent-Length: 0\r\n\r\n")
+}
+
+/// A request header string that means one header cannot hide a second: CR, LF, a control byte, a
+/// space in the name, or a line that never ends are all refused before a byte is written.
+test "a request refuses a malformed or CR LF carrying header before it sends anything" {
+    let u: http.Url = http.Url { scheme: Scheme.Http, host: "api.example.com", port: 80, target: "/x" }
+    let smuggled: u64 = try { let _ = http.request_text(http.Method.Get, u, "X-A: a\nX-B: b\r\n", "")?; 0 } catch { http.BadUrl { url: _ } => 1, http.NoTls { .. } => 0 }
+    let bare_cr: u64 = try { let _ = http.request_text(http.Method.Get, u, "X-A: a\rX-B: b\r\n", "")?; 0 } catch { http.BadUrl { url: _ } => 1, http.NoTls { .. } => 0 }
+    let name_space: u64 = try { let _ = http.request_text(http.Method.Get, u, "Bad Name: v\r\n", "")?; 0 } catch { http.BadUrl { url: _ } => 1, http.NoTls { .. } => 0 }
+    let no_crlf: u64 = try { let _ = http.request_text(http.Method.Get, u, "X-A: a", "")?; 0 } catch { http.BadUrl { url: _ } => 1, http.NoTls { .. } => 0 }
+    let colonless: u64 = try { let _ = http.request_text(http.Method.Get, u, "Authorization\r\n", "")?; 0 } catch { http.BadUrl { url: _ } => 1, http.NoTls { .. } => 0 }
+    assert smuggled == 1
+    assert bare_cr == 1
+    assert name_space == 1
+    assert no_crlf == 1
+    assert colonless == 1
+}
+
+test "a url whose path carries CR, LF or space is refused" {
+    let injected: u64 = try { let _ = http.parse_url("http://h/x\r\nX-Evil: 1")?; 0 } catch { http.BadUrl { url: _ } => 1 }
+    let space: u64 = try { let _ = http.parse_url("http://h/a b")?; 0 } catch { http.BadUrl { url: _ } => 1 }
+    let tab: u64 = try { let _ = http.parse_url("http://h/a\tb")?; 0 } catch { http.BadUrl { url: _ } => 1 }
+    assert injected == 1
+    assert space == 1
+    assert tab == 1
+}
+
+/// `1` when `raw` at `max_body` is `BodyTooLarge` naming exactly `len` bytes, `2` when it is the
+/// wrong size, `0` when it is not refused at all.
+priv fn too_large(raw: str, max_body: u64, len: u64) -> u64 {
+    try { let _ = reply_of_bounded(raw, false, max_body)?; 0 } catch {
+        http.BodyTooLarge { len: got, max: cap } => if got == len && cap == max_body { 1 } else { 2 },
+        http.BadReply { .. } => 0,
+    }
+}
+
+/// Every framing that leaves a body's size to the peer — chunked, a stated length, the close of the
+/// connection — is read under the reader's cap, refused before the body is copied out; a body that
+/// lands exactly at the cap still parses.
+test "a reply body past the reader's cap is refused whatever its framing" {
+    assert too_large("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n", 8, 10) == 1
+    assert too_large("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789", 8, 10) == 1
+    assert too_large("HTTP/1.0 200 OK\r\n\r\n0123456789", 8, 10) == 1
+    assert body_is(reply_of_bounded("HTTP/1.0 200 OK\r\n\r\n01234567", false, 8)?, "01234567") && http.MAX_REPLY_BODY == 67108864
+}
+
+/// The cap is enforced while the peer still sends: a head that promises 1 TiB is refused from the head
+/// alone, before a byte of body is read, and a held body passes only past its cap plus the head
+/// allowance the framing's own bytes take.
+test "a reply is refused from its head and as its body arrives past the cap" {
+    let from_head: bool = try { let _ = reply_of("HTTP/1.1 200 OK\r\nContent-Length: 1099511627776\r\n\r\n", false)?; false } catch { http.BodyTooLarge { len, max } => len == 1099511627776 && max == http.MAX_REPLY_BODY, http.BadReply { .. } => false }
+    assert from_head
+}
+
+/// A body that runs one byte past the default cap is refused, not held: the real case, shrunk.
+test "a body one byte past the default cap is refused" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.0 200 OK\r\n\r\n")
+    provide { Arena } { rx.push_bytes(std.slice.new<u8>(http.MAX_REPLY_BODY + 1, 120)) }
+    let refused: bool = try { let _ = http.parse_reply(rx.view_of(), false)?; false } catch { http.BodyTooLarge { .. } => true, http.BadReply { .. } => false }
+    assert refused
+}
+
+
+test "parse_reply_bounded enforces chunked cap incrementally and rejects NUL ext/trailers" {
+    // 1 MiB chunk declared with no payload bytes fails BodyTooLarge immediately instead of BadReply.
+    let huge_decl: bool = try {
+        let _ = reply_of_bounded("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n100000\r\n", false, 8)?
+        false
+    } catch {
+        http.BodyTooLarge { len, max } => len == 1048581 && max == 8,
+        http.BadReply { .. } => false,
+    }
+    assert huge_decl
+
+    // Oversized second chunk fails BodyTooLarge before decoding malformed trailing chunk bytes.
+    let stops_early: bool = try {
+        let _ = reply_of_bounded("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\nNOTHEX\r\n", false, 8)?
+        false
+    } catch {
+        http.BodyTooLarge { len, max } => len == 10 && max == 8,
+        http.BadReply { .. } => false,
+    }
+    assert stops_early
+
+    // NUL byte in chunk extension and non-header NUL trailer line rejected as BadReply.
+    let bad_ext = std.bytes.Bytes.new()
+    bad_ext.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;")
+    bad_ext.push_byte(0u8)
+    bad_ext.push_str("x\r\nhello\r\n0\r\n\r\n")
+    let ext_refused: bool = try { let _ = http.parse_reply_bounded(bad_ext.view_of(), false, 64)?; false } catch {
+        http.BadReply { .. } => true,
+        http.BodyTooLarge { .. } => false,
+    }
+    assert ext_refused
+
+    let bad_tr = std.bytes.Bytes.new()
+    bad_tr.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot_a_header")
+    bad_tr.push_byte(0u8)
+    bad_tr.push_str("\r\n\r\n")
+    let tr_refused: bool = try { let _ = http.parse_reply_bounded(bad_tr.view_of(), false, 64)?; false } catch {
+        http.BadReply { .. } => true,
+        http.BodyTooLarge { .. } => false,
+    }
+    assert tr_refused
+}
+
+
+test "reply head enforces uppercase HTTP, header count cap, truncated line and bounded scan" {
+    // RFC 9112 §2.3: HTTP-name is case-sensitive.
+    assert reply_bad("http/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    assert reply_bad("Http/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+    // Truncated status line with no CRLF.
+    assert reply_bad("HTTP/1.1 200")
+    assert reply_bad("HTTP/1.1 200 OK")
+    // Header count cap: MAX_REPLY_HEADERS passes, MAX_REPLY_HEADERS + 1 refused.
+    let ok_hdrs: str = "HTTP/1.1 200 OK\r\n${std.text.repeat("X: 1\r\n", http.MAX_REPLY_HEADERS)}\r\n"
+    assert reply_of(ok_hdrs, false)?.status == 200
+    let too_many: str = "HTTP/1.1 200 OK\r\n${std.text.repeat("X: 1\r\n", http.MAX_REPLY_HEADERS + 1)}\r\n"
+    assert reply_bad(too_many)
+    // Oversized headless buffer fails at MAX_REPLY_HEAD without reading past cap.
+    let big = std.bytes.Bytes.with_capacity(http.MAX_REPLY_HEAD + 64)
+    big.push_str("HTTP/1.1 200 OK\r\n")
+    provide { Arena } { big.push_bytes(std.slice.new<u8>(http.MAX_REPLY_HEAD + 32, 97u8)) }
+    let capped_at: u64 = try { let _ = http.parse_reply_head(big.view_of(), false)?; 0 } catch { http.BadReply { at } => at }
+    assert capped_at == http.MAX_REPLY_HEAD
+}
+
+test "format_request_head rejects empty, non-ASCII, and delimiter-carrying hand-built Urls" {
+    let bads: Vec<(str, str)> = [
+        ("", "/"),
+        ("example.com", ""),
+        ("café.test", "/"),
+        ("example.com", "/café"),
+        ("evil.com/path", "/"),
+        ("evil.com\\path", "/"),
+        ("user@evil.com", "/"),
+        ("evil.com?q=1", "/"),
+        ("evil.com#frag", "/"),
+    ]
+    for (host, target): (str, str) in bads {
+        let u = http.Url { scheme: Scheme.Http, host: host.clone(), port: 80, target: target.clone() }
+        let refused: bool = try {
+            let _ = http.format_request_head(http.Method.Get, u, "*/*", "", 0, false)?
+            false
+        } catch { http.BadUrl { .. } => true }
+        assert refused
+    }
+}
+
+
+test "Transfer-Encoding rejects non-token non-final codings and host_ok rejects bad colons and brackets" {
+    assert reply_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked foo, chunked\r\n\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: bad coding, chunked\r\n\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip:1, chunked\r\n\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip;q=1, chunked\r\n\r\n0\r\n\r\n")
+    // A coding before chunked is refused, never decoded into a body of compressed bytes.
+    assert reply_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: deflate, gzip, Chunked\r\n\r\n0\r\n\r\n")
+    assert reply_of("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n", false)?.status == 200
+
+    let bad_hosts: Vec<str> = ["example.com:9090", "::1", "[::1", "::1]", "[::1]extra", "[]", "[[::1]]", "a[b]"]
+    for h in bad_hosts {
+        let u = http.Url { scheme: Scheme.Http, host: h.clone(), port: 8080u16, target: "/" }
+        let refused: bool = try {
+            let _ = http.format_request_head(http.Method.Get, u, "*/*", "", 0, false)?
+            false
+        } catch { http.BadUrl { .. } => true }
+        assert refused
+    }
+    let ok_v6 = http.Url { scheme: Scheme.Http, host: "[::1]", port: 8080u16, target: "/" }
+    assert http.format_request_head(http.Method.Get, ok_v6, "*/*", "", 0, false)?.contains("Host: [::1]:8080\r\n")
+
+    let hand = http.Reply { status: 200u16, headers: " X-Pad :  v1 \r\nX-Mid: v2\r\n", body: [] }
+    assert (http.reply_header(hand, "x-pad") ?? "") == "v1"
+    assert (http.reply_header(hand, "X-MID") ?? "") == "v2"
+    assert (http.reply_header(hand, "X-Mid: v2") ?? "miss") == "miss"
+    assert (http.reply_header(hand, "") ?? "miss") == "miss"
+}
+
+test "parse_url distinguishes omitted port from :0 and preserves empty ? query" {
+    let zero_v4: bool = try { let _ = http.parse_url("http://example.com:0/x")?; false } catch { http.BadUrl { .. } => true }
+    let zero_v6: bool = try { let _ = http.parse_url("https://[::1]:0/x")?; false } catch { http.BadUrl { .. } => true }
+    let empty_user: bool = try { let _ = http.parse_url("http://@example.com/x")?; false } catch { http.BadUrl { .. } => true }
+    assert zero_v4 && zero_v6 && empty_user
+
+    let colon_default: http.Url = http.parse_url("http://example.com:/p")?
+    assert colon_default.port == 80 && colon_default.target == "/p"
+
+    let bare_q: http.Url = http.parse_url("https://example.com/p?#frag")?
+    let no_q: http.Url = http.parse_url("https://example.com/p#frag")?
+    assert bare_q.port == 443 && bare_q.target == "/p?"
+    assert no_q.port == 443 && no_q.target == "/p"
+}
+
+
+test "format_request_head enforces strict IPv6/reg-name hosts and origin-form targets without fragments" {
+    let bad_hosts: Vec<str> = [
+        "[not-an-ip!]", "[:]", "[:::]", "[::1::2]", "[::ffff:999.1.1.1]", "[v1.foo]",
+        "a<b.test", "a>b.test", "a\"b.test", "a{b.test", "a|b.test", "a^b.test", "bad%zz.test",
+    ]
+    for h in bad_hosts {
+        let u = http.Url { scheme: Scheme.Http, host: h.clone(), port: 80u16, target: "/" }
+        let refused: bool = try {
+            let _ = http.format_request_head(http.Method.Get, u, "*/*", "", 0, false)?
+            false
+        } catch { http.BadUrl { .. } => true }
+        assert refused
+    }
+    let bad_targets: Vec<str> = [
+        "/a#b", "/a?q=1#frag", "http://evil.test/x", "evil.test/x", "noslash", "*",
+    ]
+    for t in bad_targets {
+        let u = http.Url { scheme: Scheme.Http, host: "example.test", port: 80u16, target: t.clone() }
+        let refused: bool = try {
+            let _ = http.format_request_head(http.Method.Get, u, "*/*", "", 0, false)?
+            false
+        } catch { http.BadUrl { .. } => true }
+        assert refused
+    }
+    let opt = http.Url { scheme: Scheme.Http, host: "[2001:db8::1]", port: 80u16, target: "*" }
+    let opt_head: str = http.format_request_head(http.Method.Options, opt, "*/*", "", 0, false)?
+    assert opt_head.starts_with("OPTIONS * HTTP/1.1\r\nHost: [2001:db8::1]\r\n")
+    let v4m = http.Url { scheme: Scheme.Https, host: "[::ffff:192.0.2.1]", port: 443u16, target: "/ok" }
+    assert http.format_request_head(http.Method.Get, v4m, "*/*", "", 0, true)?.contains("Host: [::ffff:192.0.2.1]\r\n")
+}
+
+test "parse_reply_head accepts Content-Length: 0 on 204 and refuses other 1xx and 204 framing" {
+    let bad_replies: Vec<str> = [
+        "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nContent-Length: 5\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nTransfer-Encoding: gzip\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: +0\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: -0\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0, 5\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0, 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-Fold: a\r\n b\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-Bare: a\nContent-Length: 0\r\n\r\n",
+    ]
+    for raw in bad_replies {
+        assert reply_bad(raw)
+    }
+    // 204 with unambiguous Content-Length: 0 is tolerated on the client parser as Empty.
+    let head_204_cl0 = http.parse_reply_head(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", false)?
+    assert head_204_cl0.status == 204 && head_204_cl0.framing is .Empty
+    let rep_204_cl0 = reply_of("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", false)?
+    assert rep_204_cl0.status == 204 && rep_204_cl0.body.len() == 0
+    let rep_204_cl00 = reply_of("HTTP/1.1 204 No Content\r\nContent-Length: 00\r\n\r\n", false)?
+    assert rep_204_cl00.status == 204 && rep_204_cl00.body.len() == 0
+    let rep_204_ows0 = reply_of("HTTP/1.1 204 No Content\r\nContent-Length: 0\t\r\n\r\n", false)?
+    assert rep_204_ows0.status == 204 && rep_204_ows0.body.len() == 0
+    let rep_204_dup0 = reply_of("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", false)?
+    assert rep_204_dup0.status == 204 && rep_204_dup0.body.len() == 0
+    let rep_204_h10 = reply_of("HTTP/1.0 204 No Content\r\nContent-Length: 0\r\n\r\n", false)?
+    assert rep_204_h10.status == 204 && rep_204_h10.body.len() == 0
+    assert reply_of("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", true)?.status == 204
+    assert (try http.parse_reply_head(b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n", true)) is .Err(_)
+
+    // Server/raw-proxy wire framing remains strict on 204 with Content-Length: 0.
+    let raw_204_cl0 = std.bytes.Bytes.new()
+    raw_204_cl0.push_str("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+    assert !answer_valid_closing(raw_204_cl0, 0, false)
+    assert answer_closes(raw_204_cl0, 0, false)
+
+    // 304 Not Modified and HEAD 200 may advertise Content-Length while carrying no body.
+    assert reply_of("HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n", false)?.status == 304
+    assert reply_of("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n", true)?.status == 200
+}
+
+test "a reply whose Connection names a framing field is framed by the field itself" {
+    let chunked = reply_of("HTTP/1.1 200 OK\r\nTransfer-Encoding:  chunked\r\nConnection: keep-alive\r\nConnection: Transfer-Encoding\r\n\r\n2\r\nok\r\n0\r\n\r\nEXTRA", false)?
+    assert body_is(chunked, "ok")
+    let sized = reply_of("HTTP/1.1 200 OK\r\nConnection: Host, content-length\r\nContent-Length: 2\r\n\r\nokEXTRA", false)?
+    assert body_is(sized, "ok")
+    let unframed = reply_of("HTTP/1.1 200 OK\r\nConnection: Transfer-Encoding\r\n\r\n2\r\nok\r\n0\r\n\r\n", false)?
+    assert body_is(unframed, "2\r\nok\r\n0\r\n\r\n")
+
+    assert reply_bad("HTTP/1.1 200 OK\r\nConnection: Transfer-Encoding\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nConnection: Transfer-Encoding\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nConnection: Transfer-Encoding, a b\r\nContent-Length: 0\r\n\r\n")
+}
+
+test "requests and forwarded messages still refuse a Connection that names a framing field" {
+    for value in ["Host", "x, Content-Length", "Transfer-Encoding", "close, transfer-encoding"] {
+        assert !connection_value_ok(value, 0, value.len())
+    }
+    let head = scan_wire_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: Transfer-Encoding\r\n\r\n", 0)
+    assert head is .Some(h) && h.bad_head
+}
+
+test "format_request_head and request_text_accept refuse CR/LF/NUL/DEL injection in accept and headers" {
+    let u: http.Url = http.parse_url("http://api.example.test/x")?
+    let nul_hdr: str = "X-A: a"
+    nul_hdr.push_byte(0u8)
+    nul_hdr.push("b\r\n")
+    let del_hdr: str = "X-A: a"
+    del_hdr.push_byte(127u8)
+    del_hdr.push("b\r\n")
+    for bad_hdr in [nul_hdr, del_hdr] {
+        let refused: bool = try { let _ = http.format_request_head(http.Method.Get, u, "*/*", bad_hdr, 0, false)?; false } catch { http.BadUrl { .. } => true }
+        assert refused
+    }
+    let nul_acc: str = "text/plain"
+    nul_acc.push_byte(0u8)
+    let del_acc: str = "text/plain"
+    del_acc.push_byte(127u8)
+    for bad_acc in ["*/*\r\nX-Injected: 1", "*/*\nX-Injected: 1", "*/*\rX-Injected: 1", nul_acc, del_acc] {
+        let refused_head: bool = try { let _ = http.format_request_head(http.Method.Get, u, bad_acc, "", 0, false)?; false } catch { http.BadUrl { .. } => true }
+        let refused_req: bool = try { let _ = http.request_text_accept(http.Method.Get, u, bad_acc, "", "")?; false } catch { http.BadUrl { .. } => true, http.NoTls { .. } => false }
+        assert refused_head && refused_req
+    }
+}
+
+test "client serializers reject CONNECT and prohibited TRACE bodies or credentials" {
+    let u: http.Url = http.parse_url("http://api.example.test/x")?
+    assert (try { let _ = http.request_text(http.Method.Connect, u, "", "")?; false } catch { http.BadUrl { .. } => true, http.NoTls { .. } => false })
+    assert (try { let _ = http.format_request_head(http.Method.Connect, u, "*/*", "", 0, false)?; false } catch { http.BadUrl { .. } => true })
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert (try { let cw = http.begin_chunked_request(mut tx, http.Method.Connect, u, "", false)?; let _ = http.finish_chunks(mut tx, move cw, ""); false } catch { http.BadUrl { .. } => true })
+    assert (try { let _ = http.H2Message.request(http.Method.Connect, u)?; false } catch { http.BadUrl { .. } => true })
+
+    // Clean TRACE succeeds.
+    let ok_trace: str = http.request_text(http.Method.Trace, u, "X-Probe: 1\r\n", "")?
+    assert ok_trace.starts_with("TRACE /x HTTP/1.1\r\n")
+
+    // TRACE rejects fixed-length body, chunked framing, and sensitive headers (any case).
+    assert (try { let _ = http.request_text(http.Method.Trace, u, "", "body")?; false } catch { http.BadUrl { .. } => true, http.NoTls { .. } => false })
+    assert (try { let _ = http.format_request_head(http.Method.Trace, u, "*/*", "", 1, false)?; false } catch { http.BadUrl { .. } => true })
+    assert (try { let cw = http.begin_chunked_request(mut tx, http.Method.Trace, u, "", false)?; let _ = http.finish_chunks(mut tx, move cw, ""); false } catch { http.BadUrl { .. } => true })
+    for bad_hdr in ["authorization: Bearer tok\r\n", "Proxy-Authorization: Basic abc\r\n", "COOKIE: s=1\r\n"] {
+        assert (try { let _ = http.request_text(http.Method.Trace, u, bad_hdr, "")?; false } catch { http.BadUrl { .. } => true, http.NoTls { .. } => false })
+    }
+}
+
+test "client URL and request-line checks accept unencoded brackets only after ?" {
+    let u: http.Url = http.parse_url("http://example.com/items?location[directory]=/tmp/a")?
+    assert u.scheme == Scheme.Http && u.host == "example.com" && u.port == 80u16
+    assert u.target == "/items?location[directory]=/tmp/a"
+    let wire: str = http.request_text(http.Method.Get, u, "", "")?
+    assert wire.starts_with("GET /items?location[directory]=/tmp/a HTTP/1.1\r\n")
+
+    let noslash: http.Url = http.parse_url("https://example.com?a[0]=%2F&b[]=2")?
+    assert noslash.scheme == Scheme.Https && noslash.target == "/?a[0]=%2F&b[]=2"
+
+    let v6: http.Url = http.parse_url("http://[::1]:8080/items?a[0]=1")?
+    assert v6.host == "[::1]" && v6.port == 8080u16 && v6.target == "/items?a[0]=1"
+
+    let redir: http.Url = http.resolve_location(u, "/other?k[v]=1")?
+    assert redir.target == "/other?k[v]=1"
+    assert (try http.resolve_location(u, "/a[0]?b=1")) is .Err(http.FetchError.BadRedirect { .. })
+
+    for bad in [
+        "http://h/a[0]", "http://h/a]b", "http://h/a[0]?b=1",
+        "http://a[b]/ok?c=1", "http://h/ok?a[0]=1 2",
+        "http://h/ok?a[0]=%ZZ", "http://h/ok?a[0]=%2",
+    ] {
+        assert (try http.parse_url(bad)) is .Err(http.BadUrl { .. })
+    }
+
+    let bad_frag = http.Url { scheme: Scheme.Http, host: "example.test", port: 80u16, target: "/items?a[0]=1#frag" }
+    assert (try http.format_request_head(http.Method.Get, bad_frag, "*/*", "", 0, false)) is .Err(http.BadUrl { .. })
+    let bad_path = http.Url { scheme: Scheme.Http, host: "example.test", port: 80u16, target: "/a[0]" }
+    assert (try http.format_request_head(http.Method.Get, bad_path, "*/*", "", 0, false)) is .Err(http.BadUrl { .. })
+    let bad_pct = http.Url { scheme: Scheme.Http, host: "example.test", port: 80u16, target: "/items?a[0]=%ZZ" }
+    assert (try http.format_request_head(http.Method.Get, bad_pct, "*/*", "", 0, false)) is .Err(http.BadUrl { .. })
+    let bad_space = http.Url { scheme: Scheme.Http, host: "example.test", port: 80u16, target: "/items?a[0]=1 2" }
+    assert (try http.format_request_head(http.Method.Get, bad_space, "*/*", "", 0, false)) is .Err(http.BadUrl { .. })
+    let bad_host = http.Url { scheme: Scheme.Http, host: "h?a[0]=1", port: 80u16, target: "/items" }
+    assert (try http.format_request_head(http.Method.Get, bad_host, "*/*", "", 0, false)) is .Err(http.BadUrl { .. })
+
+    assert !host_ok("a[b]") && !host_ok("h?a[0]=1")
+    assert request_line_ok("/items?location[directory]=/tmp/a")
+    assert !request_line_ok("/a[0]") && !request_line_ok("/items?a[0]=1#frag")
+    assert !request_line_ok("/items?a[0]=1 2") && !request_line_ok("/items?a[0]=%ZZ")
+}

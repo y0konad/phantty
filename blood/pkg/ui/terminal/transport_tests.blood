@@ -1,0 +1,919 @@
+/// Unit tests for `transport.blood`: WebSocket resize encoding, frame decoding, endpoint variants,
+/// and feeding the `--demo` ANSI showcase cleanly into `PaneState`.
+namespace ui.terminal
+
+priv fn trt_meta_frame(json: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(1u64 + json.len())
+    out.push(0u8)
+    let i: u64 = 0u64
+    while i < json.len() {
+        out.push(json.byte(i))
+        i += 1u64
+    }
+    out
+}
+
+test "encode_pty_resize_json matches OpenCode PUT /api/pty UpdateInput schema" {
+    assert encode_pty_resize_json(vt.GridSize.new(30u64, 120u64)) == "{\"size\":{\"rows\":30,\"cols\":120}}"
+    assert encode_pty_resize_json(vt.GridSize.new(1u64, 1u64)) == "{\"size\":{\"rows\":1,\"cols\":1}}"
+    assert encode_pty_resize_json(vt.GridSize.new(0u64, 0u64)) == "{\"size\":{\"rows\":1,\"cols\":1}}"
+}
+
+test "pty_update_url_from_ws maps connect URLs and strips WS-only query params" {
+    assert pty_update_url_from_ws("ws://127.0.0.1:4096/api/pty/pty_1/connect") == .Some("http://127.0.0.1:4096/api/pty/pty_1")
+    assert pty_update_url_from_ws("wss://example.com:443/api/pty/pty_1/connect?cursor=5&ticket=t1&location%5Bdirectory%5D=%2Ftmp") == .Some("https://example.com/api/pty/pty_1?location%5Bdirectory%5D=%2Ftmp")
+    assert pty_update_url_from_ws("ws://example.com:80/pty/abc/connect?token=x&cursor=0") == .Some("http://example.com/pty/abc")
+    assert pty_update_url_from_ws("wss://example.com:8443/api/experimental/persistent-pty/pty_9/connect?ticket=abc&foo=bar") == .Some("https://example.com:8443/api/experimental/persistent-pty/pty_9?foo=bar")
+    assert pty_update_url_from_ws("ws://127.0.0.1:4096/api/pty//connect") is .None
+    assert pty_update_url_from_ws("ws://127.0.0.1:4096/api/other/pty_1/connect") is .None
+    assert pty_update_url_from_ws("ws://127.0.0.1:4096/api/pty/pty_1") is .None
+    assert pty_update_url_from_ws("http://127.0.0.1:4096/api/pty/pty_1/connect") is .None
+    assert pty_update_url_from_ws("wss://example.com/api/pty/pty_1/connect?%74icket=abc&to%6Ben=xyz&%63ursor=5&directory=%2Ftmp%2Ffoo") == .Some("https://example.com/api/pty/pty_1?directory=%2Ftmp%2Ffoo")
+    assert pty_update_url_from_ws("wss://example.com/api/pty/pty_1/connect?%54ICKET=abc&TOKEN=xyz&%43ursor=9&%FF=raw") == .Some("https://example.com/api/pty/pty_1?%FF=raw")
+    assert pty_update_url_from_ws("wss://example.com/api/pty/pty_1/connect?%7=bad") is .None
+    assert tr_strip_connect_query("%7=keep&%74icket=abc&%ZZ=raw") == "%7=keep&%ZZ=raw"
+    // Base-36 letters past 'f'/'F' are not valid hex nibbles and must not decode into stripped keys.
+    assert !tr_is_connect_param_key("%7gicket")
+    assert !tr_is_connect_param_key("to%6zen")
+    assert !tr_is_connect_param_key("%4Gursor")
+    assert tr_strip_connect_query("%7gicket=1&to%6zen=2&%74icket=3&%43ursor=4") == "%7gicket=1&to%6zen=2"
+}
+
+test "ws_framing_for_url infers legacy and persistent PTY framing from the connect path" {
+    assert ws_framing_for_url("ws://127.0.0.1:4096/api/pty/pty_1/connect?cursor=0") == WsFraming.LegacyPty
+    assert ws_framing_for_url("wss://host/api/experimental/persistent-pty/pty_1/connect?cursor=10") == WsFraming.PersistentPty
+    assert ws_framing_for_url("ws://host/api/pty/pty_1/connect?next=/persistent-pty/pty_2/connect") == WsFraming.LegacyPty
+    assert ws_framing_for_url("ws://host/api/experimental/persistent-pty//connect") == WsFraming.LegacyPty
+    assert ws_framing_for_url("ws://host/api/experimental/persistent-pty/pty_1/other") == WsFraming.LegacyPty
+    assert ws_framing_for_url("not-a-url") == WsFraming.LegacyPty
+    assert ws_framing_for_url("http://host/api/experimental/persistent-pty/pty_1/connect") == WsFraming.LegacyPty
+}
+
+test "decode_ws_event decodes 0x00 meta cursor frames separately from terminal output" {
+    let bin: Vec<u8> = [104u8, 105u8]
+    match decode_ws_event(http.WsEvent.Message(http.WsMessage.Binary(move bin))) {
+        .Output(b) => assert (b.to_str() ?? "") == "hi",
+        _ => assert false,
+    }
+    match decode_ws_event(http.WsEvent.Message(http.WsMessage.Text("ok"))) {
+        .Output(b) => assert (b.to_str() ?? "") == "ok",
+        _ => assert false,
+    }
+    match decode_ws_event(http.WsEvent.Message(http.WsMessage.Text("\x00raw"))) {
+        .Output(b) => assert b.len() == 4u64 && b.view_of()[0u64] == 0u8,
+        _ => assert false,
+    }
+    let meta_42: Vec<u8> = trt_meta_frame("{\"cursor\":42}")
+    assert decode_ws_event(http.WsEvent.Message(http.WsMessage.Binary(move meta_42))) is WsIncoming.Cursor(42u64)
+    let meta_0: Vec<u8> = trt_meta_frame("{\"cursor\":0}")
+    assert decode_ws_event(http.WsEvent.Message(http.WsMessage.Binary(move meta_0))) is WsIncoming.Cursor(0u64)
+    let meta_unknown: Vec<u8> = trt_meta_frame("{\"kind\":\"other\"}")
+    assert decode_ws_event(http.WsEvent.Message(http.WsMessage.Binary(move meta_unknown))) is WsIncoming.ControlIgnored
+    let meta_neg: Vec<u8> = trt_meta_frame("{\"cursor\":-1}")
+    assert decode_ws_event(http.WsEvent.Message(http.WsMessage.Binary(move meta_neg))) is WsIncoming.ControlIgnored
+    let meta_empty: Vec<u8> = [0u8]
+    assert decode_ws_event(http.WsEvent.Message(http.WsMessage.Binary(move meta_empty))) is WsIncoming.ControlIgnored
+    assert decode_ws_event(http.WsEvent.Opened { protocol: .None }) is WsIncoming.Ignored
+    assert decode_ws_event(http.WsEvent.Ping(Vec.new<u8>())) is WsIncoming.Ignored
+    assert decode_ws_event(http.WsEvent.Pong(Vec.new<u8>())) is WsIncoming.Ignored
+    assert decode_ws_event(http.WsEvent.Closed(http.WsClosed.Abnormal)) is WsIncoming.Closed(_)
+}
+
+test "decode_ws_message_framed preserves legacy 0x00 meta framing" {
+    let meta: Vec<u8> = trt_meta_frame("{\"cursor\":7}")
+    assert decode_ws_message_framed(WsFraming.LegacyPty, http.WsMessage.Binary(move meta)) is WsIncoming.Cursor(7u64)
+    let garbage: Vec<u8> = trt_meta_frame("garbage")
+    assert decode_ws_message_framed(WsFraming.LegacyPty, http.WsMessage.Binary(move garbage)) is WsIncoming.ControlIgnored
+    let plain: Vec<u8> = [104u8, 105u8]
+    match decode_ws_message_framed(WsFraming.LegacyPty, http.WsMessage.Binary(move plain)) {
+        .Output(b) => assert std.bytes.eq(b.view_of(), b"hi"),
+        _ => assert false,
+    }
+    match decode_ws_message_framed(WsFraming.LegacyPty, http.WsMessage.Text("ok")) {
+        .Output(b) => assert (b.to_str() ?? "") == "ok",
+        _ => assert false,
+    }
+    let wrapper_meta: Vec<u8> = trt_meta_frame("{\"cursor\":7}")
+    assert decode_ws_message(http.WsMessage.Binary(move wrapper_meta)) is WsIncoming.Cursor(7u64)
+    assert decode_ws_message(http.WsMessage.Text("ok")) is WsIncoming.Output(_)
+}
+
+test "decode_ws_message_framed treats persistent binary as output and text as JSON control" {
+    let plain: Vec<u8> = [104u8, 105u8]
+    match decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Binary(move plain)) {
+        .Output(b) => assert std.bytes.eq(b.view_of(), b"hi"),
+        _ => assert false,
+    }
+    let zero_meta: Vec<u8> = trt_meta_frame("{\"cursor\":99}")
+    match decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Binary(move zero_meta)) {
+        .Output(b) => {
+            assert b.len() > 1u64 && b.view_of()[0u64] == 0u8
+            assert std.bytes.eq(b.view_of()[1u64..b.len()], b"{\"cursor\":99}")
+        }
+        _ => assert false,
+    }
+    let only_zero: Vec<u8> = [0u8]
+    match decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Binary(move only_zero)) {
+        .Output(b) => assert b.len() == 1u64 && b.view_of()[0u64] == 0u8,
+        _ => assert false,
+    }
+    let empty: Vec<u8> = Vec.new<u8>()
+    match decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Binary(move empty)) {
+        .Output(b) => assert b.len() == 0u64,
+        _ => assert false,
+    }
+
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"replay_complete\",\"endOffset\":42}")) is WsIncoming.Cursor(42u64)
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"replay_complete\",\"endOffset\":0}")) is WsIncoming.Cursor(0u64)
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"replay_complete\",\"endOffset\":123}  \n")) is WsIncoming.Cursor(123u64)
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"replay_complete\",\"endOffset\":42} trailing")) is WsIncoming.ControlIgnored
+
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"replay_complete\"}")) is WsIncoming.ControlIgnored
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"replay_complete\",\"endOffset\":-1}")) is WsIncoming.ControlIgnored
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"replay_complete\",\"endOffset\":\"42\"}")) is WsIncoming.ControlIgnored
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"replay_complete\",\"endOffset\":null}")) is WsIncoming.ControlIgnored
+
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"attached\",\"attachmentID\":\"a1\",\"inputProtocol\":0,\"replay\":{\"endOffset\":99}}")) is WsIncoming.ControlIgnored
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"title_changed\",\"title\":\"hi\"}")) is WsIncoming.ControlIgnored
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":\"keepalive\"}")) is WsIncoming.ControlIgnored
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{}")) is WsIncoming.ControlIgnored
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("[]")) is WsIncoming.ControlIgnored
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("")) is WsIncoming.ControlIgnored
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("not json")) is WsIncoming.ControlIgnored
+    assert decode_ws_message_framed(WsFraming.PersistentPty, http.WsMessage.Text("{\"type\":123}")) is WsIncoming.ControlIgnored
+}
+
+test "decode_ws_event_framed routes persistent control and lifecycle events" {
+    assert decode_ws_event_framed(WsFraming.PersistentPty, http.WsEvent.Message(http.WsMessage.Text("{\"type\":\"replay_complete\",\"endOffset\":42}"))) is WsIncoming.Cursor(42u64)
+    assert decode_ws_event_framed(WsFraming.PersistentPty, http.WsEvent.Closed(http.WsClosed.Abnormal)) is WsIncoming.Closed(_)
+    assert decode_ws_event_framed(WsFraming.PersistentPty, http.WsEvent.Ping(Vec.new<u8>())) is WsIncoming.Ignored
+    assert decode_ws_event_framed(WsFraming.PersistentPty, http.WsEvent.Pong(Vec.new<u8>())) is WsIncoming.Ignored
+    assert decode_ws_event_framed(WsFraming.PersistentPty, http.WsEvent.Opened { protocol: .None }) is WsIncoming.Ignored
+}
+
+test "Endpoint distinguishes local and WebSocket targets" {
+    let local: Endpoint = Endpoint.Local { program: "/bin/sh", args: ["-i"], cwd: "" }
+    let remote: Endpoint = Endpoint.WebSocket {
+        url: "wss://example.com/api/pty/1/connect",
+        allow_insecure: false,
+        allow_private_ips: false,
+    }
+    assert local != remote
+}
+
+test "tr_demo_footer matches platform shortcuts without mixing Cmd and Ctrl+Shift" {
+    let mac: str = tr_demo_footer(.MacOs)
+    assert mac.contains("Cmd+F find") && mac.contains("Cmd+C copy") && mac.contains("Cmd+V paste")
+    assert mac.contains("Cmd+Up/Down prompts") && mac.contains("Shift+drag select")
+    assert !mac.contains("Ctrl+Shift")
+
+    let other: str = tr_demo_footer(.Other)
+    assert other.contains("Ctrl+Shift+F find") && other.contains("Ctrl+Shift+C copy") && other.contains("Ctrl+Shift+V paste")
+    assert other.contains("Ctrl+Shift+Up/Down prompts") && other.contains("Shift+drag select")
+    assert !other.contains("Cmd+")
+    for line in other.split("\r\n") {
+        assert std.text.char_count(line) <= 80u64
+    }
+
+    assert build_demo_sample().contains(tr_demo_footer(HostPlatform.current()))
+}
+
+test "build_demo_sample feeds cleanly into PaneState with links title and prompt marks" {
+    let sample: str = build_demo_sample()
+    assert sample.len() > 200u64
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sample.len())
+    bytes.push_str(sample)
+    let state: PaneState = PaneState.new(28u64, 100u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    state.feed(bytes.view_of(), 1_000u64, mut actions)
+
+    let saw_title: bool = false
+    for act in move actions {
+        if act is PaneAction.TitleChanged(t) && t == "Blood Terminal Demo" {
+            saw_title = true
+        }
+    }
+    assert saw_title
+    assert state.term.prompt_marks_len() >= 2u64
+
+    let plain: str = state.term.format_plain(0u64)
+    assert plain.contains("Blood Terminal")
+    assert plain.contains("https://github.com/anomalyco/blood")
+    assert plain.contains("pkg/ui/terminal/session.blood:42:5")
+    assert plain.contains("日本語")
+    assert plain.contains("\u{e0b6} chip \u{e0b4}")
+    assert sample.contains("\x1b[35mpub fn\x1b[0m")
+
+    // Verify at least one OSC 8 hyperlink landed in the snapshot.
+    let found_osc8: bool = false
+    for row in state.snap.rows {
+        for link_span in row.links {
+            if link_span.uri == "https://opencode.ai" {
+                found_osc8 = true
+            }
+        }
+    }
+    assert found_osc8
+}
+
+test "TxQueue enforces capacity cap and compacts consumed prefix bytes" {
+    let q: TxQueue = TxQueue.with_cap(8u64)
+    assert q.is_empty() && q.pending_len() == 0u64
+    assert q.enqueue([1u8, 2u8, 3u8, 4u8, 5u8, 6u8])
+    assert q.pending_len() == 6u64
+    assert !q.enqueue([7u8, 8u8, 9u8])
+    assert q.pending_len() == 6u64
+
+    q.consume(4u64)
+    assert q.pending_len() == 2u64
+    assert q.off == 0u64
+    let pv: [u8] = q.pending_view()
+    assert pv.len == 2u64 && pv[0u64] == 5u8 && pv[1u64] == 6u8
+
+    assert q.enqueue([7u8, 8u8, 9u8, 10u8, 11u8, 12u8])
+    assert q.pending_len() == 8u64
+    q.consume(8u64)
+    assert q.is_empty() && q.off == 0u64
+    assert TX_QUEUE_CAP_BYTES == 4_194_304u64
+}
+
+test "ws_effective_poll_ms clamps zero to positive 1 ms and send timeout is 250 ms" {
+    assert ws_effective_poll_ms(0u64) == 1u64
+    assert ws_effective_poll_ms(1u64) == 1u64
+    assert ws_effective_poll_ms(25u64) == 25u64
+    assert WS_SEND_TIMEOUT_MS == 250u64
+}
+
+test "tr_commit_write_some preserves partial progress without duplicating bytes on WouldBlock" {
+    let q: TxQueue = TxQueue.with_cap(64u64)
+    assert q.enqueue(b"abcdefghij")
+
+    // Partial write consumes only the accepted prefix and stops the flush loop.
+    let (c1, cont1) = tr_commit_write_some(mut q, 10u64, .Ok(4u64))?
+    assert c1 == 4u64 && !cont1 && q.pending_len() == 6u64
+    assert std.bytes.eq(q.pending_view(), b"efghij")
+
+    // Full chunk consumes the chunk and requests another iteration.
+    let (c2, cont2) = tr_commit_write_some(mut q, 3u64, .Ok(3u64))?
+    assert c2 == 3u64 && cont2 && q.pending_len() == 3u64
+    assert std.bytes.eq(q.pending_view(), b"hij")
+
+    // WouldBlock or zero progress leaves the unconsumed suffix untouched without resending earlier bytes.
+    let (c3, cont3) = tr_commit_write_some(mut q, 3u64, .Err(std.sys.io(std.sys.IoKind.WouldBlock, "pty")))?
+    assert c3 == 0u64 && !cont3 && std.bytes.eq(q.pending_view(), b"hij")
+    let (c4, cont4) = tr_commit_write_some(mut q, 3u64, .Ok(0u64))?
+    assert c4 == 0u64 && !cont4 && std.bytes.eq(q.pending_view(), b"hij")
+
+    // Non-WouldBlock errors propagate instead of stalling.
+    let saw_broken: bool = try {
+        let _ = tr_commit_write_some(mut q, 3u64, .Err(std.sys.io(std.sys.IoKind.BrokenPipe, "pty")))?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind is std.sys.IoKind.BrokenPipe,
+    }
+    assert saw_broken && std.bytes.eq(q.pending_view(), b"hij")
+
+    // A writer reporting more than chunk_len clamps to chunk_len.
+    let (c5, cont5) = tr_commit_write_some(mut q, 3u64, .Ok(99u64))?
+    assert c5 == 3u64 && cont5 && q.is_empty()
+}
+
+test "LocalSession spawns, reads, queries line_mode/echo_state, resizes, sends, and closes on POSIX" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let session: LocalSession = LocalSession.spawn(
+            "/bin/sh",
+            [
+                "-c",
+                r#"printf 'READY\n'; IFS= read -r line; printf 'GOT:%s\n' "$line"; exit 7"#,
+            ],
+            "",
+            vt.GridSize.new(24u64, 80u64),
+        )?
+        errdefer { let _ = LocalSession.kill_and_close(move session) }
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let saw_ready: bool = false
+        let tries: u64 = 0u64
+        while tries < 300u64 && !saw_ready {
+            match session.poll_read(mut buf)? {
+                .Ready(_) => {
+                    if std.text.from_utf8_lossy(buf.view_of()).contains("READY") {
+                        saw_ready = true
+                    }
+                }
+                .Pending => { let _ = std.sys.SleepSys.usleep(10_000i32) }
+                .Eof => break,
+            }
+            tries += 1u64
+        }
+        assert saw_ready
+        assert session.line_mode() == pty.LineMode.CanonicalEcho
+        assert !session.line_mode().is_password_prompt()
+        assert session.echo_state() == pty.EchoState.Enabled
+
+        session.resize(vt.GridSize.new(30u64, 100u64), .None)?
+        let _ = session.send(b"ping-local\n")?
+        let flush_tries: u64 = 0u64
+        while session.has_pending_tx() && flush_tries < 100u64 {
+            let _ = session.flush_tx()?
+            if session.has_pending_tx() {
+                let _ = std.sys.SleepSys.usleep(10_000i32)
+            }
+            flush_tries += 1u64
+        }
+        assert !session.has_pending_tx()
+
+        let saw_eof: bool = false
+        let read_tries: u64 = 0u64
+        while read_tries < 300u64 && !saw_eof {
+            match session.poll_read(mut buf)? {
+                .Ready(_) => {}
+                .Pending => { let _ = std.sys.SleepSys.usleep(10_000i32) }
+                .Eof => { saw_eof = true }
+            }
+            read_tries += 1u64
+        }
+        assert saw_eof && session.is_eof()
+        assert std.text.from_utf8_lossy(buf.view_of()).contains("GOT:ping-local")
+        assert session.line_mode() == pty.LineMode.Unknown
+        assert session.echo_state() == pty.EchoState.Unknown
+
+        assert LocalSession.close(move session) == pty.ExitStatus.Exited(7u32)
+    }
+}
+
+test "LocalSession.spawn forwards raw_win_args validation" {
+    provide { pty.PtySys, std.os.Libc } {
+        let bad: std.sys.IoKind = try {
+            let s: LocalSession = LocalSession.spawn(
+                "/bin/sh",
+                [],
+                "",
+                vt.GridSize.new(24u64, 80u64),
+                .Some("a\0b"),
+            )?
+            let _ = LocalSession.kill_and_close(move s)
+            std.sys.IoKind.Other { code: 0i32 }
+        } catch {
+            err => err.kind,
+        }
+        assert bad is std.sys.IoKind.Invalid
+    }
+}
+
+priv fn trt_accept_before(listener: std.os.Fd, dl: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll: std.sys.Poller = std.sys.Poll.open()?
+    defer {
+        let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+    loop {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            err => {
+                if (err.kind is std.sys.IoKind.WouldBlock)
+                    || (err.kind is std.sys.IoKind.Other { code } && code == std.os.EINTR)
+                {
+                    .None
+                } else {
+                    fail move err
+                }
+            }
+        }
+        match move accepted {
+            .Some(fd) => return fd,
+            .None => (),
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= dl {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "accept timed out")
+        }
+        let rem: u64 = dl - now
+        events.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut poll, mut events, .Some(rem))?
+        } catch {
+            err => {
+                if err.kind is std.sys.IoKind.Other { code } && code == std.os.EINTR {
+                    0u64
+                } else {
+                    fail move err
+                }
+            }
+        }
+    }
+}
+
+priv fn trt_sock_read_line(mut sock: http.Socket, dl: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    try {
+        sock.read_line_str(4096u64, dl)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, "socket read_line"),
+    }
+}
+
+priv fn trt_sock_read(mut sock: http.Socket, mut dst: std.bytes.Bytes, max_bytes: u64, dl: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    try {
+        sock.read(mut dst, max_bytes, dl)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, "socket read"),
+    }
+}
+
+priv fn trt_sock_write_all(mut sock: http.Socket, data: [u8], dl: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    try {
+        sock.write_all(data, dl)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, "socket write_all"),
+    }
+}
+
+priv fn trt_header_value(line: str, name: str) -> Option<str> {
+    let nlen: u64 = name.len()
+    let llen: u64 = line.len()
+    if llen <= nlen || line.byte(nlen) != 58u8 {
+        return .None
+    }
+    if !line[0u64..nlen].eq_ignore_ascii_case(name) {
+        return .None
+    }
+    let start: u64 = nlen + 1u64
+    while start < llen && (line.byte(start) == 32u8 || line.byte(start) == 9u8) {
+        start += 1u64
+    }
+    .Some(line[start..llen].clone())
+}
+
+priv fn trt_ws_server_inner(
+    port_ch: std.sync.Channel<u16>,
+    expected_auth: Option<str>,
+    dl: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    defer std.sync.Channel.close<u16>(port_ch)
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let _ = port_ch.send(port)
+
+    let s_fd: std.os.Fd = trt_accept_before(listener, dl)?
+    let sock: http.Socket = http.Socket.from_fd(move s_fd)?
+    defer sock.close_before(dl)
+
+    let .Some(req_line) = trt_sock_read_line(mut sock, dl)? else { return "eof before upgrade head" }
+    if req_line != "GET /api/pty/pty_1/connect HTTP/1.1" {
+        return std.text.concat("bad request line: ", req_line)
+    }
+    let client_key: str = ""
+    let got_auth: Option<str> = .None
+    let auth_count: u64 = 0u64
+    loop {
+        let .Some(line) = trt_sock_read_line(mut sock, dl)? else { return "eof before upgrade head" }
+        if line.len() == 0u64 { break }
+        if trt_header_value(line, "Sec-WebSocket-Key") is .Some(v) {
+            client_key = v
+        } else if trt_header_value(line, "Authorization") is .Some(v) {
+            auth_count += 1u64
+            got_auth = .Some(v)
+        }
+    }
+    if client_key.len() == 0u64 { return "missing Sec-WebSocket-Key" }
+    if auth_count > 1u64 { return "duplicate Authorization header on WS handshake" }
+    let want_auth_count: u64 = if expected_auth is .Some(_) { 1u64 } else { 0u64 }
+    if auth_count != want_auth_count { return "unexpected Authorization header count on WS handshake" }
+    if got_auth != expected_auth { return "unexpected Authorization header on WS handshake" }
+
+    let accept: str = http.websocket_accept_key(client_key)
+    let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    resp.push_str(accept)
+    resp.push_str("\r\n\r\n")
+    http.ws_encode_frame_into(mut resp, true, http.WS_OPCODE_TEXT, b"hello-ws", .None)
+    let meta: Vec<u8> = trt_meta_frame("{\"cursor\":42}")
+    http.ws_encode_frame_into(mut resp, true, http.WS_OPCODE_BINARY, meta.view_of(), .None)
+    http.ws_encode_frame_into(mut resp, true, http.WS_OPCODE_PING, b"ok", .None)
+    trt_sock_write_all(mut sock, resp.view_of(), dl)?
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let saw_pong: bool = false
+    let saw_input: bool = false
+    while !saw_pong || !saw_input {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = trt_sock_read(mut sock, mut chunk, 4096u64, dl)?
+        if n == 0u64 { return "eof waiting for client pong/input" }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            match http.ws_decode_frame(rx.view_of(), 65_536u64) {
+                http.WsDecoded.Incomplete => break,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad client frame",
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if !frame.masked { return "unmasked client frame" }
+                    if frame.opcode == http.WS_OPCODE_PONG {
+                        if !std.bytes.eq(frame.payload.view_of(), b"ok") {
+                            return "unexpected pong payload"
+                        }
+                        saw_pong = true
+                    } else if frame.opcode == http.WS_OPCODE_TEXT {
+                        if !std.bytes.eq(frame.payload.view_of(), b"hi\n") {
+                            return "unexpected text payload"
+                        }
+                        saw_input = true
+                    } else {
+                        return "unexpected client frame opcode"
+                    }
+                }
+            }
+        }
+    }
+
+    let close_frame: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+    trt_sock_write_all(mut sock, close_frame.view_of(), dl)?
+
+    // Wait briefly for the client's Close echo or clean EOF so the peer never sees a premature RST.
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = try {
+            trt_sock_read(mut sock, mut chunk, 4096u64, dl)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 { break }
+        rx.push_bytes(chunk.view_of())
+        match http.ws_decode_frame(rx.view_of(), 65_536u64) {
+            http.WsDecoded.Frame { frame, consumed } => {
+                rx.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_CLOSE { break }
+            }
+            http.WsDecoded.Incomplete => (),
+            _ => break,
+        }
+    }
+    ""
+}
+
+priv fn trt_ws_server(port_ch: std.sync.Channel<u16>, expected_auth: Option<str>, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        trt_ws_server_inner(port_ch, expected_auth, dl)?
+    } catch {
+        err => std.text.concat("ws server io error: ", std.text.show(err)),
+    }
+}
+
+priv fn trt_http_resize_server_inner(
+    port_ch: std.sync.Channel<u16>,
+    expected_auth: Option<str>,
+    dl: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    defer std.sync.Channel.close<u16>(port_ch)
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let _ = port_ch.send(port)
+
+    let s_fd: std.os.Fd = trt_accept_before(listener, dl)?
+    let sock: http.Socket = http.Socket.from_fd(move s_fd)?
+    defer sock.close_before(dl)
+
+    let .Some(req_line) = trt_sock_read_line(mut sock, dl)? else { return "eof before request line" }
+    if req_line != "PUT /api/pty/pty_1?directory=%2Ftmp HTTP/1.1" {
+        return std.text.concat("bad request line: ", req_line)
+    }
+    let content_len: u64 = 0u64
+    let got_auth: Option<str> = .None
+    loop {
+        let .Some(line) = trt_sock_read_line(mut sock, dl)? else { return "eof before end of headers" }
+        if line.len() == 0u64 { break }
+        if trt_header_value(line, "Content-Length") is .Some(v) {
+            content_len = try { std.text.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => return "bad Content-Length" }
+        } else if trt_header_value(line, "Authorization") is .Some(v) {
+            got_auth = .Some(v)
+        }
+    }
+    if content_len > 4096u64 { return "unexpectedly large body" }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(content_len)
+    while body.len() < content_len {
+        let n: u64 = trt_sock_read(mut sock, mut body, content_len - body.len(), dl)?
+        if n == 0u64 { return "eof reading body" }
+    }
+    if !std.bytes.eq(body.view_of(), b"{\"size\":{\"rows\":30,\"cols\":100}}") {
+        return "unexpected resize body"
+    }
+    if got_auth != expected_auth {
+        return "unexpected Authorization header on HTTP resize"
+    }
+    trt_sock_write_all(mut sock, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", dl)?
+    ""
+}
+
+priv fn trt_http_resize_server(port_ch: std.sync.Channel<u16>, expected_auth: Option<str>, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        trt_http_resize_server_inner(port_ch, expected_auth, dl)?
+    } catch {
+        err => std.text.concat("http server io error: ", std.text.show(err)),
+    }
+}
+
+priv fn trt_run_http_resize_case(auth: Option<str>, expect_auth: Option<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+{
+    let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+
+    let (cli_err, srv_err): (str, str) = scope {
+        let srv: std.tasks.Task<str, std.tasks.NoError> = fork {
+            trt_http_resize_server(port_ch, expect_auth, dl)
+        }
+        let ce: str = match port_ch.recv_timeout(5_000_000_000u64) {
+            .Ok(port) => {
+                let url: str = "http://127.0.0.1:${port}/api/pty/pty_1?directory=%2Ftmp"
+                let cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+                    allow_http: true,
+                    allow_private_ips: true,
+                }
+                try {
+                    let status: u16 = send_pty_resize_http(url, vt.GridSize.new(30u64, 100u64), cfg, 5_000u64, auth)?
+                    if status == 200u16 { "" } else { "unexpected HTTP status" }
+                } catch {
+                    std.sys.IoError { kind, path } => std.text.show(std.sys.IoError { kind, path }),
+                    err => std.text.show(err),
+                }
+            }
+            .Err(_) => "timed out waiting for HTTP loopback port",
+        }
+        let se: str = match std.tasks.Task.join<str, std.tasks.NoError>(move srv) {
+            .Ok(msg) => msg,
+            .Err { .. } => "http server task failed",
+        }
+        (ce, se)
+    }
+    std.sync.Channel.release<u16>(move port_ch)
+    assert cli_err == ""
+    assert srv_err == ""
+}
+
+test "WsSession round-trips output, cursor meta, auto-pong, stdin, close, and Authorization over loopback" {
+    if std.os.target_os() == 3u8 { return () }
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+
+        let (cli_err, srv_err): (str, str) = scope {
+            let srv: std.tasks.Task<str, std.tasks.NoError> = fork {
+                trt_ws_server(port_ch, .Some("Bearer ws-tok-42"), dl)
+            }
+            let ce: str = match port_ch.recv_timeout(5_000_000_000u64) {
+                .Ok(port) => {
+                    let url: str = "ws://127.0.0.1:${port}/api/pty/pty_1/connect"
+                    let cfg: http.WsDialConfig = http.WsDialConfig {
+                        allow_insecure: true,
+                        allow_private_ips: true,
+                        connect_timeout_ms: 5_000u64,
+                    }
+                    try {
+                        let ws: WsSession = WsSession.connect(url, cfg, .Some("Bearer ws-tok-42"))?
+                        defer ws.close()
+
+                        let saw_out: bool = false
+                        let saw_cur: bool = false
+                        let saw_ping: bool = false
+                        let tries: u64 = 0u64
+                        while (!saw_out || !saw_cur || !saw_ping) && tries < 16u64 {
+                            match ws.poll_event(4_000u64)? {
+                                .Some(WsIncoming.Output(bytes)) => {
+                                    assert std.bytes.eq(bytes.view_of(), b"hello-ws")
+                                    saw_out = true
+                                }
+                                .Some(WsIncoming.Cursor(c)) => {
+                                    assert c == 42u64
+                                    saw_cur = true
+                                }
+                                .Some(WsIncoming.Ignored) => {
+                                    saw_ping = true
+                                }
+                                _ => {
+                                    assert false
+                                    break
+                                }
+                            }
+                            tries += 1u64
+                        }
+                        assert saw_out && saw_cur && saw_ping
+                        assert ws.last_cursor() == .Some(42u64)
+                        assert !ws.is_closed()
+
+                        ws.send_input(b"hi\n")?
+
+                        let saw_closed: bool = false
+                        let close_tries: u64 = 0u64
+                        while !saw_closed && close_tries < 8u64 {
+                            match ws.poll_event(4_000u64)? {
+                                .Some(WsIncoming.Closed(_)) => { saw_closed = true }
+                                .Some(WsIncoming.Ignored) => ()
+                                _ => break,
+                            }
+                            close_tries += 1u64
+                        }
+                        assert saw_closed && ws.is_closed()
+                        assert ws.poll_event(20u64)? is .None
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, path } => std.text.show(std.sys.IoError { kind, path }),
+                        err => std.text.show(err),
+                    }
+                }
+                .Err(_) => "timed out waiting for WS loopback port",
+            }
+            let se: str = match std.tasks.Task.join<str, std.tasks.NoError>(move srv) {
+                .Ok(msg) => msg,
+                .Err { .. } => "ws server task failed",
+            }
+            (ce, se)
+        }
+        std.sync.Channel.release<u16>(move port_ch)
+        assert cli_err == ""
+        assert srv_err == ""
+    }
+}
+
+test "send_pty_resize_http sends PUT, query, JSON body, and optional Authorization over loopback" {
+    if std.os.target_os() == 3u8 { return () }
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        trt_run_http_resize_case(.Some("Bearer tok-123"), .Some("Bearer tok-123"))
+        trt_run_http_resize_case(.None, .None)
+    }
+}
+
+test "Authorization header validation rejects empty, edge whitespace, and CTL bytes with typed IoError" {
+    let bad: [str; 13] = [
+        "",
+        "   ",
+        " Bearer x",
+        "Bearer x ",
+        "\tBearer x",
+        "Bearer x\t",
+        "\r",
+        "\n",
+        "\x00",
+        "\x01",
+        "\x07",
+        "\x1b",
+        "\x7f",
+    ]
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let val: str = bad[i]
+        let ok_fn: bool = try {
+            validate_auth_header(val)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Invalid,
+        }
+        assert ok_fn
+        i += 1u64
+    }
+    validate_auth_header("Bearer tok-123")?
+    validate_auth_header("Basic dXNlcjpwYXNz")?
+
+    if std.os.target_os() == 3u8 { return () }
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+    } {
+        let http_cfg: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        let ws_cfg: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 200u64 }
+        let j: u64 = 0u64
+        while j < 13u64 {
+            let val: str = bad[j].clone()
+            let http_rej: bool = try {
+                let _ = send_pty_resize_http("http://127.0.0.1:1/api/pty/p1", vt.GridSize.new(24u64, 80u64), http_cfg, 200u64, .Some(val))?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Invalid,
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => false,
+            }
+            assert http_rej
+            let ws_val: str = bad[j].clone()
+            let ws_rej: bool = try {
+                let ws: WsSession = WsSession.connect("ws://127.0.0.1:1/api/pty/p1/connect", ws_cfg, .Some(ws_val))?
+                ws.abort()
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Invalid,
+                http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => false,
+            }
+            assert ws_rej
+            j += 1u64
+        }
+    }
+}
+
+test "LocalSession.poll_read drains 16 KiB without truncation and wait_readable wakes on POSIX" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc } {
+        let size: vt.GridSize = vt.GridSize { rows: 24u64, cols: 80u64 }
+        // Delay slightly so the initial poll returns Pending and `wait_readable` must wake on data.
+        let args: Vec<str> = ["-c", "sleep 0.05; dd if=/dev/zero bs=16384 count=1 2>/dev/null | tr '\\000' 'x'"]
+        let sess: LocalSession = try {
+            LocalSession.spawn("/bin/sh", args.view_of(), "", size)?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+        let total: u64 = 0u64
+        let saw_eof: bool = false
+        let saw_ready_wait: bool = false
+        let iters: u64 = 0u64
+        while iters < 200u64 && !saw_eof {
+            buf.clear()
+            let st: PollRead = try {
+                sess.poll_read(mut buf)?
+            } catch {
+                std.sys.IoError { .. } => { assert false; break }
+            }
+            match st {
+                .Ready(n) => {
+                    assert n == buf.len() && n > 0u64
+                    total += n
+                }
+                .Pending => {
+                    if sess.wait_readable(2000i32) {
+                        saw_ready_wait = true
+                    }
+                }
+                .Eof => {
+                    saw_eof = true
+                }
+            }
+            iters += 1u64
+        }
+        assert total == 16_384u64 && saw_eof && sess.is_eof() && saw_ready_wait
+        assert !sess.wait_readable(0i32)
+        let _ = sess.close()
+    }
+}
+test "LocalSession.spawn forwards extra_env overrides to child process" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { pty.PtySys, std.os.Libc } {
+        let sess: LocalSession = LocalSession.spawn_with_env(
+            "/bin/sh",
+            ["-c", r#"printf '%s:%s:%s' "$TERM" "$TERM_PROGRAM" "$BTERM_EXTRA_TEST""#],
+            "",
+            vt.GridSize.new(24u64, 80u64),
+            [("TERM", "xterm-kitty"), ("TERM_PROGRAM", "BloodTerminal"), ("BTERM_EXTRA_TEST", "ok42")],
+        )?
+        errdefer { let _ = LocalSession.kill_and_close(move sess) }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let iters: u64 = 0u64
+        while !sess.is_eof() && iters < 200u64 {
+            match sess.poll_read(mut buf)? {
+                .Ready(_) => {}
+                .Pending => { let _ = sess.wait_readable(100i32) }
+                .Eof => break,
+            }
+            iters += 1u64
+        }
+        assert std.text.from_utf8_lossy(buf.view_of()).contains("xterm-kitty:BloodTerminal:ok42")
+        let _ = LocalSession.close(move sess)
+    }
+}

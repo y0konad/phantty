@@ -1,0 +1,484 @@
+/// Tests for the closed-form spring (`spring.blood`): reference golden values for `Spring(0.5, b)`, an
+/// f64 RK4 differential over six springs and three start states, exact retargets, a pose
+/// that depends only on `t`, zero allocations, and a pinned hash of 1,800 poses.
+namespace ui.spring_tests;
+
+priv fn near(got: f32, want: f32, tol: f32) -> bool {
+    (got - want).abs() <= tol
+}
+
+priv fn step_from_rest(bounce: f32, t: f32) -> f32 {
+    ui.motion.sample(ui.motion.Spring { duration: 0.5, bounce }, 0.0, 0.0, 1.0, t).x
+}
+
+/// `Spring.sample` for `Spring(0.5, b)` from rest to 1 (track-6 of the motion graphics
+/// plan): 0.561960, 0.617685 and 0.446163 at t = 0.15 for b = 0, 0.15 and -0.3; the b = 0.15 peak
+/// is 1.00629; b = 0 stays within 1e-3 of 1 from 0.734 s, and within 1e-2 a second of still too
+/// (`settling`) once its speed omega x e^-x, x = omega t, falls to
+/// 1e-2 at x = 9.37: 0.7457 s.
+test "spring matches reference goldens" {
+    let smooth: ui.motion.Spring = ui.motion.Spring { duration: 0.5, bounce: 0.0 }
+    let snappy: ui.motion.Spring = ui.motion.Spring { duration: 0.5, bounce: 0.15 }
+    let peak_t: f32 = 3.141_592_7 / (ui.motion.omega(snappy) * std.f32.sqrt(1.0 - 0.85 * 0.85))
+    let peak: ui.motion.Pose = ui.motion.sample(snappy, 0.0, 0.0, 1.0, peak_t)
+    assert near(step_from_rest(0.0, 0.15), 0.561_960, 0.000_001)
+    assert near(step_from_rest(0.15, 0.15), 0.617_685, 0.000_001)
+    assert near(step_from_rest(-0.3, 0.15), 0.446_163, 0.000_001)
+    assert near(peak.x, 1.006_29, 0.000_005)
+    assert near(peak.v, 0.0, 0.000_1)
+    assert near(ui.motion.settle_within(ui.motion.segment(smooth, 0.0, 0.0, 1.0), 0.001, 1_000_000.0), 0.734, 0.001)
+    assert near(ui.motion.settling(smooth, 0.001), 0.745_7, 0.001)
+}
+
+/// `x'' = -k (x - target) - c x'` by classic RK4 in `f64` with step `dt`.
+@derive(Copy)
+pub struct Rk { x: f64, v: f64 }
+
+priv fn accel(k: f64, c: f64, x: f64, v: f64) -> f64 {
+    -(k * (x - 1.0)) - c * v
+}
+
+priv fn rk4(k: f64, c: f64, p: Rk, dt: f64) -> Rk {
+    let a1: f64 = p.v
+    let b1: f64 = accel(k, c, p.x, p.v)
+    let a2: f64 = p.v + 0.5 * dt * b1
+    let b2: f64 = accel(k, c, p.x + 0.5 * dt * a1, a2)
+    let a3: f64 = p.v + 0.5 * dt * b2
+    let b3: f64 = accel(k, c, p.x + 0.5 * dt * a2, a3)
+    let a4: f64 = p.v + dt * b3
+    let b4: f64 = accel(k, c, p.x + dt * a3, a4)
+    Rk { x: p.x + dt / 6.0 * (a1 + 2.0 * a2 + 2.0 * a3 + a4), v: p.v + dt / 6.0 * (b1 + 2.0 * b2 + 2.0 * b3 + b4) }
+}
+
+/// The checkpoint times of the differential test, in RK4 steps of `DT`.
+pub const DT: f64 = 0.000_2;
+
+priv fn checkpoint(i: u64) -> u64 {
+    if i == 0 { 50 } else if i == 1 { 250 } else if i == 2 { 650 } else if i == 3 { 1500 } else { 3550 }
+}
+
+/// The largest error, in units of the tolerances (so at most 1.0 passes), of `sample` against
+/// RK4 at t = 0.01, 0.05, 0.13, 0.3 and 0.71 s: position within `1e-4`, velocity within
+/// `1e-4 (omega + |v0|)`.
+priv fn worst_error(s: ui.motion.Spring, x0: f32, v0: f32) -> f64 {
+    let k: f64 = (ui.motion.omega(s) * ui.motion.omega(s)).to_f64()
+    let c: f64 = (2.0 * ui.motion.zeta(s) * ui.motion.omega(s)).to_f64()
+    let vtol: f64 = 0.000_1 * (ui.motion.omega(s) + v0.abs()).to_f64()
+    loop (n: u64 = 0, i: u64 = 0, p: Rk = Rk { x: x0.to_f64(), v: v0.to_f64() }, worst: f64 = 0.0) {
+        if i == 5 {
+            break worst
+        } else if n == checkpoint(i) {
+            let t: f32 = (n.to_f64() * DT).to_f32()
+            let got: ui.motion.Pose = ui.motion.sample(s, x0, v0, 1.0, t)
+            let ex: f64 = (got.x.to_f64() - p.x).abs() / 0.000_1
+            let ev: f64 = (got.v.to_f64() - p.v).abs() / vtol
+            let w: f64 = if ex > ev { ex } else { ev }
+            continue(n, i + 1, p, if w > worst { w } else { worst })
+        } else {
+            continue(n + 1, i, rk4(k, c, p, DT), worst)
+        }
+    }
+}
+
+priv fn reference_spring(i: u64) -> ui.motion.Spring {
+    if i == 0 {
+        ui.motion.Spring { duration: 0.3, bounce: 0.0 }
+    } else if i == 1 {
+        ui.motion.Spring { duration: 0.5, bounce: 0.3 }
+    } else if i == 2 {
+        ui.motion.Spring { duration: 0.4, bounce: 0.7 }
+    } else if i == 3 {
+        ui.motion.Spring { duration: 0.35, bounce: -0.5 }
+    } else if i == 4 {
+        ui.motion.Spring { duration: 0.6, bounce: 0.000_5 }
+    } else {
+        ui.motion.Spring { duration: 0.25, bounce: -0.000_5 }
+    }
+}
+
+/// Matches RK4 integration in every regime: critical, under, very bouncy,
+/// over, and both sides of critical, each from rest, thrown at 25 a second, and from 0.7 moving
+/// back at 8.
+test "spring matches rk4 in every regime" {
+    let worst: f64 = loop (i: u64 = 0, w: f64 = 0.0) {
+        if i == 18 {
+            break w
+        } else {
+            let j: u64 = i % 3
+            let x0: f32 = if j == 2 { 0.7 } else { 0.0 }
+            let v0: f32 = if j == 0 { 0.0 } else if j == 1 { 25.0 } else { -8.0 }
+            let e: f64 = worst_error(reference_spring(i / 3), x0, v0)
+            continue(i + 1, if e > w { e } else { w })
+        }
+    }
+    assert worst <= 1.0
+}
+
+/// A retarget starts a new segment from the exact pose; the old segment's pose at the retarget
+/// instant is the new one's start, bit for bit.
+test "spring retarget keeps position and velocity exact" {
+    let s: ui.motion.Spring = ui.motion.POP.enter
+    let a: ui.motion.Segment = ui.motion.segment(s, 0.0, 0.0, 100.0)
+    let at: ui.motion.Pose = ui.motion.pose(a, 0.07)
+    let b: ui.motion.Segment = ui.motion.retarget_at(s, a, 0.07, 0.0)
+    let start: ui.motion.Pose = ui.motion.pose(b, 0.0)
+    let turned: ui.motion.Pose = ui.motion.pose(b, 0.016)
+    assert start.x.to_bits() == at.x.to_bits()
+    assert start.v.to_bits() == at.v.to_bits()
+    assert at.v > 0.0
+    assert turned.x > at.x
+}
+
+/// The pose at `t` reached by re-seeding a fresh segment at the end of each of `frames` equal steps.
+priv fn pose_after_frames(s: ui.motion.Spring, x0: f32, v0: f32, target: f32, t: f32, frames: u64) -> ui.motion.Pose {
+    loop (i: u64 = 0, prev_t: f32 = 0.0, seg: ui.motion.Segment = ui.motion.segment(s, x0, v0, target)) {
+        if i == frames {
+            break ui.motion.pose(seg, 0.0)
+        } else {
+            let next_i: u64 = i + 1
+            let next_t: f32 = if next_i == frames { t } else { t * next_i.to_f32() / frames.to_f32() }
+            let next_seg: ui.motion.Segment = ui.motion.retarget_at(s, seg, next_t - prev_t, target)
+            continue(next_i, next_t, next_seg)
+        }
+    }
+}
+
+/// Re-seeding a spring segment at 30, 60, or 120 Hz matches the direct closed-form pose at `t`.
+test "spring pose does not depend on the frame rate" {
+    let s: ui.motion.Spring = ui.motion.MORPH.enter
+    let direct: ui.motion.Pose = ui.motion.pose(ui.motion.segment(s, 3.0, -40.0, 90.0), 0.5)
+    let a: ui.motion.Pose = pose_after_frames(s, 3.0, -40.0, 90.0, 0.5, 15)
+    let b: ui.motion.Pose = pose_after_frames(s, 3.0, -40.0, 90.0, 0.5, 30)
+    let c: ui.motion.Pose = pose_after_frames(s, 3.0, -40.0, 90.0, 0.5, 60)
+    assert near(a.x, direct.x, 1e-3) && near(b.x, direct.x, 1e-3) && near(c.x, direct.x, 1e-3)
+    assert near(a.v, direct.v, 1e-2) && near(b.v, direct.v, 1e-2) && near(c.v, direct.v, 1e-2)
+}
+
+/// Settle time bounds the whole tail: after `settling(s, 1e-3)` every pose stays within
+/// 1e-3 and every speed within 1e-2.
+test "spring settle time bounds the whole tail" {
+    assert loop (i: u64 = 0) {
+        if i == 4 {
+            break true
+        } else {
+            let s: ui.motion.Spring = if i == 0 {
+                ui.motion.Spring { duration: 0.3, bounce: 0.0 }
+            } else if i == 1 {
+                ui.motion.Spring { duration: 0.5, bounce: 0.3 }
+            } else if i == 2 {
+                ui.motion.Spring { duration: 0.4, bounce: -0.4 }
+            } else {
+                ui.motion.Spring { duration: 0.3, bounce: 0.9 }
+            }
+            let ts: f32 = ui.motion.settling(s, 0.001)
+            let tail: bool = loop (j: u64 = 0) {
+                if j == 2000 {
+                    break true
+                } else {
+                    let p: ui.motion.Pose = ui.motion.sample(s, 0.0, 0.0, 1.0, ts + j.to_f32() * 0.005)
+                    if (p.x - 1.0).abs() <= 0.001_01 && p.v.abs() <= 0.010_1 { continue(j + 1) } else { break false }
+                }
+            }
+            if ts > 0.0 && ts < 20.0 && tail { continue(i + 1) } else { break false }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pose_hash(n: u64) -> u64 {
+    loop (i: u64 = 0, h: u64 = 14_695_981_039_346_656_037) {
+        if i == n {
+            break h
+        } else {
+            let s: ui.motion.Spring = reference_spring(i % 6)
+            let t: f32 = (i / 6).to_f32() * 0.004
+            let p: ui.motion.Pose = ui.motion.sample(s, 0.7, -8.0, 1.0, t)
+            let hx: u64 = (h ^ p.x.to_bits().to_u64()).wrapping_mul(1_099_511_628_211)
+            continue(i + 1, (hx ^ p.v.to_bits().to_u64()).wrapping_mul(1_099_511_628_211))
+        }
+    }
+}
+
+/// 1,800 poses across six springs over 1.2 s, allocation-free, pinned by an FNV-1a hash
+/// of their bits. This bit-exact pin is Blood's own.
+test "spring poses are pinned and allocate nothing" {
+    assert pose_hash(1800) == 11_764_270_539_694_249_928
+}
+
+/// Every motion token's spring, enter then exit: `i` in `0..24`, in `motion_tokens.blood` order.
+priv fn token_spring(i: u64) -> ui.motion.Spring {
+    let n: u64 = i / 2
+    let t: ui.motion.Token = if n == 0 {
+        ui.motion.INSTANT
+    } else if n == 1 {
+        ui.motion.SNAP
+    } else if n == 2 {
+        ui.motion.SETTLE
+    } else if n == 3 {
+        ui.motion.REFLOW
+    } else if n == 4 {
+        ui.motion.GLIDE
+    } else if n == 5 {
+        ui.motion.MORPH
+    } else if n == 6 {
+        ui.motion.POP
+    } else if n == 7 {
+        ui.motion.DRIFT
+    } else if n == 8 {
+        ui.motion.SWIFT
+    } else if n == 9 {
+        ui.motion.LEAD
+    } else if n == 10 {
+        ui.motion.TRAIL
+    } else {
+        ui.motion.CAMERA
+    }
+    if i % 2 == 0 { t.enter } else { t.exit }
+}
+
+/// Segment `j` of four on `s`: from rest to 1, thrown back from 0.7, a long throw to 90, and
+/// already at rest on its target.
+priv fn start(s: ui.motion.Spring, j: u64) -> ui.motion.Segment {
+    if j == 0 {
+        ui.motion.segment(s, 0.0, 0.0, 1.0)
+    } else if j == 1 {
+        ui.motion.segment(s, 0.7, -8.0, 1.0)
+    } else if j == 2 {
+        ui.motion.segment(s, 3.0, -40.0, 90.0)
+    } else {
+        ui.motion.segment(s, 5.0, 0.0, 5.0)
+    }
+}
+
+priv fn fnv(h: u64, bits: u32) -> u64 {
+    (h ^ bits.to_u64()).wrapping_mul(1_099_511_628_211)
+}
+
+/// The bits of `seg`'s settle time, then of its pose at 101 instants from -0.012 s to 1.188 s.
+priv fn curve_hash(seg: ui.motion.Segment, h: u64) -> u64 {
+    let settled: u64 = fnv(h, ui.motion.settle_after(seg, 0.001).to_bits())
+    loop (k: u64 = 0, acc: u64 = settled) {
+        if k == 101 {
+            break acc
+        } else {
+            let p: ui.motion.Pose = ui.motion.pose(seg, k.to_f32() * 0.012 - 0.012)
+            continue(k + 1, fnv(fnv(acc, p.x.to_bits()), p.v.to_bits()))
+        }
+    }
+}
+
+/// Every motion token and six springs (all four regimes) from four starts each.
+@budget(max_heap_allocs: 0)
+priv fn token_curves_hash() -> u64 {
+    loop (i: u64 = 0, h: u64 = 14_695_981_039_346_656_037) {
+        if i == 120 {
+            break h
+        } else {
+            let n: u64 = i / 4
+            let s: ui.motion.Spring = if n < 24 { token_spring(n) } else { reference_spring(n - 24) }
+            continue(i + 1, curve_hash(start(s, i % 4), h))
+        }
+    }
+}
+
+/// 12,120 poses and 120 settle times across every motion token and every damping regime,
+/// pinned bit for bit by an FNV-1a hash, so a change to how a segment is stored can't move a
+/// curve.
+test "spring token curves are pinned" {
+    assert token_curves_hash() == 17_207_085_910_070_258_500
+}
+
+/// Whether `seg` stays within `ep` of its target and `ev` of still at 400 instants from `t`.
+priv fn tail_holds(seg: ui.motion.Segment, t: f32, ep: f32, ev: f32) -> bool {
+    loop (j: u64 = 0) {
+        if j == 400 {
+            break true
+        } else {
+            let p: ui.motion.Pose = ui.motion.pose(seg, t + j.to_f32() * 0.005)
+            if (p.x - seg.target).abs() <= ep * 1.01 && p.v.abs() <= ev * 1.01 { continue(j + 1) } else { break false }
+        }
+    }
+}
+
+/// `settle_within` in each regime: a segment at rest on its target is settled at once, and a
+/// critical, an under- and an overdamped throw each settle after a positive time their whole
+/// tail then stays inside.
+test "spring settle within bounds each regime" {
+    let at_rest: bool = ui.motion.settle_within(ui.motion.segment(ui.motion.POP.enter, 5.0, 0.0, 5.0), 0.001, 0.01) == 0.0
+    let thrown: bool = loop (i: u64 = 0) {
+        if i == 3 {
+            break true
+        } else {
+            let bounce: f32 = if i == 0 { 0.0 } else if i == 1 { 0.3 } else { -0.4 }
+            let seg: ui.motion.Segment = ui.motion.segment(ui.motion.Spring { duration: 0.4, bounce }, 0.7, -8.0, 1.0)
+            let ts: f32 = ui.motion.settle_within(seg, 0.001, 0.01)
+            if ts > 0.0 && ts < 20.0 && tail_holds(seg, ts, 0.001, 0.01) { continue(i + 1) } else { break false }
+        }
+    }
+    assert at_rest
+    assert thrown
+}
+
+test "spring omega and zeta clamp NaN and singular bounce values" {
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    assert ui.motion.omega(ui.motion.Spring { duration: nan, bounce: 0.0 }) > 0.0
+    for b in [nan, -2.0, -1.0, 1.0, 2.0] {
+        let sp = ui.motion.Spring { duration: 0.3, bounce: b }
+        let z = ui.motion.zeta(sp)
+        assert z > 0.0 && z == z
+        let p = ui.motion.sample(sp, 0.0, 0.0, 10.0, 0.1)
+        assert p.x == p.x && p.v == p.v
+    }
+}
+
+test "spring rejects +Inf, -Inf, and NaN in duration, state, target, and sample time" {
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    let pinf: f32 = 1.0 / zero
+    let ninf: f32 = -1.0 / zero
+    let bounces: Vec<f32> = [-0.5, 0.0, 0.5]
+    let times: Vec<f32> = [ninf, -1.0, 0.0, 0.1, 10.0, 120.0, pinf, nan]
+
+    // Non-finite durations across Under, Critical, and Over damping regimes snap to Form.Rest.
+    for d in [pinf, ninf, nan] {
+        for b in bounces {
+            let sp = ui.motion.Spring { duration: d, bounce: b }
+            let w = ui.motion.omega(sp)
+            assert std.f32.is_finite(w) && w > 0.0
+            let seg = ui.motion.segment(sp, 0.0, 5.0, 10.0)
+            assert seg.form is ui.motion.Form.Rest
+            assert ui.motion.settle_after(seg, 0.001) == 0.0
+            for t in times {
+                let p = ui.motion.pose(seg, t)
+                assert std.f32.is_finite(p.x) && std.f32.is_finite(p.v)
+                assert p.x == 10.0 && p.v == 0.0
+            }
+        }
+    }
+
+    // Non-finite x0 / v0 / target snap to a finite rest pose without locking settle_within at 120s.
+    let sp = ui.motion.Spring { duration: 0.3, bounce: 0.2 }
+    let bad_x = ui.motion.segment(sp, nan, 0.0, 42.0)
+    assert bad_x.form is ui.motion.Form.Rest && ui.motion.pose(bad_x, 0.05).x == 42.0
+    let bad_v = ui.motion.segment(sp, 0.0, pinf, 42.0)
+    assert bad_v.form is ui.motion.Form.Rest && ui.motion.pose(bad_v, 0.05).x == 42.0
+    let bad_t = ui.motion.segment(sp, 7.0, 0.0, pinf)
+    assert bad_t.form is ui.motion.Form.Rest && ui.motion.pose(bad_t, 0.05).x == 7.0
+    let all_bad = ui.motion.segment(sp, nan, ninf, pinf)
+    assert all_bad.form is ui.motion.Form.Rest && ui.motion.pose(all_bad, 0.0).x == 0.0
+
+    // Sampling valid segments at +Inf, -Inf, NaN, and MAX_SETTLE never produces NaN.
+    for b in bounces {
+        let seg = ui.motion.segment(ui.motion.Spring { duration: 0.25, bounce: b }, 0.0, 20.0, 100.0)
+        let p_inf = ui.motion.pose(seg, pinf)
+        assert p_inf.x == 100.0 && p_inf.v == 0.0
+        let p_nan = ui.motion.pose(seg, nan)
+        assert p_nan.x == 0.0 && p_nan.v == 20.0
+        let p_neg = ui.motion.pose(seg, ninf)
+        assert p_neg.x == 0.0 && p_neg.v == 20.0
+    }
+
+    // Large amplitude critical/under segments where x_lin * t or x_cos^2 would overflow stay finite.
+    let big_crit = ui.motion.segment(ui.motion.Spring { duration: 0.01, bounce: 0.0 }, 0.0, 1.0e35, 1.0)
+    let p_big = ui.motion.pose(big_crit, 50.0)
+    assert p_big.x == 1.0 && p_big.v == 0.0
+    let big_under = ui.motion.segment(ui.motion.Spring { duration: 0.2, bounce: 0.2 }, 0.0, 0.0, 1.0e22)
+    let ts_big = ui.motion.settle_after(big_under, 0.01)
+    assert std.f32.is_finite(ts_big) && ts_big > 0.0 && ts_big < ui.motion.MAX_SETTLE
+
+    // Non-positive or NaN tolerance returns MAX_SETTLE cleanly without hanging.
+    let seg = ui.motion.segment(sp, 0.0, 0.0, 10.0)
+    assert ui.motion.settle_within(seg, nan, 0.01) == ui.motion.MAX_SETTLE
+    assert ui.motion.settle_within(seg, 0.0, 0.01) == ui.motion.MAX_SETTLE
+}
+
+test "overdamped slow root uses rationalized form without cancellation at bounce = -0.999" {
+    let sp = ui.motion.Spring { duration: 0.5, bounce: -0.999 }
+    let seg = ui.motion.segment(sp, 0.0, 0.0, 1.0)
+    let w: f64 = ui.motion.omega(sp).to_f64()
+    let z: f64 = ui.motion.zeta(sp).to_f64()
+    let want_slow: f64 = -w / (z + (z * z - 1.0).sqrt())
+    let ok: bool = match seg.form {
+        ui.motion.Form.Over { slow, fast: _, x_slow: _, x_fast: _ } => {
+            let rel: f64 = (slow.to_f64() - want_slow).abs() / want_slow.abs()
+            slow < 0.0 && rel < 0.000_01
+        },
+        _ => false,
+    }
+    assert ok
+}
+
+test "underdamped settle_within avoids underflow on tiny amplitudes and handles huge and non-finite envelopes" {
+    let tiny = ui.motion.segment(ui.motion.Spring { duration: 0.4, bounce: 0.3 }, 0.0, 0.0, 1.0e-25)
+    assert tiny.form is ui.motion.Form.Under
+    let ts_tiny = ui.motion.settle_within(tiny, 1.0e-30, 1.0e-30)
+    assert std.f32.is_finite(ts_tiny) && ts_tiny > 0.0 && ts_tiny < ui.motion.MAX_SETTLE
+    assert tail_holds(tiny, ts_tiny, 1.0e-30, 1.0e-30)
+
+    let huge = ui.motion.segment(ui.motion.Spring { duration: 0.2, bounce: 0.2 }, 0.0, 0.0, 1.0e20)
+    assert huge.form is ui.motion.Form.Under
+    let ts_huge = ui.motion.settle_after(huge, 0.01)
+    assert std.f32.is_finite(ts_huge) && ts_huge > 0.0 && ts_huge < ui.motion.MAX_SETTLE
+
+    let inf_seg = ui.motion.Segment {
+        target: 0.0,
+        x0: 0.0,
+        v0: 0.0,
+        form: ui.motion.Form.Under {
+            decay: 1.0,
+            omega: 1.0,
+            x_cos: std.f32.INFINITY,
+            x_sin: std.f32.NAN,
+            v_cos: std.f32.NAN,
+            v_sin: std.f32.INFINITY,
+        },
+    }
+    assert ui.motion.settle_within(inf_seg, 1.0e38, 1.0e38) == ui.motion.MAX_SETTLE
+}
+
+/// Exercises the closed-form spring hot helpers (segment, pose, sample, retarget_at, plus the
+/// private rest_segment, finite_pose, and taper_pose branches) under a zero-heap-allocation budget.
+@budget(max_heap_allocs: 0)
+priv fn exercise_spring_helpers(nan: f32, pinf: f32, ninf: f32) -> bool {
+    let under: ui.motion.Spring = ui.motion.Spring { duration: 0.4, bounce: 0.9 }
+    let crit: ui.motion.Spring = ui.motion.Spring { duration: 0.3, bounce: 0.0 }
+    let over: ui.motion.Spring = ui.motion.Spring { duration: 0.5, bounce: -0.5 }
+
+    let s_rest: ui.motion.Segment = ui.motion.segment(crit, 5.0, 0.0, 5.0)
+    let s_under: ui.motion.Segment = ui.motion.segment(under, 0.0, 0.0, 100.0)
+    let s_over: ui.motion.Segment = ui.motion.segment(over, 10.0, -4.0, 0.0)
+    let s_bad_keep: ui.motion.Segment = ui.motion.segment(crit, nan, 0.0, 14.0)
+    let s_bad_zero: ui.motion.Segment = ui.motion.segment(crit, ninf, pinf, nan)
+
+    let p_neg: ui.motion.Pose = ui.motion.pose(s_rest, -0.1)
+    let poisoned: ui.motion.Segment = ui.motion.Segment { target: 9.0, x0: nan, v0: pinf, form: ui.motion.Form.Rest }
+    let p_poison: ui.motion.Pose = ui.motion.pose(poisoned, 0.0)
+    let p_taper: ui.motion.Pose = ui.motion.pose(s_under, 3.5)
+    let p_done: ui.motion.Pose = ui.motion.pose(s_over, ui.motion.MAX_SETTLE)
+    let p_sample: ui.motion.Pose = ui.motion.sample(crit, 0.0, 0.0, 1.0, 0.15)
+
+    let turned: ui.motion.Segment = ui.motion.retarget_at(crit, s_under, 0.08, 0.0)
+    let p_turned: ui.motion.Pose = ui.motion.pose(turned, 0.016)
+    let turned_bad: ui.motion.Segment = ui.motion.retarget_at(crit, s_under, 0.08, pinf)
+    let p_turned_bad: ui.motion.Pose = ui.motion.pose(turned_bad, 0.016)
+
+    s_bad_keep.form is ui.motion.Form.Rest && s_bad_keep.target == 14.0
+        && s_bad_zero.form is ui.motion.Form.Rest && s_bad_zero.target == 0.0
+        && p_neg.x == 5.0 && p_neg.v == 0.0
+        && p_poison.x == 9.0 && p_poison.v == 0.0
+        && std.f32.is_finite(p_taper.x) && std.f32.is_finite(p_taper.v)
+        && p_done.x == 0.0 && p_done.v == 0.0
+        && std.f32.is_finite(p_sample.x) && std.f32.is_finite(p_sample.v)
+        && std.f32.is_finite(p_turned.x) && std.f32.is_finite(p_turned.v)
+        && turned_bad.form is ui.motion.Form.Rest
+        && std.f32.is_finite(p_turned_bad.x) && p_turned_bad.v == 0.0
+}
+
+test "spring hot helpers allocate nothing across taper, retarget, and non-finite paths" {
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    let pinf: f32 = 1.0 / zero
+    let ninf: f32 = -1.0 / zero
+    assert exercise_spring_helpers(nan, pinf, ninf)
+}

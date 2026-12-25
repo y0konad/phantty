@@ -1,0 +1,654 @@
+/// Pure (`needs {}`) tests for `pkg/ui/layers.blood`:
+/// `LayerPlan`, `HitFloor`, `DismissStack`, `FocusScopeStack`, `resolve_anchor`,
+/// `LayoutOptionsTable`, and `Copy` struct size ceilings.
+namespace ui.layers_tests
+
+// --- Zero-alloc warm-frame wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn run_layer_plan_frame(mut plan: ui.LayerPlan) -> u32 {
+    plan.reset()
+    let base = plan.push_layer(.Base, 0i16, 0u32, 1u32, false, 0u32)
+    let sticky = plan.push_layer(.Sticky, 0i16, 1u32, 10u32, false, 40u32)
+    let _ = plan.pop_layer(60u32)
+    let modal = plan.push_layer(.Modal, 0i16, 2u32, 80u32, true, 60u32)
+    let pop = plan.push_layer(.Popover, 5i16, 3u32, 105u32, false, 90u32)
+    let _ = plan.pop_layer(115u32)
+    let _ = plan.pop_layer(121u32)
+    plan.finalize(121u32)
+    base + sticky + modal + pop + plan.sorted_len().to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_many_layers_frame(mut plan: ui.LayerPlan, count: u64) -> u64 {
+    plan.reset()
+    for i in 0u64..count {
+        let tier = ui.LayerTier.from_rank(((count - 1u64 - i) % 7u64).to_u8())
+        let t = match tier {
+            .Some(v) => v
+            .None => ui.LayerTier.Base
+        }
+        let bias: i16 = ((i % 5u64).to_i16()) - 2i16
+        let _ = plan.push_layer(t, bias, i.to_u32(), i.to_u32(), t == .Modal, (i * 2u64).to_u32())
+        let _ = plan.pop_layer((i * 2u64 + 1u64).to_u32())
+    }
+    plan.finalize((count * 2u64).to_u32())
+    plan.sorted_len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_dismiss_warm_frame(mut ds: ui.DismissStack, mut out: Vec<u32>) -> u64 {
+    ds.reset()
+    ds.push(ui.DismissEntry {
+        bounds: ui.PtRect.new(100, 100, 200, 200),
+        id: 1u32,
+        node: 10u32,
+        tier: .Modal,
+        modal: true,
+        dismiss_on_escape: false,
+        dismiss_on_outside: true,
+    })
+    ds.push(ui.DismissEntry {
+        bounds: ui.PtRect.new(120, 120, 80, 60),
+        id: 2u32,
+        node: 20u32,
+        tier: .Popover,
+        modal: false,
+        dismiss_on_escape: true,
+        dismiss_on_outside: true,
+    })
+    let esc = ds.on_escape() is .Some(2u32)
+    let cnt = ds.collect_pointer_dismiss(10, 10, mut out)
+    if esc { cnt } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_layout_opts_warm_frame(mut tbl: ui.LayoutOptionsTable, unique_count: u64) -> u64 {
+    tbl.reset()
+    assert tbl.intern(ui.LayoutOptions.default_options()).is_default()
+    for i in 1u64..=unique_count {
+        let o = ui.LayoutOptions {
+            min_w: i.to_i64() * 64,
+            max_w: i.to_i64() * 640,
+            positioned: (i & 1u64) == 1u64,
+            ..ui.LayoutOptions.default_options()
+        }
+        let id1 = tbl.intern(o)
+        let id2 = tbl.intern(o)
+        assert id1 == id2 && id1.ix.to_u64() == i
+    }
+    tbl.len()
+}
+
+// --- 1. Struct sizes ---
+
+test "layers: Copy structs stay within 64 bytes and key sizes are exact" {
+    assert std.mem.size_of<ui.LayerTier>() <= 1u64
+    assert std.mem.size_of<ui.LayerSpan>() == 32u64
+    assert std.mem.size_of<ui.HitFloor>() <= 16u64
+    assert std.mem.size_of<ui.DismissKind>() <= 1u64
+    assert std.mem.size_of<ui.DismissEntry>() == 56u64
+    assert std.mem.size_of<ui.FocusScope>() <= 32u64
+    assert std.mem.size_of<ui.Placement>() <= 1u64
+    assert std.mem.size_of<ui.PtRect>() == 32u64
+    assert std.mem.size_of<ui.AnchorSpec>() <= 64u64
+    assert std.mem.size_of<ui.AnchorResult>() <= 40u64
+    assert std.mem.size_of<ui.LayoutOptionsId>() == 4u64
+    assert std.mem.size_of<ui.LayoutWrap>() <= 1u64
+    assert std.mem.size_of<ui.LayoutSticky>() <= 1u64
+    assert std.mem.size_of<ui.LayoutOptions>() == 48u64
+}
+
+// --- 2. LayerTier, LayerPlan, HitFloor ---
+
+test "layers: LayerTier ranks are ordered 0..=6 and round-trip" {
+    for i in 0u64..7u64 {
+        let t = ui.ALL_LAYER_TIERS[i]
+        assert t.rank() == i.to_u8()
+        assert ui.LayerTier.from_rank(i.to_u8()) == .Some(t)
+    }
+    assert ui.LayerTier.from_rank(7u8) is .None
+    assert ui.LayerTier.Popover.rank() > ui.LayerTier.Modal.rank()
+    assert ui.LayerTier.Tooltip.rank() > ui.LayerTier.Popover.rank()
+    assert ui.LayerTier.Toast.rank() > ui.LayerTier.Tooltip.rank()
+}
+
+test "layers: LayerPlan sorts stably by (tier, z_bias, order) without mutating tree order" {
+    let plan = ui.LayerPlan.new()
+    assert plan.is_empty() && !plan.is_finalized() && plan.sorted_len() == 0u64
+
+    let s0 = plan.push_layer(.Toast, 0i16, 1u32, 10u32, false, 0u32)
+    let _ = plan.pop_layer(5u32)
+    let s1 = plan.push_layer(.Base, 0i16, 2u32, 11u32, false, 5u32)
+    let _ = plan.pop_layer(10u32)
+    let s2 = plan.push_layer(.Modal, 1i16, 3u32, 12u32, true, 10u32)
+    let _ = plan.pop_layer(15u32)
+    let s3 = plan.push_layer(.Modal, -2i16, 4u32, 13u32, false, 15u32)
+    let _ = plan.pop_layer(20u32)
+    let s4 = plan.push_layer(.Modal, 1i16, 5u32, 14u32, false, 20u32)
+    let _ = plan.pop_layer(25u32)
+    let s5 = plan.push_layer(.Popover, -100i16, 6u32, 15u32, false, 25u32)
+    let _ = plan.pop_layer(30u32)
+
+    assert s0 == 0u32 && s1 == 1u32 && s2 == 2u32 && s3 == 3u32 && s4 == 4u32 && s5 == 5u32
+    assert plan.sorted_len() == 0u64
+    assert ui.HitFloor.from_plan(plan) == ui.HitFloor.none()
+
+    plan.finalize(30u32)
+    assert plan.is_finalized() && plan.sorted_len() == 6u64
+
+    // Expected emit order: Base(1), Modal(-2)(3), Modal(1, ord=2)(2), Modal(1, ord=4)(4),
+    // Popover(-100)(5), Toast(0)(0).
+    let want: [u32; 6] = [1u32, 3u32, 2u32, 4u32, 5u32, 0u32]
+    for i in 0u64..6u64 {
+        assert plan.sorted_index(i) == .Some(want[i])
+        let .Some(sp) = plan.sorted_span(i) else { assert false; return }
+        assert sp.id == want[i]
+    }
+
+    // Tree order in `spans` is untouched.
+    let .Some(tree0) = plan.span(0u32) else { assert false; return }
+    assert tree0.tier == .Toast && tree0.order == 0u32 && tree0.parent == ui.NO_LAYER
+    let .Some(tree2) = plan.span(2u32) else { assert false; return }
+    let .Some(tree4) = plan.span(4u32) else { assert false; return }
+    assert tree2.order < tree4.order
+
+    // HitFloor is Modal(1, ord=2) at emit_ix 2 (blocks Base and Modal(-2), not Modal(1, ord=4)).
+    let floor = ui.HitFloor.from_plan(plan)
+    assert floor.active && floor.emit_ix == 2u32 && floor.layer_id == 2u32 && floor.owner_node == 12u32
+    assert floor.blocks_base()
+    assert floor.blocks_emit(0u32) && floor.blocks_emit(1u32)
+    assert !floor.blocks_emit(2u32) && !floor.blocks_emit(3u32) && !floor.blocks_emit(4u32)
+    assert plan.sorted_span(6u64) is .None && plan.span(6u32) is .None
+}
+
+test "layers: LayerPlan handles unbalanced pop, unclosed spans, and nested parents" {
+    let plan = ui.LayerPlan.new()
+    assert !plan.pop_layer(0u32)
+    assert plan.active_layer() is .None
+
+    let root = plan.push_layer(.Base, 0i16, 0u32, 1u32, false, 10u32)
+    let child = plan.push_layer(.Overlay, 0i16, 1u32, 2u32, false, 20u32)
+    assert plan.depth() == 2u64
+    assert plan.active_layer() == .Some(child)
+
+    // Popping with cmd_pos < cmd_start clamps to cmd_start.
+    assert plan.pop_layer(5u32)
+    let .Some(cs) = plan.span(child) else { assert false; return }
+    assert cs.parent == root && cs.cmd_start == 20u32 && cs.cmd_end == 20u32
+
+    // Leave root unclosed; finalize closes it at cmd_len.
+    plan.finalize(99u32)
+    assert plan.depth() == 0u64 && plan.is_finalized()
+    let .Some(rs) = plan.span(root) else { assert false; return }
+    assert rs.parent == ui.NO_LAYER && rs.cmd_start == 10u32 && rs.cmd_end == 99u32
+
+    // Extra pop after finalize fails cleanly and leaves state intact.
+    assert !plan.pop_layer(120u32)
+    assert plan.is_finalized()
+}
+
+test "layers: LayerPlan runs 30 warm frames with zero heap allocations (small and merge-sort)" {
+    let plan = ui.LayerPlan.new()
+    let _ = run_layer_plan_frame(mut plan)
+    let a0 = std.perf.heap_allocs()
+    for _ in 0u64..30u64 {
+        assert run_layer_plan_frame(mut plan) == 10u32
+    }
+    assert std.perf.heap_allocs() == a0
+
+    // Exercise merge-sort path (> 32 layers) with stability and 0 warm allocs.
+    let big = ui.LayerPlan.with_capacity(80u64)
+    assert run_many_layers_frame(mut big, 65u64) == 65u64
+    for i in 1u64..65u64 {
+        let .Some(prev) = big.sorted_span(i - 1u64) else { assert false; return }
+        let .Some(curr) = big.sorted_span(i) else { assert false; return }
+        let ok = prev.tier.rank() < curr.tier.rank()
+            || (prev.tier.rank() == curr.tier.rank() && prev.z_bias < curr.z_bias)
+            || (prev.tier.rank() == curr.tier.rank() && prev.z_bias == curr.z_bias && prev.order < curr.order)
+        assert ok
+    }
+    let a1 = std.perf.heap_allocs()
+    for _ in 0u64..30u64 {
+        assert run_many_layers_frame(mut big, 65u64) == 65u64
+    }
+    assert std.perf.heap_allocs() == a1
+}
+
+// --- 3. DismissStack ---
+
+test "layers: DismissStack enforces modal barriers on hit-testing, escape, and pointer down" {
+    let ds = ui.DismissStack.new()
+    assert ds.is_empty() && !ds.blocks_base() && !ds.hit_blocked_below(0u64)
+    assert ds.on_escape() is .None && ds.on_pointer_down(0, 0) is .None
+
+    // Bottom popover (dismissible), blocked once modal opens above it.
+    ds.push(ui.DismissEntry {
+        bounds: ui.PtRect.new(10, 10, 50, 50),
+        id: 1u32,
+        node: 10u32,
+        tier: .Popover,
+        modal: false,
+        dismiss_on_escape: true,
+        dismiss_on_outside: true,
+    })
+    let .Some(top_pop) = ds.top() else { assert false; return }
+    assert top_pop.outside_kind() == .OutsidePointer
+    assert !ds.blocks_base()
+    assert ds.on_escape() == .Some(1u32)
+    assert ds.on_pointer_down(25, 25) is .None
+    assert ds.on_pointer_down(60, 10) == .Some(1u32) // half-open right edge
+
+    // Non-dismissible modal barrier: Escape and outside click must NOT leak to layer 1.
+    ds.push(ui.DismissEntry {
+        bounds: ui.PtRect.new(100, 100, 200, 150),
+        id: 2u32,
+        node: 20u32,
+        tier: .Modal,
+        modal: true,
+        dismiss_on_escape: false,
+        dismiss_on_outside: false,
+    })
+    let .Some(top_mod) = ds.top() else { assert false; return }
+    assert top_mod.outside_kind() == .Backdrop
+    assert ds.blocks_base() && ds.hit_floor_index() == .Some(1u64)
+    assert ds.hit_blocked_below(0u64)
+    assert !ds.hit_blocked_below(1u64) && !ds.hit_blocked_below(2u64)
+    assert ds.on_escape() is .None
+    assert ds.on_pointer_down(500, 500) is .None
+
+    // Non-modal popover above modal + non-dismissible tooltip above that.
+    ds.push(ui.DismissEntry {
+        bounds: ui.PtRect.new(120, 120, 80, 40),
+        id: 3u32,
+        node: 30u32,
+        tier: .Popover,
+        modal: false,
+        dismiss_on_escape: true,
+        dismiss_on_outside: true,
+    })
+    ds.push(ui.DismissEntry {
+        bounds: ui.PtRect.new(130, 80, 40, 20),
+        id: 4u32,
+        node: 40u32,
+        tier: .Tooltip,
+        modal: false,
+        dismiss_on_escape: false,
+        dismiss_on_outside: false,
+    })
+    assert !ds.hit_blocked_below(2u64) && !ds.hit_blocked_below(3u64)
+    // Tooltip ignores Escape/outside; traversal passes through to popover 3.
+    assert ds.on_escape() == .Some(3u32)
+    assert ds.on_pointer_down(500, 500) == .Some(3u32)
+    // Clicking inside tooltip 4 stops before popover 3.
+    assert ds.on_pointer_down(140, 90) is .None
+    // Clicking inside modal 2 (outside 3 and 4) dismisses popover 3 only.
+    assert ds.on_pointer_down(250, 200) == .Some(3u32)
+
+    // Dismissible modal stops outside click from reaching a dismissible popover behind it.
+    let gated = ui.DismissStack.new()
+    gated.push(ui.DismissEntry {
+        bounds: ui.PtRect.new(0, 0, 20, 20),
+        id: 10u32,
+        node: 1u32,
+        tier: .Popover,
+        modal: false,
+        dismiss_on_escape: true,
+        dismiss_on_outside: true,
+    })
+    gated.push(ui.DismissEntry {
+        bounds: ui.PtRect.new(50, 50, 100, 100),
+        id: 20u32,
+        node: 2u32,
+        tier: .Modal,
+        modal: true,
+        dismiss_on_escape: true,
+        dismiss_on_outside: true,
+    })
+    let g_out = Vec.with_capacity<u32>(4u64)
+    assert gated.collect_pointer_dismiss(400, 400, mut g_out) == 1u64
+    assert g_out[0u64] == 20u32
+    assert gated.on_escape() == .Some(20u32)
+
+    // Remove preserves order and warm batch collection allocates nothing.
+    assert ds.remove(3u32) && !ds.remove(99u32) && ds.len() == 3u64
+    let out = Vec.with_capacity<u32>(8u64)
+    assert run_dismiss_warm_frame(mut ds, mut out) == 2u64
+    assert out.len() == 2u64 && out[0u64] == 2u32 && out[1u64] == 1u32
+    let a0 = std.perf.heap_allocs()
+    for _ in 0u64..16u64 {
+        assert run_dismiss_warm_frame(mut ds, mut out) == 2u64
+    }
+    assert std.perf.heap_allocs() == a0
+}
+
+// --- 4. FocusScopeStack ---
+
+test "layers: FocusScopeStack push, pop restore, trapping, and depth limit" {
+    let fs = ui.FocusScopeStack.new()
+    assert fs.is_empty() && !fs.is_trapped() && !fs.is_full()
+    assert fs.active_scope() is .None && fs.pop() is .None
+    assert !fs.set_active_node(.Some(1u32))
+
+    assert fs.push(ui.FocusScope {
+        id: 1u32,
+        restore_node: .Some(10u32),
+        initial_node: .Some(11u32),
+        active_node: .None,
+        trap: false,
+    })
+    assert !fs.is_trapped() && fs.depth() == 1u64
+    assert fs.set_active_node(.Some(12u32))
+    let .Some(s1) = fs.active_scope() else { assert false; return }
+    assert s1.active_node == .Some(12u32)
+
+    assert fs.push(ui.FocusScope {
+        id: 2u32,
+        restore_node: .Some(12u32),
+        initial_node: .Some(20u32),
+        active_node: .Some(20u32),
+        trap: true,
+    })
+    assert fs.is_trapped()
+
+    // Non-trapped scope pushed above a trapped modal still keeps focus trapped.
+    assert fs.push(ui.FocusScope {
+        id: 3u32,
+        restore_node: .None,
+        initial_node: .None,
+        active_node: .None,
+        trap: false,
+    })
+    assert fs.is_trapped()
+    let .Some(ts) = fs.trapped_scope() else { assert false; return }
+    assert ts.id == 2u32
+
+    assert fs.pop() is .None
+    assert fs.is_trapped()
+    assert fs.pop() == .Some(12u32)
+    assert !fs.is_trapped()
+    assert fs.pop() == .Some(10u32)
+    assert fs.is_empty()
+
+    // Fill to MAX_FOCUS_SCOPE_DEPTH; further pushes fail cleanly.
+    for i in 0u64..ui.MAX_FOCUS_SCOPE_DEPTH {
+        assert fs.push(ui.FocusScope {
+            id: i.to_u32(),
+            restore_node: .Some(i.to_u32()),
+            initial_node: .None,
+            active_node: .None,
+            trap: false,
+        })
+    }
+    assert fs.is_full() && fs.depth() == ui.MAX_FOCUS_SCOPE_DEPTH
+    assert !fs.push(ui.FocusScope {
+        id: 999u32,
+        restore_node: .None,
+        initial_node: .None,
+        active_node: .None,
+        trap: true,
+    })
+    assert !fs.is_trapped()
+    fs.reset()
+    assert fs.is_empty()
+}
+
+// --- 5. Anchor resolution and PtRect ---
+
+test "layers: resolve_anchor covers all 4 sides, alignments, flip, shift, oversized, and i64 extremes" {
+    let vp = ui.PtRect.new(0, 0, 1000, 800)
+    let anchor = ui.PtRect.new(400, 300, 100, 40)
+
+    // Top, Bottom, Left, Right centered + offset_main.
+    let r_top = ui.resolve_anchor(
+        ui.AnchorSpec { anchor, offset_main: 10, offset_cross: 0, margin: 0, placement: .Top, flip: false, shift: false },
+        60, 30, vp,
+    )
+    assert r_top.x == 420 && r_top.y == 260 && r_top.placement == .Top && !r_top.flipped && !r_top.shifted && r_top.fits
+
+    let r_bot = ui.resolve_anchor(
+        ui.AnchorSpec { anchor, offset_main: 10, offset_cross: 0, margin: 0, placement: .BottomStart, flip: false, shift: false },
+        60, 30, vp,
+    )
+    assert r_bot.x == 400 && r_bot.y == 350 && r_bot.fits
+
+    let r_left = ui.resolve_anchor(
+        ui.AnchorSpec { anchor, offset_main: 8, offset_cross: 0, margin: 0, placement: .LeftEnd, flip: false, shift: false },
+        50, 20, vp,
+    )
+    assert r_left.x == 342 && r_left.y == 320 && r_left.fits
+
+    let r_right = ui.resolve_anchor(
+        ui.AnchorSpec { anchor, offset_main: 8, offset_cross: 4, margin: 0, placement: .Right, flip: false, shift: false },
+        50, 20, vp,
+    )
+    assert r_right.x == 508 && r_right.y == 314 && r_right.fits
+
+    // Flip when top doesn't fit and bottom does (preserving alignment).
+    let near_top = ui.PtRect.new(200, 20, 80, 20)
+    let r_flip = ui.resolve_anchor(
+        ui.AnchorSpec { anchor: near_top, offset_main: 6, offset_cross: 0, margin: 8, placement: .TopEnd, flip: true, shift: true },
+        100, 50, vp,
+    )
+    assert r_flip.flipped && r_flip.placement == .BottomEnd && r_flip.y == 46 && r_flip.x == 180 && r_flip.fits
+
+    // Flip to strictly larger side when neither side fits; do not flip on exact tie.
+    let small_vp = ui.PtRect.new(0, 0, 200, 100)
+    let off_center = ui.PtRect.new(50, 20, 20, 20)
+    let r_more = ui.resolve_anchor(
+        ui.AnchorSpec { anchor: off_center, offset_main: 0, offset_cross: 0, margin: 0, placement: .Top, flip: true, shift: false },
+        40, 80, small_vp,
+    )
+    assert r_more.flipped && r_more.placement == .Bottom && !r_more.fits
+
+    let exact_mid = ui.PtRect.new(50, 40, 20, 20)
+    let r_tie = ui.resolve_anchor(
+        ui.AnchorSpec { anchor: exact_mid, offset_main: 0, offset_cross: 0, margin: 0, placement: .Top, flip: true, shift: false },
+        40, 80, small_vp,
+    )
+    assert !r_tie.flipped && r_tie.placement == .Top && !r_tie.fits
+
+    // Shift along cross-axis to keep inside viewport margin.
+    let near_left = ui.PtRect.new(4, 200, 20, 20)
+    let r_shift = ui.resolve_anchor(
+        ui.AnchorSpec { anchor: near_left, offset_main: 4, offset_cross: 0, margin: 12, placement: .Bottom, flip: false, shift: true },
+        100, 40, vp,
+    )
+    assert r_shift.shifted && r_shift.x == 12 && r_shift.y == 224 && r_shift.fits
+
+    // Oversized popup clamps cleanly to viewport origin + margin.
+    let r_big = ui.resolve_anchor(
+        ui.AnchorSpec { anchor: ui.PtRect.new(100, 100, 10, 10), offset_main: 0, offset_cross: 0, margin: 16, placement: .Bottom, flip: true, shift: true },
+        2000, 2000, ui.PtRect.new(50, 60, 300, 200),
+    )
+    assert r_big.x == 66 && r_big.y == 76 && r_big.shifted && !r_big.fits
+
+    // Negative and zero sizes + i64 extremes never overflow or panic.
+    let r_neg = ui.resolve_anchor(
+        ui.AnchorSpec { anchor: ui.PtRect.new(100, 100, -50, -20), offset_main: 0, offset_cross: 0, margin: -10, placement: .Bottom, flip: true, shift: true },
+        -30, 0, ui.PtRect.new(0, 0, 200, 200),
+    )
+    assert r_neg.x == 100 && r_neg.y == 100 && r_neg.fits
+
+    let extreme_vp = ui.PtRect.new(std.i64.MIN, std.i64.MIN, std.i64.MAX, std.i64.MAX)
+    let extreme_anchor = ui.PtRect.new(std.i64.MAX, std.i64.MAX, std.i64.MAX, std.i64.MAX)
+    let _ = ui.resolve_anchor(
+        ui.AnchorSpec { anchor: extreme_anchor, offset_main: std.i64.MAX, offset_cross: std.i64.MIN, margin: std.i64.MAX, placement: .Right, flip: true, shift: true },
+        std.i64.MAX, std.i64.MAX, extreme_vp,
+    )
+    let edge_rect = ui.PtRect.new(std.i64.MAX - 5, 0, 10, 10)
+    assert edge_rect.right() == std.i64.MAX
+    assert edge_rect.contains(std.i64.MAX, 5)
+    assert !edge_rect.contains(std.i64.MAX - 6, 5)
+    assert !ui.PtRect.new(0, 0, 0, 10).contains(0, 0)
+    assert !ui.PtRect.new(0, 0, -5, 10).contains(-1, 5)
+    let from_pt = ui.PtRect.from_pt(ui.tokens.Pt64.from_pt(1), ui.tokens.Pt64.from_pt(2), ui.tokens.Pt64.from_pt(3), ui.tokens.Pt64.from_pt(4))
+    assert from_pt == ui.PtRect.new(64, 128, 192, 256) && !from_pt.is_empty() && ui.PtRect.zero().is_empty()
+    for p in ui.ALL_PLACEMENTS {
+        assert p.flipped() != p && p.flipped().flipped() == p
+    }
+}
+
+// --- 6. LayoutOptionsTable ---
+
+test "layers: LayoutOptionsTable returns 0 for default, dedups, grows past 16, fails closed OOB, and runs 0-alloc warm" {
+    let tbl = ui.LayoutOptionsTable.new()
+    assert tbl.len() == 1u64 && !tbl.is_hashed()
+    assert tbl.intern(ui.LayoutOptions.default_options()) == ui.LayoutOptionsId { ix: 0u32 }
+    assert tbl.len() == 1u64
+
+    // Deduplication in linear mode (<= 16 total entries including default).
+    let a = ui.LayoutOptions { max_w: 6400, wrap: .Wrap, ..ui.LayoutOptions.default_options() }
+    let id_a1 = tbl.intern(a)
+    let id_a2 = tbl.intern(a)
+    assert id_a1.ix == 1u32 && id_a1 == id_a2 && tbl.len() == 2u64
+    assert tbl.get(id_a1) == a
+
+    // OOB fails closed to default unbounded opts.
+    let oob = tbl.get(ui.LayoutOptionsId { ix: 9999u32 })
+    assert oob.is_default() && oob.max_w == ui.LAYOUT_UNBOUNDED && !oob.has_aspect()
+
+    // Insert beyond 16 entries to activate hash table and trigger a second rehash (> 32).
+    let ids = Vec.with_capacity<ui.LayoutOptionsId>(60u64)
+    for i in 1u64..=50u64 {
+        let o = ui.LayoutOptions {
+            min_w: i.to_i64(),
+            max_h: i.to_i64() * 128,
+            aspect_num: 16u32,
+            aspect_den: i.to_u32(),
+            sticky: if (i & 1u64) == 0u64 { .Top } else { .Bottom },
+            ..ui.LayoutOptions.default_options()
+        }
+        let id = tbl.intern(o)
+        if i == 14u64 { assert tbl.len() == 16u64 && !tbl.is_hashed() }
+        if i == 15u64 { assert tbl.len() == 17u64 && tbl.is_hashed() }
+        ids.push(id)
+    }
+    assert tbl.is_hashed() && tbl.len() == 52u64
+    for i in 1u64..=50u64 {
+        let o = ui.LayoutOptions {
+            min_w: i.to_i64(),
+            max_h: i.to_i64() * 128,
+            aspect_num: 16u32,
+            aspect_den: i.to_u32(),
+            sticky: if (i & 1u64) == 0u64 { .Top } else { .Bottom },
+            ..ui.LayoutOptions.default_options()
+        }
+        assert tbl.intern(o) == ids[i - 1u64]
+        assert tbl.get(ids[i - 1u64]).has_aspect()
+    }
+    assert tbl.intern(a) == id_a1
+    assert tbl.intern(ui.LayoutOptions.default_options()).is_default()
+
+    // Warm frames: reset retains capacity and hashed slots, 0 heap allocs across 20 frames.
+    assert run_layout_opts_warm_frame(mut tbl, 40u64) == 41u64
+    let a0 = std.perf.heap_allocs()
+    for _ in 0u64..20u64 {
+        assert run_layout_opts_warm_frame(mut tbl, 40u64) == 41u64
+    }
+    assert std.perf.heap_allocs() == a0
+}
+
+test "layers: resolve_anchor reports available_w and available_h for chosen side, flip, margin, and saturation" {
+    let vp = ui.PtRect.new(10, 20, 1000, 800) // inset with margin 10 -> x:[20,1000] (980), y:[30,810] (780)
+    // Anchor near bottom: below has 810 - (760 + 8) = 42, above has (720 - 8) - 30 = 682 -> flips to Top.
+    let anchor = ui.PtRect.new(400, 720, 100, 40)
+    let flipped = ui.resolve_anchor(
+        ui.AnchorSpec { anchor, offset_main: 8, offset_cross: 0, margin: 10, placement: .Bottom, flip: true, shift: true },
+        200, 300, vp,
+    )
+    assert flipped.placement == .Top && flipped.flipped
+    assert flipped.available_w == 980 && flipped.available_h == 682
+
+    // Without flip, stays Bottom and reports the tight 42 pt main-axis space.
+    let unflipped = ui.resolve_anchor(
+        ui.AnchorSpec { anchor, offset_main: 8, offset_cross: 0, margin: 10, placement: .Bottom, flip: false, shift: true },
+        200, 300, vp,
+    )
+    assert unflipped.placement == .Bottom && !unflipped.flipped
+    assert unflipped.available_w == 980 && unflipped.available_h == 42
+
+    // Horizontal placement: Right space is 1000 - (500 + 6) = 494; cross height is 780.
+    let horiz = ui.resolve_anchor(
+        ui.AnchorSpec { anchor, offset_main: 6, offset_cross: 0, margin: 10, placement: .RightStart, flip: false, shift: false },
+        120, 100, vp,
+    )
+    assert horiz.available_w == 494 && horiz.available_h == 780
+
+    // Extreme margin collapses inset viewport to 0 available space without underflow.
+    let collapsed = ui.resolve_anchor(
+        ui.AnchorSpec { anchor, offset_main: 0, offset_cross: 0, margin: 9999, placement: .Bottom, flip: true, shift: true },
+        50, 50, vp,
+    )
+    assert collapsed.available_w == 0 && collapsed.available_h == 0
+
+    // Full i64.MAX viewport span starting at i64.MIN never overflows.
+    let huge = ui.resolve_anchor(
+        ui.AnchorSpec { anchor: ui.PtRect.new(std.i64.MIN, std.i64.MIN, 10, 10), offset_main: 0, offset_cross: 0, margin: 0, placement: .Bottom, flip: false, shift: true },
+        100, 100, ui.PtRect.new(std.i64.MIN, std.i64.MIN, std.i64.MAX, std.i64.MAX),
+    )
+    assert huge.available_w == std.i64.MAX && huge.available_h == std.i64.MAX - 10
+}
+
+test "layers: DismissStack parent_id branch linkage preserves ancestors, dismisses unrelated siblings, and handles cycles" {
+    let ds = ui.DismissStack.new()
+    // Portaled grandchild (id=3 -> 2 -> 1) stacked beneath grandparent (1), unrelated sibling (4), and parent (2).
+    ds.push(ui.DismissEntry { bounds: ui.PtRect.new(10, 10, 40, 40), id: 3u32, node: 3u32, parent_id: .Some(2u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    ds.push(ui.DismissEntry { bounds: ui.PtRect.new(100, 10, 40, 40), id: 1u32, node: 1u32, parent_id: .None, tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    ds.push(ui.DismissEntry { bounds: ui.PtRect.new(200, 10, 40, 40), id: 4u32, node: 4u32, parent_id: .None, tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    ds.push(ui.DismissEntry { bounds: ui.PtRect.new(300, 10, 40, 40), id: 2u32, node: 2u32, parent_id: .Some(1u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+
+    // IME composition suppresses Escape; normal Escape still targets topmost dismissible entry (2).
+    assert ds.on_escape_key(true) is .None
+    assert ds.on_escape_key(false) == .Some(2u32)
+
+    // Clicking inside grandchild 3 keeps ancestors 2 and 1 open, dismissing only unrelated sibling 4.
+    let out = Vec.with_capacity<u32>(8u64)
+    assert ds.on_pointer_down(20, 20) == .Some(4u32)
+    assert ds.collect_pointer_dismiss(20, 20, mut out) == 1u64 && out[0u64] == 4u32
+
+    // Clicking inside parent 1 dismisses 2 (descendant) and 4 (unrelated), keeping 1 open.
+    assert ds.collect_pointer_dismiss(110, 20, mut out) == 2u64 && out[0u64] == 2u32 && out[1u64] == 4u32
+
+    // Clicking completely outside dismisses all 4 in top-to-bottom order.
+    assert ds.collect_pointer_dismiss(900, 900, mut out) == 4u64
+    assert out[0u64] == 2u32 && out[1u64] == 4u32 && out[2u64] == 1u32 && out[3u64] == 3u32
+
+    // Cyclic and dangling parent_id chains terminate cleanly without looping.
+    let cyc = ui.DismissStack.new()
+    cyc.push(ui.DismissEntry { bounds: ui.PtRect.new(0, 0, 20, 20), id: 10u32, node: 10u32, parent_id: .Some(11u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    cyc.push(ui.DismissEntry { bounds: ui.PtRect.new(40, 0, 20, 20), id: 11u32, node: 11u32, parent_id: .Some(10u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    cyc.push(ui.DismissEntry { bounds: ui.PtRect.new(80, 0, 20, 20), id: 12u32, node: 12u32, parent_id: .Some(999u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    assert cyc.collect_pointer_dismiss(5, 5, mut out) == 1u64 && out[0u64] == 12u32
+    assert cyc.on_pointer_down(5, 5) == .Some(12u32)
+
+    // Self-loop terminates and still dismisses entries above.
+    let sl = ui.DismissStack.new()
+    sl.push(ui.DismissEntry { bounds: ui.PtRect.new(0, 0, 20, 20), id: 1u32, node: 1u32, parent_id: .Some(1u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    sl.push(ui.DismissEntry { bounds: ui.PtRect.new(40, 0, 20, 20), id: 2u32, node: 2u32, parent_id: .None, tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    assert sl.on_pointer_down(5, 5) == .Some(2u32)
+
+    // parent_id walk must NOT tunnel behind a modal barrier to protect an overlay above the modal.
+    let tunnel = ui.DismissStack.new()
+    tunnel.push(ui.DismissEntry { bounds: ui.PtRect.new(0, 0, 20, 20), id: 1u32, node: 1u32, parent_id: .Some(4u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    tunnel.push(ui.DismissEntry { bounds: ui.PtRect.new(30, 0, 20, 20), id: 2u32, node: 2u32, parent_id: .None, tier: .Modal, modal: true, dismiss_on_escape: false, dismiss_on_outside: false })
+    tunnel.push(ui.DismissEntry { bounds: ui.PtRect.new(60, 0, 20, 20), id: 3u32, node: 3u32, parent_id: .Some(1u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    tunnel.push(ui.DismissEntry { bounds: ui.PtRect.new(90, 0, 20, 20), id: 4u32, node: 4u32, parent_id: .None, tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    assert tunnel.on_pointer_down(65, 5) == .Some(4u32)
+    assert tunnel.collect_pointer_dismiss(65, 5, mut out) == 1u64 && out[0u64] == 4u32
+
+    // A modal ancestor stacked above a portaled branch still blocks hits into the branch.
+    let blocked = ui.DismissStack.new()
+    blocked.push(ui.DismissEntry { bounds: ui.PtRect.new(0, 0, 20, 20), id: 10u32, node: 10u32, parent_id: .Some(20u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    blocked.push(ui.DismissEntry { bounds: ui.PtRect.new(50, 50, 20, 20), id: 20u32, node: 20u32, parent_id: .None, tier: .Modal, modal: true, dismiss_on_escape: true, dismiss_on_outside: true })
+    assert blocked.on_pointer_down(5, 5) == .Some(20u32)
+    assert blocked.collect_pointer_dismiss(5, 5, mut out) == 1u64 && out[0u64] == 20u32
+
+    // Duplicate id resolves to the topmost matching entry (id=50 at index 1 has parent .None, shadowing index 0's parent 60).
+    let dup = ui.DismissStack.new()
+    dup.push(ui.DismissEntry { bounds: ui.PtRect.new(0, 0, 10, 10), id: 50u32, node: 1u32, parent_id: .Some(60u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    dup.push(ui.DismissEntry { bounds: ui.PtRect.new(20, 0, 10, 10), id: 50u32, node: 2u32, parent_id: .None, tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    dup.push(ui.DismissEntry { bounds: ui.PtRect.new(40, 0, 10, 10), id: 51u32, node: 3u32, parent_id: .Some(50u32), tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    dup.push(ui.DismissEntry { bounds: ui.PtRect.new(60, 0, 10, 10), id: 60u32, node: 4u32, parent_id: .None, tier: .Popover, modal: false, dismiss_on_escape: true, dismiss_on_outside: true })
+    assert dup.on_pointer_down(45, 5) == .Some(60u32)
+}

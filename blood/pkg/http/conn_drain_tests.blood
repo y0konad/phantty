@@ -1,0 +1,295 @@
+/// Regression tests for draining `Conn.tx` via `record_write` / `wrote` in `PHASE_READING`
+/// (after `complete_body_stream`, zero-length `begin_body_stream`, or early response bytes),
+/// partial drains before `finish_reading`, and normal `PHASE_WRITING` drains.
+namespace http
+
+@derive(Copy)
+priv struct ConnDrainOk {
+    priv hits: u64,
+}
+
+impl Handler for ConnDrainOk {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.hits = h.hits + 1u64
+        write_bytes_response(mut tx, 200u16, "text/plain", b"ok", date, close)
+    }
+}
+
+@derive(Copy)
+priv struct ConnDrainReject {}
+
+impl Handler for ConnDrainReject {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        false
+    }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        ()
+    }
+}
+
+priv fn conn_drain_now(ms: u64) -> Now {
+    Now { ms, date: date_header(std.time.Timestamp { ns: 1793661304000000000i64 + ms.to_i64() * 1000000i64 }) }
+}
+
+priv fn conn_drain_unsent(c: Conn) -> str {
+    let all: [u8] = c.tx.view_of()
+    std.bytes.to_str(all[c.sent..all.len]) ?? ""
+}
+
+priv fn conn_drain_begin(mut c: Conn, cfg: Config, now_ms: u64) -> BodyBegin {
+    let scan: u64 = 0u64
+    match http.next_head(c.rx.view_range(c.at, c.rx.len()), mut scan) {
+        .Whole { head, end } => c.begin_body_stream(cfg, head, end, now_ms),
+        _ => { assert false; BodyBegin.Refused { status: 400u16 } },
+    }
+}
+
+priv fn conn_drain_push_4k(mut tx: std.bytes.Bytes) {
+    for _i: u64 in 0u64..128u64 {
+        tx.push_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    }
+}
+
+test "draining tx in reading after complete_body_stream clears tx and avoids stalling finish_reading" {
+    let cfg: Config = Config { idle_ms: 100u64, write_ms: 30u64, linger_ms: 20u64 }
+
+    // Fixed-length stream: partial write in Body, body completes back to Reading, final write in Reading.
+    let c: Conn = Conn.open(cfg, 0u64)
+    c.rx.push_str("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nhi")
+    let b0: bool = conn_drain_begin(mut c, cfg, 5u64) is .Streaming { chunked: false, total: .Some(4u64) }
+    assert b0
+    conn_drain_push_4k(mut c.tx)
+    assert c.tx.len() == 4096u64 && c.tx.cap() > IDLE_CAP
+    assert !record_write(mut c, 10u64, cfg, 6u64)
+    assert c.sent == 10u64 && c.tx.len() == 4096u64
+    assert c.phase() == Phase.Body { until_ms: 105u64 } && interest(c) == Interest.Write
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ch1: bool = c.take_body_chunk(cfg, mut out, 7u64) is .Data { added: 2u64, complete: false }
+    assert ch1
+    c.rx.push_str("!!")
+    let ch2: bool = c.take_body_chunk(cfg, mut out, 10u64) is .Data { added: 2u64, complete: true }
+    assert ch2 && out.view_of().eq(b"hi!!")
+    assert c.phase() == Phase.Reading { until_ms: 110u64 }
+
+    wrote(mut c, c.tx.len() - c.sent, cfg, 12u64)
+    assert c.tx.len() == 0u64 && c.sent == 0u64 && c.tx.cap() == 0u64
+    assert c.phase() == Phase.Reading { until_ms: 110u64 } && interest(c) == Interest.Read
+    let ch3: bool = c.take_body_chunk(cfg, mut out, 12u64) is .Complete
+    assert ch3
+
+    finish_reading(mut c, false, cfg, 15u64)
+    assert c.phase() == Phase.Reading { until_ms: 110u64 } && interest(c) == Interest.Read
+    // Must not stall in Writing and time out at 15 + write_ms (45).
+    tick(mut c, cfg, conn_drain_now(50u64))
+    assert c.phase() == Phase.Reading { until_ms: 110u64 }
+    tick(mut c, cfg, conn_drain_now(110u64))
+    assert c.phase() == Phase.Closed
+
+    // Chunked stream: record_write returns true on full drain in Reading and close enters Closed.
+    let cc: Conn = Conn.open(cfg, 0u64)
+    cc.rx.push_str("POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n")
+    let bc: bool = conn_drain_begin(mut cc, cfg, 5u64) is .Streaming { chunked: true, total: .None }
+    assert bc
+    cc.tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    let out_c: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chc: bool = cc.take_body_chunk(cfg, mut out_c, 8u64) is .Data { added: 2u64, complete: true }
+    assert chc && out_c.view_of().eq(b"ok")
+    assert cc.phase() == Phase.Reading { until_ms: 108u64 }
+
+    let drained: bool = record_write(mut cc, cc.tx.len(), cfg, 12u64)
+    assert drained && cc.tx.len() == 0u64 && cc.sent == 0u64
+    assert cc.phase() == Phase.Reading { until_ms: 108u64 }
+    finish_reading(mut cc, true, cfg, 20u64)
+    assert cc.phase() == Phase.Closed && interest(cc) == Interest.Nothing
+}
+
+test "draining tx in reading after complete_body_stream preserves pipelined progress and next reply" {
+    let cfg: Config = Config { idle_ms: 100u64, read_progress_ms: 40u64, write_ms: 30u64 }
+    let c: Conn = Conn.open(cfg, 0u64)
+    c.rx.push_str("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhiGET /next HTTP/1.1\r\nHost: x\r\n")
+    let b0: bool = conn_drain_begin(mut c, cfg, 5u64) is .Streaming { chunked: false, total: .Some(2u64) }
+    assert b0
+    conn_drain_push_4k(mut c.tx)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ch: bool = c.take_body_chunk(cfg, mut out, 10u64) is .Data { added: 2u64, complete: true }
+    assert ch && c.owed()
+    assert c.phase() == Phase.Reading { until_ms: 50u64 }
+
+    wrote(mut c, c.tx.len(), cfg, 15u64)
+    assert c.tx.len() == 0u64 && c.sent == 0u64 && c.tx.cap() == 0u64
+    assert c.owed() && c.phase() == Phase.Reading { until_ms: 50u64 }
+
+    finish_reading(mut c, false, cfg, 25u64)
+    assert c.phase() == Phase.Reading { until_ms: 65u64 } && interest(c) == Interest.Read
+
+    c.rx.push_str("\r\n")
+    let h: ConnDrainOk = ConnDrainOk { hits: 0u64 }
+    received_with(mut c, mut h, cfg, conn_drain_now(30u64))
+    assert h.hits == 1u64 && c.sent == 0u64
+    assert c.phase() == Phase.Writing { keep: true, until_ms: 60u64 }
+    let reply: str = conn_drain_unsent(c)
+    assert reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with("\r\n\r\nok")
+    assert c.tx.len() == reply.len
+}
+
+test "draining tx in reading after zero-length begin_body_stream keeps phase and handles close" {
+    let cfg: Config = Config { idle_ms: 100u64, write_ms: 30u64, linger_ms: 20u64 }
+
+    let c: Conn = Conn.open(cfg, 0u64)
+    c.rx.push_str("POST /empty HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+    let b0: bool = conn_drain_begin(mut c, cfg, 5u64) is .Complete
+    assert b0 && c.phase() == Phase.Reading { until_ms: 100u64 }
+    conn_drain_push_4k(mut c.tx)
+    assert c.tx.cap() > IDLE_CAP
+
+    wrote(mut c, c.tx.len(), cfg, 10u64)
+    assert c.tx.len() == 0u64 && c.sent == 0u64 && c.tx.cap() == 0u64
+    assert c.phase() == Phase.Reading { until_ms: 100u64 } && interest(c) == Interest.Read
+
+    let h: ConnDrainOk = ConnDrainOk { hits: 0u64 }
+    received_with(mut c, mut h, cfg, conn_drain_now(15u64))
+    assert h.hits == 0u64 && c.tx.len() == 0u64 && c.sent == 0u64
+    assert c.phase() == Phase.Reading { until_ms: 100u64 } && interest(c) == Interest.Read
+    tick(mut c, cfg, conn_drain_now(60u64))
+    assert c.phase() == Phase.Reading { until_ms: 100u64 }
+
+    // STATE_POOL_RX stays set when draining tx in Reading, and pooled rx is kept when within cap.
+    let c2: Conn = Conn.open(cfg, 0u64)
+    c2.state.flags = c2.state.flags | STATE_POOL_RX
+    c2.rx.reserve(SERVE_READ)
+    let rx_cap_before: u64 = c2.rx.cap()
+    c2.rx.push_str("POST /empty HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+    let b2: bool = conn_drain_begin(mut c2, cfg, 5u64) is .Complete
+    assert b2
+    conn_drain_push_4k(mut c2.tx)
+    wrote(mut c2, c2.tx.len(), cfg, 10u64)
+    assert c2.tx.len() == 0u64 && c2.sent == 0u64 && c2.tx.cap() == 0u64
+    assert (c2.state.flags & STATE_POOL_RX) != 0u8 && c2.rx.len() == 0u64
+    assert rx_cap_before <= SERVE_READ
+    assert c2.rx.cap() == rx_cap_before
+
+    // Silent refusal after draining an early response closes directly instead of entering Writing.
+    let c3: Conn = Conn.open(cfg, 0u64)
+    c3.rx.push_str("POST /empty HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    let b3: bool = conn_drain_begin(mut c3, cfg, 5u64) is .Complete
+    assert b3
+    c3.tx.push_str("HTTP/1.1 204 No Content\r\n\r\n")
+    wrote(mut c3, c3.tx.len(), cfg, 10u64)
+    assert c3.tx.len() == 0u64 && c3.sent == 0u64
+    let rej: ConnDrainReject = ConnDrainReject {}
+    received_with(mut c3, mut rej, cfg, conn_drain_now(20u64))
+    assert c3.phase() == Phase.Closed && c3.tx.len() == 0u64 && c3.sent == 0u64
+}
+
+test "early drain in reading preserves head_checked and absolute cap; closing and closed return false" {
+    let cfg: Config = Config { idle_ms: 100u64, read_progress_ms: 40u64, write_ms: 30u64, linger_ms: 20u64 }
+    let h: ConnDrainOk = ConnDrainOk { hits: 0u64 }
+    let c: Conn = Conn.open(cfg, 0u64)
+    c.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nh")
+    received_with(mut c, mut h, cfg, conn_drain_now(10u64))
+    assert c.head_checked() && c.phase() == Phase.Reading { until_ms: 50u64 }
+
+    c.tx.push_str("HTTP/1.1 103 Early Hints\r\n\r\n")
+    wrote(mut c, c.tx.len(), cfg, 20u64)
+    assert c.tx.len() == 0u64 && c.sent == 0u64 && c.head_checked()
+    assert c.phase() == Phase.Reading { until_ms: 50u64 }
+
+    c.rx.push_str("i")
+    received_with(mut c, mut h, cfg, conn_drain_now(30u64))
+    assert c.phase() == Phase.Reading { until_ms: 70u64 }
+    c.rx.push_str("!")
+    received_with(mut c, mut h, cfg, conn_drain_now(65u64))
+    assert c.phase() == Phase.Reading { until_ms: 100u64 }
+
+    let c_cl: Conn = Conn.open(cfg, 0u64)
+    c_cl.set_phase(Phase.Closing { until_ms: 50u64 })
+    c_cl.tx.push_str("abc")
+    assert !record_write(mut c_cl, 3u64, cfg, 10u64) && c_cl.tx.len() == 3u64 && c_cl.sent == 3u64
+
+    let c_cd: Conn = Conn.open(cfg, 0u64)
+    c_cd.set_phase(Phase.Closed)
+    c_cd.tx.push_str("abc")
+    assert !record_write(mut c_cd, 3u64, cfg, 10u64) && c_cd.tx.len() == 3u64 && c_cd.sent == 3u64
+}
+
+test "partial drain in reading keeps unsent bytes until finished or flushed in writing" {
+    let cfg: Config = Config { idle_ms: 100u64, write_ms: 30u64, linger_ms: 20u64 }
+
+    let c: Conn = Conn.open(cfg, 0u64)
+    c.tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    assert c.tx.len() == 40u64
+    assert !record_write(mut c, 12u64, cfg, 10u64)
+    assert c.tx.len() == 40u64 && c.sent == 12u64 && c.phase() == Phase.Reading { until_ms: 100u64 }
+
+    finish_reading(mut c, false, cfg, 15u64)
+    assert c.phase() == Phase.Writing { keep: true, until_ms: 45u64 } && interest(c) == Interest.Write
+    assert c.sent == 12u64 && c.tx.len() == 40u64
+
+    wrote(mut c, 28u64, cfg, 20u64)
+    assert c.tx.len() == 0u64 && c.sent == 0u64
+    assert c.phase() == Phase.Reading { until_ms: 120u64 } && interest(c) == Interest.Read
+
+    // Oversized buffer stays pinned until the exact final byte drains in Reading.
+    let big: Conn = Conn.open(cfg, 0u64)
+    conn_drain_push_4k(mut big.tx)
+    assert big.tx.len() == 4096u64 && big.tx.cap() > IDLE_CAP
+    wrote(mut big, 1000u64, cfg, 10u64)
+    assert big.tx.len() == 4096u64 && big.sent == 1000u64 && big.tx.cap() >= 4096u64
+    wrote(mut big, 3095u64, cfg, 11u64)
+    assert big.tx.len() == 4096u64 && big.sent == 4095u64 && big.tx.cap() >= 4096u64
+    wrote(mut big, 1u64, cfg, 12u64)
+    assert big.tx.len() == 0u64 && big.sent == 0u64 && big.tx.cap() == 0u64
+    assert big.phase() == Phase.Reading { until_ms: 100u64 }
+}
+
+test "normal writing drains transition keep-alive, close, close_after_write, and 100 continue" {
+    let cfg: Config = Config { idle_ms: 100u64, write_ms: 30u64, linger_ms: 20u64 }
+
+    // Keep-alive drain.
+    let h1: ConnDrainOk = ConnDrainOk { hits: 0u64 }
+    let c1: Conn = Conn.open(cfg, 0u64)
+    c1.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut c1, mut h1, cfg, conn_drain_now(5u64))
+    assert c1.phase() == Phase.Writing { keep: true, until_ms: 35u64 }
+    let total1: u64 = c1.tx.len()
+    assert total1 > 1u64 && !record_write(mut c1, 1u64, cfg, 8u64)
+    assert record_write(mut c1, total1 - 1u64, cfg, 12u64)
+    assert c1.tx.len() == 0u64 && c1.sent == 0u64 && c1.phase() == Phase.Reading { until_ms: 112u64 }
+
+    // Connection: close drain.
+    let h2: ConnDrainOk = ConnDrainOk { hits: 0u64 }
+    let c2: Conn = Conn.open(cfg, 0u64)
+    c2.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    received_with(mut c2, mut h2, cfg, conn_drain_now(5u64))
+    assert c2.phase() == Phase.Writing { keep: false, until_ms: 35u64 }
+    wrote(mut c2, c2.tx.len(), cfg, 12u64)
+    assert c2.tx.len() == 0u64 && c2.sent == 0u64 && c2.phase() == Phase.Closing { until_ms: 32u64 }
+
+    // close_after_write is a no-op in Reading and turns keep-alive Writing into Closing on drain.
+    let c3: Conn = Conn.open(cfg, 0u64)
+    c3.tx.push_str("early")
+    c3.close_after_write()
+    wrote(mut c3, c3.tx.len(), cfg, 6u64)
+    assert c3.phase() == Phase.Reading { until_ms: 100u64 } && c3.tx.len() == 0u64
+    let h3: ConnDrainOk = ConnDrainOk { hits: 0u64 }
+    c3.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut c3, mut h3, cfg, conn_drain_now(10u64))
+    c3.close_after_write()
+    wrote(mut c3, c3.tx.len(), cfg, 15u64)
+    assert c3.phase() == Phase.Closing { until_ms: 35u64 }
+
+    // 100 Continue in Writing preserves the original absolute request cap.
+    let cfg100: Config = Config { idle_ms: 100u64, read_progress_ms: 60u64, write_ms: 30u64 }
+    let h4: ConnDrainOk = ConnDrainOk { hits: 0u64 }
+    let c4: Conn = Conn.open(cfg100, 0u64)
+    c4.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+    received_with(mut c4, mut h4, cfg100, conn_drain_now(60u64))
+    assert c4.phase() == Phase.Writing { keep: true, until_ms: 90u64 }
+    wrote(mut c4, c4.tx.len(), cfg100, 70u64)
+    assert c4.tx.len() == 0u64 && c4.sent == 0u64 && c4.phase() == Phase.Reading { until_ms: 100u64 }
+}

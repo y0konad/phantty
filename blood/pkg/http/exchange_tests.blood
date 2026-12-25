@@ -1,0 +1,754 @@
+/// Pure tests for unified Rung 2 `Exchange`, `RequestMeta`, `on_send`, `BodyPlan` enforcement,
+/// `Outcome.{Reply,Pull,Sse}`, `Exchange.FromApp`, `Ticker`, `SseHub.Memory`, and `TestServer`.
+namespace http
+
+@derive(Copy)
+priv struct ExLogState {
+    check_req_id: u64 = 0u64,
+    handle_req_id: u64 = 0u64,
+    send_req_id: u64 = 0u64,
+    close_req_id: u64 = 0u64,
+    saw_trace: bool = false,
+    closes: u64 = 0u64,
+}
+
+priv service ExLog {
+    fn record_check(meta: RequestMeta);
+    fn record_handle(meta: RequestMeta);
+    fn record_send(meta: RequestMeta);
+    fn record_close(meta: RequestMeta);
+    fn snapshot() -> ExLogState;
+}
+
+priv fn ex_log_mutex_new() -> std.sync.Mutex<ExLogState> {
+    std.sync.Mutex.new(ExLogState {})
+}
+
+priv layer ExLogMem: ExLog {
+    let st: std.sync.Mutex<ExLogState> = ex_log_mutex_new()
+    fn record_check(meta: RequestMeta) {
+        std.sync.Mutex.with<ExLogState, ()>(st, |mut s: ExLogState| {
+            s.check_req_id = meta.request_id
+            s.saw_trace = meta.trace is Option.Some(_)
+        })
+    }
+    fn record_handle(meta: RequestMeta) {
+        std.sync.Mutex.with<ExLogState, ()>(st, |mut s: ExLogState| { s.handle_req_id = meta.request_id })
+    }
+    fn record_send(meta: RequestMeta) {
+        std.sync.Mutex.with<ExLogState, ()>(st, |mut s: ExLogState| { s.send_req_id = meta.request_id })
+    }
+    fn record_close(meta: RequestMeta) {
+        std.sync.Mutex.with<ExLogState, ()>(st, |mut s: ExLogState| {
+            s.close_req_id = meta.request_id
+            s.closes += 1u64
+        })
+    }
+    fn snapshot() -> ExLogState {
+        std.sync.Mutex.with<ExLogState, ExLogState>(st, |mut s: ExLogState| -> ExLogState { s })
+    }
+}
+
+priv layer DemoExchange: Exchange needs { ExLog } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add_with_plan(Method.Get, "/hello", 1u32, BodyPlan.Discard)?
+        b.add_with_plan(Method.Post, "/small", 2u32, BodyPlan.Buffer { max_bytes: Option.Some(4u64) })?
+        b.add(Method.Get, "/blocked", 3u32)?
+        b.add(Method.Get, "/stream", 4u32)?
+        b.add_stream(Method.Get, "/events", 5u32)?
+        b.add_with_plan(Method.Post, "/spool", 6u32, BodyPlan.Spool { max_bytes: 10_000_000u64 })?
+    }
+
+    fn check_head(meta: RequestMeta, req: Request) -> ExchangeHeadVerdict {
+        ExLog.record_check(meta)
+        if req.route_id == 3u32 {
+            return ExchangeHeadVerdict.Reply(Response.text(403u16, "denied"))
+        }
+        ExchangeHeadVerdict.Proceed
+    }
+
+    fn handle(meta: RequestMeta, mut req: Request, body: CompletedBody) -> Outcome {
+        ExLog.record_handle(meta)
+        if unmatched_response(req) is .Some(res) {
+            return Outcome.Reply(move res)
+        }
+        match req.route_id {
+            1u32 => {
+                assert body is CompletedBody.Empty
+                Outcome.Reply(Response.text(200u16, "hi"))
+            },
+            2u32 => {
+                assert body is CompletedBody.Buffered
+                let txt: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+                Outcome.Reply(Response.text(200u16, move txt))
+            },
+            4u32 => {
+                let head: ResponseHead = ResponseHead.ok().with_content_type("text/plain") ?? ResponseHead.ok()
+                Outcome.Pull { head: move head, flight: FlightId.new(7u64) }
+            },
+            5u32 => Outcome.Sse { head: ResponseHead.sse(), flight: FlightId.new(8u64) },
+            6u32 => Outcome.Reply(Response.text(200u16, "spooled-ok")),
+            _ => Outcome.Reply(Response.status(404u16)),
+        }
+    }
+
+    fn on_send(meta: RequestMeta, mut head: ResponseHead) {
+        ExLog.record_send(meta)
+        let _ = try head.headers.set("X-Trace-Seen", if meta.trace is .Some(_) { "1" } else { "0" })
+        let _ = try head.headers.set("Access-Control-Allow-Origin", "*")
+    }
+
+    fn pull(_meta: RequestMeta, _flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        out.push_str("chunked-body")
+        PullStep.Done
+    }
+
+    fn on_close(meta: RequestMeta, _reason: StreamCloseReason) {
+        ExLog.record_close(meta)
+    }
+}
+
+priv layer SimpleApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/ping", 1u32)?
+    }
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        Response.text(200u16, "pong")
+    }
+}
+
+priv layer CorsWrap: Exchange needs { Exchange } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } { Exchange.routes(mut b)? }
+    fn check_head(meta: RequestMeta, req: Request) -> ExchangeHeadVerdict { Exchange.check_head(meta, req) }
+    fn handle(meta: RequestMeta, mut req: Request, body: CompletedBody) -> Outcome { Exchange.handle(meta, mut req, body) }
+    fn on_send(meta: RequestMeta, mut head: ResponseHead) {
+        let _ = try head.headers.set("X-Wrapped", "yes")
+        Exchange.on_send(meta, mut head)
+    }
+    fn pull(meta: RequestMeta, flight: FlightId, mut out: std.bytes.Bytes) -> PullStep { Exchange.pull(meta, flight, mut out) }
+    fn pipe_chunk(meta: RequestMeta, flight: FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> PullStep { Exchange.pipe_chunk(meta, flight, chunk, done, mut out) }
+    fn on_upgrade(meta: RequestMeta, flight: FlightId, move d: DetachedConn) -> Option<DetachedConn> { Exchange.on_upgrade(meta, flight, move d) }
+    fn on_close(meta: RequestMeta, reason: StreamCloseReason) { Exchange.on_close(meta, reason) }
+}
+
+test "Exchange preserves RequestMeta across phases and runs on_send on Reply, check_head.Reply, 404, Pull, and Sse" {
+    provide { ExLogMem, DemoExchange } {
+        let srv: TestServer = TestServer.new()?
+        let tp: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let r1: TestRes = srv.call(TestReq.get("/hello").header("traceparent", tp))
+        assert r1.status == 200u16
+        assert r1.header("access-control-allow-origin") == .Some("*")
+        assert r1.header("x-trace-seen") == .Some("1")
+        assert r1.body_text()? == "hi"
+
+        let snap: ExLogState = ExLog.snapshot()
+        assert snap.saw_trace
+        assert snap.check_req_id == snap.handle_req_id
+        assert snap.handle_req_id == snap.send_req_id
+        assert snap.send_req_id == snap.close_req_id
+        assert snap.closes == 1u64
+
+        // Early check_head.Reply still runs through on_send and on_close.
+        let r_blk: TestRes = srv.get("/blocked")
+        assert r_blk.status == 403u16
+        assert r_blk.header("access-control-allow-origin") == .Some("*")
+        assert ExLog.snapshot().closes == 2u64
+
+        // 404 still runs through on_send.
+        let r_404: TestRes = srv.get("/missing")
+        assert r_404.status == 404u16
+        assert r_404.header("access-control-allow-origin") == .Some("*")
+
+        // BodyPlan.Discard rejects non-empty body with 413; Buffer(4) enforces cap of 4 bytes.
+        assert srv.call(TestReq.get("/hello").body_text("x")).status == 413u16
+        assert srv.call(TestReq.post("/small").body_text("ok")).status == 200u16
+        assert srv.call(TestReq.post("/small").body_text("12345")).status == 413u16
+
+        // Spool(10MB) must NOT widen Config.max_body (default 1 MiB -> use small 8B config).
+        let tight: TestServer = TestServer.new(Config { max_body: 8u64 })?
+        assert tight.call(TestReq.post("/spool").body_text("123456789")).status == 413u16
+
+        // Outcome.Pull emits chunked response and runs on_send.
+        let r_pull: TestRes = srv.get("/stream")
+        assert r_pull.status == 200u16
+        assert r_pull.header("access-control-allow-origin") == .Some("*")
+        assert r_pull.body_text()? == "chunked-body"
+
+        // Outcome.Sse runs on_send (CORS preserved on SSE start head) and sets event-stream content type.
+        let r_sse: TestRes = srv.get("/events")
+        assert r_sse.status == 200u16
+        assert r_sse.header("access-control-allow-origin") == .Some("*")
+        assert r_sse.header("content-type") == .Some("text/event-stream")
+    }
+}
+
+test "Exchange.FromApp lifts App cleanly and Exchange middleware wraps on_send" {
+    provide { SimpleApp, http.Exchange.FromApp, CorsWrap } {
+        let res: TestRes = call_exchange(TestReq.get("/ping"))
+        assert res.status == 200u16
+        assert res.header("x-wrapped") == .Some("yes")
+        assert res.body_text()? == "pong"
+    }
+}
+
+test "SseHub.Memory subscribes, fans out, enforces pending cap, and unsubscribes" {
+    let c1: ConnId = ConnId { slot: 0u32, gen: 1u32 }
+    let c2: ConnId = ConnId { slot: 1u32, gen: 1u32 }
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(SseHubConfig { max_pending_per_conn: 2u64 }) } {
+        assert SseHub.subscribe(c1, "room")
+        assert SseHub.subscribe(c1, "room") // idempotent
+        assert SseHub.subscribe(c2, "room")
+        assert SseHub.subscriber_count("room") == 2u64
+
+        assert SseHub.publish("room", SseFrame { event: "msg", id: "1", data: "a" }) == 2u64
+        assert SseHub.publish("room", SseFrame.data("b")) == 2u64
+        // Cap is 2 per connection.
+        assert SseHub.publish("room", SseFrame.data("overflow")) == 0u64
+
+        SseHub.unsubscribe_all(c1)
+        assert SseHub.subscriber_count("room") == 1u64
+        let drained: Vec<SseDelivery> = SseHub.drain_pending()
+        assert drained.len() == 2u64
+        assert drained[0u64].conn == c2 && drained[0u64].frame.data == "a"
+        assert drained[1u64].conn == c2 && drained[1u64].frame.data == "b"
+
+        // After drain, c2 can accept again.
+        assert SseHub.push_to(c2, SseFrame.data("c"))
+        assert SseHub.drain_pending().len() == 1u64
+    }
+}
+
+@derive(Copy)
+priv struct R2State {
+    pull_calls: u64 = 0u64,
+    last_close: StreamCloseReason = StreamCloseReason.Closed,
+    closes: u64 = 0u64,
+}
+
+priv fn r2_mutex() -> std.sync.Mutex<R2State> {
+    std.sync.Mutex.new(R2State {})
+}
+
+priv service R2Log {
+    fn inc_pull() -> u64;
+    fn record_close(reason: StreamCloseReason);
+    fn snapshot() -> R2State;
+}
+
+priv layer R2LogMem: R2Log {
+    let st: std.sync.Mutex<R2State> = r2_mutex()
+    fn inc_pull() -> u64 {
+        std.sync.Mutex.with<R2State, u64>(st, |mut s: R2State| -> u64 {
+            s.pull_calls += 1u64
+            s.pull_calls
+        })
+    }
+    fn record_close(reason: StreamCloseReason) {
+        std.sync.Mutex.with<R2State, ()>(st, |mut s: R2State| {
+            s.closes += 1u64
+            s.last_close = reason
+        })
+    }
+    fn snapshot() -> R2State {
+        std.sync.Mutex.with<R2State, R2State>(st, |mut s: R2State| -> R2State { s })
+    }
+}
+
+priv layer R2EdgeEx: Exchange needs { R2Log } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/bare-cr", 1u32)?
+        b.add(Method.Get, "/ct-dup", 2u32)?
+        b.add(Method.Get, "/obs-text", 3u32)?
+        b.add(Method.Get, "/pull-204", 4u32)?
+        b.add(Method.Get, "/pull-205", 5u32)?
+        b.add(Method.Get, "/pull-304", 6u32)?
+        b.add(Method.Get, "/pull-cap", 7u32)?
+        b.add(Method.Get, "/pull-wait", 8u32)?
+        b.add(Method.Head, "/pull-head", 9u32)?
+        b.add(Method.Get, "/pull-ok", 10u32)?
+        b.add(Method.Get, "/pipe", 11u32)?
+        b.add(Method.Get, "/abort", 12u32)?
+        b.add(Method.Get, "/upgrade", 13u32)?
+        b.add(Method.Get, "/sse-204", 14u32)?
+        b.add(Method.Get, "/check-obs", 15u32)?
+        b.add_with_plan(Method.Post, "/spool-tight", 16u32, BodyPlan.Spool { max_bytes: 4u64 })?
+        b.add(Method.Get, "/pull-100", 17u32)?
+        b.add(Method.Get, "/reply-304", 18u32)?
+        b.add(Method.Get, "/reply-204", 19u32)?
+        b.add(Method.Head, "/sse-head", 20u32)?
+    }
+
+    fn check_head(_meta: RequestMeta, req: Request) -> ExchangeHeadVerdict {
+        if req.route_id == 15u32 {
+            return ExchangeHeadVerdict.Reply(Response.text(403u16, "no"))
+        }
+        ExchangeHeadVerdict.Proceed
+    }
+
+    fn handle(_meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        match req.route_id {
+            1u32 => {
+                let r: Response = Response.text(200u16, "ok")
+                r.content_type = "text/plain"
+                r.headers = "X-Good: 1\r\nX-Foo: ok\rSet-Cookie: admin=1\r\nX-Trailing: 2"
+                Outcome.Reply(move r)
+            },
+            2u32 => {
+                let r: Response = Response.text(200u16, "hi")
+                r.content_type = "text/plain"
+                r.headers = "Content-Type: text/html\r\nContent-Length: 999\r\n"
+                Outcome.Reply(move r)
+            },
+            3u32 => Outcome.Reply(Response.text(200u16, "obs")),
+            4u32 => Outcome.Pull { head: ResponseHead.new(204u16), flight: FlightId.new(4u64) },
+            5u32 => Outcome.Pull { head: ResponseHead.new(205u16), flight: FlightId.new(5u64) },
+            6u32 => Outcome.Pull { head: ResponseHead.new(304u16), flight: FlightId.new(6u64) },
+            7u32 => Outcome.Pull { head: ResponseHead.new(200u16), flight: FlightId.new(7u64) },
+            8u32 => Outcome.Pull { head: ResponseHead.new(200u16), flight: FlightId.new(8u64) },
+            9u32 => Outcome.Pull { head: ResponseHead.new(200u16), flight: FlightId.new(9u64) },
+            10u32 => Outcome.Pull { head: ResponseHead.new(200u16), flight: FlightId.new(10u64) },
+            11u32 => Outcome.Pipe { upstream: ClientRequest.get("https://example.com/"), flight: FlightId.new(11u64) },
+            12u32 => Outcome.Abort,
+            13u32 => {
+                let h: ResponseHead = ResponseHead.new(101u16)
+                let _ = try h.headers.set("Connection", "Upgrade")
+                let _ = try h.headers.set("Upgrade", "ws")
+                Outcome.Upgrade { head: move h, flight: FlightId.new(13u64) }
+            },
+            14u32 => Outcome.Sse { head: ResponseHead.new(204u16) },
+            16u32 => Outcome.Reply(Response.text(200u16, "ok")),
+            17u32 => Outcome.Pull { head: ResponseHead.new(100u16), flight: FlightId.new(17u64) },
+            18u32 => Outcome.Reply(Response.empty(304u16)),
+            19u32 => Outcome.Reply(Response.empty(204u16)),
+            20u32 => Outcome.Sse { head: ResponseHead.sse() },
+            _ => Outcome.Reply(Response.status(404u16)),
+        }
+    }
+
+    fn on_send(meta: RequestMeta, mut head: ResponseHead) {
+        if meta.route_id == 2u32 {
+            assert head.content_type() == Option.Some("text/plain")
+            let _ = try head.headers.append("Content-Type", "application/xml")
+        }
+        if meta.route_id == 3u32 || meta.route_id == 15u32 {
+            let raw_val: [u8; 3] = [65u8, 233u8, 66u8]
+            let _ = try head.headers.set_bytes("X-Latin1", raw_val)
+        }
+    }
+
+    fn pull(_meta: RequestMeta, flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        let n: u64 = R2Log.inc_pull()
+        if flight.raw() == 7u64 {
+            out.push_str("a")
+            return PullStep.More
+        }
+        if flight.raw() == 8u64 {
+            out.push_str("part")
+            return PullStep.Wait
+        }
+        if flight.raw() == 10u64 && n == 1u64 {
+            out.push_str("hello")
+            return PullStep.Done
+        }
+        PullStep.Done
+    }
+
+    fn on_close(_meta: RequestMeta, reason: StreamCloseReason) {
+        R2Log.record_close(reason)
+    }
+}
+
+
+priv fn r2_run_conn(session: ExchangeSession, router: Router, cfg: Config, id: ConnId, ms: u64, raw: str) -> (std.bytes.Bytes, DriveResult) needs { Exchange } {
+    let now: Now = Now { ms, date: date_header(std.time.Timestamp { ns: 1793661304000000000 }) }
+    provide { SseHub.None, WorkerLane.None, PipeLane.None, ExchangeDispatchOps(session, 0u64) } {
+        let c: Conn = Conn.open(cfg, 0u64)
+        c.rx.push_str(raw)
+        let d: DriveResult = received_dispatch_mode(mut c, router, id, cfg, now, false)
+        (move c.tx, d)
+    }
+}
+
+priv fn exchange_bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || needle.len() > hay.len() { return false }
+    let limit: u64 = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let ok: bool = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "Exchange rejects bare-CR splitting, enforces first-wins Content-Type, and preserves obs-text" {
+    provide { R2LogMem, R2EdgeEx } {
+        let srv: TestServer = TestServer.new()?
+        let r1: TestRes = srv.get("/bare-cr")
+        assert r1.status == 200u16
+        assert r1.header("X-Good") == Option.Some("1")
+        assert r1.header("Set-Cookie") is .None
+        assert r1.header("X-Foo") is .None
+        assert r1.header("X-Trailing") is .None
+
+        let r2: TestRes = srv.get("/ct-dup")
+        assert r2.status == 200u16
+        assert r2.header("Content-Type") == Option.Some("text/plain")
+        assert r2.headers_all("Content-Type").len() == 1u64
+        assert r2.header("Content-Length") != Option.Some("999")
+        assert r2.body_text()? == "hi"
+
+        let router: Router = compile_exchange()?
+        let session: ExchangeSession = ExchangeSession.new()
+        defer session.close()
+        let want: [u8; 3] = [65u8, 233u8, 66u8]
+        let (tx1, _): (std.bytes.Bytes, DriveResult) = r2_run_conn(session, router, Config {}, NO_CONN_ID, std.u64.MAX, "GET /obs-text HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert exchange_bytes_contains(tx1.view_of(), want)
+        let (tx2, _): (std.bytes.Bytes, DriveResult) = r2_run_conn(session, router, Config {}, NO_CONN_ID, std.u64.MAX, "GET /check-obs HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert exchange_bytes_contains(tx2.view_of(), want)
+    }
+}
+
+test "Exchange Outcome.Pull respects bodyless statuses, HEAD, HTTP/1.0, cap Overflow, Wait IoError, Pipe, Abort, and tight Spool" {
+    provide { R2LogMem, R2EdgeEx } {
+        let router: Router = compile_exchange()?
+        let session: ExchangeSession = ExchangeSession.new()
+        defer session.close()
+        let (tx100, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /pull-100 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert !exchange_bytes_contains(tx100.view_of(), "Transfer-Encoding")
+        assert !exchange_bytes_contains(tx100.view_of(), "Connection: close")
+        assert R2Log.snapshot().pull_calls == 0u64
+
+        let (tx204, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /pull-204 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert !exchange_bytes_contains(tx204.view_of(), "Transfer-Encoding")
+        assert exchange_bytes_contains(tx204.view_of(), "Connection: close")
+        assert !exchange_bytes_contains(tx204.view_of(), "0\r\n\r\n")
+        assert R2Log.snapshot().pull_calls == 0u64
+
+        let (tx205, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /pull-205 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert exchange_bytes_contains(tx205.view_of(), "Content-Length: 0")
+        assert !exchange_bytes_contains(tx205.view_of(), "Transfer-Encoding")
+
+        let (tx304, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /pull-304 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert !exchange_bytes_contains(tx304.view_of(), "Transfer-Encoding")
+        assert R2Log.snapshot().pull_calls == 0u64
+
+        let (txh, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "HEAD /pull-head HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert !exchange_bytes_contains(txh.view_of(), "0\r\n\r\n")
+        assert R2Log.snapshot().pull_calls == 0u64
+
+        let (_txsse, dsse) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /sse-204 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert dsse is DriveResult.None
+
+        let (tx10, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /pull-ok HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        assert !exchange_bytes_contains(tx10.view_of(), "Transfer-Encoding")
+        assert exchange_bytes_contains(tx10.view_of(), "hello")
+
+        let (txw, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /pull-wait HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert !exchange_bytes_contains(txw.view_of(), "0\r\n\r\n")
+        assert exchange_bytes_contains(txw.view_of(), "Connection: close")
+        assert R2Log.snapshot().last_close == StreamCloseReason.IoError
+
+        let (txcap, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /pull-cap HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert !exchange_bytes_contains(txcap.view_of(), "0\r\n\r\n")
+        assert exchange_bytes_contains(txcap.view_of(), "Connection: close")
+        assert R2Log.snapshot().last_close == StreamCloseReason.Overflow
+
+        let (txp, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /pipe HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert exchange_bytes_contains(txp.view_of(), "501 ")
+
+        let (txa, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /abort HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert txa.len() == 0u64
+
+        let (txsp, _) = r2_run_conn(session, router, Config { max_body: 1024u64 }, NO_CONN_ID, 1000u64, "POST /spool-tight HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
+        assert exchange_bytes_contains(txsp.view_of(), "413 ")
+
+        for g in 1u32..5u32 {
+            let _ = r2_run_conn(session, router, Config {}, ConnId { slot: 0u32, gen: g }, 1000u64, "GET /upgrade HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        }
+        let upg_len: u64 = std.sync.Mutex.with<ExchangeState, u64>(session.state, |mut st: ExchangeState| -> u64 { st.upgrades.len() })
+        assert upg_len <= 1u64
+    }
+}
+
+test "SseHub.Memory enforces single-reactor claim and reverse-index unsubscribe_all" {
+    provide { std.sys.Random.Fixed, SseHub.Memory(SseHubConfig { max_pending_per_conn: 4u64 }) } {
+        let c1: ConnId = ConnId { slot: 1u32, gen: 1u32 }
+        let c2: ConnId = ConnId { slot: 2u32, gen: 1u32 }
+        assert SseHub.claim_reactor(10u64)
+        assert SseHub.claim_reactor(10u64)
+        assert !SseHub.claim_reactor(20u64)
+        assert !SseHub.claim_reactor(0u64)
+        SseHub.release_reactor(20u64)
+        assert !SseHub.claim_reactor(20u64)
+        SseHub.release_reactor(10u64)
+        assert SseHub.claim_reactor(20u64)
+
+        assert SseHub.subscribe(c1, "a")
+        assert SseHub.subscribe(c1, "b")
+        assert SseHub.subscribe(c2, "a")
+        assert SseHub.subscriber_count("a") == 2u64
+        assert SseHub.publish("a", SseFrame.data("x")) == 2u64
+        assert SseHub.publish("b", SseFrame.data("y")) == 1u64
+        SseHub.unsubscribe_all(c1)
+        assert SseHub.subscriber_count("a") == 1u64
+        assert SseHub.subscriber_count("b") == 0u64
+        SseHub.unsubscribe_all(c1)
+        let drained: Vec<SseDelivery> = SseHub.drain_pending()
+        assert drained.len() == 1u64
+        assert drained[0].conn == c2
+    }
+}
+
+priv struct CloseCountTransport {
+    closed_fds: Vec<i32> = Vec.new(),
+}
+
+impl Transport for CloseCountTransport {
+    fn accept(mut _t: Self) -> Accepted { Accepted.Empty }
+    fn read(mut _t: Self, _fd: i32, mut _rx: std.bytes.Bytes) -> Flow { Flow.Blocked }
+    fn write(mut _t: Self, _fd: i32, _tx: std.bytes.Bytes, _from: u64) -> Flow { Flow.Blocked }
+    fn shutdown_write(mut _t: Self, _fd: i32) {}
+    fn close(mut t: Self, fd: i32) { t.closed_fds.push(fd) }
+}
+
+test "Exchange deliver closes unmatched and declined DetachedConn via Transport without leaking" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, R2LogMem, SseHub.Memory(SseHubConfig { max_pending_per_conn: 8u64 }),
+        WorkerLane.None, PipeLane.None, R2EdgeEx,
+    } {
+        let router: Router = compile_exchange()?
+        let session: ExchangeSession = ExchangeSession.new()
+        defer session.close()
+        let t: CloseCountTransport = CloseCountTransport {}
+        let r: Reactor = Reactor.open(Config {}, 99i32, 8u64)?
+        defer r.close(mut t)
+        let now: Now = Now { ms: 500u64, date: date_header(std.time.Timestamp { ns: 1793661304000000000 }) }
+
+        // 1. Unmatched DetachedConn (no upgrades entry) is closed via Transport.close.
+        let cid1: ConnId = ConnId { slot: 0u32, gen: 1u32 }
+        r.detached.push(DetachedSlot { id: cid1, fd: 41i32, buffered: std.bytes.Bytes.new() })
+
+        // 2. Matched DetachedConn whose Exchange uses default on_upgrade (returns Some) is closed via Transport.close.
+        let cid2: ConnId = ConnId { slot: 1u32, gen: 2u32 }
+        std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
+            let _ = st.upgrades.put(cid2.slot, ActiveExchange { meta: RequestMeta { conn_id: cid2, request_id: 2u64 }, flight: FlightId.new(2u64) })
+        })
+        r.detached.push(DetachedSlot { id: cid2, fd: 42i32, buffered: std.bytes.Bytes.new() })
+
+        r.dispatch_exchange(mut t, router, session, now)?
+        assert t.closed_fds.len() == 2u64
+        assert t.closed_fds[0] == 41i32
+        assert t.closed_fds[1] == 42i32
+
+        // 3. Two turns share the same ExchangeSession; closed SSE stream delivers on_close on turn 2.
+        let cid3: ConnId = ConnId { slot: 2u32, gen: 1u32 }
+        assert SseHub.subscribe(cid3, "room")
+        std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
+            let _ = st.streams.put(cid3.raw(), ActiveExchange { meta: RequestMeta { conn_id: cid3, request_id: 3u64 }, flight: FlightId.new(3u64) })
+        })
+        r.closed_streams.push(ClosedStream { id: cid3, reason: StreamCloseReason.Shutdown })
+        r.dispatch_exchange(mut t, router, session, now)?
+        assert SseHub.subscriber_count("room") == 0u64
+        assert R2Log.snapshot().last_close == StreamCloseReason.Shutdown
+
+        // 4. Stale-generation detached slot does not evict a newer live upgrade entry.
+        let cid_stale: ConnId = ConnId { slot: 4u32, gen: 1u32 }
+        let cid_live: ConnId = ConnId { slot: 4u32, gen: 2u32 }
+        std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
+            let _ = st.upgrades.put(4u32, ActiveExchange { meta: RequestMeta { conn_id: cid_live, request_id: 4u64 }, flight: FlightId.new(4u64) })
+        })
+        r.detached.push(DetachedSlot { id: cid_stale, fd: 43i32, buffered: std.bytes.Bytes.new() })
+        r.dispatch_exchange(mut t, router, session, now)?
+        assert t.closed_fds.len() == 3u64 && t.closed_fds[2] == 43i32
+        let still_live: bool = std.sync.Mutex.with<ExchangeState, bool>(session.state, |mut st: ExchangeState| -> bool {
+            match st.upgrades.remove(4u32) {
+                .Some(act) => act.meta.conn_id == cid_live,
+                .None => false,
+            }
+        })
+        assert still_live
+
+        // 5. flush_sse_hub and dispatch_exchange respect single-reactor ownership until released via Reactor.id().
+        assert SseHub.subscribe(cid3, "room")
+        let _ = SseHub.publish("room", SseFrame.data("hi"))
+        flush_sse_hub(mut r, mut t, 500u64)
+        assert SseHub.subscriber_count("room") == 0u64
+
+        let cid4: ConnId = ConnId { slot: 3u32, gen: 1u32 }
+        assert SseHub.subscribe(cid4, "room")
+        let _ = SseHub.publish("room", SseFrame.data("stay"))
+        let r2: Reactor = Reactor.open(Config {}, 100i32, 8u64)?
+        defer r2.close(mut t)
+        assert r.id() != 0u64 && r2.id() != 0u64 && r.id() != r2.id()
+        flush_sse_hub(mut r2, mut t, 500u64)
+        // r2 also cannot unsubscribe r's cid4 via dispatch_exchange while r owns the hub.
+        r2.closed_streams.push(ClosedStream { id: cid4, reason: StreamCloseReason.Closed })
+        let rejected: bool = try {
+            r2.dispatch_exchange(mut t, router, session, now)?
+            false
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => true,
+            err => fail err,
+        }
+        assert rejected
+        assert SseHub.subscriber_count("room") == 1u64
+        assert SseHub.drain_pending().len() == 1u64
+
+        // Releasing via public Reactor.id() lets r2 claim and dispatch cleanly.
+        SseHub.release_reactor(r.id())
+        defer SseHub.release_reactor(r2.id())
+        r2.dispatch_exchange(mut t, router, session, now)?
+        assert SseHub.subscriber_count("room") == 0u64
+    }
+}
+
+priv layer R3SpoolApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add_with_plan(Method.Post, "/spool", 0u32, BodyPlan.Spool { max_bytes: 3u64 })?
+    }
+    fn handle(mut _req: Request) -> Response { Response.ok("ok") }
+}
+
+test "response_service enforces tighter BodyPlan.Spool cap when cfg_max_body is None" {
+    provide { R3SpoolApp } {
+        let router: Router = compile_app()?
+        let raw: str = "POST /spool HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello"
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        rx.push_str(raw)
+        let scan: u64 = 0u64
+        let parsed: WireRequest = match next_request(rx.view_of(), mut scan, 1024u64) {
+            Parsed.Whole { req } => req,
+            _ => { assert false; return },
+        }
+        let req: Request = Request.from_wire(parsed, move rx)
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let date: [u8] = date_header(std.time.Timestamp { ns: 1793661304000000000 })
+        let closed: bool = response_service(router, mut req, date, mut tx)
+        assert closed
+        assert exchange_bytes_contains(tx.view_of(), "413 ")
+    }
+}
+
+priv fn r2_run_head_sse_unsub(session: ExchangeSession, router: Router) -> (std.bytes.Bytes, DriveResult, bool, u64, u64) needs { Exchange } {
+    let cid: ConnId = ConnId { slot: 9u32, gen: 1u32 }
+    let now: Now = Now { ms: 1000u64, date: date_header(std.time.Timestamp { ns: 1793661304000000000 }) }
+    provide { http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([1u8; 16]), SseHubConfig { max_pending_per_conn: 2u64 }), WorkerLane.None, PipeLane.None, ExchangeDispatchOps(session, 0u64) } {
+        let subscribed: bool = SseHub.subscribe(cid, "head-room")
+        let before: u64 = SseHub.subscriber_count("head-room")
+        let ch: Conn = Conn.open(Config {}, 0u64)
+        ch.rx.push_str("HEAD /sse-head HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let dh: DriveResult = received_dispatch_mode(mut ch, router, cid, Config {}, now, false)
+        (move ch.tx, dh, subscribed, before, SseHub.subscriber_count("head-room"))
+    }
+}
+
+test "Exchange omits default Content-Type on bodyless replies and ends SSE after headers on HEAD" {
+    provide { R2LogMem, R2EdgeEx } {
+        let router: Router = compile_exchange()?
+        let session: ExchangeSession = ExchangeSession.new()
+        defer session.close()
+
+        let (tx304, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /reply-304 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert exchange_bytes_contains(tx304.view_of(), "304 ")
+        assert !exchange_bytes_contains(tx304.view_of(), "Content-Type:")
+
+        let (tx204, _) = r2_run_conn(session, router, Config {}, NO_CONN_ID, 1000u64, "GET /reply-204 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert exchange_bytes_contains(tx204.view_of(), "204 ")
+        assert !exchange_bytes_contains(tx204.view_of(), "Content-Type:")
+
+        let (txh, dh, subscribed, subs_before, subs_left) = r2_run_head_sse_unsub(session, router)
+        assert subscribed
+        assert exchange_bytes_contains(txh.view_of(), "Content-Type: text/event-stream")
+        assert exchange_bytes_contains(txh.view_of(), "Connection: close")
+        assert dh is DriveResult.None
+        assert subs_before == 1u64 && subs_left == 0u64
+    }
+}
+
+test "SseHub enforces max_topics, max_topics_per_conn, idempotency, unsubscribe ordering, and keyed setup" {
+    let c1: ConnId = ConnId { slot: 1u32, gen: 1u32 }
+    let c2: ConnId = ConnId { slot: 2u32, gen: 1u32 }
+    let c3: ConnId = ConnId { slot: 3u32, gen: 1u32 }
+
+    // Default SseHub.None rejects subscriptions and stays empty.
+    provide { SseHub.None } {
+        assert !SseHub.subscribe(c1, "room")
+        assert SseHub.subscriber_count("room") == 0u64
+    }
+
+    // SseHub.Memory propagates std.sys.Random failure as std.sys.IoError.
+    let rand_failed: bool = provide { CjFailRandom } {
+        try {
+            provide { SseHub.Memory(SseHubConfig {}) } {
+                let _ = SseHub.subscribe(c1, "room")
+            }
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+    }
+    assert rand_failed
+
+    // SseHub.MemoryWithKey enforces max_topics and max_topics_per_conn fail-closed.
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([7u8; 16])
+    let cfg: SseHubConfig = SseHubConfig { max_pending_per_conn: 4u64, max_topics: 2u64, max_topics_per_conn: 2u64 }
+    provide { SseHub.MemoryWithKey(key, cfg) } {
+        assert SseHub.subscribe(c1, "t1")
+        assert SseHub.subscribe(c1, "t2")
+        // Re-subscribing at both caps remains idempotent.
+        assert SseHub.subscribe(c1, "t1")
+        assert SseHub.subscriber_count("t1") == 1u64
+
+        // c1 hits max_topics_per_conn; rejected without creating "t3".
+        assert !SseHub.subscribe(c1, "t3")
+        assert SseHub.subscriber_count("t3") == 0u64
+
+        // c2 hits hub-wide max_topics for a new topic, yet may still join existing topics.
+        assert !SseHub.subscribe(c2, "t3")
+        assert SseHub.subscriber_count("t3") == 0u64
+        assert SseHub.subscribe(c2, "t1")
+        assert SseHub.subscriber_count("t1") == 2u64
+        assert SseHub.subscribe(c3, "t1")
+        assert SseHub.subscriber_count("t1") == 3u64
+
+        // Dropping c2 from t1 preserves FIFO subscriber order [c1, c3].
+        SseHub.unsubscribe(c2, "t1")
+        assert SseHub.subscriber_count("t1") == 2u64
+        assert SseHub.publish("t1", SseFrame.data("ping")) == 2u64
+        let drained: Vec<SseDelivery> = SseHub.drain_pending()
+        assert drained.len() == 2u64 && drained[0u64].conn == c1 && drained[1u64].conn == c3
+
+        // Removing the last subscriber of "t2" frees both c1's per-conn slot and the hub topic slot.
+        SseHub.unsubscribe(c1, "t2")
+        assert SseHub.subscriber_count("t2") == 0u64
+        assert SseHub.subscribe(c2, "t3")
+        assert SseHub.subscriber_count("t3") == 1u64
+
+        // c1 has 1 slot left and may join existing "t3", then hits max_topics_per_conn on another.
+        assert SseHub.subscribe(c1, "t3")
+        assert SseHub.subscriber_count("t3") == 2u64
+        assert !SseHub.subscribe(c1, "t4")
+
+        // Unsubscribe of an unsubscribed pair is a no-op.
+        SseHub.unsubscribe(c3, "t3")
+        assert SseHub.subscriber_count("t3") == 2u64
+    }
+
+    // Per-conn cap of 1 rejects joining an existing topic without creating orphans or mutating counts.
+    provide { SseHub.MemoryWithKey(key, SseHubConfig { max_topics: 4u64, max_topics_per_conn: 1u64 }) } {
+        assert SseHub.subscribe(c1, "a")
+        assert SseHub.subscribe(c2, "b")
+        assert !SseHub.subscribe(c1, "b")
+        assert SseHub.subscriber_count("b") == 1u64
+        assert !SseHub.subscribe(c1, "c")
+        assert SseHub.subscriber_count("c") == 0u64
+        // Zero defaults resolve cleanly (max_pending_per_conn defaults to DEFAULT_SSE_HUB_MAX_PENDING).
+        assert DEFAULT_SSE_HUB_MAX_TOPICS == 4096u64 && DEFAULT_SSE_HUB_MAX_TOPICS_PER_CONN == 64u64
+    }
+}

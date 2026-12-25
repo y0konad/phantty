@@ -1,0 +1,38 @@
+/// Regression tests for `pkg/vt/modes.blood`.
+namespace vt
+
+test "KittyStack pop and reset clear inactive slots for Eq and Hash" {
+    let empty = KittyStack.new()
+    let a = KittyStack.new()
+    a.push(KittyFlags.from_bits(1))
+    a.reset()
+    assert a == empty && a.hash() == empty.hash()
+
+    let b = KittyStack.new()
+    b.push(KittyFlags.from_bits(3))
+    b.pop(1)
+    assert b == empty && b.hash() == empty.hash()
+
+    let c = KittyStack.new()
+    c.set(KittyFlags.from_bits(5), .Replace)
+    c.pop(1)
+    assert c == empty && c.hash() == empty.hash()
+
+    let one = KittyStack.new()
+    one.push(KittyFlags.from_bits(2))
+    let partial = KittyStack.new()
+    partial.push(KittyFlags.from_bits(2))
+    partial.push(KittyFlags.from_bits(7))
+    partial.push(KittyFlags.from_bits(9))
+    partial.pop(0)
+    assert partial.current().bits() == 9
+    partial.pop(2)
+    assert partial == one && partial.hash() == one.hash()
+
+    let over = KittyStack.new()
+    for i in 1..12u8 {
+        over.push(KittyFlags.from_bits(i))
+    }
+    over.pop(99)
+    assert over == empty && over.hash() == empty.hash()
+}

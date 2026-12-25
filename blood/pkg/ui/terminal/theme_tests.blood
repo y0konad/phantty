@@ -1,0 +1,118 @@
+namespace ui.terminal.theme_tests
+
+priv fn th_t_c(r: u8, g: u8, b: u8) -> ui.terminal.Srgb {
+    ui.terminal.Srgb { r, g, b }
+}
+
+test "xterm 256 cube corners and grayscale endpoints resolve exactly" {
+    let dark: ui.terminal.Theme = ui.terminal.Theme.dark()
+    let c16: ui.terminal.Srgb = dark.resolve_indexed(16u8)
+    assert c16.r == 0u8 && c16.g == 0u8 && c16.b == 0u8
+    let c196: ui.terminal.Srgb = dark.resolve_indexed(196u8)
+    assert c196.r == 255u8 && c196.g == 0u8 && c196.b == 0u8
+    let c231: ui.terminal.Srgb = dark.resolve_indexed(231u8)
+    assert c231.r == 255u8 && c231.g == 255u8 && c231.b == 255u8
+    let c21: ui.terminal.Srgb = dark.resolve_indexed(21u8)
+    assert c21.r == 0u8 && c21.g == 0u8 && c21.b == 255u8
+    let c232: ui.terminal.Srgb = dark.resolve_indexed(232u8)
+    assert c232.r == 8u8 && c232.g == 8u8 && c232.b == 8u8
+    let c255: ui.terminal.Srgb = dark.resolve_indexed(255u8)
+    assert c255.r == 238u8 && c255.g == 238u8 && c255.b == 238u8
+    assert dark.resolve_indexed(0u8) == dark.ansi[0u64]
+    assert dark.resolve_indexed(15u8) == dark.ansi[15u64]
+    let light: ui.terminal.Theme = ui.terminal.Theme.light()
+    assert light.resolve_indexed(1u8) == light.ansi[1u64]
+    assert light.resolve_indexed(196u8) == c196
+    assert light.resolve_indexed(255u8) == c255
+}
+
+test "dark and light themes are distinct, derive Eq, and match their ThemeKind" {
+    let dark: ui.terminal.Theme = ui.terminal.Theme.dark()
+    let light: ui.terminal.Theme = ui.terminal.Theme.light()
+    assert dark != light
+    assert dark.bg == ui.terminal.Theme.for_kind(ui.terminal.ThemeKind.Dark).bg
+    assert light.bg == ui.terminal.Theme.for_kind(ui.terminal.ThemeKind.Light).bg
+    assert dark.selection_alpha > 0.0 && dark.selection_alpha <= 1.0
+    assert light.selection_alpha > 0.0 && light.selection_alpha <= 1.0
+    assert dark.fg != dark.bg && light.fg != light.bg
+    assert dark.ansi[1u64] != light.ansi[1u64]
+}
+
+test "WCAG contrast ratio and minimum contrast repair" {
+    let black: ui.terminal.Srgb = th_t_c(0u8, 0u8, 0u8)
+    let white: ui.terminal.Srgb = th_t_c(255u8, 255u8, 255u8)
+    let ratio: f32 = ui.terminal.srgb_contrast_ratio(black, white)
+    assert (ratio - 21.0).abs() < 0.02
+    assert (ui.terminal.srgb_contrast_ratio(black, black) - 1.0).abs() < 0.0001
+    assert (ui.terminal.srgb_contrast_ratio(white, white) - 1.0).abs() < 0.0001
+    let mid: ui.terminal.Srgb = th_t_c(120u8, 120u8, 120u8)
+    let repaired: ui.terminal.Srgb = ui.terminal.ensure_min_contrast(mid, black, 7.0)
+    assert ui.terminal.srgb_contrast_ratio(repaired, black) >= 7.0
+    assert repaired.r > mid.r && repaired.g > mid.g && repaired.b > mid.b
+    let repaired_light: ui.terminal.Srgb = ui.terminal.ensure_min_contrast(mid, white, 4.5)
+    assert ui.terminal.srgb_contrast_ratio(repaired_light, white) >= 4.5
+    assert repaired_light.r < mid.r && repaired_light.g < mid.g && repaired_light.b < mid.b
+    let gone: ui.terminal.Srgb = ui.terminal.ensure_min_contrast(white, black, 0.0)
+    assert gone == white
+    let kept: ui.terminal.Srgb = ui.terminal.ensure_min_contrast(white, black, 4.5)
+    assert kept == white
+    let nan_ratio: f32 = 0.0 / 0.0
+    assert ui.terminal.ensure_min_contrast(mid, black, nan_ratio) == mid
+    assert ui.terminal.ensure_min_contrast(mid, black, 22.0) == white
+    assert ui.terminal.ensure_min_contrast(mid, white, 22.0) == black
+    let dark_gray: ui.terminal.Srgb = th_t_c(80u8, 80u8, 80u8)
+    let light_gray: ui.terminal.Srgb = th_t_c(180u8, 180u8, 180u8)
+    assert ui.terminal.ensure_min_contrast(dark_gray, dark_gray, 22.0) == white
+    assert ui.terminal.ensure_min_contrast(light_gray, light_gray, 22.0) == black
+    let sample: ui.terminal.Srgb = th_t_c(17u8, 128u8, 240u8)
+    let expected_lum: f32 = 0.2126 * ui.srgb_u8_to_linear(17u8)
+        + 0.7152 * ui.srgb_u8_to_linear(128u8)
+        + 0.0722 * ui.srgb_u8_to_linear(240u8)
+    let expected_ratio: f32 = (expected_lum + 0.05) / 0.05
+    assert (ui.terminal.srgb_contrast_ratio(sample, black) - expected_ratio).abs() < 0.0001
+}
+
+test "theme foregrounds and links stay readable on their ground" {
+    let dark: ui.terminal.Theme = ui.terminal.Theme.dark()
+    let light: ui.terminal.Theme = ui.terminal.Theme.light()
+    assert ui.terminal.srgb_contrast_ratio(dark.fg, dark.bg) >= 7.0
+    assert ui.terminal.srgb_contrast_ratio(light.fg, light.bg) >= 7.0
+    assert ui.terminal.srgb_contrast_ratio(dark.link_color, dark.bg) >= 4.5
+    assert ui.terminal.srgb_contrast_ratio(light.link_color, light.bg) >= 4.5
+}
+
+test "dim scales channels toward black and srgb_to_ui keeps the alpha" {
+    let c: ui.terminal.Srgb = th_t_c(200u8, 100u8, 0u8)
+    let d: ui.terminal.Srgb = ui.terminal.srgb_dim(c)
+    assert d.r == 130u8 && d.g == 65u8 && d.b == 0u8
+    let white: ui.terminal.Srgb = th_t_c(255u8, 255u8, 255u8)
+    let dim_white: ui.terminal.Srgb = ui.terminal.srgb_dim(white)
+    assert dim_white.r == 166u8 && dim_white.g == 166u8 && dim_white.b == 166u8
+    assert ui.terminal.srgb_dim(th_t_c(0u8, 0u8, 0u8)) == th_t_c(0u8, 0u8, 0u8)
+    let color: ui.Color = ui.terminal.srgb_to_ui(c, 0.5)
+    assert color == ui.Color.srgb(200u8, 100u8, 0u8, 0.5)
+}
+
+test "srgb_dim_toward softens foreground toward background on dark and light grounds" {
+    let white: ui.terminal.Srgb = th_t_c(255u8, 255u8, 255u8)
+    let black: ui.terminal.Srgb = th_t_c(0u8, 0u8, 0u8)
+    let on_dark: ui.terminal.Srgb = ui.terminal.srgb_dim_toward(white, black)
+    assert on_dark == th_t_c(158u8, 158u8, 158u8)
+    let ink: ui.terminal.Srgb = th_t_c(20u8, 20u8, 20u8)
+    let on_light: ui.terminal.Srgb = ui.terminal.srgb_dim_toward(ink, white)
+    assert on_light.r > ink.r && on_light.g > ink.g && on_light.b > ink.b
+    assert on_light == th_t_c(109u8, 109u8, 109u8)
+    assert ui.terminal.srgb_dim_toward(ink, ink) == ink
+
+    let light: ui.terminal.Theme = ui.terminal.Theme.light()
+    let i: u64 = 0u64
+    while i < 7u64 {
+        assert ui.terminal.srgb_contrast_ratio(light.ansi[i], light.bg) >= 4.5
+        i += 1u64
+    }
+    let j: u64 = 8u64
+    while j < 15u64 {
+        assert ui.terminal.srgb_contrast_ratio(light.ansi[j], light.bg) >= 4.5
+        j += 1u64
+    }
+}

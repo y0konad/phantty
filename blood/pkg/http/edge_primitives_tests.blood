@@ -1,0 +1,868 @@
+/// Edge-server primitives added for `apps/bnginx`: HTTP/1.1 upgrade/raw tunnels,
+/// per-connection limits and streaming request bodies, HTTP/1.0 chunked guard,
+/// RFC 6455 WebSocket helpers, IPv6/Unix dialing and H2 limit knobs.
+namespace http
+
+priv fn edge_date() -> [u8; 37] {
+    http.date_header(std.time.Timestamp { ns: 1793661304000000000 })
+}
+
+priv fn edge_now(ms: u64) -> Now {
+    Now { ms, date: edge_date() }
+}
+
+priv fn edge_tx_text(tx: std.bytes.Bytes) -> str {
+    let all: [u8] = tx.view_of()
+    std.bytes.to_str(all) ?? ""
+}
+
+priv fn edge_rejected_status(raw: [u8], want: u16) -> bool {
+    try { let _ = http.parse_head(raw, raw.len)?; false } catch { http.Rejected { status, .. } => status == want }
+}
+
+priv fn edge_parse_target_bad(spec: str) -> bool fails { http.FetchError } {
+    try {
+        let _ = http.parse_upstream_target(spec)?
+        false
+    } catch {
+        http.FetchError.BadUrl { .. } => true,
+        err => fail err,
+    }
+}
+
+@derive(Copy)
+priv struct EdgeBad101 {}
+
+impl Handler for EdgeBad101 {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        tx.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade, close\r\nUpgrade: raw\r\n\r\n")
+    }
+}
+
+@derive(Copy)
+priv struct EdgeHandler {
+    handles: u64,
+}
+
+impl Handler for EdgeHandler {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.handles = h.handles + 1
+        let off: u64 = req.body.off.to_u64()
+        let len: u64 = req.body.len.to_u64()
+        http.write_bytes_response(mut tx, 200, "text/plain", rx[off..off + len], date, close)
+    }
+}
+
+@derive(Copy)
+priv struct EdgeStreamUpgrade {
+    detach: bool,
+}
+
+impl StreamHandler for EdgeStreamUpgrade {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+    fn handle(mut h: Self, id: ConnId, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> StreamAction {
+        if req.head.upgrade_protocol(rx) is .Some { value } && value == "websocket" {
+            let ok: bool = http.write_websocket_upgrade(mut tx, "dGhlIHNhbXBsZSBub25jZQ==", "X-Up: ok\r\n", date)
+            assert ok
+        } else {
+            let ok: bool = http.write_upgrade_response(mut tx, "raw", "", date)
+            assert ok
+        }
+        if h.detach { StreamAction.UpgradeDetach } else { StreamAction.Respond }
+    }
+    fn on_stream_close(mut h: Self, id: ConnId, reason: StreamCloseReason) {}
+    fn on_upgrade_detach(mut h: Self, move detached: DetachedConn) { let _ = DetachedConn.into_raw(move detached) }
+}
+
+@derive(Copy)
+priv struct EdgeGate101 {
+    allow: bool,
+    handled: bool = false,
+}
+
+impl Handler for EdgeGate101 {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        let _ = http.write_upgrade_response(mut tx, "raw", "", date)
+        h.allow
+    }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.handled = true
+    }
+}
+
+priv struct EdgeRaw101 {
+    wire: str,
+}
+
+impl Handler for EdgeRaw101 {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        tx.push_str(h.wire)
+    }
+}
+
+@derive(Copy)
+priv struct UpgradeHandler {}
+
+impl Handler for UpgradeHandler {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        if req.head.upgrade_protocol(rx) is .Some { value } && value == "websocket" {
+            let ok: bool = http.write_websocket_upgrade(mut tx, "dGhlIHNhbXBsZSBub25jZQ==", "X-Up: ok\r\n", date)
+            assert ok
+        } else {
+            let ok: bool = http.write_upgrade_response(mut tx, "raw", "", date)
+            assert ok
+        }
+    }
+}
+
+test "conn layout stays 128 bytes and limits default and override body caps" {
+    assert std.mem.size_of<Conn>() == 128u64
+    let limits = ConnLimits { max_head: 128, max_headers: 2, max_body: 5 }
+    let c = Conn.open(Config {}, 0).with_limits(limits)
+    assert c.limits() == limits
+    let h = EdgeHandler { handles: 0 }
+    // Three header lines past max_headers 2 is refused 431 before the handler.
+    let c431 = Conn.open(Config {}, 0).with_limits(ConnLimits { max_headers: 2 })
+    c431.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nX-B: 2\r\n\r\n")
+    let h431 = EdgeHandler { handles: 0 }
+    received_with(mut c431, mut h431, Config {}, edge_now(1))
+    assert h431.handles == 0 && edge_tx_text(c431.tx).starts_with("HTTP/1.1 431 ")
+    // Custom max_body 5 refuses a 6-byte POST even though Config.max_body is 100.
+    let c413 = Conn.open(Config { max_body: 100 }, 0).with_limits(ConnLimits { max_body: 5 })
+    c413.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\n123456")
+    let h413 = EdgeHandler { handles: 0 }
+    received_with(mut c413, mut h413, Config { max_body: 100 }, edge_now(1))
+    assert h413.handles == 0 && edge_tx_text(c413.tx).starts_with("HTTP/1.1 413 ")
+    // Exactly 5 bytes is accepted and echoed.
+    let c200 = Conn.open(Config { max_body: 100 }, 0).with_limits(ConnLimits { max_body: 5 })
+    c200.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n12345")
+    let h200 = EdgeHandler { handles: 0 }
+    received_with(mut c200, mut h200, Config { max_body: 100 }, edge_now(1))
+    assert h200.handles == 1
+    let out = edge_tx_text(c200.tx)
+    assert out.starts_with("HTTP/1.1 200 ") && out.ends_with("12345")
+    let _ = h
+}
+
+test "head limits refuse oversized heads and excess header lines" {
+    let raw = b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nX-B: 2\r\n\r\n"
+    assert edge_rejected_status(raw, 431) == false
+    let too_many = ConnLimits { max_headers: 1 }
+    let refused = try {
+        let _ = http.parse_head(raw, raw.len, too_many)?
+        false
+    } catch {
+        http.Rejected { status, .. } => status == 431,
+    }
+    assert refused
+    let scan: u64 = 0
+    let step = http.next_head(raw, mut scan, too_many)
+    assert step is .Refused { status: 431, .. }
+    let ok = http.parse_head(raw, raw.len, ConnLimits { max_headers: 4 })?
+    assert ok.header_count == 3
+    let long = b"GET /this-target-is-long HTTP/1.1\r\nHost: x\r\n\r\n"
+    let scan2: u64 = 0
+    let step2 = http.next_head(long, mut scan2, ConnLimits { max_head: 24 })
+    match step2 {
+        .Refused { status, .. } => assert status == 414 || status == 431,
+        _ => assert false,
+    }
+    let scan3: u64 = 0
+    let ok2 = http.next_head(raw, mut scan3, ConnLimits {})
+    assert ok2 is .Whole { .. }
+    let parsed = http.next_request_with_limits(raw, mut scan3, ConnLimits { max_body: 1024 })
+    assert parsed is .Whole { .. }
+    let scan4: u64 = 0
+    let parsed_refused = http.next_request_with_limits(raw, mut scan4, ConnLimits { max_headers: 1, max_body: 1024 })
+    assert parsed_refused is .Refused { status: 431, .. }
+}
+
+test "upgrade detection requires HTTP/1.1, Connection upgrade token and valid Upgrade field" {
+    let raw = b"GET /chat HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket, h2c\r\n\r\n"
+    let head = http.parse_head(raw, raw.len)?
+    assert head.upgrade && head.is_upgrade()
+    assert head.upgrade_protocol(raw) is .Some { value } && value == "websocket"
+    assert http.is_upgrade_request(raw, head)
+    let old = b"GET /chat HTTP/1.0\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    let old_head = http.parse_head(old, old.len)?
+    assert !old_head.upgrade && !old_head.is_upgrade() && old_head.upgrade_protocol(old) is .None
+    let plain = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n"
+    assert !http.parse_head(plain, plain.len)?.upgrade
+    let bad_conn = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nUpgrade: websocket\r\n\r\n"
+    assert !http.parse_head(bad_conn, bad_conn.len)?.upgrade
+    let bad_value = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket bad\r\n\r\n"
+    assert edge_rejected_status(bad_value, 400)
+    let empty_value = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade:\r\n\r\n"
+    assert edge_rejected_status(empty_value, 400)
+    let bad_connection_value = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade, keep-alive\r\nUpgrade: websocket\r\n\r\n"
+    assert http.parse_head(bad_connection_value, bad_connection_value.len)?.upgrade
+}
+
+test "101 upgrade responses, RFC 6455 accept key and raw tunnel transition work end to end" {
+    assert http.websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let tx = std.bytes.Bytes.new()
+    let date = edge_date()
+    assert http.write_upgrade_response(mut tx, "websocket", "X-Test: ok\r\n", date)
+    let s = edge_tx_text(tx)
+    assert s.starts_with("HTTP/1.1 101 ")
+    assert s.contains("Connection: Upgrade\r\n") && s.contains("Upgrade: websocket\r\n")
+    assert s.contains("X-Test: ok\r\n") && !s.contains("Content-Length") && !s.contains("Transfer-Encoding")
+    assert s.ends_with("\r\n\r\n")
+    let bad = std.bytes.Bytes.new()
+    assert !http.write_upgrade_response(mut bad, "bad proto", "X: y\r\n", date) && bad.len() == 0
+    let ws = std.bytes.Bytes.new()
+    assert http.write_websocket_upgrade(mut ws, "dGhlIHNhbXBsZSBub25jZQ==", "X-A: 1\r\n", date)
+    let wss = edge_tx_text(ws)
+    assert wss.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    assert wss.contains("Upgrade: websocket\r\n") && wss.contains("Connection: Upgrade\r\n")
+
+    let cfg = Config {}
+    let c = Conn.open(cfg, 0)
+    let sh = EdgeStreamUpgrade { detach: true }
+    c.rx.push_str("GET /chat HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nRAW")
+    let outcome = received_stream_mode(mut c, mut sh, ConnId { slot: 0, gen: 1 }, cfg, edge_now(1), false)
+    assert outcome is DriveResult.UpgradeDetach
+    assert c.phase() == Phase.Upgraded && c.is_upgraded() && interest(c) == Interest.Write
+    let resp = edge_tx_text(c.tx)
+    assert resp.starts_with("HTTP/1.1 101 ") && resp.contains("Upgrade: websocket\r\n")
+    wrote(mut c, c.tx.len(), cfg, 2)
+    assert c.tx.len() == 0 && interest(c) == Interest.Read && c.phase() == Phase.Upgraded
+    let raw_in = std.bytes.Bytes.new()
+    assert c.read_raw(mut raw_in, 0) == 3 && raw_in.view_of().eq(b"RAW")
+    c.write_raw(b"ok")
+    assert interest(c) == Interest.Write
+    wrote(mut c, 2, cfg, 3)
+    assert c.tx.len() == 0 && interest(c) == Interest.Read
+    c.feed_raw(b"XYZ")
+    let part = std.bytes.Bytes.new()
+    assert c.read_raw(mut part, 2) == 2 && part.view_of().eq(b"XY")
+    let buffered = c.take_upgraded_buffered()
+    assert buffered.view_of().eq(b"Z") && c.rx.len() == 0
+    let none = c.read_raw(mut part, 0)
+    assert none == 0
+}
+
+test "explicit raw 101 switches phase while ordinary received_with rejects 101 and keeps non-101 HTTP" {
+    let cfg = Config {}
+    // Explicit UpgradeDetach switches phase on a valid raw upgrade.
+    let c = Conn.open(cfg, 0)
+    let sh = EdgeStreamUpgrade { detach: true }
+    c.rx.push_str("GET /x HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\n")
+    assert received_stream_mode(mut c, mut sh, ConnId { slot: 0, gen: 1 }, cfg, edge_now(1), false) is DriveResult.UpgradeDetach
+    assert c.is_upgraded() && edge_tx_text(c.tx).contains("Upgrade: raw\r\n")
+    // StreamAction.Respond cannot implicitly switch protocols.
+    let c_resp = Conn.open(cfg, 0)
+    let sh_resp = EdgeStreamUpgrade { detach: false }
+    c_resp.rx.push_str("GET /chat HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nRAW")
+    assert received_stream_mode(mut c_resp, mut sh_resp, ConnId { slot: 0, gen: 1 }, cfg, edge_now(1), false) is DriveResult.None
+    assert !c_resp.is_upgraded() && c_resp.phase() == Phase.Closed && c_resp.tx.len() == 0 && c_resp.rx.len() == 0
+    // Ordinary received_with drops valid 101 responses and trailing bytes and closes.
+    let c_ord = Conn.open(cfg, 0)
+    let h = UpgradeHandler {}
+    c_ord.rx.push_str("GET /chat HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nRAW")
+    received_with(mut c_ord, mut h, cfg, edge_now(1))
+    assert !c_ord.is_upgraded() && c_ord.phase() == Phase.Closed && c_ord.tx.len() == 0 && c_ord.rx.len() == 0
+    // check_head emitting 101 is also dropped and closes, whether it returns true or false.
+    let c_ga = Conn.open(cfg, 0)
+    let ga = EdgeGate101 { allow: true }
+    c_ga.rx.push_str("GET /x HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\nRAW")
+    received_with(mut c_ga, mut ga, cfg, edge_now(1))
+    assert !ga.handled && c_ga.phase() == Phase.Closed && c_ga.tx.len() == 0 && c_ga.rx.len() == 0
+    let c_gr = Conn.open(cfg, 0)
+    let gr = EdgeGate101 { allow: false }
+    c_gr.rx.push_str("GET /x HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\nRAW")
+    received_with(mut c_gr, mut gr, cfg, edge_now(1))
+    assert !gr.handled && c_gr.phase() == Phase.Closed && c_gr.tx.len() == 0 && c_gr.rx.len() == 0
+    // Normal response never transitions.
+    let c2 = Conn.open(cfg, 0)
+    let h2 = EdgeHandler { handles: 0 }
+    c2.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut c2, mut h2, cfg, edge_now(1))
+    assert !c2.is_upgraded() && c2.phase() is Phase.Writing { .. }
+}
+
+test "explicit streaming body pulls non-chunked chunks and completes back to reading" {
+    let cfg = Config { max_body: 16 }
+    let c = Conn.open(cfg, 0)
+    c.rx.push_str("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhel")
+    let scan: u64 = 0
+    let step = http.next_head(c.rx.view_of(), mut scan)
+    let head: RequestHead = match step {
+        .Whole { head, .. } => head,
+        _ => { assert false; return },
+    }
+    let end: u64 = match step {
+        .Whole { end, .. } => end,
+        _ => 0,
+    }
+    let begun = c.begin_body_stream(cfg, head, end, 5)
+    assert begun is .Streaming { chunked: false, total: .Some { value: 10 } }
+    assert c.phase() == Phase.Body { until_ms: 60005 } && interest(c) == Interest.Read
+    let out = std.bytes.Bytes.new()
+    let c1 = c.take_body_chunk(cfg, mut out, 5)
+    assert c1 is .Data { added: 3, complete: false } && out.view_of().eq(b"hel")
+    assert c.phase() == Phase.Body { until_ms: 60005 }
+    c.rx.push_str("lo")
+    let c2 = c.take_body_chunk(cfg, mut out, 6)
+    assert c2 is .Data { added: 2, complete: false } && out.view_of().eq(b"hello")
+    assert c.phase() == Phase.Body { until_ms: 60005 }
+    let empty = c.take_body_chunk(cfg, mut out, 7)
+    assert empty is .NeedMore
+    c.rx.push_str("world")
+    let c3 = c.take_body_chunk(cfg, mut out, 8)
+    assert c3 is .Data { added: 5, complete: true } && out.view_of().eq(b"helloworld")
+    assert c.phase() is Phase.Reading { .. }
+    assert c.take_body_chunk(cfg, mut out, 9) is .Complete
+    // Limits refuse explicit bodies past max_body, and zero-length is Complete.
+    let cfg_small = Config { max_body: 4 }
+    let c_over = Conn.open(cfg_small, 0)
+    c_over.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n12345")
+    let scan_over: u64 = 0
+    let step_over = http.next_head(c_over.rx.view_of(), mut scan_over)
+    let (head_over, end_over) = match step_over {
+        .Whole { head, end } => (head, end),
+        _ => { assert false; return },
+    }
+    assert c_over.begin_body_stream(cfg_small, head_over, end_over, 10) is .Refused { status: 413 }
+    assert c_over.phase() is Phase.Reading { .. }
+    let c_zero = Conn.open(cfg_small, 0)
+    c_zero.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+    let scan_zero: u64 = 0
+    let step_zero = http.next_head(c_zero.rx.view_of(), mut scan_zero)
+    let (head_zero, end_zero) = match step_zero {
+        .Whole { head, end } => (head, end),
+        _ => { assert false; return },
+    }
+    assert c_zero.begin_body_stream(cfg_small, head_zero, end_zero, 10) is .Complete
+}
+
+test "explicit chunked streaming body decodes across fragments and keeps pipelined bytes" {
+    let cfg = Config { max_body: 64 }
+    let c = Conn.open(cfg, 0)
+    c.rx.push_str("POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel")
+    let scan: u64 = 0
+    let step = http.next_head(c.rx.view_of(), mut scan)
+    let (head, end) = match step {
+        .Whole { head, end } => (head, end),
+        _ => { assert false; return },
+    }
+    let begun = c.begin_body_stream(cfg, head, end, 5)
+    assert begun is .Streaming { chunked: true, total: .None }
+    let out = std.bytes.Bytes.new()
+    let c1 = c.take_body_chunk(cfg, mut out, 5)
+    assert c1 is .Data { added: 3, complete: false } && out.view_of().eq(b"hel")
+    assert c.phase() is Phase.Body { .. }
+    c.rx.push_str("lo\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+    let c2 = c.take_body_chunk(cfg, mut out, 6)
+    assert c2 is .Data { added: 2, complete: true } && out.view_of().eq(b"hello")
+    assert c.phase() is Phase.Reading { .. } && c.owed()
+    // Trailing pipelined request can still be answered normally.
+    let h = EdgeHandler { handles: 0 }
+    received_with(mut c, mut h, cfg, edge_now(7))
+    assert h.handles == 1
+    // Malformed chunk framing and body-limit overflow are refused.
+    let cm = Conn.open(cfg, 0)
+    cm.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+    let sm: u64 = 0
+    let stm = http.next_head(cm.rx.view_of(), mut sm)
+    let (hm, em) = match stm {
+        .Whole { head, end } => (head, end),
+        _ => { assert false; return },
+    }
+    assert cm.begin_body_stream(cfg, hm, em, 1) is .Streaming { chunked: true, total: .None }
+    let mo = std.bytes.Bytes.new()
+    assert cm.take_body_chunk(cfg, mut mo, 2) is .Refused { status: 400 }
+    let co = Conn.open(Config { max_body: 4 }, 0)
+    co.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    let so: u64 = 0
+    let sto = http.next_head(co.rx.view_of(), mut so)
+    let (ho, eo) = match sto {
+        .Whole { head, end } => (head, end),
+        _ => { assert false; return },
+    }
+    assert co.begin_body_stream(Config { max_body: 4 }, ho, eo, 1) is .Streaming { chunked: true, total: .None }
+    let oo = std.bytes.Bytes.new()
+    assert co.take_body_chunk(Config { max_body: 4 }, mut oo, 2) is .Refused { status: 413 }
+}
+
+
+test "chunked streaming body resumes from one-byte trickle without losing state" {
+    let cfg = Config { max_body: 32 }
+    let c = Conn.open(cfg, 0)
+    c.rx.push_str("POST /t HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let scan: u64 = 0
+    let step = http.next_head(c.rx.view_of(), mut scan)
+    let (head, end) = match step {
+        .Whole { head, end } => (head, end),
+        _ => { assert false; return },
+    }
+    assert c.begin_body_stream(cfg, head, end, 1) is .Streaming { chunked: true, total: .None }
+    let out = std.bytes.Bytes.new()
+    let wire = "3\r\nabc\r\n0\r\n\r\n"
+    let done: bool = false
+    for i in 0..wire.len {
+        c.rx.push_byte(wire.byte(i))
+        let next = c.take_body_chunk(cfg, mut out, 1 + i)
+        match next {
+            .Data { complete, .. } => if complete { done = true },
+            .Complete => done = true,
+            .Refused { .. } => assert false,
+            _ => (),
+        }
+        if done { break }
+    }
+    assert done && out.view_of().eq(b"abc") && c.phase() is Phase.Reading { .. }
+}
+test "HTTP/1.0 streaming responses use close-delimited raw bodies and reject trailers" {
+    let tx = std.bytes.Bytes.new()
+    let r = http.begin_response_minor(mut tx, 200, edge_date(), 0)
+    let _ = http.push_header(mut tx, r, "Content-Type", "text/plain")
+    let w = http.begin_chunks(mut tx, move r)
+    let head = edge_tx_text(tx)
+    assert !head.contains("Transfer-Encoding")
+    assert head.contains("Connection: close\r\n") && head.ends_with("\r\n\r\n")
+    http.write_chunk(mut tx, w, b"abc")
+    http.write_chunk(mut tx, w, b"de")
+    assert http.finish_chunks(mut tx, move w, "")
+    let all = edge_tx_text(tx)
+    assert all.ends_with("\r\n\r\nabcde") && !all.contains("\r\n3\r\n")
+
+    let tx2 = std.bytes.Bytes.new()
+    let r2 = http.begin_response_minor(mut tx2, 200, edge_date(), 0)
+    let w2 = http.begin_chunks(mut tx2, move r2)
+    assert !http.finish_chunks(mut tx2, move w2, "X-T: 1\r\n")
+    let all2 = edge_tx_text(tx2)
+    assert !all2.contains("X-T") && all2.ends_with("\r\n\r\n") && !all2.contains("Transfer-Encoding")
+
+    // Pre-existing Connection: close is not duplicated.
+    let tx3 = std.bytes.Bytes.new()
+    let r3 = http.begin_response_minor(mut tx3, 200, edge_date(), 0)
+    let _ = http.push_header(mut tx3, r3, "Connection", "close")
+    let w3 = http.begin_chunks(mut tx3, move r3)
+    let h3 = edge_tx_text(tx3)
+    assert h3.contains("Connection: close\r\n") && !h3.contains("Connection: close\r\nConnection: close\r\n")
+    assert http.finish_chunks(mut tx3, move w3, "")
+
+    // HTTP/1.1 remains chunked with hex framing and terminator.
+    let tx4 = std.bytes.Bytes.new()
+    let r4 = http.begin_response(mut tx4, 200, edge_date())
+    let w4 = http.begin_chunks(mut tx4, move r4)
+    http.write_chunk(mut tx4, w4, b"hi")
+    assert http.finish_chunks(mut tx4, move w4, "")
+    let h4 = edge_tx_text(tx4)
+    assert h4.contains("Transfer-Encoding: chunked\r\n") && h4.ends_with("2\r\nhi\r\n0\r\n\r\n")
+
+    // Representationless statuses emit no chunked framing or body.
+    let tx5 = std.bytes.Bytes.new()
+    let r5 = http.begin_response_minor(mut tx5, 204, edge_date(), 0)
+    let w5 = http.begin_chunks(mut tx5, move r5)
+    http.write_chunk(mut tx5, w5, b"never")
+    assert http.finish_chunks(mut tx5, move w5, "")
+    let h5 = edge_tx_text(tx5)
+    assert !h5.contains("Transfer-Encoding") && !h5.contains("never") && h5.ends_with("\r\n\r\n")
+}
+
+test "RFC 6455 frame encoding and decoding handle masks, extended lengths and errors" {
+    let enc = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"hello", .None)
+    let raw = enc.view_of()
+    assert raw.len == 7 && raw[0] == 0x81 && raw[1] == 5
+    let dec = http.ws_decode_frame(raw, 64)
+    let ok: bool = match dec {
+        .Frame { frame, consumed } => consumed == 7 && frame.fin && std.bytes.eq(frame.payload.view_of(), b"hello"),
+        _ => false,
+    }
+    assert ok
+    assert http.ws_decode_frame(b"\x81", 10) is .Incomplete
+    assert http.ws_decode_frame(b"\x81\x05he", 10) is .Incomplete
+    // Non-canonical extended lengths are malformed, not merely incomplete.
+    assert http.ws_decode_frame(b"\x81\x7e\x00\x05he", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x81\x7e\x00\x7d", 200) is .Malformed
+    assert http.ws_decode_frame(b"\x81\x7f\x00\x00\x00\x00\x00\x00\x01\x00", 200) is .Malformed
+    assert http.ws_decode_frame(b"\x81\x05hello", 4) is .TooLarge { len: 5, max: 4 }
+    assert http.ws_decode_frame(b"\xf1\x00", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x83\x00", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x89\x7e\x00\x7e", 200) is .Malformed
+    // A one-byte Close payload violates RFC 6455 §5.5.1; empty and two-byte Close frames decode.
+    assert http.ws_decode_frame(b"\x88\x01\x03", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x02\x03\xe8", 10) is .Frame { .. }
+    assert http.ws_decode_frame(b"\x88\x00", 10) is .Frame { .. }
+    assert http.websocket_accept_key("  dGhlIHNhbXBsZSBub25jZQ==  ") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let masked = http.ws_encode_frame(false, WS_OPCODE_BINARY, b"abc", .Some { value: [1u8, 2u8, 3u8, 4u8] })
+    let mr = masked.view_of()
+    assert mr.len == 9 && (mr[1] & 0x80) != 0 && mr[2] == 1 && mr[3] == 2 && mr[4] == 3 && mr[5] == 4
+    let md = http.ws_decode_frame(mr, 10)
+    let mok: bool = match md {
+        .Frame { frame, consumed } => consumed == 9 && !frame.fin && frame.masked && frame.opcode == WS_OPCODE_BINARY && std.bytes.eq(frame.payload.view_of(), b"abc"),
+        _ => false,
+    }
+    assert mok
+    let unmasked_masked: bool = match dec {
+        .Frame { frame, .. } => frame.masked,
+        _ => true,
+    }
+    assert !unmasked_masked
+
+    let payload: Vec<u8> = Vec.with_capacity(130)
+    for i: u64 in 0..130 { payload.push(65u8) }
+    let big = http.ws_encode_frame(true, WS_OPCODE_BINARY, payload.view_of(), .None)
+    let br = big.view_of()
+    assert br.len == 4 + 130 && br[1] == 126 && br[2] == 0 && br[3] == 130
+    let bd = http.ws_decode_frame(br, 200)
+    let bok: bool = match bd {
+        .Frame { frame, consumed } => consumed == 134 && frame.payload.len() == 130,
+        _ => false,
+    }
+    assert bok
+}
+
+test "RFC 6455 Close codes, Close reason UTF-8 and unfragmented TEXT UTF-8 validation" {
+    // Close status code boundaries (RFC 6455 §7.4.1).
+    assert http.ws_decode_frame(b"\x88\x02\x03\xe7", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x02\x03\xe8", 10) is .Frame { .. }
+    assert http.ws_decode_frame(b"\x88\x02\x03\xeb", 10) is .Frame { .. }
+    assert http.ws_decode_frame(b"\x88\x02\x03\xec", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x02\x03\xed", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x02\x03\xee", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x02\x03\xef", 10) is .Frame { .. }
+    assert http.ws_decode_frame(b"\x88\x02\x03\xf6", 10) is .Frame { .. }
+    assert http.ws_decode_frame(b"\x88\x02\x03\xf7", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x02\x03\xf8", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x02\x03\xf4", 10) is .Frame { .. }
+    assert http.ws_decode_frame(b"\x88\x02\x0b\xb7", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x02\x0b\xb8", 10) is .Frame { .. }
+    assert http.ws_decode_frame(b"\x88\x02\x13\x87", 10) is .Frame { .. }
+    assert http.ws_decode_frame(b"\x88\x02\x13\x88", 10) is .Malformed
+
+    // Close reason text must be valid UTF-8 when present.
+    assert http.ws_decode_frame(b"\x88\x04\x03\xe8\xff\xfe", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x04\x03\xe8hi", 10) is .Frame { .. }
+
+    // Unfragmented TEXT payloads must be valid UTF-8.
+    assert http.ws_decode_frame(b"\x81\x02\xff\xfe", 10) is .Malformed
+    assert http.ws_decode_frame(b"\x81\x02hi", 10) is .Frame { .. }
+    // Fragmented TEXT frames are not validated per frame (callers validate after reassembly).
+    assert http.ws_decode_frame(b"\x01\x01\xc3", 10) is .Frame { .. }
+}
+
+test "websocket_accept_key requires a canonical 16-octet standard base64 nonce" {
+    assert http.websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert http.websocket_accept_key("\t dGhlIHNhbXBsZSBub25jZQ== \t") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let invalid: Vec<str> = [
+        "",
+        "aA==",
+        "dGhlIHNhbXBsZSBub25jZQ=",
+        "dGhlIHNhbXBsZSBub25jZQ===",
+        "dGhlIHNhbXBsZSBub25jZQ!!",
+        "dGhlIHNhbXBsZSBub25jZQAB",
+        "dGhlIHNhbXBsZSBub25jZQA=",
+        "dGhlIHNhbXBsZSBub25jZR==",
+        "dGhlIHNhbXBsZSBub25j-Q==",
+        "dGhlIHNhbXBsZSBub25j_Q==",
+        "\ndGhlIHNhbXBsZSBub25jZQ==",
+        "dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "dGhlIHNhbXBsZSBub25jZQ==\x0c",
+        "dGhl HNhbXBsZSBub25jZQ==",
+        "dGhl\tHNhbXBsZSBub25jZQ==",
+    ]
+    for key in invalid {
+        assert http.websocket_accept_key(key) == ""
+    }
+}
+
+test "write_websocket_upgrade rejects invalid client keys without mutating output" {
+    let date = edge_date()
+    for key in [
+        "",
+        "aA==",
+        "dGhlIHNhbXBsZSBub25jZQ!!",
+        "dGhlIHNhbXBsZSBub25jZR==",
+        "dGhlIHNhbXBsZSBub25jZQ==\r\n",
+    ] {
+        let empty = std.bytes.Bytes.new()
+        assert !http.write_websocket_upgrade(mut empty, key, "X-A: 1\r\n", date)
+        assert empty.len() == 0
+
+        let pre = std.bytes.Bytes.new()
+        pre.push_str("prefix")
+        assert !http.write_websocket_upgrade(mut pre, key, "X-A: 1\r\n", date)
+        assert edge_tx_text(pre) == "prefix"
+    }
+}
+
+test "WebSocket masking matches scalar XOR across SIMD chunk boundaries" {
+    let key: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let lens: [u64; 19] = [0, 1, 2, 3, 4, 5, 15, 31, 32, 33, 63, 64, 255, 256, 257, 511, 512, 513, 1029]
+    for li: u64 in 0..19 {
+        let n: u64 = lens[li]
+        let src: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { src.push(((i * 7u64 + 3u64) & 0xffu64).to_u8()) }
+        let sv: [u8] = src.view_of()
+        let enc = http.ws_encode_frame(true, WS_OPCODE_BINARY, sv, .Some { value: key })
+        let ev: [u8] = enc.view_of()
+        let hdr: u64 = if n < 126u64 { 2u64 } else if n <= 0xffffu64 { 4u64 } else { 10u64 }
+        assert ev.len == hdr + 4u64 + n
+        let wire_ok: bool = true
+        for j: u64 in 0..4 { if ev[hdr + j] != key[j] { wire_ok = false } }
+        for i in 0..n {
+            if ev[hdr + 4u64 + i] != (sv[i] ^ key[i % 4u64]) { wire_ok = false }
+        }
+        assert wire_ok
+        let dec = http.ws_decode_frame(ev, 2048)
+        let dok: bool = match dec {
+            .Frame { frame, consumed } => consumed == ev.len && frame.masked && std.bytes.eq(frame.payload.view_of(), sv),
+            _ => false,
+        }
+        assert dok
+
+        let pre = std.bytes.Bytes.with_capacity(8)
+        pre.push_bytes(b"PRE")
+        http.ws_encode_frame_into(mut pre, true, WS_OPCODE_BINARY, sv, .Some { value: key })
+        let pv: [u8] = pre.view_of()
+        assert pv.len == 3u64 + ev.len
+        assert pv[0] == 0x50 && pv[1] == 0x52 && pv[2] == 0x45
+        assert std.bytes.eq(pv[3..pv.len], ev)
+    }
+}
+
+test "H2Config limit knobs feed SETTINGS and HPACK decode limits" {
+    let cfg = H2Config {
+        max_header_list: 1024,
+        max_header_fields: 4,
+        max_continuations: 2,
+        max_idle_frames: 8,
+        max_resets: 3,
+    }
+    let out = std.bytes.Bytes.new()
+    let c = H2Conn.open(.Client, cfg, mut out)
+    let raw = out.view_of()
+    let needle = b"\x00\x06\x00\x00\x04\x00"
+    assert std.bytes.find(raw, 0, raw.len, needle) < raw.len
+    assert c.active() == 0
+
+    let hp = Hpack {}
+    let one = hp.decode_limits(b"\x82", 1, 100)?
+    assert one.len() == 1
+    let hp2 = Hpack {}
+    assert (try hp2.decode_limits(b"\x82\x83", 1, 100)) is .Err(.ListTooLarge)
+    let hp3 = Hpack {}
+    assert (try hp3.decode_limits(b"\x82", 10, 10)) is .Err(.ListTooLarge)
+}
+
+test "UpstreamTarget parses unix, bracketed IPv6 and host:port forms" {
+    let u = http.parse_upstream_target("unix:/tmp/edge.sock")?
+    assert u is .Unix { path } && path == "/tmp/edge.sock"
+    let v6 = http.parse_upstream_target("[::1]:8080")?
+    assert v6 is .Tcp { host, port } && host == "::1" && port == 8080
+    let host = http.parse_upstream_target("example.com:443")?
+    assert host is .Tcp { host: h, port: p } && h == "example.com" && p == 443
+    let v4 = http.parse_upstream_target("127.0.0.1:80")?
+    assert v4 is .Tcp { host: h4, port: p4 } && h4 == "127.0.0.1" && p4 == 80
+    for bad in ["unix:", "host", "host:0", "host:65536", "host:abc", "::1:80", "[::1]", "[::1]x", "[127.0.0.1]:80", "a b:1", "host:"] {
+        assert edge_parse_target_bad(bad)?
+    }
+    // IPv6 sockaddr layout: Darwin len/family bytes, Linux family pair and address bytes.
+    let d = http.sockaddr_in6_for(1u8, 8080, 0x20010db800000000, 7)
+    assert d.len == 28u8 && d.family == 30u8 && d.port == std.os.htons(8080)
+    assert d.zero[0] == 0x20 && d.zero[1] == 0x01 && d.zero[2] == 0x0d && d.zero[3] == 0xb8
+    assert d.zero[15] == 7u8 && d.zero[16] == 0u8 && d.zero[19] == 0u8
+    let l = http.sockaddr_in6_for(0u8, 80, 0, 1)
+    assert l.len == 10u8 && l.family == 0u8 && l.port == std.os.htons(80) && l.zero[15] == 1u8
+    let w = http.sockaddr_in6_for(2u8, 443, 0, 1)
+    assert w.len == 23u8 && w.family == 0u8 && w.port == std.os.htons(443) && w.zero[15] == 1u8 && w.zero[16] == 0u8
+}
+
+test "chunked split 33-bit size line is refused with 413 and zero smuggled request" {
+    let d = ChunkedDecoder.new()
+    let out = std.bytes.Bytes.new()
+    let line_off: u64 = 0
+    let rejected = try {
+        let _ = d.feed_bounded_line(b"100000005\r", mut out, 64, mut line_off)?
+        false
+    } catch {
+        BodyTooLarge { .. } => true,
+        err => { let _ = err; false },
+    }
+    assert rejected && out.len() == 0
+
+    let cfg = Config { max_body: 64 }
+    let c = Conn.open(cfg, 0)
+    c.rx.push_str("POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n100000005\rGET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n")
+    let scan: u64 = 0
+    let step = http.next_head(c.rx.view_of(), mut scan)
+    let (head, end) = match step {
+        .Whole { head, end } => (head, end),
+        _ => { assert false; return },
+    }
+    assert c.begin_body_stream(cfg, head, end, 1) is .Streaming { chunked: true, total: .None }
+    let body = std.bytes.Bytes.new()
+    assert c.take_body_chunk(cfg, mut body, 2) is .Refused { status: 413 }
+    assert c.phase() is Phase.Closed && c.rx.len() == 0 && body.len() == 0
+    // A continuation byte after the rejected line cannot revive the stream or smuggle a request.
+    c.rx.push_str("\nGET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n")
+    let still_refused: bool = match c.take_body_chunk(cfg, mut body, 3) {
+        .Refused { .. } => true,
+        _ => false,
+    }
+    assert still_refused && body.len() == 0 && c.phase() is Phase.Closed
+}
+
+test "chunked streaming resumes a >512KiB chunk with an extension after a split size line" {
+    let cfg = Config { max_body: 524_288 }
+    let c = Conn.open(cfg, 0)
+    c.rx.push_str("POST /big HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n80000;x")
+    let scan: u64 = 0
+    let step = http.next_head(c.rx.view_of(), mut scan)
+    let (head, end) = match step {
+        .Whole { head, end } => (head, end),
+        _ => { assert false; return },
+    }
+    assert c.begin_body_stream(cfg, head, end, 1) is .Streaming { chunked: true, total: .None }
+    let out = std.bytes.Bytes.with_capacity(524_288)
+    assert c.take_body_chunk(cfg, mut out, 2) is .NeedMore
+    // The incomplete size/extension line is rewound in full, not snapshotted as a truncated size.
+    assert c.rx.len() > 0 && c.phase() is Phase.Body { .. }
+    c.rx.push_str("=y\r\n")
+    for _i in 0..524_288u64 { c.rx.push_byte(65u8) }
+    c.rx.push_str("\r\n0\r\n\r\n")
+    let done: bool = false
+    while !done {
+        match c.take_body_chunk(cfg, mut out, 3) {
+            BodyChunk.Data { added: _, complete } => if complete { done = true },
+            BodyChunk.Complete => done = true,
+            BodyChunk.NeedMore => { assert false; break },
+            BodyChunk.Refused { .. } => { assert false; break },
+        }
+    }
+    assert out.len() == 524_288 && c.phase() is Phase.Reading { .. }
+    assert out.view_of()[0] == 65u8 && out.view_of()[524_287] == 65u8
+}
+
+test "unsolicited 101 and Connection-close 101 are dropped and close without upgrading" {
+    let cfg = Config {}
+    let c = Conn.open(cfg, 0)
+    let h = UpgradeHandler {}
+    c.rx.push_str("GET /x HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut c, mut h, cfg, edge_now(1))
+    assert !c.is_upgraded() && c.phase() == Phase.Closed && c.tx.len() == 0 && c.rx.len() == 0
+
+    let c2 = Conn.open(cfg, 0)
+    let h2 = EdgeBad101 {}
+    c2.rx.push_str("GET /x HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\n")
+    received_with(mut c2, mut h2, cfg, edge_now(1))
+    assert !c2.is_upgraded() && c2.phase() == Phase.Closed && c2.tx.len() == 0 && c2.rx.len() == 0
+
+    let cases: [str; 3] = [
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\n",
+        "HTTP/1.1 100 Continue\r\nUpgrade: raw\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n",
+    ]
+    for i in 0..cases.len() {
+        let cr = Conn.open(cfg, 0)
+        let hr = EdgeRaw101 { wire: cases[i].clone() }
+        cr.rx.push_str("GET /x HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\nTAIL")
+        received_with(mut cr, mut hr, cfg, edge_now(1))
+        assert !cr.is_upgraded() && cr.phase() == Phase.Closed && cr.tx.len() == 0 && cr.rx.len() == 0
+    }
+}
+
+/// `n` copies of `a`, then `tail`.
+priv fn uri_probe(n: u64, tail: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..n { v.push(97u8) }
+    v.push_bytes(tail)
+    v
+}
+
+test "uri_bytes_ok accepts long clean targets and escapes at every lane edge" {
+    let clean: Vec<u8> = uri_probe(100, b"/p?q=1&r=%7e")
+    assert uri_bytes_ok(clean.view_of(), 0, clean.len())
+    let empty: Vec<u8> = []
+    assert uri_bytes_ok(empty.view_of(), 0, 0)
+    let offs: [u64] = [0, 1, 15, 16, 17, 63, 64, 65, 80, 100]
+    for k in 0..offs.len() {
+        let off: u64 = offs[k]
+        let ok: Vec<u8> = uri_probe(off, b"%2Fzz")
+        assert uri_bytes_ok(ok.view_of(), 0, ok.len())
+        let lower: Vec<u8> = uri_probe(off, b"%aB")
+        assert uri_bytes_ok(lower.view_of(), 0, lower.len())
+        let short: Vec<u8> = uri_probe(off, b"%2")
+        assert !uri_bytes_ok(short.view_of(), 0, short.len())
+        let nonhex: Vec<u8> = uri_probe(off, b"%2Gzz")
+        assert !uri_bytes_ok(nonhex.view_of(), 0, nonhex.len())
+        let bare: Vec<u8> = uri_probe(off, b"%")
+        assert !uri_bytes_ok(bare.view_of(), 0, bare.len())
+    }
+}
+
+test "uri_bytes_ok refuses every byte outside the raw path and query set at every offset" {
+    let bad: Vec<u8> = []
+    bad.push_bytes(b"\"#<>[\\]^`{|} %")
+    bad.push(31u8)
+    bad.push(127u8)
+    bad.push(128u8)
+    bad.push(255u8)
+    let offs: [u64] = [0, 1, 15, 16, 63, 64, 70, 100]
+    for k in 0..offs.len() {
+        for i in 0..bad.len() {
+            let v: Vec<u8> = uri_probe(offs[k], b"")
+            v.push(bad[i])
+            v.push_bytes(b"zz")
+            assert !uri_bytes_ok(v.view_of(), 0, v.len())
+        }
+    }
+    // Every byte of 0..=255 agrees with the scalar rule.
+    for b in 0..256 {
+        let c: u8 = b.to_u8()
+        let v: Vec<u8> = uri_probe(20, b"")
+        v.push(c)
+        v.push_bytes(b"zzzz")
+        let allowed: bool = c > ' ' && c < 127u8 && c != 37u8 && c != '"' && c != 35u8 && c != 60u8 && c != 62u8
+            && c != '[' && c != '\\' && c != ']' && c != 94u8 && c != 96u8 && c != '{' && c != 124u8 && c != '}'
+        assert uri_bytes_ok(v.view_of(), 0, v.len()) == allowed
+        let w: Vec<u8> = uri_probe(20, b"")
+        w.push(c)
+        w.push_bytes(b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+        assert uri_bytes_ok(w.view_of(), 0, w.len()) == allowed
+    }
+}
+
+test "colon_in clamps miss results to min(to, s.len)" {
+    assert http.colon_in("abc", 0, 99) == 3
+    assert http.colon_in("abc", 10, 99) == 3
+    assert http.colon_in("abc", 0, 999) == 3
+    assert http.colon_in("abc", 2, 1) == 1
+    assert http.colon_in("a", 5, 3) == 1
+    assert http.colon_in("", 0, 10) == 0
+    assert http.colon_in("a:bc", 0, 99) == 1
+    assert http.colon_in("ab:c", 0, 2) == 2
+    assert http.colon_in("ab:c", 2, 99) == 2
+    assert http.colon_in("ab:c", 3, 99) == 4
+}
+
+test "next_request_with_limits enforces limits.max_body literally including zero" {
+    let post = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello"
+    let s1: u64 = 0
+    assert http.next_request_with_limits(post, mut s1, ConnLimits { max_body: 5 }) is .Whole { .. }
+    let s2: u64 = 0
+    assert http.next_request_with_limits(post, mut s2, ConnLimits { max_body: 4 }) is .Refused { status: 413, .. }
+    let s3: u64 = 0
+    assert http.next_request_with_limits(post, mut s3, ConnLimits {}) is .Refused { status: 413, .. }
+    let empty_post = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+    let s4: u64 = 0
+    assert http.next_request_with_limits(empty_post, mut s4, ConnLimits {}) is .Whole { .. }
+}

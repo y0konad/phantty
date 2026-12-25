@@ -1,0 +1,483 @@
+/// Pure (`needs {}`) tests for `pkg/ui/interaction.blood`.
+namespace ui.interaction_tests
+
+// --- Zero-alloc warm wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn warm_context_and_resolve(mut ctx: ui.KeyContextStack, router: ui.KeyRouter, chord: ui.KeyChord) -> Option<u32> {
+    ctx.reset()
+    let _ = ctx.push(10u32)
+    let _ = ctx.push(20u32)
+    let _ = ctx.push(30u32)
+    let _ = ctx.pop()
+    let hit = router.resolve(chord, false, ctx)
+    ctx.reset()
+    hit
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_focus_cycle(mut fm: ui.FocusManager) -> ui.FocusChange {
+    fm.reset_queue()
+    let _ = fm.enqueue(.Focus { node: 1u32, modality: .Keyboard })
+    let _ = fm.enqueue(.Focus { node: 2u32, modality: .Pointer })
+    let _ = fm.enqueue(.Blur { node: 1u32 })
+    let _ = fm.enqueue(.Restore { fallback: .Some(3u32) })
+    fm.flush(|id| id == 1u32 || id == 2u32 || id == 3u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_drag_cycle(mut dc: ui.DragController) -> ui.DragPhase {
+    let payload = ui.DragPayloadId { id: 42u64, kind: 7u16 }
+    let _ = dc.begin(1u32, payload, 100, 200, 5)
+    let _ = dc.move_to(102, 202, .Some(9u32), .Copy)
+    let _ = dc.move_to(103, 204, .Some(9u32), .Move)
+    let phase = dc.drop(103, 204)
+    dc.clear()
+    phase
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_scroll_and_route(path: [u32], ev: ui.ScrollEvent) -> (i64, i64, i64, ui.KeyOutcome) {
+    let (dx, dy) = ev.normalize_delta(1280, 12800)
+    let off = ui.resolve_scroll_offset(50, 100, 1000, ui.ScrollTo { target_start: 300, target_len: 20, margin: 10, align: .Nearest })
+    let out = ui.dispatch_key_route(path, |step| {
+        if step.phase is .Target { ui.KeyOutcome.Consumed } else { ui.KeyOutcome.Ignored }
+    })
+    (dx, dy, off, out)
+}
+
+// --- 1. Struct layout ceilings ---
+
+test "interaction: all Copy structs stay within 64-byte ceiling" {
+    assert std.mem.size_of<ui.KeyOutcome>() <= 64u64
+    assert std.mem.size_of<ui.KeyChord>() == 8u64
+    assert std.mem.size_of<ui.KeyBinding>() <= 64u64
+    assert std.mem.size_of<ui.KeyRoutePhase>() <= 64u64
+    assert std.mem.size_of<ui.KeyRouteStep>() <= 64u64
+    assert std.mem.size_of<ui.FocusModality>() <= 64u64
+    assert std.mem.size_of<ui.FocusCmd>() <= 64u64
+    assert std.mem.size_of<ui.FocusChange>() <= 64u64
+    assert std.mem.size_of<ui.ScrollUnit>() <= 64u64
+    assert std.mem.size_of<ui.ScrollEvent>() <= 64u64
+    assert std.mem.size_of<ui.ScrollAlign>() <= 64u64
+    assert std.mem.size_of<ui.ScrollTo>() <= 64u64
+    assert std.mem.size_of<ui.CursorIntent>() <= 64u64
+    assert std.mem.size_of<ui.DragPhase>() <= 64u64
+    assert std.mem.size_of<ui.DropEffect>() <= 64u64
+    assert std.mem.size_of<ui.DragPayloadId>() == 16u64
+    assert std.mem.size_of<ui.DragState>() == 64u64
+}
+
+// --- 2. KeyChord, KeyContextStack, KeyRouter, dispatch_key_route ---
+
+test "interaction: KeyChord equality, hashing, and ui_tokens conversions" {
+    let a = ui.KeyChord.new(ui.tokens.KEY_ENTER, ui.tokens.MOD_CTRL.to_u16() | ui.tokens.MOD_SHIFT.to_u16())
+    let b = ui.KeyChord.from_token_key(ui.tokens.Key.Enter, ui.tokens.MOD_CTRL | ui.tokens.MOD_SHIFT)
+    let c = ui.KeyChord.new(ui.tokens.KEY_ENTER, ui.tokens.MOD_CTRL.to_u16())
+    assert a == b
+    assert a != c
+    assert std.Hash.hash(a) == std.Hash.hash(b)
+
+    let mods = ui.Mods { cmd: true, shift: true, opt: false, ctrl: true }
+    let from_in = ui.KeyChord.from_key_in(.F { n: 3u8 }, mods)
+    assert from_in == .Some(ui.KeyChord.new(ui.tokens.KEY_F1 + 2u32, ui.mods_to_bits(mods)))
+    assert ui.KeyChord.from_key_in(.Space, ui.Mods {}) == .Some(ui.KeyChord.new(32u32, 0u16))
+    assert ui.KeyChord.from_key_in(.F { n: 0u8 }, ui.Mods {}) is .None
+    assert ui.KeyChord.from_key_in(.F { n: 36u8 }, ui.Mods {}) is .None
+    assert ui.KeyChord.from_key_in(.Hotkey { id: 1u32 }, ui.Mods {}) is .None
+}
+
+test "interaction: KeyContextStack push, pop, contains, bound, and reset capacity" {
+    let ctx = ui.KeyContextStack.with_capacity(ui.KEY_CONTEXT_MAX_DEPTH)
+    let init_cap = ctx.cap()
+    assert init_cap >= ui.KEY_CONTEXT_MAX_DEPTH
+    assert ctx.is_empty()
+    assert ctx.pop() is .None
+    assert ctx.top() is .None
+
+    for i in 0u32..64u32 {
+        assert ctx.push(i + 1u32)
+    }
+    assert ctx.len() == 64u64
+    assert !ctx.push(999u32)
+    assert ctx.top() == .Some(64u32)
+    assert ctx.contains(1u32)
+    assert ctx.contains(64u32)
+    assert !ctx.contains(999u32)
+    assert ctx.pop() == .Some(64u32)
+    assert !ctx.contains(64u32)
+
+    ctx.reset()
+    assert ctx.is_empty()
+    assert ctx.cap() == init_cap
+}
+
+test "interaction: KeyRouter precedence (inner > outer > global, priority, earliest, repeat)" {
+    let r = ui.KeyRouter.with_max(16u64)
+    let save = ui.KeyChord.new('s', ui.tokens.MOD_SUPER.to_u16())
+    let step = ui.KeyChord.new(ui.tokens.KEY_DOWN, 0u16)
+
+    // Register global with very high priority, then outer, then inner with low priority.
+    assert r.register(ui.KeyBinding { chord: save, context_id: ui.KEY_CONTEXT_GLOBAL, command_id: 1u32, priority: 999u16, when_repeat: true })
+    assert r.register(ui.KeyBinding { chord: save, context_id: 10u32, command_id: 2u32, priority: 50u16, when_repeat: false })
+    assert r.register(ui.KeyBinding { chord: save, context_id: 20u32, command_id: 3u32, priority: 1u16, when_repeat: false })
+    // Same context (20), higher priority wins; equal priority keeps earliest registration.
+    assert r.register(ui.KeyBinding { chord: save, context_id: 20u32, command_id: 4u32, priority: 5u16, when_repeat: false })
+    assert r.register(ui.KeyBinding { chord: save, context_id: 20u32, command_id: 5u32, priority: 5u16, when_repeat: false })
+    // Repeat-only vs non-repeat gating.
+    assert r.register(ui.KeyBinding { chord: step, context_id: 10u32, command_id: 100u32, priority: 10u16, when_repeat: false })
+    assert r.register(ui.KeyBinding { chord: step, context_id: 0u32, command_id: 101u32, priority: 1u16, when_repeat: true })
+
+    let ctx = ui.KeyContextStack.with_capacity(8u64)
+    // Empty stack -> global matches.
+    assert r.resolve(save, false, ctx) == .Some(1u32)
+    // Push outer (10) -> beats higher-priority global (0).
+    assert ctx.push(10u32)
+    assert r.resolve(save, false, ctx) == .Some(2u32)
+    // Repeat skips outer (when_repeat == false) and falls back to global (when_repeat == true).
+    assert r.resolve(save, true, ctx) == .Some(1u32)
+    assert r.resolve(step, false, ctx) == .Some(100u32)
+    assert r.resolve(step, true, ctx) == .Some(101u32)
+    // Push inner (20) -> beats outer; priority 5 beats 1; earliest (cmd 4) beats later (cmd 5).
+    assert ctx.push(20u32)
+    assert r.resolve(save, false, ctx) == .Some(4u32)
+    // Pushing 0 explicitly never lets global shadow an active non-global context.
+    assert ctx.push(0u32)
+    assert r.resolve(save, false, ctx) == .Some(4u32)
+    // Re-pushing 10 makes 10 innermost above 20.
+    assert ctx.push(10u32)
+    assert r.resolve(save, false, ctx) == .Some(2u32)
+    // Unmatched chord returns None.
+    assert r.resolve(ui.KeyChord.new(ui.tokens.KEY_ESCAPE, 0u16), false, ctx) is .None
+}
+
+test "interaction: KeyRouter bounded max and warm 0-alloc resolve" {
+    let small = ui.KeyRouter.with_max(1u64)
+    let ch = ui.KeyChord.new(ui.tokens.KEY_TAB, 0u16)
+    assert small.register(ui.KeyBinding { chord: ch, command_id: 7u32 })
+    assert !small.register(ui.KeyBinding { chord: ch, command_id: 8u32 })
+    let saved_cap = small.cap()
+    small.clear()
+    assert small.is_empty()
+    assert small.cap() == saved_cap
+
+    let router = ui.KeyRouter.with_capacity(4u64)
+    assert router.register(ui.KeyBinding { chord: ch, context_id: 10u32, command_id: 11u32 })
+    assert router.register(ui.KeyBinding { chord: ch, context_id: 20u32, command_id: 22u32 })
+    let ctx = ui.KeyContextStack.with_capacity(8u64)
+    let ctx_cap = ctx.cap()
+    for _ in 0u64..8u64 {
+        assert warm_context_and_resolve(mut ctx, router, ch) == .Some(22u32)
+    }
+    assert ctx.cap() == ctx_cap
+}
+
+test "interaction: dispatch_key_route runs capture -> target -> bubble and honors stops" {
+    let empty: [u32; 0] = []
+    assert ui.dispatch_key_route(empty, |_| ui.KeyOutcome.Consumed) == ui.KeyOutcome.Ignored
+
+    let single: [u32; 1] = [7u32]
+    let single_seen: Vec<ui.KeyRouteStep> = []
+    let out_s = ui.dispatch_key_route(single, |step| {
+        single_seen.push(step)
+        ui.KeyOutcome.Ignored
+    })
+    assert out_s == ui.KeyOutcome.Ignored
+    assert single_seen.len() == 1u64
+    assert single_seen[0] == ui.KeyRouteStep { node: 7u32, phase: ui.KeyRoutePhase.Target }
+
+    let path: [u32; 3] = [1u32, 2u32, 3u32]
+    let seen: Vec<ui.KeyRouteStep> = []
+    let out_all = ui.dispatch_key_route(path, |step| {
+        seen.push(step)
+        ui.KeyOutcome.Ignored
+    })
+    assert out_all == ui.KeyOutcome.Ignored
+    assert seen.len() == 5u64
+    assert seen[0] == ui.KeyRouteStep { node: 1u32, phase: ui.KeyRoutePhase.Capture }
+    assert seen[1] == ui.KeyRouteStep { node: 2u32, phase: ui.KeyRoutePhase.Capture }
+    assert seen[2] == ui.KeyRouteStep { node: 3u32, phase: ui.KeyRoutePhase.Target }
+    assert seen[3] == ui.KeyRouteStep { node: 2u32, phase: ui.KeyRoutePhase.Bubble }
+    assert seen[4] == ui.KeyRouteStep { node: 1u32, phase: ui.KeyRoutePhase.Bubble }
+
+    let cap_count: u64 = 0u64
+    let out_cap = ui.dispatch_key_route(path, |step| {
+        cap_count += 1u64
+        if step.node == 2u32 && (step.phase is .Capture) { ui.KeyOutcome.StopPropagation } else { ui.KeyOutcome.Ignored }
+    })
+    assert out_cap == ui.KeyOutcome.StopPropagation
+    assert out_cap.stops()
+    assert cap_count == 2u64
+
+    let bub_count: u64 = 0u64
+    let out_bub = ui.dispatch_key_route(path, |step| {
+        bub_count += 1u64
+        if step.node == 2u32 && (step.phase is .Bubble) { ui.KeyOutcome.Consumed } else { ui.KeyOutcome.Ignored }
+    })
+    assert out_bub == ui.KeyOutcome.Consumed
+    assert bub_count == 4u64
+}
+
+// --- 3. FocusModality & FocusManager ---
+
+test "interaction: FocusModality shows_focus_ring and FocusManager deferred FIFO flush" {
+    assert !ui.FocusModality.Programmatic.shows_focus_ring()
+    assert !ui.FocusModality.Pointer.shows_focus_ring()
+    assert ui.FocusModality.Keyboard.shows_focus_ring()
+
+    let fm = ui.FocusManager.with_capacity(8u64)
+    assert !fm.focus_visible()
+    assert fm.enqueue(.Focus { node: 10u32, modality: .Keyboard })
+    assert fm.enqueue(.Focus { node: 20u32, modality: .Pointer })
+    // Deferred: state has not changed until flush.
+    assert fm.current is .None
+    assert fm.pending() == 2u64
+
+    let ch1 = fm.flush(|id| id == 10u32 || id == 20u32)
+    assert ch1 == ui.FocusChange { from: .None, to: .Some(20u32), modality: .Pointer, changed: true, ring_changed: false }
+    assert fm.current == .Some(20u32)
+    assert fm.previous == .Some(10u32)
+    assert !fm.focus_visible()
+    assert fm.pending() == 0u64
+
+    // Re-focusing current node with Keyboard keeps previous (10) and turns on focus ring.
+    assert fm.enqueue(.Focus { node: 20u32, modality: .Keyboard })
+    let ch2 = fm.flush(|id| id == 20u32)
+    assert ch2 == ui.FocusChange { from: .Some(20u32), to: .Some(20u32), modality: .Keyboard, changed: false, ring_changed: true }
+    assert fm.previous == .Some(10u32)
+    assert fm.focus_visible()
+
+    // Invalid Focus target is ignored; Blur with mismatched node is a no-op.
+    assert fm.enqueue(.Focus { node: 999u32, modality: .Pointer })
+    assert fm.enqueue(.Blur { node: 10u32 })
+    let ch3 = fm.flush(|id| id == 20u32)
+    assert !ch3.changed && !ch3.ring_changed
+    assert fm.current == .Some(20u32)
+    assert fm.modality == .Keyboard
+
+    // Blur matching node clears current and records previous, preserving modality.
+    assert fm.enqueue(.Blur { node: 20u32 })
+    let ch4 = fm.flush(|_| true)
+    assert ch4 == ui.FocusChange { from: .Some(20u32), to: .None, modality: .Keyboard, changed: true, ring_changed: true }
+    assert fm.previous == .Some(20u32)
+    assert !fm.focus_visible()
+
+    // BlurAny on empty focus does not clobber previous.
+    assert fm.enqueue(.BlurAny)
+    let ch5 = fm.flush(|_| true)
+    assert !ch5.changed && !ch5.ring_changed
+    assert fm.previous == .Some(20u32)
+}
+
+test "interaction: FocusManager Restore fallback, bounded queue, and warm 0-alloc" {
+    let fm = ui.FocusManager.with_capacity(4u64)
+    assert fm.enqueue(.Focus { node: 1u32, modality: .Keyboard })
+    assert fm.enqueue(.Focus { node: 2u32, modality: .Keyboard })
+    let _ = fm.flush(|_| true)
+    assert fm.current == .Some(2u32) && fm.previous == .Some(1u32)
+
+    // Previous (1) is invalid -> falls back to valid 3, preserving Keyboard modality.
+    assert fm.enqueue(.Restore { fallback: .Some(3u32) })
+    let ch1 = fm.flush(|id| id == 2u32 || id == 3u32)
+    assert ch1 == ui.FocusChange { from: .Some(2u32), to: .Some(3u32), modality: .Keyboard, changed: true, ring_changed: true }
+    assert fm.current == .Some(3u32) && fm.previous == .Some(2u32)
+
+    // Both previous (2) and fallback (99) invalid -> clears current to None.
+    assert fm.enqueue(.Restore { fallback: .Some(99u32) })
+    let ch2 = fm.flush(|_| false)
+    assert ch2.to is .None && ch2.changed && ch2.ring_changed
+    assert fm.current is .None && fm.previous is .None
+
+    // Bounded queue rejects overflow and retains capacity across reset_queue & warm flush.
+    let q_cap = fm.queue_cap()
+    assert q_cap >= 4u64
+    assert fm.enqueue(.BlurAny)
+    assert fm.enqueue(.BlurAny)
+    assert fm.enqueue(.BlurAny)
+    assert fm.enqueue(.BlurAny)
+    assert !fm.enqueue(.BlurAny)
+    fm.reset_queue()
+    assert fm.pending() == 0u64
+    assert fm.queue_cap() == q_cap
+
+    for _ in 0u64..8u64 {
+        let ch = warm_focus_cycle(mut fm)
+        assert ch.to == .Some(1u32)
+    }
+    assert fm.queue_cap() == q_cap
+}
+
+// --- 4. ScrollEvent & resolve_scroll_offset ---
+
+test "interaction: ScrollEvent phases and overflow-safe normalize_delta" {
+    let discrete = ui.ScrollEvent { dx_pt64: 1, dy_pt64: -3, x_pt64: 0, y_pt64: 0, unit: .Lines }
+    assert discrete.is_discrete()
+    assert !discrete.is_momentum()
+    let (dx_l, dy_l) = discrete.normalize_delta(1280, 12800)
+    assert dx_l == 1280 && dy_l == -3840
+
+    // Negative line/page height clamps to 0.
+    let (nx, ny) = discrete.normalize_delta(-100, -500)
+    assert nx == 0 && ny == 0
+
+    let pages = ui.ScrollEvent { dx_pt64: std.i64.MAX, dy_pt64: std.i64.MIN, x_pt64: 0, y_pt64: 0, unit: .Pages, momentum_phase: .Changed, precise: true }
+    assert !pages.is_discrete()
+    assert pages.is_momentum()
+    let (px, py) = pages.normalize_delta(64, 4)
+    assert px == std.i64.MAX && py == std.i64.MIN
+
+    let pix = ui.ScrollEvent { dx_pt64: -17, dy_pt64: 29, x_pt64: 10, y_pt64: 20, unit: .Pixels, phase: .Changed, precise: true }
+    let (rx, ry) = pix.normalize_delta(999, 999)
+    assert rx == -17 && ry == 29
+}
+
+test "interaction: resolve_scroll_offset alignments, Nearest, oversized, short content, extremes" {
+    // Short content & zero viewport clamp to 0.
+    let req_base = ui.ScrollTo { target_start: 50, target_len: 20, align: .Start }
+    assert ui.resolve_scroll_offset(10, 200, 100, req_base) == 0
+    assert ui.resolve_scroll_offset(10, 100, 100, req_base) == 0
+    assert ui.resolve_scroll_offset(10, -50, 0, req_base) == 0
+
+    // All 4 alignments on content=1000, viewport=100, target=[300, 320), margin=10.
+    assert ui.resolve_scroll_offset(0, 100, 1000, ui.ScrollTo { target_start: 300, target_len: 20, margin: 10, align: .Start }) == 290
+    assert ui.resolve_scroll_offset(0, 100, 1000, ui.ScrollTo { target_start: 300, target_len: 20, margin: 10, align: .End }) == 230
+    assert ui.resolve_scroll_offset(0, 100, 1000, ui.ScrollTo { target_start: 300, target_len: 20, margin: 10, align: .Center }) == 260
+
+    // Nearest: already fully visible (including margin) leaves current unchanged.
+    let req_n = ui.ScrollTo { target_start: 300, target_len: 20, margin: 10, align: .Nearest }
+    assert ui.resolve_scroll_offset(250, 100, 1000, req_n) == 250
+    assert ui.resolve_scroll_offset(290, 100, 1000, req_n) == 290
+    assert ui.resolve_scroll_offset(230, 100, 1000, req_n) == 230
+    // Nearest: target above viewport scrolls up to p_start (290).
+    assert ui.resolve_scroll_offset(500, 100, 1000, req_n) == 290
+    // Nearest: target below viewport scrolls down to p_end - vp (230).
+    assert ui.resolve_scroll_offset(0, 100, 1000, req_n) == 230
+
+    // Oversized target: Nearest picks Start alignment without oscillating.
+    let big_req = ui.ScrollTo { target_start: 400, target_len: 250, margin: 10, align: .Nearest }
+    let first = ui.resolve_scroll_offset(0, 100, 1000, big_req)
+    let second = ui.resolve_scroll_offset(first, 100, 1000, big_req)
+    let from_below = ui.resolve_scroll_offset(800, 100, 1000, big_req)
+    assert first == 390 && second == 390 && from_below == 390
+
+    // Clamping at bounds and negative lengths/margin.
+    assert ui.resolve_scroll_offset(50, 100, 1000, ui.ScrollTo { target_start: 5, target_len: -10, margin: -5, align: .Start }) == 5
+    assert ui.resolve_scroll_offset(50, 100, 1000, ui.ScrollTo { target_start: 5, target_len: 10, margin: 50, align: .Start }) == 0
+    assert ui.resolve_scroll_offset(50, 100, 1000, ui.ScrollTo { target_start: 990, target_len: 50, margin: 20, align: .End }) == 900
+
+    // Extreme i64 values: zero overflow or saturation drift.
+    let max = std.i64.MAX
+    let min = std.i64.MIN
+    assert ui.resolve_scroll_offset(0, 1000, max, ui.ScrollTo { target_start: max - 100, target_len: 200, margin: 50, align: .End }) == max - 1000
+    assert ui.resolve_scroll_offset(0, max - 200, max, ui.ScrollTo { target_start: 100, target_len: max - 50, align: .Center }) == 175
+    assert ui.resolve_scroll_offset(min, 100, max, ui.ScrollTo { target_start: min, target_len: 50, margin: max, align: .Start }) == 0
+    assert ui.resolve_scroll_offset(min, 100, max, ui.ScrollTo { target_start: 20, target_len: 10, align: .Nearest }) == 0
+    assert ui.resolve_scroll_offset(max, 100, max, ui.ScrollTo { target_start: max - 20, target_len: 10, align: .Nearest }) == max - 100
+    assert ui.resolve_scroll_offset(max, 100, max, ui.ScrollTo { target_start: max, target_len: max, margin: max, align: .Center }) == max - 100
+    assert ui.resolve_scroll_offset(0, 100, max, ui.ScrollTo { target_start: 10, target_len: max, margin: max, align: .Nearest }) == 0
+    assert ui.resolve_scroll_offset(0, 100, max, ui.ScrollTo { target_start: max - 50, target_len: 40, margin: 20, align: .Nearest }) == max - 100
+}
+
+// --- 5. CursorIntent & DragController ---
+
+test "interaction: CursorIntent projects and lifts cleanly against PointerCursor" {
+    assert ui.CursorIntent.Pointer.to_pointer_cursor() == ui.PointerCursor.Pointer
+    assert ui.CursorIntent.Text.to_pointer_cursor() == ui.PointerCursor.Text
+    assert ui.CursorIntent.ResizeEW.to_pointer_cursor() == ui.PointerCursor.ResizeEW
+    assert ui.CursorIntent.ColResize.to_pointer_cursor() == ui.PointerCursor.ResizeEW
+    assert ui.CursorIntent.ResizeNS.to_pointer_cursor() == ui.PointerCursor.ResizeNS
+    assert ui.CursorIntent.RowResize.to_pointer_cursor() == ui.PointerCursor.ResizeNS
+    assert ui.CursorIntent.Grab.to_pointer_cursor() == ui.PointerCursor.Default
+    assert ui.CursorIntent.Grabbing.to_pointer_cursor() == ui.PointerCursor.Default
+    assert ui.CursorIntent.NotAllowed.to_pointer_cursor() == ui.PointerCursor.Default
+    assert ui.CursorIntent.Crosshair.to_pointer_cursor() == ui.PointerCursor.Default
+    assert ui.CursorIntent.Move.to_pointer_cursor() == ui.PointerCursor.Default
+    assert ui.CursorIntent.Wait.to_pointer_cursor() == ui.PointerCursor.Default
+    assert ui.CursorIntent.ResizeNESW.to_pointer_cursor() == ui.PointerCursor.Default
+    assert ui.CursorIntent.ResizeNWSE.to_pointer_cursor() == ui.PointerCursor.Default
+    assert ui.CursorIntent.Copy.to_pointer_cursor() == ui.PointerCursor.Default
+    assert ui.CursorIntent.Alias.to_pointer_cursor() == ui.PointerCursor.Default
+    assert ui.CursorIntent.from_pointer_cursor(ui.PointerCursor.Pointer) == ui.CursorIntent.Pointer
+    assert ui.CursorIntent.from_pointer_cursor(ui.PointerCursor.Default) == ui.CursorIntent.Default
+}
+
+test "interaction: DragController click below threshold returns Idle without dropping" {
+    let dc = ui.DragController.new()
+    let payload = ui.DragPayloadId { id: 9u64, kind: 1u16 }
+    assert dc.state.phase == ui.DragPhase.Idle
+    assert dc.state.source_node == ui.NO_NODE
+
+    assert dc.begin(5u32, payload, 10, 20, 5) == ui.DragPhase.Pending
+    // 3^2 + 3^2 = 18 < 25 -> still Pending, hover_zone stays cleared.
+    assert dc.move_to(13, 23, .Some(99u32), .Copy) == ui.DragPhase.Pending
+    assert dc.state.hover_zone is .None
+    assert dc.state.effect == ui.DropEffect.None
+
+    // Release while Pending -> Idle (click, not Dropped or Cancelled).
+    assert dc.drop(13, 23) == ui.DragPhase.Idle
+    assert dc.state.source_node == ui.NO_NODE
+}
+
+test "interaction: DragController drag above threshold, drop with/without target, cancel, and clear" {
+    let dc = ui.DragController.new()
+    let payload = ui.DragPayloadId { id: 77u64, kind: 2u16 }
+
+    // Drop with valid zone and effect -> Dropped (metadata preserved until clear).
+    assert dc.begin(3u32, payload, 0, 0, 5) == ui.DragPhase.Pending
+    assert dc.move_to(3, 4, .Some(12u32), .Copy) == ui.DragPhase.Active
+    assert dc.state.hover_zone == .Some(12u32)
+    assert dc.state.effect == ui.DropEffect.Copy
+    assert dc.drop(3, 4) == ui.DragPhase.Dropped
+    assert dc.state.payload == payload
+    assert dc.state.hover_zone == .Some(12u32)
+    // Cancel after Dropped is a no-op.
+    assert dc.cancel() == ui.DragPhase.Dropped
+    dc.clear()
+    assert dc.state.phase == ui.DragPhase.Idle
+
+    // Drop without target -> Cancelled.
+    assert dc.begin(3u32, payload, 0, 0, 0) == ui.DragPhase.Pending
+    assert dc.move_to(0, 0, .None, .Link) == ui.DragPhase.Active
+    assert dc.state.effect == ui.DropEffect.None
+    assert dc.drop(0, 0) == ui.DragPhase.Cancelled
+
+    // Drop on zone advertising DropEffect.None -> Cancelled.
+    assert dc.begin(3u32, payload, 0, 0, 1) == ui.DragPhase.Pending
+    assert dc.move_to(1, 0, .Some(5u32), .None) == ui.DragPhase.Active
+    assert dc.drop(1, 0) == ui.DragPhase.Cancelled
+
+    // Explicit cancel from Active -> Cancelled; from Idle -> Idle.
+    assert dc.begin(3u32, payload, 0, 0, 2) == ui.DragPhase.Pending
+    assert dc.move_to(2, 0, .Some(5u32), .Move) == ui.DragPhase.Active
+    assert dc.cancel() == ui.DragPhase.Cancelled
+    assert dc.state.hover_zone is .None
+    dc.clear()
+    assert dc.cancel() == ui.DragPhase.Idle
+}
+
+test "interaction: DragController threshold handles extreme i64 coordinates without overflow" {
+    let dc = ui.DragController.new()
+    let payload = ui.DragPayloadId { id: 1u64, kind: 1u16 }
+
+    // Scaled 3-4-5 triangle well past i64^2 range (exact 128-bit comparison).
+    let t = 5_000_000_000_000_000_000
+    let dx = 3_000_000_000_000_000_000
+    let dy = 4_000_000_000_000_000_000
+    assert dc.begin(1u32, payload, 0, 0, t) == ui.DragPhase.Pending
+    assert dc.move_to(dx, dy - 1, .Some(2u32), .Move) == ui.DragPhase.Pending
+    assert dc.move_to(dx, dy, .Some(2u32), .Move) == ui.DragPhase.Active
+
+    // Opposite ends of i64 with maximal threshold.
+    assert dc.begin(1u32, payload, std.i64.MIN, std.i64.MIN, std.i64.MAX) == ui.DragPhase.Pending
+    assert dc.move_to(std.i64.MAX, std.i64.MAX, .Some(2u32), .Copy) == ui.DragPhase.Active
+
+    // Warm 0-alloc transition & scroll/route cycle.
+    dc.clear()
+    for _ in 0u64..8u64 {
+        assert warm_drag_cycle(mut dc) == ui.DragPhase.Dropped
+    }
+    let path: [u32; 3] = [1u32, 2u32, 3u32]
+    let ev = ui.ScrollEvent { dx_pt64: 2, dy_pt64: -1, x_pt64: 0, y_pt64: 0, unit: .Lines }
+    let (sx, sy, off, out) = warm_scroll_and_route(path, ev)
+    assert sx == 2560 && sy == -1280 && off == 230 && out == ui.KeyOutcome.Consumed
+}

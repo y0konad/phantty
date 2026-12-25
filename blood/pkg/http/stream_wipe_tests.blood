@@ -1,0 +1,344 @@
+/// Deterministic behavioral regression tests for the TLS buffer-wipe paths in
+/// `http.stream_request_body` and `stream_get_text_inner` (`http.get_text` /
+/// `http.get_text_with_cancel`): covers response preservation, no-use-after-wipe,
+/// post-drain cancellation branch execution, and standalone zero-alloc `Wipe`
+/// behavior (safe `pkg/http` code cannot inspect freed heap bytes after drop).
+/// Zero real sockets, DNS calls, or wall-clock sleeps.
+namespace http;
+
+@derive(Copy)
+priv struct SwCancelState {
+    priv calls: u64 = 0u64,
+    priv fire_at: u64 = 0u64,
+    priv closes_at_fire: u64 = 0u64,
+    priv fired: bool = false,
+}
+
+priv service SwCancelCtrl {
+    fn arm(fire_at: u64);
+    fn on_check() -> bool;
+    fn snapshot() -> (u64, bool, u64);
+}
+
+priv layer SwCancelCtrlMem: SwCancelCtrl needs { ScTlsCtrl } {
+    let state: std.sync.Mutex<SwCancelState> = std.sync.Mutex.new<SwCancelState>(SwCancelState {})
+
+    fn arm(fire_at: u64) {
+        state.with(|mut st: SwCancelState| -> () {
+            st = SwCancelState { calls: 0u64, fire_at, closes_at_fire: 0u64, fired: false }
+        })
+    }
+
+    fn on_check() -> bool {
+        let closes: u64 = ScTlsCtrl.stats().1
+        state.with(|mut st: SwCancelState| -> bool {
+            st.calls += 1u64
+            if st.fire_at > 0u64 && st.calls == st.fire_at {
+                st.fired = true
+                st.closes_at_fire = closes
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    fn snapshot() -> (u64, bool, u64) {
+        state.with(|mut st: SwCancelState| -> (u64, bool, u64) {
+            (st.calls, st.fired, st.closes_at_fire)
+        })
+    }
+}
+
+priv layer SwCancelTasks: std.tasks.Tasks needs { std.tasks.Tasks, SwCancelCtrl } {
+    fn is_cancelled(token: std.tasks.CancelToken) -> bool {
+        if SwCancelCtrl.on_check() { true } else { std.tasks.CancelToken.is_cancelled(token) }
+    }
+    ..
+}
+
+test "http.stream_request_body handles TLS chunked, early stop, slicing, empty, error, and plain HTTP" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+        let req: ClientRequest = ClientRequest.get("https://api.example.test/stream")
+
+        // 1. Multi-chunk TLS stream delivers every chunk intact and closes once.
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        ScTlsCtrl.push_str("6\r\nalpha-\r\n")
+        ScTlsCtrl.push_str("4\r\nbeta\r\n")
+        ScTlsCtrl.push_str("5\r\n-done\r\n0\r\n\r\n")
+        let parts: Vec<str> = []
+        let head_all: ReplyHead = http.stream_request_body(req, StreamConfig.default(), |chunk: [u8]| -> bool {
+            parts.push(sc_bytes_to_str(chunk))
+            true
+        })?
+        assert head_all.status == 200u16
+        assert parts.len() == 3u64 && parts[0] == "alpha-" && parts[1] == "beta" && parts[2] == "-done"
+        assert ScTlsCtrl.stats().0 == 1u64 && ScTlsCtrl.stats().1 == 1u64
+
+        // 2. Early stop (on_chunk returns false) aborts, exits via break, and closes once.
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        ScTlsCtrl.push_str("5\r\nfirst\r\n")
+        ScTlsCtrl.push_str("6\r\nsecond\r\n0\r\n\r\n")
+        let early_parts: Vec<str> = []
+        let head_early: ReplyHead = http.stream_request_body(req, StreamConfig.default(), |chunk: [u8]| -> bool {
+            early_parts.push(sc_bytes_to_str(chunk))
+            false
+        })?
+        assert head_early.status == 200u16
+        assert early_parts.len() == 1u64 && early_parts[0] == "first"
+        assert ScTlsCtrl.stats().0 == 1u64 && ScTlsCtrl.stats().1 == 1u64
+
+        // 3. Small read_chunk_bytes splits a buffered TLS body across iterations (full and early stop).
+        let small_cfg: StreamConfig = StreamConfig { read_chunk_bytes: 3u64 }
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcdefghij")
+        let slices: Vec<str> = []
+        let head_sliced: ReplyHead = http.stream_request_body(req, small_cfg, |chunk: [u8]| -> bool {
+            slices.push(sc_bytes_to_str(chunk))
+            true
+        })?
+        assert head_sliced.status == 200u16
+        assert slices.len() == 4u64 && slices[0] == "abc" && slices[1] == "def" && slices[2] == "ghi" && slices[3] == "j"
+        assert ScTlsCtrl.stats().1 == 1u64
+
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcdefghij")
+        let slices_stop: Vec<str> = []
+        let _ = http.stream_request_body(req, small_cfg, |chunk: [u8]| -> bool {
+            slices_stop.push(sc_bytes_to_str(chunk))
+            slices_stop.len() < 2u64
+        })?
+        assert slices_stop.len() == 2u64 && slices_stop[0] == "abc" && slices_stop[1] == "def"
+        assert ScTlsCtrl.stats().1 == 1u64
+
+        // 4. Empty TLS bodies (204 without Content-Length per RFC 9110 §8.6, and sized 200)
+        // never invoke on_chunk and close once.
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 204 No Content\r\n\r\n")
+        let called: u64 = 0u64
+        let head_empty: ReplyHead = http.stream_request_body(req, StreamConfig.default(), |_chunk: [u8]| -> bool {
+            called += 1u64
+            true
+        })?
+        assert head_empty.status == 204u16 && called == 0u64 && ScTlsCtrl.stats().1 == 1u64
+
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        let called_sized: u64 = 0u64
+        let head_sized_empty: ReplyHead = http.stream_request_body(req, StreamConfig.default(), |_chunk: [u8]| -> bool {
+            called_sized += 1u64
+            true
+        })?
+        assert head_sized_empty.status == 200u16 && called_sized == 0u64 && ScTlsCtrl.stats().1 == 1u64
+
+        // 5. Mid-body TLS error after a chunk delivers the first chunk, propagates the error, and closes once.
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        ScTlsCtrl.push_str("4\r\npart\r\n")
+        ScTlsCtrl.push_err(TlsErrorKind.Closed, "reset")
+        let before_err: Vec<str> = []
+        let got_tls_err: bool = try {
+            let _ = http.stream_request_body(req, StreamConfig.default(), |chunk: [u8]| -> bool {
+                before_err.push(sc_bytes_to_str(chunk))
+                true
+            })?
+            false
+        } catch {
+            err => sc_is_tls_kind(err, TlsErrorKind.Closed),
+        }
+        assert got_tls_err && before_err.len() == 1u64 && before_err[0] == "part"
+        assert ScTlsCtrl.stats().1 == 1u64
+
+        // 6. Wiping a TLS chunk returned by HttpStream.next_chunk clears it in place with zero allocations.
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n0123456789abcdef")
+        let s: HttpStream = HttpStream.open(req, StreamConfig.default())?
+        defer HttpStream.close(move s)
+        assert s.is_tls()
+        let .Some(owned_chunk) = s.next_chunk()? else { assert false; return }
+        assert owned_chunk.len() == 16u64
+        let a0: u64 = std.perf.heap_allocs()
+        std.crypto.Wipe.wipe_in_place(mut owned_chunk)
+        assert std.perf.heap_allocs() == a0 && owned_chunk.len() == 0u64
+    }
+
+    // 7. Plain HTTP (is_tls == false) continues to stream and early-stop cleanly via TlsNone.
+    provide { ScNetCtrlMem, TlsNone, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+        let http_req: ClientRequest = ClientRequest.get("http://api.example.test/clear")
+        let http_cfg: StreamConfig = StreamConfig { allow_http: true }
+
+        ScNetCtrl.reset()
+        ScNetCtrl.push_recv(ScNetStep.Data { text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" })
+        ScNetCtrl.push_recv(ScNetStep.Data { text: "2\r\nhi\r\n" })
+        ScNetCtrl.push_recv(ScNetStep.Data { text: "3\r\nbye\r\n0\r\n\r\n" })
+        let plain_parts: Vec<str> = []
+        let plain_head: ReplyHead = http.stream_request_body(http_req, http_cfg, |chunk: [u8]| -> bool {
+            plain_parts.push(sc_bytes_to_str(chunk))
+            true
+        })?
+        assert plain_head.status == 200u16 && plain_parts.len() == 2u64
+        assert plain_parts[0] == "hi" && plain_parts[1] == "bye"
+        assert ScNetCtrl.counts().0 == 1u64 && ScNetCtrl.counts().1 == 1u64
+
+        ScNetCtrl.reset()
+        ScNetCtrl.push_recv(ScNetStep.Data { text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" })
+        ScNetCtrl.push_recv(ScNetStep.Data { text: "3\r\none\r\n" })
+        ScNetCtrl.push_recv(ScNetStep.Data { text: "3\r\ntwo\r\n0\r\n\r\n" })
+        let plain_stop: Vec<str> = []
+        let _ = http.stream_request_body(http_req, http_cfg, |chunk: [u8]| -> bool {
+            plain_stop.push(sc_bytes_to_str(chunk))
+            false
+        })?
+        assert plain_stop.len() == 1u64 && plain_stop[0] == "one"
+        assert ScNetCtrl.counts().0 == 1u64 && ScNetCtrl.counts().1 == 1u64
+    }
+}
+
+test "http.get_text preserves returned body on Ok, Status, and Decode" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+        let req: ClientRequest = ClientRequest.get("https://api.example.test/text")
+
+        // 1. Valid multi-chunk UTF-8 over TLS is returned unwiped.
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        ScTlsCtrl.push_str("5\r\nhello\r\n")
+        ScTlsCtrl.push_str("6\r\n world\r\n0\r\n\r\n")
+        assert http.get_text(req, StreamConfig.default())? == "hello world"
+        assert ScTlsCtrl.stats().1 == 1u64
+
+        // 2. Empty 200 over TLS returns "".
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        assert http.get_text(req, StreamConfig.default())? == ""
+        assert ScTlsCtrl.stats().1 == 1u64
+
+        // 3. Non-2xx preserves raw body bytes in ResponseError.Status (not wiped by errdefer).
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\n\r\nbackoff")
+        let status_ok: bool = try {
+            let _ = http.get_text(req, StreamConfig.default())?
+            false
+        } catch {
+            ClientError.Response { status: 503u16, body, kind: ResponseError.Status, .. } =>
+                sc_bytes_to_str(body.view_of()) == "backoff",
+            ClientError.Request { .. } | ClientError.Response { .. } => false,
+        }
+        assert status_ok && ScTlsCtrl.stats().1 == 1u64
+
+        // 4. 200 with invalid UTF-8 preserves raw body bytes in ResponseError.Decode.
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
+        ScTlsCtrl.push_bytes([0x6fu8, 0x6bu8, 0x80u8])
+        let decode_ok: bool = try {
+            let _ = http.get_text(req, StreamConfig.default())?
+            false
+        } catch {
+            ClientError.Response { status: 200u16, body, kind: ResponseError.Decode { .. }, .. } =>
+                body.len() == 3u64 && body[0] == 0x6fu8 && body[1] == 0x6bu8 && body[2] == 0x80u8,
+            ClientError.Request { .. } | ClientError.Response { .. } => false,
+        }
+        assert decode_ok && ScTlsCtrl.stats().1 == 1u64
+    }
+
+    // 5. Plain HTTP get_text preserves body on Ok and Status.
+    provide { ScNetCtrlMem, TlsNone, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+        let http_req: ClientRequest = ClientRequest.get("http://api.example.test/text")
+        let http_cfg: StreamConfig = StreamConfig { allow_http: true }
+
+        ScNetCtrl.reset()
+        ScNetCtrl.push_recv(ScNetStep.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain" })
+        assert http.get_text(http_req, http_cfg)? == "plain"
+        assert ScNetCtrl.counts().1 == 1u64
+
+        ScNetCtrl.reset()
+        ScNetCtrl.push_recv(ScNetStep.Data { text: "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nmiss" })
+        let plain_status_ok: bool = try {
+            let _ = http.get_text(http_req, http_cfg)?
+            false
+        } catch {
+            ClientError.Response { status: 404u16, body, kind: ResponseError.Status, .. } =>
+                sc_bytes_to_str(body.view_of()) == "miss",
+            ClientError.Request { .. } | ClientError.Response { .. } => false,
+        }
+        assert plain_status_ok && ScNetCtrl.counts().1 == 1u64
+    }
+}
+
+test "http.get_text_with_cancel cancels at post-drain check after TLS close" {
+    provide {
+        ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks.Deterministic, SwCancelCtrlMem, ScMockTls, ScMockNet,
+        ScMockPoll, std.sys.Clock.Fixed, ScMockLookup, SwCancelTasks,
+    } {
+        let req: ClientRequest = ClientRequest.get("https://api.example.test/post-drain")
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+
+        // 1. 200 OK with non-empty TLS body: baseline counts all is_cancelled checks
+        //    through stream_get_text_inner's post-drain check; firing on the final N-th
+        //    call hits that errdefer-guarded check after TLS close completes.
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        SwCancelCtrl.arm(0u64)
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret")
+        assert http.get_text_with_cancel(req, StreamConfig.default(), src.token())? == "secret"
+        let (n_ok, fired_ok0, _): (u64, bool, u64) = SwCancelCtrl.snapshot()
+        assert !fired_ok0 && n_ok >= 2u64 && ScTlsCtrl.stats().1 == 1u64
+
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        SwCancelCtrl.arm(n_ok)
+        ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret")
+        let ok_cancelled: bool = try {
+            let _ = http.get_text_with_cancel(req, StreamConfig.default(), src.token())?
+            false
+        } catch {
+            err => sc_is_canceled(err),
+        }
+        let (calls_ok, fired_ok, closes_ok): (u64, bool, u64) = SwCancelCtrl.snapshot()
+        assert ok_cancelled && fired_ok && calls_ok == n_ok && closes_ok == 1u64 && ScTlsCtrl.stats().1 == 1u64
+
+        // 2. Non-2xx (503) with non-empty TLS body: firing on the final N-th call cancels
+        //    before ResponseError.Status is constructed, after TLS close completes.
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        SwCancelCtrl.arm(0u64)
+        ScTlsCtrl.push_str("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\n\r\nbackoff")
+        let base_status: bool = try {
+            let _ = http.get_text_with_cancel(req, StreamConfig.default(), src.token())?
+            false
+        } catch {
+            ClientError.Response { status: 503u16, body, kind: ResponseError.Status, .. } =>
+                sc_bytes_to_str(body.view_of()) == "backoff",
+            ClientError.Request { .. } | ClientError.Response { .. } => false,
+        }
+        let (n_err, fired_err0, _): (u64, bool, u64) = SwCancelCtrl.snapshot()
+        assert base_status && !fired_err0 && n_err >= 2u64 && ScTlsCtrl.stats().1 == 1u64
+
+        ScTlsCtrl.reset()
+        ScNetCtrl.reset()
+        SwCancelCtrl.arm(n_err)
+        ScTlsCtrl.push_str("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\n\r\nbackoff")
+        let err_cancelled: bool = try {
+            let _ = http.get_text_with_cancel(req, StreamConfig.default(), src.token())?
+            false
+        } catch {
+            err => sc_is_canceled(err),
+        }
+        let (calls_err, fired_err, closes_err): (u64, bool, u64) = SwCancelCtrl.snapshot()
+        assert err_cancelled && fired_err && calls_err == n_err && closes_err == 1u64 && ScTlsCtrl.stats().1 == 1u64
+    }
+}

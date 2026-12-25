@@ -1,0 +1,912 @@
+/// Cancellation and cleanup tests for `h1/socket.blood`, `h1/fetch.blood`, and `client/live.blood`.
+namespace http
+
+priv const CC_HOOK_NONE: u8 = 0u8
+priv const CC_HOOK_DNS: u8 = 1u8
+priv const CC_HOOK_CONNECT_OK: u8 = 2u8
+priv const CC_HOOK_CONNECT_REFUSED: u8 = 3u8
+priv const CC_HOOK_CONNECT_TIMEOUT: u8 = 4u8
+priv const CC_HOOK_POLL_WAIT: u8 = 5u8
+priv const CC_HOOK_RECV_RESET: u8 = 6u8
+priv const CC_HOOK_SEND_WB: u8 = 7u8
+priv const CC_HOOK_ROOTS: u8 = 8u8
+
+priv const CC_POLL_ZERO: u8 = 0u8
+priv const CC_POLL_READY: u8 = 1u8
+priv const CC_POLL_EINTR: u8 = 2u8
+priv const CC_CANCEL_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+@derive(Copy, std.Eq)
+priv struct CcCounts {
+    roots: u32 = 0u32,
+    dns: u32 = 0u32,
+    connects: u32 = 0u32,
+    closes: u32 = 0u32,
+    sends: u32 = 0u32,
+    poll_opens: u32 = 0u32,
+    poll_modifies: u32 = 0u32,
+    poll_waits: u32 = 0u32,
+    poll_closes: u32 = 0u32,
+}
+
+priv struct CcMockState {
+    now_ns: u64 = 1_000u64,
+    addrs: Vec<str> = [],
+    hook: u8 = 0u8,
+    // Handshake gate between worker thread and canceler task:
+    // 0 = idle, 1 = fire requested, 2 = cancel completed, 3 = aborted.
+    gate: u8 = 0u8,
+    poll_mode: u8 = 0u8,
+    send_would_block: bool = false,
+    counts: CcCounts = CcCounts {},
+    fire_flag: std.sync.Shared<std.sync.WaitFlag>,
+    done_flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv fn cc_release(move s: std.sync.Shared<std.sync.Mutex<CcMockState>>) {
+    std.sync.Shared.release_mutex_with<CcMockState>(move s, |move st: CcMockState| {
+        let CcMockState { fire_flag, done_flag, .. } = move st
+        std.sync.Shared.release<std.sync.WaitFlag>(move fire_flag)
+        std.sync.Shared.release<std.sync.WaitFlag>(move done_flag)
+    })
+}
+
+priv fn cc_reset_flag(mut slot: std.sync.Shared<std.sync.WaitFlag>) -> std.sync.Shared<std.sync.WaitFlag> {
+    std.mem.replace<std.sync.Shared<std.sync.WaitFlag>>(
+        mut slot,
+        std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    )
+}
+
+priv fn cc_notify_flag(move f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(f, |wf: std.sync.WaitFlag| { wf.notify_all() })
+    std.sync.Shared.release<std.sync.WaitFlag>(move f)
+}
+
+priv fn cc_wait_flag(move f: std.sync.Shared<std.sync.WaitFlag>, timeout_ns: u64) -> bool {
+    let ok: bool = std.sync.Shared.with<std.sync.WaitFlag, bool>(f, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(timeout_ns) })
+    std.sync.Shared.release<std.sync.WaitFlag>(move f)
+    ok
+}
+
+priv fn cc_gate_get(s: std.sync.Shared<std.sync.Mutex<CcMockState>>) -> u8 {
+    std.sync.Shared.with_mutex<CcMockState, u8>(s, |mut st: CcMockState| -> u8 { st.gate })
+}
+
+priv fn cc_gate_finish(s: std.sync.Shared<std.sync.Mutex<CcMockState>>, v: u8) {
+    let (fg, dg): (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) =
+        std.sync.Shared.with_mutex<CcMockState, (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>)>(
+            s,
+            |mut st: CcMockState| -> (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+                let changed: bool = (v == 2u8 && st.gate == 1u8) || (v == 3u8 && (st.gate == 0u8 || st.gate == 1u8))
+                if changed {
+                    st.gate = v
+                    (Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag)), Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag)))
+                } else {
+                    (Option.None, Option.None)
+                }
+            },
+        )
+    if move fg is .Some(f) { cc_notify_flag(move f) }
+    if move dg is .Some(d) { cc_notify_flag(move d) }
+}
+
+priv fn cc_gate_set(s: std.sync.Shared<std.sync.Mutex<CcMockState>>, v: u8) {
+    if v >= 2u8 {
+        cc_gate_finish(s, v)
+    } else {
+        std.sync.Shared.with_mutex<CcMockState, ()>(s, |mut st: CcMockState| { st.gate = v })
+    }
+}
+
+priv fn cc_gate_wait_fire(s: std.sync.Shared<std.sync.Mutex<CcMockState>>, timeout_ns: u64) -> bool {
+    let (cur, fg): (u8, std.sync.Shared<std.sync.WaitFlag>) =
+        std.sync.Shared.with_mutex<CcMockState, (u8, std.sync.Shared<std.sync.WaitFlag>)>(
+            s,
+            |mut st: CcMockState| -> (u8, std.sync.Shared<std.sync.WaitFlag>) {
+                (st.gate, std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag))
+            },
+        )
+    if cur != 0u8 {
+        std.sync.Shared.release<std.sync.WaitFlag>(move fg)
+        cur == 1u8
+    } else {
+        let _ = cc_wait_flag(move fg, timeout_ns)
+        std.sync.Shared.with_mutex<CcMockState, bool>(
+            s,
+            |mut st: CcMockState| -> bool {
+                if st.gate == 0u8 { st.gate = 3u8 }
+                st.gate == 1u8
+            },
+        )
+    }
+}
+
+priv fn cc_fire_if(s: std.sync.Shared<std.sync.Mutex<CcMockState>>, which: u8) {
+    let (fire_opt, done_opt): (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) =
+        std.sync.Shared.with_mutex<CcMockState, (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>)>(
+            s,
+            |mut st: CcMockState| -> (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+                if st.hook == which && st.gate == 0u8 {
+                    st.hook = CC_HOOK_NONE
+                    st.gate = 1u8
+                    (Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag)), Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag)))
+                } else {
+                    (Option.None, Option.None)
+                }
+            },
+        )
+    if move fire_opt is .Some(fg) {
+        cc_notify_flag(move fg)
+    }
+    if move done_opt is .Some(dg) {
+        if !cc_wait_flag(move dg, CC_CANCEL_TIMEOUT_NS) {
+            let (af, ad): (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) =
+                std.sync.Shared.with_mutex<CcMockState, (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>)>(
+                    s,
+                    |mut st: CcMockState| -> (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) {
+                        if st.gate == 1u8 { st.gate = 3u8 }
+                        (std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag), std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag))
+                    },
+                )
+            cc_notify_flag(move af)
+            cc_notify_flag(move ad)
+        }
+    }
+}
+
+priv fn cc_state_reset(s: std.sync.Shared<std.sync.Mutex<CcMockState>>, now_ns: u64, hook: u8, poll_mode: u8) {
+    let (o1, o2): (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) =
+        std.sync.Shared.with_mutex<CcMockState, (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>)>(
+            s,
+            |mut st: CcMockState| -> (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) {
+                st.now_ns = now_ns
+                st.hook = hook
+                st.gate = 0u8
+                st.poll_mode = poll_mode
+                st.send_would_block = false
+                st.counts = CcCounts {}
+                (cc_reset_flag(mut st.fire_flag), cc_reset_flag(mut st.done_flag))
+            },
+        )
+    std.sync.Shared.release<std.sync.WaitFlag>(move o1)
+    std.sync.Shared.release<std.sync.WaitFlag>(move o2)
+}
+
+priv fn cc_state_counts(s: std.sync.Shared<std.sync.Mutex<CcMockState>>) -> CcCounts {
+    std.sync.Shared.with_mutex<CcMockState, CcCounts>(s, |mut st: CcMockState| -> CcCounts { st.counts })
+}
+
+priv layer CcMockClock(state: std.sync.Shared<std.sync.Mutex<CcMockState>>): std.sys.Clock {
+    fn now() -> u64 { std.sync.Shared.with_mutex<CcMockState, u64>(state, |mut st: CcMockState| -> u64 { st.now_ns }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer CcMockRoots(state: std.sync.Shared<std.sync.Mutex<CcMockState>>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<CcMockState, ()>(state, |mut st: CcMockState| { st.counts.roots += 1u32 })
+        cc_fire_if(state, CC_HOOK_ROOTS)
+        std.sys.RootSource.Der { certs: Vec.new<Vec<u8>>() }
+    }
+}
+
+priv layer CcMockLookup(state: std.sync.Shared<std.sync.Mutex<CcMockState>>): HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { FetchError } {
+        let out: Vec<str> = std.sync.Shared.with_mutex<CcMockState, Vec<str>>(state, |mut st: CcMockState| -> Vec<str> {
+            st.counts.dns += 1u32
+            st.addrs.clone()
+        })
+        cc_fire_if(state, CC_HOOK_DNS)
+        out
+    }
+}
+
+priv layer CcMockPoll(state: std.sync.Shared<std.sync.Mutex<CcMockState>>): std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<CcMockState, ()>(state, |mut st: CcMockState| { st.counts.poll_opens += 1u32 })
+        std.sys.test_poller()
+    }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<CcMockState, ()>(state, |mut st: CcMockState| { st.counts.poll_modifies += 1u32 })
+    }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } { () }
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let (mode, gate): (u8, u8) = std.sync.Shared.with_mutex<CcMockState, (u8, u8)>(state, |mut st: CcMockState| -> (u8, u8) {
+            st.counts.poll_waits += 1u32
+            (st.poll_mode, st.gate)
+        })
+        if gate == 0u8 {
+            cc_fire_if(state, CC_HOOK_POLL_WAIT)
+        }
+        if cc_gate_get(state) == 3u8 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "cancel gate aborted")
+        }
+        if mode == CC_POLL_READY {
+            1u64
+        } else if mode == CC_POLL_EINTR {
+            fail std.sys.io_of(std.os.EINTR, "mock eintr")
+        } else {
+            0u64
+        }
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<CcMockState, ()>(state, |mut st: CcMockState| { st.counts.poll_closes += 1u32 })
+    }
+}
+
+priv layer CcMockNet(state: std.sync.Shared<std.sync.Mutex<CcMockState>>): std.sys.Net {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(77) }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let hook: u8 = std.sync.Shared.with_mutex<CcMockState, u8>(state, |mut st: CcMockState| -> u8 {
+            st.counts.connects += 1u32
+            st.hook
+        })
+        if hook == CC_HOOK_CONNECT_OK {
+            cc_fire_if(state, CC_HOOK_CONNECT_OK)
+            return std.os.from_raw(77)
+        }
+        if hook == CC_HOOK_CONNECT_REFUSED {
+            cc_fire_if(state, CC_HOOK_CONNECT_REFUSED)
+            fail std.sys.io_of(std.os.ECONNREFUSED, "mock refused")
+        }
+        if hook == CC_HOOK_CONNECT_TIMEOUT {
+            cc_fire_if(state, CC_HOOK_CONNECT_TIMEOUT)
+            fail std.sys.io(std.sys.IoKind.TimedOut, "mock timeout")
+        }
+        std.os.from_raw(77)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { () }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let wb: bool = std.sync.Shared.with_mutex<CcMockState, bool>(state, |mut st: CcMockState| -> bool {
+            st.counts.sends += 1u32
+            st.send_would_block
+        })
+        if wb {
+            std.sync.Shared.with_mutex<CcMockState, ()>(state, |mut st: CcMockState| {
+                st.hook = CC_HOOK_POLL_WAIT
+                st.poll_mode = CC_POLL_ZERO
+            })
+            fail std.sys.io(std.sys.IoKind.WouldBlock, "mock wb")
+        }
+        tx.len() - from
+    }
+    fn send_vectored2(_fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { a.len + b.len }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _spare: u64) -> u64 fails { std.sys.IoError } {
+        let hook: u8 = std.sync.Shared.with_mutex<CcMockState, u8>(state, |mut st: CcMockState| -> u8 { st.hook })
+        if hook == CC_HOOK_RECV_RESET {
+            cc_fire_if(state, CC_HOOK_RECV_RESET)
+            fail std.sys.io_of(std.os.ECONNRESET, "mock reset")
+        }
+        fail std.sys.io(std.sys.IoKind.WouldBlock, "mock recv wb")
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        std.sync.Shared.with_mutex<CcMockState, ()>(state, |mut st: CcMockState| { st.counts.closes += 1u32 })
+    }
+}
+
+priv fn cc_is_cancelled(err: ClientError) -> bool {
+    err is ClientError.Request { kind: RequestError.Cancelled, .. }
+}
+
+priv fn cc_run_client_cancel(state: std.sync.Shared<std.sync.Mutex<CcMockState>>, req: ClientRequest) -> bool
+    needs { Client, std.tasks.Tasks } {
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let canceler = fork {
+            let _ = cc_gate_wait_fire(state, CC_CANCEL_TIMEOUT_NS)
+            if cc_gate_get(state) == 1u8 {
+                tok.cancel()
+                cc_gate_set(state, 2u8)
+            }
+        }
+        let ok: bool = try { let _ = Client.execute(req)?; false } catch { err => cc_is_cancelled(err) }
+        let fired: bool = cc_gate_get(state) == 2u8
+        cc_gate_set(state, 3u8)
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+        ok && fired
+    }
+}
+
+test "client fetch aborts pre-cancelled and parent-cancelled scopes before lookup or dial" {
+    let state: std.sync.Shared<std.sync.Mutex<CcMockState>> = std.sync.Shared.new_mutex<CcMockState>(CcMockState {
+        addrs: ["93.184.216.34"],
+        fire_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        done_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    })
+    defer cc_release(state)
+    let server_name: tls.ServerName = tls.ServerName.parse("127.0.0.1")?
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        CcMockClock(state),
+        CcMockRoots(state),
+        CcMockLookup(state),
+        CcMockPoll(state),
+        CcMockNet(state),
+        std.sys.Random.Fixed,
+    } {
+        provide { ClientFetch(ClientFetchConfig.default()) } {
+            let ok: bool = scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                tok.cancel()
+                let https_err: bool = try {
+                    let _ = Client.get("https://example.test/")?
+                    false
+                } catch { err => cc_is_cancelled(err) }
+                let http_err: bool = try {
+                    let _ = Client.get("http://example.test/")?
+                    false
+                } catch { err => cc_is_cancelled(err) }
+                let nested_err: bool = scope {
+                    try {
+                        let _ = Client.get("https://example.test/nested")?
+                        false
+                    } catch { err => cc_is_cancelled(err) }
+                }
+                let counts_zero: bool = cc_state_counts(state) == CcCounts {}
+                let no_slots: bool = ClientFetchCtrl.open_body_count() == 0u64
+
+                // Pre-cancelled Socket.handshake closes hs without opening a poller.
+                let cfg = tls.ClientConfig {
+                    server_name: server_name.clone(),
+                    roots: tls.TrustStore.new(),
+                    alpn: [],
+                }
+                let hs = tls.io.Handshake.client_manual(move cfg, std.os.from_raw(78), sock_test_key(3), std.time.Timestamp { ns: 0 })
+                let hs_err: bool = try {
+                    let ts = Socket.handshake(move hs, 50_000u64)?
+                    ts.close_before(0u64)
+                    false
+                } catch {
+                    std.sys.IoError { kind, .. } => kind is .Other { code } && code == std.os.EINTR,
+                    tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+                }
+                let c_after: CcCounts = cc_state_counts(state)
+                https_err && http_err && nested_err && counts_zero && no_slots && hs_err && c_after.closes == 1u32 && c_after.poll_opens == 0u32
+            }
+            assert ok
+        }
+    }
+}
+
+test "fetch and client_fetch cancel across lookup, connect, retry, write, and body read" {
+    let state: std.sync.Shared<std.sync.Mutex<CcMockState>> = std.sync.Shared.new_mutex<CcMockState>(CcMockState {
+        addrs: ["93.184.216.1", "93.184.216.2"],
+        fire_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        done_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    })
+    defer cc_release(state)
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        CcMockClock(state),
+        CcMockRoots(state),
+        CcMockLookup(state),
+        CcMockPoll(state),
+        CcMockNet(state),
+        std.sys.Random.Fixed,
+    } {
+        provide { ClientFetch(ClientFetchConfig.default().with_allow_http(true)) } {
+            // A. Cancel during HostLookup.resolve skips connect.
+            cc_state_reset(state, 1_000u64, CC_HOOK_DNS, CC_POLL_READY)
+            assert cc_run_client_cancel(state, ClientRequest.get("http://example.test/dns"))
+            let ca = cc_state_counts(state)
+            assert ca.dns == 1u32 && ca.connects == 0u32 && ca.closes == 0u32 && ClientFetchCtrl.open_body_count() == 0u64
+
+            // B. Cancel during Net.connect returning Ok(fd) closes fd once and does not dial addrs[1].
+            cc_state_reset(state, 1_000u64, CC_HOOK_CONNECT_OK, CC_POLL_READY)
+            assert cc_run_client_cancel(state, ClientRequest.get("http://example.test/conn-ok"))
+            let cb = cc_state_counts(state)
+            assert cb.connects == 1u32 && cb.closes == 1u32 && cb.poll_opens == 0u32 && ClientFetchCtrl.open_body_count() == 0u64
+
+            // C. Cancel during Net.connect ECONNREFUSED prefers Cancelled and does not dial addrs[1].
+            cc_state_reset(state, 1_000u64, CC_HOOK_CONNECT_REFUSED, CC_POLL_READY)
+            assert cc_run_client_cancel(state, ClientRequest.get("http://example.test/conn-ref"))
+            let cc = cc_state_counts(state)
+            assert cc.connects == 1u32 && cc.closes == 0u32 && ClientFetchCtrl.open_body_count() == 0u64
+
+            // D. Cancel during Net.connect ETIMEDOUT prefers Cancelled over Timeout.
+            cc_state_reset(state, 1_000u64, CC_HOOK_CONNECT_TIMEOUT, CC_POLL_READY)
+            assert cc_run_client_cancel(state, ClientRequest.get("http://example.test/conn-to"))
+            let cd = cc_state_counts(state)
+            assert cd.connects == 1u32 && cd.closes == 0u32 && ClientFetchCtrl.open_body_count() == 0u64
+
+            // E. Cancel during retryable GET ECONNRESET does not retry and closes fd + poll once.
+            cc_state_reset(state, 1_000u64, CC_HOOK_RECV_RESET, CC_POLL_READY)
+            assert cc_run_client_cancel(state, ClientRequest.get("http://example.test/reset"))
+            let ce = cc_state_counts(state)
+            assert ce.connects == 1u32 && ce.closes == 1u32 && ce.poll_closes == 1u32 && ClientFetchCtrl.open_body_count() == 0u64
+
+            // F. Cancel during request write wait after WouldBlock closes fd + poll once without spinning.
+            cc_state_reset(state, 1_000u64, CC_HOOK_SEND_WB, CC_POLL_READY)
+            std.sync.Shared.with_mutex<CcMockState, ()>(state, |mut st: CcMockState| { st.send_would_block = true })
+            let post_req = ClientRequest {
+                method: Method.Post,
+                url: "http://example.test/post",
+                body: ClientBody.Text { data: "payload" },
+            }
+            assert cc_run_client_cancel(state, post_req)
+            let cf = cc_state_counts(state)
+            assert cf.connects == 1u32 && cf.closes == 1u32 && cf.poll_waits == 2u32 && cf.poll_closes == 1u32 && ClientFetchCtrl.open_body_count() == 0u64
+        }
+    }
+
+    // G. Client.read_body fails Cancelled on a cancelled scope while Client.close_body still frees the slot.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {
+        provide { RealNetSys } {
+            provide { LiteralLookup, LoopbackHttpNet, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+                provide { ClientFetch(ClientFetchConfig.default().with_allow_http(true)) } {
+                    let ok: bool = scope {
+                        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                        let opened_res = try Client.open(ClientRequest.get("http://93.184.216.34:8023/"))
+                        match move opened_res {
+                            .Err(_) => false,
+                            .Ok(opened) => {
+                                let (_, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+                                let first_ok: bool = cl_test_read_matches(mut body, 2u64, "fi", false)
+                                tok.cancel()
+                                let read_cancelled: bool = try {
+                                    let _ = Client.read_body(mut body, 8u64)?
+                                    false
+                                } catch { err => match err { ClientError.Request { method, url, kind: RequestError.Cancelled } => method == Method.Get && url == "http://93.184.216.34:8023/", _ => false } }
+                                let close_ok: bool = try { Client.close_body(move body)?; true } catch { ClientError.Request { .. } | ClientError.Response { .. } => false }
+                                first_ok && read_cancelled && close_ok && ClientFetchCtrl.open_body_count() == 0u64
+                            },
+                        }
+                    }
+                    assert ok
+                }
+            }
+        }
+    }
+}
+
+priv fn cc_wait_cancel_once(state: std.sync.Shared<std.sync.Mutex<CcMockState>>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let _ = cc_gate_wait_fire(state, CC_CANCEL_TIMEOUT_NS)
+            if cc_gate_get(state) == 1u8 {
+                tok.cancel()
+                cc_gate_set(state, 2u8)
+            }
+        }
+        let fd: std.os.Fd = std.os.from_raw(82)
+        defer { std.sys.Net.close(move fd) ?? () }
+        let poll: std.sys.Poller = std.sys.test_poller()
+        let events: Vec<std.sys.PollEvent> = []
+        let got: bool = try {
+            socket_wait_fd(fd.borrow(), mut poll, mut events, std.sys.Interest.of(.Readable), std.u64.MAX)? is .Cancelled
+        } catch { std.sys.IoError { .. } => false }
+        let fired: bool = cc_gate_get(state) == 2u8
+        cc_gate_set(state, 3u8)
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+        got && fired
+    }
+}
+
+priv fn cc_handshake_cancel_once(
+    state: std.sync.Shared<std.sync.Mutex<CcMockState>>,
+    move hs_poll: std.sys.Poller,
+    name: tls.ServerName,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let client = fetch_client(name, tls.TrustStore.new(), "http/1.1")
+    defer client.close()
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let _ = cc_gate_wait_fire(state, CC_CANCEL_TIMEOUT_NS)
+            if cc_gate_get(state) == 1u8 {
+                tok.cancel()
+                cc_gate_set(state, 2u8)
+            }
+        }
+        let fd: std.os.Fd = std.os.from_raw(84)
+        let got: bool = try {
+            let io = fetch_handshake(move fd, move hs_poll, client, "http/1.1", 60_000_000_000u64)?
+            socket_close(move io, true)
+            false
+        } catch { err => err is FetchError.Cancelled {} }
+        let fired: bool = cc_gate_get(state) == 2u8
+        cc_gate_set(state, 3u8)
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+        got && fired
+    }
+}
+
+test "socket_wait_fd and TLS close_before honor ambient scope cancellation immediately" {
+    let state: std.sync.Shared<std.sync.Mutex<CcMockState>> = std.sync.Shared.new_mutex<CcMockState>(CcMockState {
+        fire_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        done_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    })
+    defer cc_release(state)
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        CcMockClock(state),
+        CcMockPoll(state),
+        CcMockNet(state),
+        std.sys.Random.Fixed,
+    } {
+        // Pre-cancelled wins over an already-expired deadline without modify_fd or wait.
+        cc_state_reset(state, 1_000u64, CC_HOOK_NONE, CC_POLL_READY)
+        let pre_sock: Socket = Socket.from_fd(std.os.from_raw(81))?
+        defer pre_sock.close()
+        let pre_ok: bool = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            tok.cancel()
+            let fd: std.os.Fd = std.os.from_raw(80)
+            defer { std.sys.Net.close(move fd) ?? () }
+            let poll: std.sys.Poller = std.sys.test_poller()
+            let events: Vec<std.sys.PollEvent> = []
+            let w_ok: bool = try {
+                socket_wait_fd(fd.borrow(), mut poll, mut events, std.sys.Interest.of(.Readable), 500u64)? is .Cancelled
+            } catch { std.sys.IoError { .. } => false }
+            let dst: std.bytes.Bytes = std.bytes.Bytes.new()
+            let r_ok: bool = try { let _ = pre_sock.read(mut dst, 8u64, 500u64)?; false } catch {
+                std.sys.IoError { kind, .. } => kind is .Other { code } && code == std.os.EINTR,
+                tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+            }
+            let wr_ok: bool = try { pre_sock.write_all(b"x", 500u64)?; false } catch {
+                std.sys.IoError { kind, .. } => kind is .Other { code } && code == std.os.EINTR,
+                tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+            }
+            let c: CcCounts = cc_state_counts(state)
+            w_ok && r_ok && wr_ok && c.poll_modifies == 0u32 && c.poll_waits == 0u32
+        }
+        assert pre_ok
+
+        // Cancelled during Poll.wait returning 0, 1 (readiness), or EINTR exits in 1 wait as Cancelled.
+        for mode in [CC_POLL_ZERO, CC_POLL_READY, CC_POLL_EINTR] {
+            cc_state_reset(state, 1_000u64, CC_HOOK_POLL_WAIT, mode)
+            assert cc_wait_cancel_once(state) && cc_state_counts(state).poll_waits == 1u32
+        }
+
+        // TLS close_before(u64.MAX) skips shutdown_write when scope is cancelled.
+        cc_state_reset(state, 1_000u64, CC_HOOK_NONE, CC_POLL_ZERO)
+        let session = sock_test_tls_client_session()?
+        let wire = tls.io.Wire.new(std.os.from_raw(83))
+        let ts = Socket.from_tls(tls.io.Stream.from_session(move wire, move session, .None))?
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            tok.cancel()
+            ts.close_before(std.u64.MAX)
+        }
+        let ctls: CcCounts = cc_state_counts(state)
+        assert ctls.closes == 1u32 && ctls.poll_waits == 0u32 && ctls.poll_closes == 1u32 && ctls.sends == 0u32
+
+        // fetch_handshake cancelled mid-wait closes fd and poller once.
+        cc_state_reset(state, 1_000u64, CC_HOOK_POLL_WAIT, CC_POLL_ZERO)
+        let name = tls.ServerName.parse("example.test")?
+        let hs_poll: std.sys.Poller = std.sys.Poll.open()?
+        assert cc_handshake_cancel_once(state, move hs_poll, name)
+        let chs: CcCounts = cc_state_counts(state)
+        assert chs.closes == 1u32 && chs.poll_closes == 1u32
+    }
+}
+
+@derive(Copy)
+priv struct CcPollSpyState {
+    open_calls: u64 = 0u64,
+    close_calls: u64 = 0u64,
+    wait_calls: u64 = 0u64,
+    in_wait: bool = false,
+    max_timeout_ns: u64 = 0u64,
+}
+
+priv fn cc_spy_release(move s: std.sync.Shared<std.sync.Mutex<CcPollSpyState>>) {
+    std.sync.Shared.release_mutex<CcPollSpyState>(move s)
+}
+
+priv fn cc_spy_reset(s: std.sync.Shared<std.sync.Mutex<CcPollSpyState>>) {
+    std.sync.Shared.with_mutex<CcPollSpyState, ()>(s, |mut st: CcPollSpyState| {
+        st.open_calls = 0u64
+        st.close_calls = 0u64
+        st.wait_calls = 0u64
+        st.in_wait = false
+        st.max_timeout_ns = 0u64
+    })
+}
+
+priv fn cc_spy_stats(s: std.sync.Shared<std.sync.Mutex<CcPollSpyState>>) -> (u64, u64, u64, u64) {
+    std.sync.Shared.with_mutex<CcPollSpyState, (u64, u64, u64, u64)>(s, |mut st: CcPollSpyState| -> (u64, u64, u64, u64) {
+        (st.open_calls, st.close_calls, st.wait_calls, st.max_timeout_ns)
+    })
+}
+
+priv shareable service CcBasePoll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError };
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError };
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError };
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError };
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError };
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError };
+}
+
+priv layer CcBasePollSys: CcBasePoll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { std.sys.Poll.deregister(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+}
+
+priv layer CcSpyPoll(spy: std.sync.Shared<std.sync.Mutex<CcPollSpyState>>): std.sys.Poll needs { CcBasePoll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let p = CcBasePoll.open()?
+        std.sync.Shared.with_mutex<CcPollSpyState, ()>(spy, |mut st: CcPollSpyState| { st.open_calls += 1u64 })
+        p
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        CcBasePoll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        CcBasePoll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { CcBasePoll.deregister(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<CcPollSpyState, ()>(spy, |mut st: CcPollSpyState| {
+            st.wait_calls += 1u64
+            st.in_wait = true
+            match timeout_ns {
+                .Some(ns) => if ns > st.max_timeout_ns { st.max_timeout_ns = ns },
+                .None => st.max_timeout_ns = std.u64.MAX,
+            }
+        })
+        defer std.sync.Shared.with_mutex<CcPollSpyState, ()>(spy, |mut st: CcPollSpyState| { st.in_wait = false })
+        CcBasePoll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<CcPollSpyState, ()>(spy, |mut st: CcPollSpyState| { st.close_calls += 1u64 })
+        CcBasePoll.close(mut p)?
+    }
+}
+
+priv fn cc_wait_until_blocked(spy: std.sync.Shared<std.sync.Mutex<CcPollSpyState>>, min_waits: u64, tok: std.tasks.CancelToken) -> bool
+    needs { std.tasks.Tasks } {
+    loop (spins: u64 = 0u64) {
+        let ready: bool = std.sync.Shared.with_mutex<CcPollSpyState, bool>(spy, |mut st: CcPollSpyState| -> bool {
+            st.wait_calls >= min_waits && st.in_wait
+        })
+        if ready { break true }
+        if spins >= 2_000u64 { break false }
+        let _ = tok.wait_timeout(1_000_000u64)
+        continue(spins + 1u64)
+    }
+}
+
+priv fn cc_peer_read_some(peer: std.os.Fd, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(peer, true)?
+    let poll = prepare_poller(peer.borrow(), std.sys.Interest.of(.Readable))?
+    defer fetch_close_poll(mut poll)
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.new()
+    loop {
+        match socket_wait_fd(peer.borrow(), mut poll, mut events, std.sys.Interest.of(.Readable), deadline)? {
+            .Ready => (),
+            .TimedOut => fail std.sys.io(std.sys.IoKind.TimedOut, "peer read timed out"),
+            .Cancelled => fail std.sys.io(std.sys.IoKind.Other { code: std.os.EINTR }, "peer read cancelled"),
+        }
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(peer, mut buf, 4096u64)?) } catch {
+            err => if socket_is_retryable(err) { .None } else { fail err },
+        }
+        if got is .Some(n) { break n }
+    }
+}
+
+test "ClientFetch cancels promptly over live loopback during header read, body read, and TLS handshake" {
+    let spy: std.sync.Shared<std.sync.Mutex<CcPollSpyState>> = std.sync.Shared.new_mutex<CcPollSpyState>(CcPollSpyState {})
+    defer cc_spy_release(spy)
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        provide { CcBasePollSys } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+
+            for (url, reply_prefix, min_waits, max_waits) in [
+                ("http://127.0.0.1:${port}/hdr", "", 2u64, 4u64),
+                ("http://127.0.0.1:${port}/body", "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello", 3u64, 6u64),
+                ("https://127.0.0.1:${port}/tls", "", 1u64, 4u64),
+            ] {
+                cc_spy_reset(spy)
+                let cfg = ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                let long_to = ClientTimeout { connect_ms: 60_000u64, headers_ms: 60_000u64, idle_ms: 60_000u64, total_ms: 60_000u64 }
+                let dl = read_deadline(std.sys.Clock.now(), 5_000u64)
+                let req_url: str = url.clone()
+                let (client_ok, peer_opt) = scope {
+                    let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    let worker = fork {
+                        provide { CcSpyPoll(spy) } {
+                            provide { ClientFetch(cfg) } {
+                                let req = ClientRequest.get(req_url).with_timeout(long_to)
+                                let got: bool = try { let _ = Client.execute(req)?; false } catch { err => cc_is_cancelled(err) }
+                                got && ClientFetchCtrl.open_body_count() == 0u64
+                            }
+                        }
+                    }
+                    let peer_res: Option<std.os.Fd> = try { .Some(sock_test_accept_before(listener, dl)?) } catch { std.sys.IoError { .. } => .None }
+                    match move peer_res {
+                        .None => {
+                            tok.cancel()
+                            let _ = std.tasks.Task.join_ok<bool>(move worker)
+                            (false, Option<std.os.Fd>.None)
+                        },
+                        .Some(peer) => {
+                            let _ = try cc_peer_read_some(peer, dl)
+                            if reply_prefix.len() > 0u64 {
+                                let _ = cc_wait_until_blocked(spy, 2u64, tok)
+                                let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+                                payload.push_str(reply_prefix)
+                                let _ = try std.sys.Net.send(peer, payload.view_of())
+                            }
+                            let blocked: bool = cc_wait_until_blocked(spy, min_waits, tok)
+                            let t0: u64 = std.sys.Clock.now()
+                            tok.cancel()
+                            let w_ok: bool = std.tasks.Task.join_ok<bool>(move worker)
+                            let elapsed: u64 = std.sys.Clock.now() - t0
+                            (blocked && w_ok && elapsed < 2_000_000_000u64, Option.Some(move peer))
+                        },
+                    }
+                }
+                let eof: bool = match move peer_opt {
+                    .Some(peer) => {
+                        defer std.sys.Net.close_quiet(move peer)
+                        let eof_dl = read_deadline(std.sys.Clock.now(), 2_000u64)
+                        try { cc_peer_read_some(peer, eof_dl)? == 0u64 } catch { std.sys.IoError { .. } => false }
+                    },
+                    .None => false,
+                }
+                let stats = cc_spy_stats(spy)
+                assert client_ok && eof && stats.0 == 1u64 && stats.1 == 1u64 && stats.2 <= max_waits && stats.3 > 1_000_000_000u64
+            }
+        }
+    }
+}
+
+test "client_fetch_read preserves live request method and url on cancel without leaking closed or foreign slots" {
+    let st: ClientFetchState = client_fetch_state_new()
+    let .Some((cap, slot, gen)) = client_fetch_alloc_slot(mut st, Method.Post, "https://example.test/upload", b"payload".to_vec()) else {
+        assert false
+        return
+    }
+    let live_err = client_fetch_read_locked(mut st, cap.id(), slot, gen, 4u64, true)
+    assert match live_err {
+        .Err(ClientError.Request { method, url, kind: RequestError.Cancelled }) => method == Method.Post && url == "https://example.test/upload",
+        _ => false,
+    }
+    let foreign_err = client_fetch_read_locked(mut st, cap.id() + 1u64, slot, gen, 4u64, true)
+    assert match foreign_err {
+        .Err(ClientError.Request { method, url, kind: RequestError.Cancelled }) => method == Method.Get && url == "",
+        _ => false,
+    }
+    assert client_fetch_close_locked(mut st, cap.id(), slot, gen) is .None
+    let closed_err = client_fetch_read_locked(mut st, cap.id(), slot, gen, 4u64, true)
+    assert match closed_err {
+        .Err(ClientError.Request { method, url, kind: RequestError.Cancelled }) => method == Method.Get && url == "",
+        _ => false,
+    }
+    let .Some((cap2, slot2, gen2)) = client_fetch_alloc_slot(mut st, Method.Delete, "https://example.test/item", b"ok".to_vec()) else {
+        assert false
+        return
+    }
+    assert slot2 == slot && gen2 != gen
+    let reused_err = client_fetch_read_locked(mut st, cap2.id(), slot2, gen2, 4u64, true)
+    assert match reused_err {
+        .Err(ClientError.Request { method, url, kind: RequestError.Cancelled }) => method == Method.Delete && url == "https://example.test/item",
+        _ => false,
+    }
+    let stale_err = client_fetch_read_locked(mut st, cap.id(), slot, gen, 4u64, true)
+    assert match stale_err {
+        .Err(ClientError.Request { method, url, kind: RequestError.Cancelled }) => method == Method.Get && url == "",
+        _ => false,
+    }
+    // Uncancelled path still returns bytes for live slots and rejects foreign issuers.
+    let ok_chunk = client_fetch_read_locked(mut st, cap2.id(), slot2, gen2, 4u64, false)
+    assert match ok_chunk {
+        .Ok(chunk) => chunk.data == b"ok" && chunk.done,
+        _ => false,
+    }
+    let uncancelled_foreign = client_fetch_read_locked(mut st, cap2.id() + 1u64, slot2, gen2, 4u64, false)
+    assert match uncancelled_foreign {
+        .Err(ClientError.Request { kind: RequestError.Cancelled, .. }) => false,
+        .Err(_) => true,
+        _ => false,
+    }
+    client_fetch_state_drop(move st)
+    // Public Client.read_body entry (client_fetch_read_handle) also prefers Cancelled over foreign-handle errors.
+    let store = std.sync.Mutex.new<ClientFetchState>(client_fetch_state_new())
+    let foreign_cap: BodyMintCap = next_client_issuer()
+    let foreign_handle: BodyHandle = BodyHandle.mint(foreign_cap, 0u32, 1u32)
+    let foreign_uncancelled: bool = try {
+        let _ = client_fetch_read_handle(store, foreign_handle, 4u64)?
+        false
+    } catch {
+        err => !cc_is_cancelled(err)
+    }
+    let foreign_cancelled: bool = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            tok.cancel()
+            try {
+                let _ = client_fetch_read_handle(store, foreign_handle, 4u64)?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Request { method, url, kind: RequestError.Cancelled } => method == Method.Get && url == "",
+                    _ => false,
+                }
+            }
+        }
+    }
+    let _ = BodyHandle.unpack(foreign_cap, move foreign_handle)
+    client_fetch_state_shutdown(move store)
+    assert foreign_uncancelled && foreign_cancelled
+}
+
+test "client fetch cancels during root load before returning InvalidUrl for invalid HTTPS host" {
+    let state: std.sync.Shared<std.sync.Mutex<CcMockState>> = std.sync.Shared.new_mutex<CcMockState>(CcMockState {
+        addrs: ["93.184.216.34"],
+        fire_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        done_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    })
+    defer cc_release(state)
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        CcMockClock(state),
+        CcMockRoots(state),
+        CcMockLookup(state),
+        CcMockPoll(state),
+        CcMockNet(state),
+        std.sys.Random.Fixed,
+    } {
+        provide { ClientFetch(ClientFetchConfig.default()) } {
+            // Uncancelled: root load succeeds, then the invalid HTTPS host is refused as InvalidUrl.
+            cc_state_reset(state, 1_000u64, CC_HOOK_NONE, CC_POLL_READY)
+            let invalid_ok: bool = try {
+                let _ = Client.get("https://0177.0.0.1/")?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Request { method, url, kind: RequestError.InvalidUrl { .. } } => method == Method.Get && url == "https://0177.0.0.1/",
+                    _ => false,
+                },
+            }
+            let cu: CcCounts = cc_state_counts(state)
+            assert invalid_ok && cu.roots == 1u32 && cu.dns == 0u32 && cu.connects == 0u32
+        }
+        // Fresh adapter so roots are not cached from the uncancelled request.
+        provide { ClientFetch(ClientFetchConfig.default()) } {
+            // Cancelled during root load: cancellation wins before the BadUrl check and dialing.
+            cc_state_reset(state, 1_000u64, CC_HOOK_ROOTS, CC_POLL_READY)
+            assert cc_run_client_cancel(state, ClientRequest.get("https://0177.0.0.1/"))
+            let cr: CcCounts = cc_state_counts(state)
+            assert cr.roots == 1u32 && cr.dns == 0u32 && cr.connects == 0u32 && ClientFetchCtrl.open_body_count() == 0u64
+        }
+    }
+}

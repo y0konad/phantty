@@ -1,0 +1,1517 @@
+/// `http.Conn` driven as data: a test appends bytes to `c.rx` and calls `received_service` with a clock
+/// reading, says how many bytes went out with `wrote`, moves the clock with `tick`, and reads
+/// `c.tx` and `c.phase()`. No socket and no layer.
+namespace http
+
+/// The test app: `GET /` greets and `POST /echo` answers the request's body; it counts what it
+/// answered.
+@derive(Copy)
+pub struct Echo {
+    pub hits: u64,
+}
+
+priv service EchoCtrl {
+    fn hits() -> u64;
+}
+
+priv layer EchoLayer: App, EchoCtrl {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/", 0u32)?
+        b.add(Method.Post, "/echo", 1u32)?
+    }
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        let _ = count.fetch_add(1, std.sync.Ordering.AcqRel)
+        if req.route_id() == 0u32 {
+            Response.text(200, move "hello\n")
+        } else {
+            let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+            Response.text(200, move body)
+        }
+    }
+    fn hits() -> u64 { std.sync.Atomic.load(count, std.sync.Ordering.Acquire) }
+}
+
+priv fn received_echo(mut c: Conn, mut app: Echo, _routes: Vec<Endpoint>, cfg: Config, now: Now) {
+    provide { EchoLayer } {
+        let router: Router = must_compile_app()
+        received_service(mut c, router, cfg, now)
+        app.hits = app.hits + EchoCtrl.hits()
+    }
+}
+
+priv fn echo_routes() -> Vec<Endpoint> {
+    [get_route("/"), post_route("/echo")]
+}
+
+/// The clocks `ms` after the connection opened, which was Mon, 02 Nov 2026 23:15:04 GMT.
+priv fn at(ms: u64) -> Now {
+    Now { ms, date: date_header(std.time.Timestamp { ns: 1793661304000000000 + ms.to_i64() * 1000000 }) }
+}
+
+/// The head of a `200` answered in the connection's first second with a body of `len` bytes.
+priv fn ok_head(len: u64) -> str {
+    "HTTP/1.1 200 OK\r\nDate: Mon, 02 Nov 2026 23:15:04 GMT\r\nContent-Type: text/plain\r\nContent-Length: ${len}\r\n\r\n"
+}
+
+/// What `c` still has to send, as text.
+priv fn unsent(c: Conn) -> str {
+    {
+        let all: [u8] = c.tx.view_of()
+        std.bytes.to_str(all[c.sent..all.len]) ?? ""
+    }
+}
+
+/// How many responses `text` holds.
+priv fn responses(text: str) -> u64 {
+    text.split("HTTP/1.1 ").len() - 1
+}
+
+/// `bytes` arrive at `ms`, as a shell's read leaves them.
+priv fn feed(mut c: Conn, mut app: Echo, bytes: str, ms: u64) {
+    c.rx.push_str(bytes)
+    received_echo(mut c, mut app, echo_routes(), Config {}, at(ms))
+}
+
+/// Everything `c` has to send goes out at `ms`.
+priv fn write_out(mut c: Conn, ms: u64) {
+    let n: u64 = c.tx.len() - c.sent
+    wrote(mut c, n, Config {}, ms)
+}
+
+/// `raw` is refused with `status` once, however often the connection is asked again, and the
+/// connection closes behind that one response.
+priv fn refused_once(raw: str, status: str) -> bool {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, raw, 10)
+    let first: str = unsent(c)
+    let told: bool = responses(first) == 1 && first.starts_with("HTTP/1.1 ${status}\r\n") && first.contains("Connection: close\r\n") && c.phase() == Phase.Writing { keep: false, until_ms: 30010 }
+    feed(mut c, mut app, "", 20)
+    feed(mut c, mut app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 30)
+    let once: bool = unsent(c) == first && c.rx.len() == 0
+    write_out(mut c, 40)
+    let closing: bool = c.phase() == Phase.Closing { until_ms: 2040 } && interest(c) == Interest.Read
+    feed(mut c, mut app, raw, 50)
+    told && once && closing && c.tx.len() == 0 && c.rx.len() == 0 && app.hits == 0
+}
+
+test "a refused request is answered once and the connection closes" {
+    assert refused_once("PURGE / HTTP/1.1\r\nHost: x\r\n\r\n", "501 Not Implemented")
+    assert refused_once("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", "501 Not Implemented")
+    assert refused_once("GET / HTTP/1.1\r\n\r\n", "400 Bad Request")
+    assert refused_once("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", "400 Bad Request")
+    assert refused_once("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n12345", "400 Bad Request")
+    assert refused_once("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1048577\r\n\r\n", "413 Content Too Large")
+}
+
+test "a chunked request body is decoded in place and the next pipelined request still runs" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", 5)
+    let out: str = unsent(c)
+    assert responses(out) == 2 && out.contains("\r\n\r\nhello world") && out.ends_with("\r\n\r\nhello\n")
+    assert app.hits == 2 && c.phase() == Phase.Writing { keep: true, until_ms: 30005 }
+}
+
+test "a chunked body over max_body is refused 413 and a malformed chunk 400" {
+    let app = Echo { hits: 0 }
+    let small = Config { max_body: 8 }
+    let big = Conn.open(small, 0)
+    big.rx.push_str("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n")
+    received_echo(mut big, mut app, echo_routes(), small, at(5))
+    assert unsent(big).starts_with("HTTP/1.1 413 Content Too Large\r\n") && app.hits == 0
+    let bad = Conn.open(Config {}, 0)
+    feed(mut bad, mut app, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 5)
+    assert unsent(bad).starts_with("HTTP/1.1 400 Bad Request\r\n") && app.hits == 0
+}
+
+test "a 404 keeps the connection and the request after it is answered" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, "GET /nowhere HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", 5)
+    let out: str = unsent(c)
+    assert responses(out) == 2
+    assert out.starts_with("HTTP/1.1 404 Not Found\r\n") && out.ends_with("\r\n\r\nhello\n")
+    assert !out.contains("Connection: close")
+    assert c.phase() == Phase.Writing { keep: true, until_ms: 30005 }
+    write_out(mut c, 7)
+    assert c.phase() == Phase.Reading { until_ms: 60007 }
+    assert app.hits == 1
+}
+
+test "a request that asks to close is the last one answered" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", 5)
+    let out: str = unsent(c)
+    assert responses(out) == 1 && out.contains("Connection: close\r\n")
+    assert c.phase() == Phase.Writing { keep: false, until_ms: 30005 }
+    assert c.rx.len() == 0 && app.hits == 1
+    write_out(mut c, 7)
+    assert c.phase() == Phase.Closing { until_ms: 2007 }
+}
+
+test "a HEAD gets no body, so the next response starts right after its headers" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, "HEAD / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", 5)
+    assert unsent(c) == "${ok_head(6)}${ok_head(6)}hello\n"
+    assert app.hits == 2
+}
+
+test "each answer carries the Date of the turn that wrote it" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 0)
+    assert unsent(c).contains("\r\nDate: Mon, 02 Nov 2026 23:15:04 GMT\r\n")
+    write_out(mut c, 1)
+    feed(mut c, mut app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 2000)
+    assert unsent(c).contains("\r\nDate: Mon, 02 Nov 2026 23:15:06 GMT\r\n")
+    assert !unsent(c).contains("23:15:04")
+}
+
+priv fn two_requests() -> str {
+    "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nping!GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+}
+
+test "pipelined requests are answered in order and the connection reads on" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, two_requests(), 5)
+    assert unsent(c) == "${ok_head(5)}ping!${ok_head(6)}hello\n"
+    assert c.phase() == Phase.Writing { keep: true, until_ms: 30005 } && interest(c) == Interest.Write
+    write_out(mut c, 9)
+    assert c.phase() == Phase.Reading { until_ms: 60009 } && interest(c) == Interest.Read
+    assert c.rx.len() == 0 && c.tx.len() == 0 && c.sent == 0
+}
+
+/// Everything a connection writes when `bytes` arrive as one piece of `first` bytes and then
+/// pieces of `step`, each piece's answers going out before the next arrives; `""` unless it
+/// ends reading on, with nothing left over and both requests answered.
+priv fn served(bytes: str, first: u64, step: u64) -> str {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    let out: str = ""
+    loop (from: u64 = 0, to: u64 = first) {
+        let end: u64 = if to < bytes.len { to } else { bytes.len }
+        feed(mut c, mut app, bytes[from..end], 1)
+        out.push(unsent(c))
+        write_out(mut c, 1)
+        if end < bytes.len { continue(end, end + step) } else { break }
+    }
+    let done: bool = c.phase() == Phase.Reading { until_ms: 60001 } && c.rx.len() == 0 && app.hits == 2
+    if done { out } else { "" }
+}
+
+test "a message split at any byte is answered as the whole one is" {
+    let msg: str = two_requests()
+    let whole: str = served(msg, msg.len, 1)
+    assert whole == "${ok_head(5)}ping!${ok_head(6)}hello\n"
+    let n: u64 = msg.len
+    assert (for cut in 1..n { if served(msg, cut, n) != whole { break false } } else { true })
+}
+
+test "a message arriving a few bytes at a time is answered as the whole one is" {
+    let msg: str = two_requests()
+    let whole: str = served(msg, msg.len, 1)
+    assert served(msg, 1, 1) == whole
+    assert served(msg, 2, 3) == whole
+    assert served(msg, 7, 19) == whole
+    assert served(msg, 40, 13) == whole
+}
+
+test "bytes that arrive while answers go out wait for the next turn" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 0)
+    feed(mut c, mut app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 1)
+    assert responses(unsent(c)) == 1 && c.rx.len() > 0 && app.hits == 1
+    write_out(mut c, 2)
+    feed(mut c, mut app, "", 3)
+    assert responses(unsent(c)) == 1 && c.rx.len() == 0 && app.hits == 2
+}
+
+test "a request left unfinished at its deadline is told 408 once and the connection closes" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, "GET / HTT", 100)
+    feed(mut c, mut app, "P/1.1\r\nHo", 59000)
+    assert c.phase() == Phase.Reading { until_ms: 60000 } && c.tx.len() == 0
+    tick(mut c, Config {}, at(59999))
+    assert c.phase() == Phase.Reading { until_ms: 60000 } && c.tx.len() == 0
+    tick(mut c, Config {}, at(60000))
+    let out: str = unsent(c)
+    assert responses(out) == 1 && out.starts_with("HTTP/1.1 408 Request Timeout\r\n") && out.contains("Connection: close\r\n")
+    assert c.phase() == Phase.Writing { keep: false, until_ms: 90000 } && c.rx.len() == 0
+    tick(mut c, Config {}, at(60001))
+    assert unsent(c) == out
+    write_out(mut c, 60002)
+    assert c.phase() == Phase.Closing { until_ms: 62002 }
+    tick(mut c, Config {}, at(62001))
+    assert c.phase() == Phase.Closing { until_ms: 62002 }
+    tick(mut c, Config {}, at(62002))
+    assert c.phase() == Phase.Closed && interest(c) == Interest.Nothing
+    assert app.hits == 0
+}
+
+test "an idle connection past its deadline closes without a word" {
+    let app = Echo { hits: 0 }
+    let fresh = Conn.open(Config {}, 0)
+    tick(mut fresh, Config {}, at(60000))
+    assert fresh.phase() == Phase.Closed && fresh.tx.len() == 0
+    let kept = Conn.open(Config {}, 0)
+    feed(mut kept, mut app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 10)
+    write_out(mut kept, 20)
+    tick(mut kept, Config {}, at(60019))
+    assert kept.phase() == Phase.Reading { until_ms: 60020 }
+    tick(mut kept, Config {}, at(60020))
+    assert kept.phase() == Phase.Closed && kept.tx.len() == 0
+}
+
+/// `read_progress_ms` times a request that is arriving, never the silence before one: a fresh
+/// accept and an idle keep-alive wait the whole `idle_ms`, while a partly buffered request (read
+/// straight in, or left in `rx` by a pipelined answer) arms the step deadline at once.
+test "read_progress_ms arms only once a request is partly buffered" {
+    let cfg = Config { idle_ms: 120, read_progress_ms: 30 }
+    let app = Echo { hits: 0 }
+
+    let fresh = Conn.open(cfg, 0)
+    assert fresh.phase() == Phase.Reading { until_ms: 120 }
+    tick(mut fresh, cfg, at(50))
+    assert fresh.phase() == Phase.Reading { until_ms: 120 } && fresh.tx.len() == 0
+    tick(mut fresh, cfg, at(119))
+    assert fresh.phase() == Phase.Reading { until_ms: 120 }
+    tick(mut fresh, cfg, at(120))
+    assert fresh.phase() == Phase.Closed && fresh.tx.len() == 0 && !unsent(fresh).contains("408")
+
+    // Kept alive with nothing buffered: idle_ms from the last answer going out, not read_progress_ms.
+    let kept = Conn.open(cfg, 0)
+    kept.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_echo(mut kept, mut app, echo_routes(), cfg, at(10))
+    assert kept.phase() == Phase.Writing { keep: true, until_ms: 30010 }
+    wrote(mut kept, kept.tx.len(), cfg, 20)
+    assert kept.phase() == Phase.Reading { until_ms: 140 } && app.hits == 1
+    tick(mut kept, cfg, at(50))
+    assert kept.phase() == Phase.Reading { until_ms: 140 } && kept.tx.len() == 0
+    tick(mut kept, cfg, at(139))
+    assert kept.phase() == Phase.Reading { until_ms: 140 }
+    tick(mut kept, cfg, at(140))
+    assert kept.phase() == Phase.Closed && !unsent(kept).contains("408")
+
+    // The first request byte arms the step deadline, so 30 ms of silence past it is a 408.
+    let part = Conn.open(cfg, 0)
+    part.rx.push_str("GET / HT")
+    received_echo(mut part, mut app, echo_routes(), cfg, at(10))
+    assert part.phase() == Phase.Reading { until_ms: 40 } && part.tx.len() == 0 && app.hits == 1
+    tick(mut part, cfg, at(39))
+    assert part.phase() == Phase.Reading { until_ms: 40 } && part.tx.len() == 0
+    tick(mut part, cfg, at(40))
+    assert unsent(part).starts_with("HTTP/1.1 408 ") && part.phase() is Phase.Writing { keep: false, .. }
+
+    // A partial next request left buffered by a pipelined answer arms the step deadline as it drains.
+    let piped = Conn.open(cfg, 0)
+    piped.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HT")
+    received_echo(mut piped, mut app, echo_routes(), cfg, at(1))
+    assert piped.phase() == Phase.Writing { keep: true, until_ms: 30001 } && piped.rx.len() > piped.at
+    wrote(mut piped, piped.tx.len(), cfg, 2)
+    assert piped.phase() == Phase.Reading { until_ms: 32 } && piped.rx.len() > piped.at
+    tick(mut piped, cfg, at(31))
+    assert piped.phase() == Phase.Reading { until_ms: 32 }
+    tick(mut piped, cfg, at(32))
+    assert unsent(piped).starts_with("HTTP/1.1 408 ") && piped.phase() is Phase.Writing { keep: false, .. }
+}
+
+test "a deadline belongs to its phase and ends with it" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 59000)
+    assert c.phase().deadline() == Option<u64>.Some { value: 89000 }
+    tick(mut c, Config {}, at(60000))
+    assert c.phase() == Phase.Writing { keep: true, until_ms: 89000 } && responses(unsent(c)) == 1
+    write_out(mut c, 61000)
+    assert c.phase().deadline() == Option<u64>.Some { value: 121000 }
+    c.hung_up()
+    assert c.phase().deadline() == Option<u64>.None
+}
+
+test "a peer that stops reading is dropped at the write deadline" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 0)
+    let all: u64 = c.tx.len()
+    wrote(mut c, 10, Config {}, 5)
+    assert c.phase() == Phase.Writing { keep: true, until_ms: 30000 } && c.sent == 10 && c.tx.len() == all
+    wrote(mut c, 1, Config {}, 29000)
+    assert c.phase() == Phase.Writing { keep: true, until_ms: 30000 } && c.sent == 11 && interest(c) == Interest.Write
+    tick(mut c, Config {}, at(29999))
+    assert interest(c) == Interest.Write
+    tick(mut c, Config {}, at(30000))
+    assert c.phase() == Phase.Closed && interest(c) == Interest.Nothing
+}
+
+test "a closing connection drops what arrives and ends when the peer closes" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, "GET / HTTP/1.0\r\n\r\n", 0)
+    write_out(mut c, 1)
+    assert c.phase() == Phase.Closing { until_ms: 2001 }
+    feed(mut c, mut app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 2)
+    assert c.rx.len() == 0 && c.tx.len() == 0 && app.hits == 1
+    c.hung_up()
+    assert c.phase() == Phase.Closed
+}
+
+/// One `GET /` of exactly 100 bytes.
+priv fn get_100() -> str {
+    "GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: pipelined-burst\r\nAccept: */*\r\nX-Pad: pppppppppppp\r\n\r\n"
+}
+
+/// At `assert c.moved == 3120`: a megabyte of 100-byte requests, read 16 KB at a time, moves
+/// 3,120 bytes making room: after each read the unfinished request at the end (under 100 bytes)
+/// moves to the front, once. Dropping each request as it was answered moved 85,873,796 bytes,
+/// 82 times the bytes received (8aceca0a, this test before the read cursor).
+test "a megabyte of pipelined requests is all answered, and the bytes moved are counted" {
+    let burst: str = ""
+    for _i: u64 in 0..10486 {
+        burst.push(get_100())
+    }
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    let answers: u64 = loop (from: u64 = 0, seen: u64 = 0) {
+        if from >= burst.len { break seen }
+        let end: u64 = if from + 16384 < burst.len { from + 16384 } else { burst.len }
+        feed(mut c, mut app, burst[from..end], 1)
+        let n: u64 = responses(unsent(c))
+        write_out(mut c, 1)
+        continue(end, seen + n)
+    }
+    assert get_100().len == 100 && burst.len == 1048600
+    assert answers == 10486 && app.hits == 10486
+    assert c.phase() == Phase.Reading { until_ms: 60001 } && c.rx.len() == 0
+    assert c.moved == 3120
+}
+
+test "two hundred pipelined requests in one read are answered without moving a byte" {
+    let burst: str = ""
+    for _i: u64 in 0..200 {
+        burst.push(get_100())
+    }
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, burst, 1)
+    assert responses(unsent(c)) == 200 && app.hits == 200
+    assert c.rx.len() == 0 && c.at == 0 && c.moved == 0
+}
+
+test "the answered front of the buffer is dropped once less than half is left" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    let get: str = get_100()
+    feed(mut c, mut app, "${get}${get[0..99]}", 1)
+    assert c.at == 0 && c.rx.len() == 99 && c.moved == 99
+    write_out(mut c, 2)
+    feed(mut c, mut app, "\n${get[0..60]}", 3)
+    assert c.at == 0 && c.rx.len() == 60 && c.moved == 159
+    write_out(mut c, 4)
+    feed(mut c, mut app, "${get[60..100]}POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 200\r\n\r\n${get}", 5)
+    assert c.at == 100 && c.rx.len() == 253 && c.moved == 159
+    assert app.hits == 3
+}
+
+test "an idle keep-alive connection drops the buffers its exchange grew" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    c.rx.reserve(16384)
+    let body: str = ""
+    for _i: u64 in 0..4096 {
+        body.push("a")
+    }
+    feed(mut c, mut app, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.len}\r\n\r\n${body}", 1)
+    assert app.hits == 1 && c.phase() == Phase.Writing { keep: true, until_ms: 30001 }
+    assert c.rx.cap() >= 16384 && c.tx.cap() > IDLE_CAP
+    write_out(mut c, 2)
+    assert c.phase() == Phase.Reading { until_ms: 60002 }
+    assert c.rx.len() == 0 && c.rx.cap() == 0
+    assert c.tx.len() == 0 && c.tx.cap() == 0
+}
+
+test "pipelined answers stop at the cap and the rest wait in rx for the next write" {
+    let burst: str = ""
+    for _i: u64 in 0..4000 {
+        burst.push(get_100())
+    }
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, burst, 1)
+    let first: u64 = app.hits
+    assert first > 0 && first < 4000
+    assert c.phase() == Phase.Writing { keep: true, until_ms: 30001 }
+    assert c.tx.len() >= PIPE_CAP && c.tx.len() < PIPE_CAP + 4096
+    assert c.at < c.rx.len()
+    let rounds: u64 = loop (n: u64 = 0) {
+        if c.phase() is Phase.Writing { keep: _, until_ms: _ } {
+            assert c.tx.len() < PIPE_CAP + 4096
+            write_out(mut c, 2)
+            continue(n + 1)
+        } else if c.rx.len() > c.at {
+            received_echo(mut c, mut app, echo_routes(), Config {}, at(2))
+            continue(n + 1)
+        } else {
+            break n
+        }
+    }
+    assert rounds >= 2 && app.hits == 4000 && c.rx.len() == 0
+    assert c.phase() == Phase.Reading { until_ms: 60002 }
+}
+
+/// A `POST /echo` whose answer is `n` bytes long, with `extra` head lines after `Host`, so `tx`
+/// outgrows [[IDLE_CAP]].
+priv fn big_post(n: u64, extra: str) -> str {
+    let body: str = ""
+    for _i in 0..n {
+        body.push("a")
+    }
+    "POST /echo HTTP/1.1\r\nHost: x\r\n${extra}Content-Length: ${body.len}\r\n\r\n${body}"
+}
+
+test "a drained answer block is released even with a partial request left in rx" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, big_post(4096, ""), 1)
+    assert app.hits == 1 && c.phase() == Phase.Writing { keep: true, until_ms: 30001 }
+    assert c.tx.cap() > IDLE_CAP && c.rx.len() == 0
+    feed(mut c, mut app, "G", 2)
+    assert c.rx.len() == 1 && c.at == 0
+    write_out(mut c, 3)
+    assert c.phase() == Phase.Reading { until_ms: 60003 }
+    assert c.tx.len() == 0 && c.tx.cap() == 0
+    assert c.rx.len() == 1 && c.rx.cap() > IDLE_CAP && c.owed()
+}
+
+test "draining a PIPE_CAP answer releases tx while the burst still waits in rx" {
+    let burst: str = ""
+    for _i: u64 in 0..4000 {
+        burst.push(get_100())
+    }
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, burst, 1)
+    assert c.phase() == Phase.Writing { keep: true, until_ms: 30001 }
+    assert c.tx.cap() > IDLE_CAP && c.owed()
+    write_out(mut c, 2)
+    assert c.tx.len() == 0 && c.tx.cap() == 0
+    assert c.phase() == Phase.Reading { until_ms: 60002 }
+    assert c.rx.len() > c.at && c.owed()
+    let answered: u64 = app.hits
+    received_echo(mut c, mut app, echo_routes(), Config {}, at(3))
+    assert answered < 4000 && app.hits > answered
+    assert c.phase() is Phase.Writing { keep: _, until_ms: _ }
+}
+
+test "a response that asks to close gives both buffers back, and the linger resets rx" {
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    feed(mut c, mut app, big_post(4096, "Connection: close\r\n"), 1)
+    assert app.hits == 1 && c.phase() == Phase.Writing { keep: false, until_ms: 30001 }
+    assert c.tx.cap() > IDLE_CAP && c.rx.len() == 0
+    write_out(mut c, 2)
+    assert c.phase() == Phase.Closing { until_ms: 2002 }
+    assert c.tx.len() == 0 && c.tx.cap() == 0 && c.rx.cap() == 0
+    c.at = 7
+    c.scan = 9
+    feed(mut c, mut app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 3)
+    assert c.rx.len() == 0 && c.at == 0 && c.scan == 0 && c.tx.len() == 0 && app.hits == 1
+}
+
+
+@derive(Copy)
+pub struct GateHandler {
+    pub checks: u64,
+    pub handles: u64,
+}
+
+impl Handler for GateHandler {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        h.checks = h.checks + 1
+        if head.chunked {
+            write_bytes_response(mut tx, 411, "application/octet-stream", [], date, true)
+            return false
+        }
+        let ok: bool = try { let _ = header(rx, head, "Authorization")?; true } catch { NotFound {} => false }
+        if !ok {
+            write_bytes_response(mut tx, 401, "application/octet-stream", [], date, true)
+            return false
+        }
+        true
+    }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.handles = h.handles + 1
+        let b0: u64 = req.body.off.to_u64()
+        write_bytes_response(mut tx, 200, "application/octet-stream", rx[b0..b0 + req.body.len.to_u64()], date, close)
+    }
+}
+
+test "write_bytes_response frames binary bytes, sanitizes content-type, and honors 204" {
+    let tx = std.bytes.Bytes.new()
+    let raw: Vec<u8> = [0xffu8, 0x00u8, 0xfeu8]
+    write_bytes_response(mut tx, 200, "application/octet-stream", raw.view_of(), [], true)
+    let prefix: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\nContent-Length: 3\r\n\r\n"
+    assert tx.len() == prefix.len + 3
+    assert tx.byte(prefix.len) == 0xffu8 && tx.byte(prefix.len + 1) == 0x00u8 && tx.byte(prefix.len + 2) == 0xfeu8
+    let bad_ct = std.bytes.Bytes.new()
+    write_bytes_response(mut bad_ct, 200, "text/plain\r\nX-Evil: 1", [], [], false)
+    let bad_s: str = std.bytes.to_str(bad_ct.view_of()) ?? ""
+    assert !bad_s.contains("X-Evil") && bad_s.contains("Content-Type: application/octet-stream\r\n")
+    let no_content = std.bytes.Bytes.new()
+    write_bytes_response(mut no_content, 204, "text/plain", raw.view_of(), [], false)
+    let nc_s: str = std.bytes.to_str(no_content.view_of()) ?? ""
+    assert !nc_s.contains("Content-Length")
+}
+
+test "Handler check_head rejects before body, runs once per request, and enforces caps and timeouts" {
+    let cfg = Config { idle_ms: 120, read_progress_ms: 30, linger_ms: 500, linger_max_bytes: 8, max_requests: 2 }
+    // Pre-body 401 drops oversized rx immediately without invoking handle.
+    let h = GateHandler { checks: 0, handles: 0 }
+    let c = Conn.open(cfg, 0)
+    assert c.phase() == Phase.Reading { until_ms: 120 }
+    c.rx.reserve(PIPE_CAP * 2)
+    c.rx.push_str("PUT /x HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n")
+    received_with(mut c, mut h, cfg, at(5))
+    assert h.checks == 1 && h.handles == 0 && c.rx.cap() == 0
+    assert unsent(c).starts_with("HTTP/1.1 401 ") && unsent(c).contains("Connection: close\r\n")
+    // Linger drain cap closes once >= linger_max_bytes arrive.
+    wrote(mut c, c.tx.len(), cfg, 6)
+    assert c.phase() == Phase.Closing { until_ms: 506 }
+    c.rx.push_str("1234")
+    received_with(mut c, mut h, cfg, at(7))
+    assert c.phase() == Phase.Closing { until_ms: 506 }
+    c.rx.push_str("5678")
+    received_with(mut c, mut h, cfg, at(8))
+    assert c.phase() == Phase.Closed
+
+    // Chunked can be rejected with 411 by check_head.
+    let c411 = Conn.open(cfg, 0)
+    c411.rx.push_str("PUT /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+    received_with(mut c411, mut h, cfg, at(1))
+    assert unsent(c411).starts_with("HTTP/1.1 411 ")
+
+    // check_head runs once across chunked body arrival; read_progress_ms advances and clamps to idle_ms.
+    let h2 = GateHandler { checks: 0, handles: 0 }
+    let c2 = Conn.open(cfg, 0)
+    c2.rx.push_str("PUT /x HTTP/1.1\r\nHost: x\r\nAuthorization: ok\r\nContent-Length: 4\r\n\r\n")
+    received_with(mut c2, mut h2, cfg, at(20))
+    assert h2.checks == 1 && h2.handles == 0 && c2.phase() == Phase.Reading { until_ms: 50 }
+    c2.rx.push_byte(0xffu8)
+    received_with(mut c2, mut h2, cfg, at(100))
+    assert h2.checks == 1 && h2.handles == 0 && c2.phase() == Phase.Reading { until_ms: 120 }
+    c2.rx.push_byte(0x00u8); c2.rx.push_byte(0x01u8); c2.rx.push_byte(0x02u8)
+    received_with(mut c2, mut h2, cfg, at(110))
+    assert h2.checks == 1 && h2.handles == 1 && c2.phase() is Phase.Writing { keep: true, .. }
+    assert c2.tx.byte(c2.tx.len() - 4) == 0xffu8 && c2.tx.byte(c2.tx.len() - 1) == 0x02u8
+
+    // max_requests = 2 closes on the 2nd response and drops pipelined 3rd.
+    let h3 = GateHandler { checks: 0, handles: 0 }
+    let c3 = Conn.open(cfg, 0)
+    let one: str = "GET / HTTP/1.1\r\nHost: x\r\nAuthorization: ok\r\n\r\n"
+    c3.rx.push_str("${one}${one}${one}")
+    received_with(mut c3, mut h3, cfg, at(1))
+    assert h3.handles == 2 && responses(unsent(c3)) == 2 && c3.phase() is Phase.Writing { keep: false, .. }
+    assert c3.rx.len() == 0
+}
+
+@derive(Copy)
+priv struct SilentReject {}
+
+impl Handler for SilentReject {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { false }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) { () }
+}
+
+test "Conn saturates huge deadline configs and closes on silent Handler rejection" {
+    let huge = Config { idle_ms: std.u64.MAX, read_progress_ms: std.u64.MAX, write_ms: std.u64.MAX, linger_ms: std.u64.MAX }
+    let c = Conn.open(huge, 1000)
+    assert c.phase() == Phase.Reading { until_ms: std.u64.MAX }
+    let app = Echo { hits: 0 }
+    c.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    received_echo(mut c, mut app, echo_routes(), huge, at(std.u64.MAX - 5))
+    assert c.phase() == Phase.Writing { keep: false, until_ms: std.u64.MAX }
+    wrote(mut c, c.tx.len(), huge, std.u64.MAX - 1)
+    assert c.phase() == Phase.Closing { until_ms: std.u64.MAX }
+    // Silent check_head refusal (false with empty tx) transitions straight to Closed, never stuck Reading.
+    let s = Conn.open(Config {}, 0)
+    let rej = SilentReject {}
+    s.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut s, mut rej, Config {}, at(1))
+    assert s.phase() == Phase.Closed && s.tx.len() == 0 && s.rx.len() == 0
+}
+
+
+test "chunked request wire cap blocks chunk-extension amplification with 413 and preserves 400 on bad framing" {
+    let ext_pad: str = std.text.repeat("a", 4080)
+    let one_amp_chunk: str = "1;x=${ext_pad}\r\nA\r\n"
+
+    // Explicit max_chunked_wire = 8192 refuses after 2 chunks (2 B decoded << max_body = 1024, > 8192 B wire).
+    let cfg_explicit = Config { max_body: 1024, max_chunked_wire: 8192 }
+    let app1 = Echo { hits: 0 }
+    let c1 = Conn.open(cfg_explicit, 0)
+    c1.rx.push_str("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+    received_echo(mut c1, mut app1, echo_routes(), cfg_explicit, at(1))
+    assert c1.tx.len() == 0
+    c1.rx.push_str(one_amp_chunk)
+    received_echo(mut c1, mut app1, echo_routes(), cfg_explicit, at(2))
+    assert c1.tx.len() == 0
+    c1.rx.push_str(one_amp_chunk)
+    received_echo(mut c1, mut app1, echo_routes(), cfg_explicit, at(3))
+    assert c1.tx.len() == 0
+    c1.rx.push_str(one_amp_chunk)
+    received_echo(mut c1, mut app1, echo_routes(), cfg_explicit, at(4))
+    assert unsent(c1).starts_with("HTTP/1.1 413 Content Too Large\r\n")
+    assert app1.hits == 0 && c1.phase() == Phase.Writing { keep: false, until_ms: 30004 }
+
+    // Default max_chunked_wire (0 -> max_body * 2 + 65536 = 65792 for max_body = 128) refuses amplification
+    // long before decoded bytes (17 B) approach max_body (128 B).
+    let cfg_default_wire = Config { max_body: 128 }
+    let app2 = Echo { hits: 0 }
+    let c2 = Conn.open(cfg_default_wire, 0)
+    c2.rx.push_str("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let tripped_413: bool = false
+    for step in 0..20 {
+        c2.rx.push_str(one_amp_chunk)
+        received_echo(mut c2, mut app2, echo_routes(), cfg_default_wire, at(10 + step))
+        if c2.tx.len() > 0 {
+            tripped_413 = unsent(c2).starts_with("HTTP/1.1 413 Content Too Large\r\n")
+            break
+        }
+    }
+    assert tripped_413 && app2.hits == 0
+
+    // Malformed chunk extension still fails 400 Bad Request when under wire cap.
+    let app3 = Echo { hits: 0 }
+    let c3 = Conn.open(cfg_explicit, 0)
+    c3.rx.push_str("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;\r\nA\r\n0\r\n\r\n")
+    received_echo(mut c3, mut app3, echo_routes(), cfg_explicit, at(1))
+    assert unsent(c3).starts_with("HTTP/1.1 400 Bad Request\r\n") && app3.hits == 0
+}
+
+test "incremental in-place chunked decoding handles 3-byte trickled extensions trailers and large bodies in O(N)" {
+    let wire: str = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;k=v;q=\"a\\;b\"\r\nhello\r\n6 ; plain = 1\r\n world\r\n0;end=1\r\nX-Trail: done\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    let app = Echo { hits: 0 }
+    let c = Conn.open(Config {}, 0)
+    let all_out: str = ""
+    let pos: u64 = 0
+    while pos < wire.len {
+        let next: u64 = if pos + 3 < wire.len { pos + 3 } else { wire.len }
+        c.rx.push_str(wire[pos..next])
+        received_echo(mut c, mut app, echo_routes(), Config {}, at(1))
+        if c.tx.len() > 0 {
+            all_out.push(unsent(c))
+            write_out(mut c, 1)
+            received_echo(mut c, mut app, echo_routes(), Config {}, at(1))
+            if c.tx.len() > 0 {
+                all_out.push(unsent(c))
+                write_out(mut c, 1)
+            }
+        }
+        pos = next
+    }
+    assert app.hits == 2 && responses(all_out) == 2
+    assert all_out.contains("\r\n\r\nhello worldHTTP/1.1 200 OK\r\n")
+    assert all_out.ends_with("\r\n\r\nhello\n")
+
+    // Trickle 1,024 chunks of 64 B (64 KiB body) across 1,024 partial reads without quadratic re-scan.
+    let seg_payload: str = std.text.repeat("x", 64)
+    let seg_wire: str = "40\r\n${seg_payload}\r\n"
+    let app_big = Echo { hits: 0 }
+    let c_big = Conn.open(Config {}, 0)
+    c_big.rx.push_str("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+    received_echo(mut c_big, mut app_big, echo_routes(), Config {}, at(1))
+    for i in 0..1024 {
+        c_big.rx.push_str(seg_wire)
+        received_echo(mut c_big, mut app_big, echo_routes(), Config {}, at(2 + i))
+    }
+    assert app_big.hits == 0 && c_big.tx.len() == 0
+    c_big.rx.push_str("0\r\n\r\n")
+    received_echo(mut c_big, mut app_big, echo_routes(), Config {}, at(2000))
+    let big_out: str = unsent(c_big)
+    assert app_big.hits == 1 && big_out.contains("Content-Length: 65536\r\n") && big_out.ends_with(std.text.repeat("x", 65536))
+}
+
+/// A Handler that gates every head on an Authorization header and accepts chunked bodies, so a
+/// keep-alive socket can carry a chunked request and then a second head.
+@derive(Copy)
+priv struct AuthHandler {
+    priv checks: u64,
+    priv handles: u64,
+}
+
+impl Handler for AuthHandler {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        h.checks = h.checks + 1
+        let ok: bool = try { let _ = header(rx, head, "Authorization")?; true } catch { NotFound {} => false }
+        if !ok { write_bytes_response(mut tx, 401, "application/octet-stream", [], date, true) }
+        ok
+    }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.handles = h.handles + 1
+        let b0: u64 = req.body.off.to_u64()
+        write_bytes_response(mut tx, 200, "application/octet-stream", rx[b0..b0 + req.body.len.to_u64()], date, close)
+    }
+}
+
+test "keep-alive gates every request head before its body (the gate is per request)" {
+    let cfg = Config {}
+    let one: str = "PUT /x HTTP/1.1\r\nHost: x\r\nAuthorization: ok\r\nContent-Length: 2\r\n\r\nhi"
+    // Pipelined: two whole requests in one buffer, each gated once and answered.
+    let h = GateHandler { checks: 0, handles: 0 }
+    let c = Conn.open(cfg, 0)
+    c.rx.push_str("${one}${one}")
+    received_with(mut c, mut h, cfg, at(1))
+    assert h.checks == 2 && h.handles == 2
+    assert !c.head_checked()
+
+    // A second request arriving after the first response is written is gated afresh: an
+    // unauthorized 16 MiB body is refused with 401 and never buffered or handed to `handle`.
+    let h2 = GateHandler { checks: 0, handles: 0 }
+    let d = Conn.open(cfg, 0)
+    d.rx.push_str(one)
+    received_with(mut d, mut h2, cfg, at(1))
+    assert h2.checks == 1 && h2.handles == 1
+    wrote(mut d, d.tx.len(), cfg, 2)
+    assert d.phase() is Phase.Reading { .. } && !d.head_checked()
+    d.rx.push_str("PUT /y HTTP/1.1\r\nHost: x\r\nContent-Length: 16777216\r\n\r\n")
+    received_with(mut d, mut h2, cfg, at(3))
+    assert h2.checks == 2 && h2.handles == 1 && d.rx.len() == 0
+    assert unsent(d).starts_with("HTTP/1.1 401 ") && unsent(d).contains("Connection: close\r\n")
+
+    // A chunked request is gated once for its head; the next head on the same socket is gated again.
+    let h3 = AuthHandler { checks: 0, handles: 0 }
+    let e = Conn.open(cfg, 0)
+    e.rx.push_str("PUT /c HTTP/1.1\r\nHost: x\r\nAuthorization: ok\r\nTransfer-Encoding: chunked\r\n\r\n")
+    received_with(mut e, mut h3, cfg, at(4))
+    assert h3.checks == 1 && h3.handles == 0
+    e.rx.push_str("2\r\nhi\r\n0\r\n\r\n")
+    received_with(mut e, mut h3, cfg, at(5))
+    assert h3.checks == 1 && h3.handles == 1
+    wrote(mut e, e.tx.len(), cfg, 6)
+    e.rx.push_str("GET /h HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut e, mut h3, cfg, at(7))
+    assert h3.checks == 2 && h3.handles == 1
+}
+
+test "Conn fits in 128 bytes" {
+    assert std.mem.size_of<Conn>() == 128
+}
+
+test "a corrupt chunk snapshot closes the connection before dispatch or pipelining" {
+    for meta in [0x11u8, 0x2a, 0x41, 0xa2, 0xb0, 0xff] {
+        let app = Echo { hits: 0 }
+        let c = Conn.open(Config {}, 0)
+        feed(mut c, mut app, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\na", 1)
+        assert c.tx.len() == 0
+        set_chunk_state(mut c, meta, 1)
+        feed(mut c, mut app, "b\r\n0\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", 2)
+        assert app.hits == 0
+        assert c.phase() is .Writing { keep: false, .. }
+        assert unsent(c).starts_with("HTTP/1.1 400 ")
+        assert c.rx.len() == 0
+    }
+}
+
+/// Raw responses whose framing a routed app never produces: an event stream, an explicit
+/// `Connection: close`, and a `103 Early Hints` before a final `200`.
+@derive(Copy)
+priv struct RawHeads {
+    priv events: u64,
+    priv closing: u64,
+    priv hinted: u64,
+    priv unframed: u64,
+    priv after: u64,
+}
+
+impl Handler for RawHeads {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let p: str = http.path(rx, req.head)
+        if p == "/events" {
+            h.events += 1
+            http.begin_event_stream(mut tx, 200, date)
+            http.sse_event(mut tx, "msg", "1", "a")
+        } else if p == "/close" {
+            h.closing += 1
+            let r: http.ResponseWriter = http.begin_response(mut tx, 200, date)
+            let _ = http.push_header(mut tx, r, "Content-Type", "text/plain")
+            let _ = http.push_header(mut tx, r, "Content-Length", "2")
+            let _ = http.push_header(mut tx, r, "Connection", "close")
+            http.finish_headers(mut tx, move r)
+            tx.push_str("hi")
+        } else if p == "/hinted" {
+            h.hinted += 1
+            let cont: http.ResponseWriter = http.begin_response(mut tx, 100, date)
+            http.finish_headers(mut tx, move cont)
+            let early: http.ResponseWriter = http.begin_response(mut tx, 103, date)
+            let _ = http.push_header(mut tx, early, "Link", "</a.css>; rel=preload")
+            http.finish_headers(mut tx, move early)
+            let r: http.ResponseWriter = http.begin_response(mut tx, 200, date)
+            let _ = http.push_header(mut tx, r, "Content-Type", "text/plain")
+            let _ = http.push_header(mut tx, r, "Content-Length", "5")
+            http.finish_headers(mut tx, move r)
+            tx.push_str("body!")
+        } else if p == "/bare" {
+            h.unframed += 1
+            let r: http.ResponseWriter = http.begin_response(mut tx, 200, date)
+            let _ = http.push_header(mut tx, r, "Content-Type", "text/plain")
+            http.finish_headers(mut tx, move r)
+            tx.push_str("chunk")
+        } else {
+            h.after += 1
+            write_bytes_response(mut tx, 200, "text/plain", b"after", date, close)
+        }
+    }
+}
+
+test "an event stream answer is the last request answered on a keep-alive connection" {
+    let h = RawHeads { events: 0, closing: 0, hinted: 0, unframed: 0, after: 0 }
+    let c = Conn.open(Config {}, 0)
+    c.rx.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut c, mut h, Config {}, at(5))
+    assert h.events == 1 && h.after == 0
+    assert c.phase() == Phase.Writing { keep: false, until_ms: 30005 }
+    assert responses(unsent(c)) == 1 && unsent(c).contains("Connection: close\r\n")
+    assert c.rx.len() == 0
+    write_out(mut c, 6)
+    assert c.phase() == Phase.Closing { until_ms: 2006 }
+}
+
+test "a handler that answers Connection: close closes before a pipelined request is read" {
+    let h = RawHeads { events: 0, closing: 0, hinted: 0, unframed: 0, after: 0 }
+    let c = Conn.open(Config {}, 0)
+    c.rx.push_str("GET /close HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut c, mut h, Config {}, at(5))
+    assert h.closing == 1 && h.after == 0
+    assert c.phase() == Phase.Writing { keep: false, until_ms: 30005 }
+    assert responses(unsent(c)) == 1
+    assert c.rx.len() == 0
+    write_out(mut c, 6)
+    assert c.phase() == Phase.Closing { until_ms: 2006 }
+}
+
+test "a HEAD keeps its 103 and 200 heads and the next pipelined GET is still framed" {
+    let h = RawHeads { events: 0, closing: 0, hinted: 0, unframed: 0, after: 0 }
+    let c = Conn.open(Config {}, 0)
+    c.rx.push_str("HEAD /hinted HTTP/1.1\r\nHost: x\r\n\r\nGET /after HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut c, mut h, Config {}, at(5))
+    assert h.hinted == 1 && h.after == 1
+    let out: str = unsent(c)
+    assert responses(out) == 4
+    assert out.contains("HTTP/1.1 100 Continue\r\n") && out.contains("HTTP/1.1 103 \r\n")
+    assert out.contains("HTTP/1.1 200 OK\r\n")
+    assert !out.contains("body!") && out.ends_with("after")
+    assert c.phase() == Phase.Writing { keep: true, until_ms: 30005 }
+    write_out(mut c, 6)
+    assert c.phase() == Phase.Reading { until_ms: 60006 }
+}
+
+test "an unframed response head closes instead of letting its body run into the next answer" {
+    let h = RawHeads { events: 0, closing: 0, hinted: 0, unframed: 0, after: 0 }
+    let c = Conn.open(Config {}, 0)
+    c.rx.push_str("GET /bare HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut c, mut h, Config {}, at(5))
+    assert h.unframed == 1 && h.after == 0
+    assert c.phase() == Phase.Writing { keep: false, until_ms: 30005 }
+    assert responses(unsent(c)) == 1 && unsent(c).ends_with("chunk")
+    assert c.rx.len() == 0
+    write_out(mut c, 6)
+    assert c.phase() == Phase.Closing { until_ms: 2006 }
+}
+
+/// Raw answers whose frame is wrong in one of the ways RFC 9112 forbids: an unframed `205`,
+/// `Content-Length` beside `Transfer-Encoding`, and a declared length its body does not match.
+@derive(Copy)
+priv struct BadFrames {
+    priv hits: u64,
+    priv after: u64,
+}
+
+impl Handler for BadFrames {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let p: str = http.path(rx, req.head)
+        if p == "/205" {
+            h.hits += 1
+            let r: http.ResponseWriter = http.begin_response(mut tx, 205, date)
+            let _ = http.push_header(mut tx, r, "Content-Type", "text/plain")
+            http.finish_headers(mut tx, move r)
+            tx.push_str("body")
+        } else if p == "/smuggle" {
+            h.hits += 1
+            tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        } else if p == "/mismatch" {
+            h.hits += 1
+            tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi")
+        } else {
+            h.after += 1
+            write_bytes_response(mut tx, 200, "text/plain", b"after", date, close)
+        }
+    }
+}
+
+test "a 205 without framing, CL with TE, and a short body all close the connection" {
+    let unframed = BadFrames { hits: 0, after: 0 }
+    let c = Conn.open(Config {}, 0)
+    c.rx.push_str("GET /205 HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut c, mut unframed, Config {}, at(5))
+    assert unframed.hits == 1 && unframed.after == 0
+    assert c.phase() == Phase.Writing { keep: false, until_ms: 30005 }
+    assert responses(unsent(c)) == 1 && c.rx.len() == 0
+
+    let smuggle = BadFrames { hits: 0, after: 0 }
+    let s = Conn.open(Config {}, 0)
+    s.rx.push_str("GET /smuggle HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut s, mut smuggle, Config {}, at(5))
+    assert smuggle.hits == 1 && smuggle.after == 0
+    assert s.phase() == Phase.Writing { keep: false, until_ms: 30005 }
+    assert s.rx.len() == 0
+
+    let mismatch = BadFrames { hits: 0, after: 0 }
+    let m = Conn.open(Config {}, 0)
+    m.rx.push_str("GET /mismatch HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut m, mut mismatch, Config {}, at(5))
+    assert mismatch.hits == 1 && mismatch.after == 0
+    assert m.phase() == Phase.Writing { keep: false, until_ms: 30005 }
+    assert m.rx.len() == 0
+}
+
+test "rx body growth caps and snaps only after validated Content-Length and body progress" {
+    let cfg = Config {}
+    let app = Echo { hits: 0 }
+
+    // 1. Declared Content-Length alone (0 body bytes) never sets the hint or grows eagerly.
+    let idle = Conn.open(cfg, 0)
+    idle.rx.reserve(SERVE_READ)
+    let head = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\n\r\n"
+    feed(mut idle, mut app, head, 1)
+    assert !has_body_len_hint(idle)
+    assert prepare_rx_for_body(mut idle, cfg) == SERVE_READ
+    assert idle.rx.cap() == SERVE_READ
+
+    // 2. One body byte enables the hint, but stays on normal doubling (never pre-allocates 1 MiB).
+    let cap_before = idle.rx.cap()
+    feed(mut idle, mut app, "a", 2)
+    assert has_body_len_hint(idle)
+    assert prepare_rx_for_body(mut idle, cfg) == SERVE_READ * 2 - idle.rx.len()
+    assert idle.rx.cap() == cap_before
+
+    // 3. Capping: 5000-byte body from SERVE_READ (4088) allocates exact frame + RX_BODY_SLACK, not 8176.
+    let capped = Conn.open(cfg, 0)
+    capped.rx.reserve(SERVE_READ)
+    let h5 = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n"
+    let chunk: str = ""
+    for _i in 0..(SERVE_READ - h5.len()) { chunk.push("b") }
+    feed(mut capped, mut app, "${h5}${chunk}", 3)
+    let expected_cap = h5.len() + 5000 + RX_BODY_SLACK
+    assert prepare_rx_for_body(mut capped, cfg) == 5000 - chunk.len()
+    assert capped.rx.cap() == expected_cap && expected_cap < SERVE_READ * 2
+
+    // 4. Snapping: doubling 523264 -> 1046528 lands just short of 1 MiB + head, so snap to target.
+    let snap_c = Conn.open(cfg, 0)
+    let half_cap: u64 = SERVE_READ * 128
+    snap_c.rx = std.bytes.Bytes.with_capacity(half_cap)
+    snap_c.rx.push_str(head)
+    let body_half = std.bytes.Bytes.zeroed(half_cap - head.len())
+    snap_c.rx.push_bytes(body_half.view_of())
+    received_echo(mut snap_c, mut app, echo_routes(), cfg, at(4))
+    assert has_body_len_hint(snap_c)
+    assert prepare_rx_for_body(mut snap_c, cfg) == RX_BODY_READ_MAX
+    assert snap_c.rx.cap() == head.len() + 1_048_576 + RX_BODY_SLACK
+
+    // 5. Narrowed max_body via with_limits clamps growth and never exceeds the new ceiling.
+    let lim_c = Conn.open(cfg, 0)
+    lim_c.rx.reserve(SERVE_READ)
+    feed(mut lim_c, mut app, head, 5)
+    feed(mut lim_c, mut app, "x", 6)
+    let narrowed = Conn.with_limits(move lim_c, ConnLimits { max_body: 6000 })
+    let _ = prepare_rx_for_body(mut narrowed, cfg)
+    assert narrowed.rx.cap() <= head.len() + 6000 + RX_BODY_SLACK
+
+    // 6. Capping past PIPE_CAP: 700 KiB body from 523264 allocates exact target, not 1046528.
+    let mid_c = Conn.open(cfg, 0)
+    let h700 = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 716800\r\n\r\n"
+    mid_c.rx = std.bytes.Bytes.with_capacity(half_cap)
+    mid_c.rx.push_str(h700)
+    let body_mid = std.bytes.Bytes.zeroed(half_cap - h700.len())
+    mid_c.rx.push_bytes(body_mid.view_of())
+    received_echo(mut mid_c, mut app, echo_routes(), cfg, at(7))
+    assert prepare_rx_for_body(mut mid_c, cfg) == 716_800 - body_mid.len()
+    assert mid_c.rx.cap() == h700.len() + 716_800 + RX_BODY_SLACK && mid_c.rx.cap() < half_cap * 2
+
+    // 7. Chunked requests never set the Content-Length hint, and answering clears it.
+    let ch = Conn.open(cfg, 0)
+    ch.rx.reserve(SERVE_READ)
+    feed(mut ch, mut app, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabcd", 9)
+    assert !has_body_len_hint(ch)
+    let done = Conn.open(cfg, 0)
+    done.rx.reserve(SERVE_READ)
+    feed(mut done, mut app, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\na", 10)
+    assert has_body_len_hint(done)
+    feed(mut done, mut app, "bcd", 11)
+    assert !has_body_len_hint(done) && app.hits == 1
+
+    // 8. Uncompacted prefix (c.at > 0) is reclaimed when sizing rx to the validated frame target.
+    let off = Conn.open(cfg, 0)
+    let get = get_100()
+    let live_part = "${h5}${chunk}"
+    off.rx = std.bytes.Bytes.with_capacity(get.len() + live_part.len())
+    off.rx.push_str(get)
+    off.rx.push_str(live_part)
+    received_echo(mut off, mut app, echo_routes(), cfg, at(12))
+    assert off.at == get.len() && has_body_len_hint(off)
+    assert prepare_rx_for_body(mut off, cfg) == SERVE_READ
+    write_out(mut off, 13)
+    assert prepare_rx_for_body(mut off, cfg) == 5000 - chunk.len()
+    assert off.at == 0 && off.rx.len() == live_part.len() && off.moved == live_part.len().to_u32()
+    assert off.rx.cap() == h5.len() + 5000 + RX_BODY_SLACK
+}
+
+priv struct WrappedPrepared { priv inner: PreparedReply }
+
+impl Handler for WrappedPrepared {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        Handler.handle(mut h.inner, req, rx, date, close, mut tx)
+    }
+}
+
+/// Exact same 3-field layout as `PreparedReply`, proving nominal `same_type` is required.
+priv struct FakePreparedLayout {
+    priv fields: std.bytes.Bytes,
+    priv fixed_len: u64,
+    priv body: std.bytes.Bytes,
+}
+
+impl Handler for FakePreparedLayout {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let p: str = http.path(rx, req.head)
+        if p == "/smuggle" {
+            tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi")
+        } else if p == "/head-body" {
+            tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody")
+        } else {
+            write_bytes_response(mut tx, 200, "text/plain", b"ok", date, close)
+        }
+    }
+}
+
+priv fn make_prepared(status: u16, ct: str, payload: str) -> PreparedReply {
+    let body = std.bytes.Bytes.new()
+    body.push_str(payload)
+    PreparedReply.new(status, ct, move body)
+}
+
+test "PreparedReply matches raw Handler wire bytes across keep-alive, close, HEAD, statuses, and interim codes" {
+    let cases: Vec<(u16, str, str)> = [
+        (200, "text/plain", "Hello, World!"),
+        (201, "application/json", "{\"ok\":true}"),
+        (204, "text/plain", "ignored"),
+        (205, "text/plain", "ignored"),
+        (299, "text/plain", "custom"),
+        (304, "text/plain", "ignored"),
+        (404, "text/plain\r\nX-Injected: 1", "nope"),
+        (1204, "text/plain", "clamped"),
+        (100, "text/plain", "interim"),
+        (101, "text/plain", "upgrade"),
+        (103, "text/plain", "hint"),
+    ]
+    let wires: Vec<str> = [
+        "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n",
+        "HEAD /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /a HTTP/1.0\r\n\r\nGET /b HTTP/1.0\r\n\r\n",
+        "GET /a HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /b HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+    ]
+    let now = at(5)
+    let bad_now = Now { ms: 5, date: [0u8; 37] }
+    for ci in 0..cases.len() {
+        let (code, ct, payload) = cases[ci]
+        for wi in 0..wires.len() {
+            let wire = wires[wi]
+            let p = make_prepared(code, ct, payload)
+            let w = WrappedPrepared { inner: make_prepared(code, ct, payload) }
+            let cp = Conn.open(Config {}, 0)
+            let cw = Conn.open(Config {}, 0)
+            cp.rx.push_str(wire)
+            cw.rx.push_str(wire)
+            received_with(mut cp, mut p, Config {}, now)
+            received_with(mut cw, mut w, Config {}, now)
+            assert unsent(cp) == unsent(cw)
+            assert cp.phase() == cw.phase()
+            assert cp.rx.len() == cw.rx.len()
+
+            // Malformed Date line is dropped identically on both paths.
+            let pb = make_prepared(code, ct, payload)
+            let wb = WrappedPrepared { inner: make_prepared(code, ct, payload) }
+            let cpb = Conn.open(Config {}, 0)
+            let cwb = Conn.open(Config {}, 0)
+            cpb.rx.push_str(wire)
+            cwb.rx.push_str(wire)
+            received_with(mut cpb, mut pb, Config {}, bad_now)
+            received_with(mut cwb, mut wb, Config {}, bad_now)
+            assert unsent(cpb) == unsent(cwb)
+            assert cpb.phase() == cwb.phase()
+        }
+    }
+
+    // Drain close forces Connection: close and stops before the second pipelined request.
+    let pd = make_prepared(200, "text/plain", "hi")
+    let wd = WrappedPrepared { inner: make_prepared(200, "text/plain", "hi") }
+    let cpd = Conn.open(Config {}, 0)
+    let cwd = Conn.open(Config {}, 0)
+    let pair = "GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n"
+    cpd.rx.push_str(pair)
+    cwd.rx.push_str(pair)
+    received_with_closing(mut cpd, mut pd, Config {}, now)
+    received_with_closing(mut cwd, mut wd, Config {}, now)
+    assert unsent(cpd) == unsent(cwd)
+    assert cpd.phase() == Phase.Writing { keep: false, until_ms: 30005 }
+    assert responses(unsent(cpd)) == 1
+    assert unsent(cpd).contains("Connection: close\r\n")
+
+    // Expect: 100-continue on an incomplete body still emits 100 and marks head_checked.
+    let pe = make_prepared(200, "text/plain", "ok")
+    let cpe = Conn.open(Config {}, 0)
+    cpe.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")
+    received_with(mut cpe, mut pe, Config {}, now)
+    assert cpe.head_checked() && unsent(cpe) == "HTTP/1.1 100 Continue\r\n\r\n"
+
+    // 101 PreparedReply is still dropped and closes the connection.
+    let p101 = make_prepared(101, "text/plain", "")
+    let c101 = Conn.open(Config {}, 0)
+    c101.rx.push_str(pair)
+    received_with(mut c101, mut p101, Config {}, now)
+    assert unsent(c101) == "" && c101.phase() == Phase.Closed && c101.rx.len() == 0
+
+    // Interim 100/103 PreparedReply still closes instead of pipelining keep-alive.
+    let p103 = make_prepared(103, "text/plain", "")
+    let c103 = Conn.open(Config {}, 0)
+    c103.rx.push_str(pair)
+    received_with(mut c103, mut p103, Config {}, now)
+    assert c103.phase() == Phase.Writing { keep: false, until_ms: 30005 } && c103.rx.len() == 0
+}
+
+test "raw Handler wrapping or mimicking PreparedReply layout still enforces framing and HEAD omission" {
+    assert !std.mem.same_type<WrappedPrepared, PreparedReply>()
+    assert !std.mem.same_type<FakePreparedLayout, PreparedReply>()
+    assert std.mem.size_of<FakePreparedLayout>() == std.mem.size_of<PreparedReply>()
+
+    let fake = FakePreparedLayout { fields: std.bytes.Bytes.new(), fixed_len: 0, body: std.bytes.Bytes.new() }
+    let c = Conn.open(Config {}, 0)
+    c.rx.push_str("GET /smuggle HTTP/1.1\r\nHost: x\r\n\r\nGET /after HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut c, mut fake, Config {}, at(5))
+    assert responses(unsent(c)) == 1 && !unsent(c).ends_with("ok")
+    assert c.phase() == Phase.Writing { keep: false, until_ms: 30005 } && c.rx.len() == 0
+
+    let fake2 = FakePreparedLayout { fields: std.bytes.Bytes.new(), fixed_len: 0, body: std.bytes.Bytes.new() }
+    let ch = Conn.open(Config {}, 0)
+    ch.rx.push_str("HEAD /head-body HTTP/1.1\r\nHost: x\r\n\r\nGET /after HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut ch, mut fake2, Config {}, at(5))
+    assert responses(unsent(ch)) == 2
+    assert !unsent(ch).contains("body") && unsent(ch).ends_with("ok")
+    assert ch.phase() == Phase.Writing { keep: true, until_ms: 30005 }
+}
+
+priv fn begin_parsed_stream(mut c: Conn, config: Config, now_ms: u64) -> BodyBegin {
+    let scan: u64 = 0
+    match http.next_head(c.rx.view_range(c.at, c.rx.len()), mut scan) {
+        .Whole { head, end } => c.begin_body_stream(config, head, end, now_ms),
+        _ => { assert false; BodyBegin.Refused { status: 400 } },
+    }
+}
+
+test "take_body_chunk rolls back appended chunk bytes when refusing a chunked stream" {
+    let head: str = "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+    // 400 BadReply after decoding a complete first chunk leaves prior bytes intact.
+    let c_bad = Conn.open(Config { max_body: 64 }, 0)
+    c_bad.rx.push_str("${head}5\r\nhello\r\nzz\r\n")
+    assert begin_parsed_stream(mut c_bad, Config { max_body: 64 }, 1) is .Streaming { chunked: true, total: .None }
+    let out_bad = std.bytes.Bytes.new()
+    out_bad.push_str("pre-")
+    assert c_bad.take_body_chunk(Config { max_body: 64 }, mut out_bad, 2) is .Refused { status: 400 }
+    assert bytes_text(out_bad) == "pre-" && c_bad.phase() == Phase.Closed
+
+    // 413 BodyTooLarge on a second chunk rolls back the first decoded chunk.
+    let cfg_body = Config { max_body: 6 }
+    let c_big = Conn.open(cfg_body, 0)
+    c_big.rx.push_str("${head}5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n")
+    assert begin_parsed_stream(mut c_big, cfg_body, 1) is .Streaming { chunked: true, total: .None }
+    let out_big = std.bytes.Bytes.new()
+    out_big.push_str("pre-")
+    assert c_big.take_body_chunk(cfg_body, mut out_big, 2) is .Refused { status: 413 }
+    assert bytes_text(out_big) == "pre-" && c_big.phase() == Phase.Closed
+
+    // 413 when decoded chunks fit max_body but total wire framing exceeds max_chunked_wire.
+    let cfg_wire = Config { max_body: 64, max_chunked_wire: 20 }
+    let c_wire = Conn.open(cfg_wire, 0)
+    c_wire.rx.push_str("${head}5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n")
+    assert begin_parsed_stream(mut c_wire, cfg_wire, 1) is .Streaming { chunked: true, total: .None }
+    let out_wire = std.bytes.Bytes.new()
+    out_wire.push_str("pre-")
+    assert c_wire.take_body_chunk(cfg_wire, mut out_wire, 2) is .Refused { status: 413 }
+    assert bytes_text(out_wire) == "pre-" && c_wire.phase() == Phase.Closed
+
+    // A valid multi-chunk stream still appends after prior bytes.
+    let c_ok = Conn.open(Config { max_body: 64 }, 0)
+    c_ok.rx.push_str("${head}5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n")
+    assert begin_parsed_stream(mut c_ok, Config { max_body: 64 }, 1) is .Streaming { chunked: true, total: .None }
+    let out_ok = std.bytes.Bytes.new()
+    out_ok.push_str("pre-")
+    assert c_ok.take_body_chunk(Config { max_body: 64 }, mut out_ok, 2) is .Data { added: 10, complete: true }
+    assert bytes_text(out_ok) == "pre-helloworld"
+}
+
+test "completed HEAD body streams clear method flag before refusing pipelined requests" {
+    let config = Config { idle_ms: 100 }
+    let app = Echo { hits: 0 }
+
+    // Zero-length HEAD stream completion followed by a malformed pipelined non-HEAD request.
+    let c_zero = Conn.open(config, 0)
+    c_zero.rx.push_str("HEAD / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\nBAD\r\n\r\n")
+    assert begin_parsed_stream(mut c_zero, config, 1) is .Complete
+    received_echo(mut c_zero, mut app, echo_routes(), config, at(2))
+    let out_zero: str = unsent(c_zero)
+    assert out_zero.starts_with("HTTP/1.1 400 Bad Request\r\n") && out_zero.ends_with("\r\n\r\nBad Request\n")
+
+    // Zero-length HEAD stream completion followed by a stalled partial GET hitting 408.
+    let c_stall = Conn.open(config, 0)
+    c_stall.rx.push_str("HEAD / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\n")
+    assert begin_parsed_stream(mut c_stall, config, 1) is .Complete
+    tick(mut c_stall, config, at(100))
+    let out_stall: str = unsent(c_stall)
+    assert out_stall.starts_with("HTTP/1.1 408 Request Timeout\r\n") && out_stall.ends_with("\r\n\r\nRequest Timeout\n")
+
+    // Chunked HEAD stream completion followed by a malformed pipelined non-HEAD request.
+    let c_chunk = Conn.open(config, 0)
+    c_chunk.rx.push_str("HEAD / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nBAD\r\n\r\n")
+    assert begin_parsed_stream(mut c_chunk, config, 1) is .Streaming { chunked: true, total: .None }
+    let body = std.bytes.Bytes.new()
+    assert c_chunk.take_body_chunk(config, mut body, 2) is .Complete
+    received_echo(mut c_chunk, mut app, echo_routes(), config, at(3))
+    let out_chunk: str = unsent(c_chunk)
+    assert out_chunk.starts_with("HTTP/1.1 400 Bad Request\r\n") && out_chunk.ends_with("\r\n\r\nBad Request\n")
+
+    // Active HEAD body stream timing out in Phase.Body still omits the 408 body.
+    let c_head = Conn.open(config, 0)
+    c_head.rx.push_str("HEAD / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nhi")
+    assert begin_parsed_stream(mut c_head, config, 1) is .Streaming { chunked: false, total: .Some(4) }
+    tick(mut c_head, config, at(101))
+    let out_head: str = unsent(c_head)
+    assert out_head.starts_with("HTTP/1.1 408 Request Timeout\r\n")
+    assert out_head.contains("Content-Length: 16\r\n") && out_head.ends_with("\r\n\r\n")
+}
+
+@derive(Copy)
+priv struct ChunkExtRaw {
+    priv ok: u64,
+    priv bad: u64,
+    priv after: u64,
+}
+
+impl Handler for ChunkExtRaw {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let p: str = http.path(rx, req.head)
+        if p == "/bad" {
+            h.bad += 1
+            tx.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;\r\nhello\r\n0\r\n\r\n")
+        } else if p == "/ok" {
+            h.ok += 1
+            tx.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=1;b=\"x;\\\"y\"\r\nhello\r\n0;end\r\n\r\n")
+        } else {
+            h.after += 1
+            write_bytes_response(mut tx, 200, "text/plain", b"after", date, close)
+        }
+    }
+}
+
+test "wire_chunked_end enforces RFC 9112 chunk-ext grammar on raw responses" {
+    for good in [
+        "5\r\nhello\r\n0\r\n\r\n",
+        "5;flag\r\nhello\r\n0\r\n\r\n",
+        "5;a=1;b=2\r\nhello\r\n0\r\n\r\n",
+        "5 ; a = \"hi; =\\\"there\" ; flag\r\nhello\r\n0\r\n\r\n",
+        "5;empty=\"\"\r\nhello\r\n0\r\n\r\n",
+    ] {
+        assert wire_chunked_end(good, false)
+        assert !wire_chunked_end(good, true)
+    }
+    assert wire_chunked_end("0;flag\r\n\r\n", true) && wire_chunked_end("0;flag\r\n\r\n", false)
+
+    for bad in [
+        "5 \r\nhello\r\n0\r\n\r\n",
+        "5;\r\nhello\r\n0\r\n\r\n",
+        "5;;\r\nhello\r\n0\r\n\r\n",
+        "5;=val\r\nhello\r\n0\r\n\r\n",
+        "5;bad ext!\r\nhello\r\n0\r\n\r\n",
+        "5;a=\r\nhello\r\n0\r\n\r\n",
+        "5;a=1=2\r\nhello\r\n0\r\n\r\n",
+        "5;a=\"unclosed\r\nhello\r\n0\r\n\r\n",
+        "5;a=\"q\\\r\nhello\r\n0\r\n\r\n",
+        "5;a=\"1\"x\r\nhello\r\n0\r\n\r\n",
+        "5;a=1 \r\nhello\r\n0\r\n\r\n",
+        "0;\r\n\r\n",
+    ] {
+        assert !wire_chunked_end(bad, false)
+    }
+
+    let at_cap: str = "5;${std.text.repeat("a", 4095)}\r\nhello\r\n0\r\n\r\n"
+    let over_cap: str = "5;${std.text.repeat("a", 4096)}\r\nhello\r\n0\r\n\r\n"
+    assert wire_chunked_end(at_cap, false) && !wire_chunked_end(over_cap, false)
+
+    let hb = ChunkExtRaw { ok: 0, bad: 0, after: 0 }
+    let cb = Conn.open(Config {}, 0)
+    cb.rx.push_str("GET /bad HTTP/1.1\r\nHost: x\r\n\r\nGET /after HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut cb, mut hb, Config {}, at(5))
+    assert hb.bad == 1 && hb.after == 0
+    assert cb.phase() == Phase.Writing { keep: false, until_ms: 30005 } && cb.rx.len() == 0
+
+    let hg = ChunkExtRaw { ok: 0, bad: 0, after: 0 }
+    let cg = Conn.open(Config {}, 0)
+    cg.rx.push_str("GET /ok HTTP/1.1\r\nHost: x\r\n\r\nGET /after HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_with(mut cg, mut hg, Config {}, at(5))
+    assert hg.ok == 1 && hg.after == 1
+    assert cg.phase() == Phase.Writing { keep: true, until_ms: 30005 } && unsent(cg).ends_with("after")
+}
+
+test "wipe rx flag survives set_state and clear_wipe_rx preserves pool flag" {
+    let c = Conn.open(Config {}, 0)
+    mark_wipe_rx(mut c)
+    assert wants_wipe_rx(c) && (c.state.flags & STATE_WIPE_RX) != 0u8
+    c.state.flags = c.state.flags | STATE_POOL_RX
+    set_state(mut c, PHASE_READING, 123u64, 0u32, STATE_KEEP)
+    assert (c.state.flags & STATE_WIPE_RX) != 0u8
+    assert (c.state.flags & STATE_POOL_RX) != 0u8
+    assert (c.state.flags & STATE_KEEP) != 0u8
+    clear_wipe_rx(mut c)
+    assert !wants_wipe_rx(c) && (c.state.flags & STATE_POOL_RX) != 0u8
+}
+
+test "conn_reserve_rx_wipe skips unallocated or sufficient buffers and grows with copy and at" {
+    // Unallocated buffer is untouched with zero heap allocations.
+    let empty = Conn.open(Config {}, 0)
+    assert empty.rx.cap() == 0u64
+    let a0: u64 = std.perf.heap_allocs()
+    conn_reserve_rx_wipe(mut empty, 64u64)
+    assert empty.rx.cap() == 0u64 && std.perf.heap_allocs() == a0
+
+    // Sufficient spare capacity is a no-op with zero heap allocations.
+    let ample = Conn.open(Config {}, 0)
+    ample.rx.reserve(64u64)
+    ample.rx.push_str("abc")
+    let ample_cap: u64 = ample.rx.cap()
+    let a1: u64 = std.perf.heap_allocs()
+    conn_reserve_rx_wipe(mut ample, 16u64)
+    assert ample.rx.cap() == ample_cap && ample.rx.len() == 3u64
+    assert std.perf.heap_allocs() == a1
+
+    // Insufficient spare capacity grows to max(len + spare, cur * 2), preserving bytes and at.
+    let grow = Conn.open(Config {}, 0)
+    grow.rx.reserve(64u64)
+    grow.rx.push_str("keep-me")
+    grow.at = 2u64
+    let cur: u64 = grow.rx.cap()
+    let len_before: u64 = grow.rx.len()
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(grow.rx.view_of())
+    conn_reserve_rx_wipe(mut grow, cur)
+    let want_cap: u64 = std.num.max<u64>(len_before + cur, cur * 2u64)
+    assert grow.rx.cap() >= want_cap && grow.rx.len() == len_before
+    assert grow.at == 2u64 && grow.rx.view_of().eq(expected.view_of())
+
+    // A spare larger than the doubling branch allocates the full len + spare need.
+    let big = Conn.open(Config {}, 0)
+    big.rx.reserve(64u64)
+    big.rx.push_str("0123456789")
+    big.at = 4u64
+    let big_expected = std.bytes.Bytes.new()
+    big_expected.push_bytes(big.rx.view_of())
+    conn_reserve_rx_wipe(mut big, 200u64)
+    assert big.rx.cap() >= 210u64 && big.rx.len() == 10u64
+    assert big.at == 4u64 && big.rx.view_of().eq(big_expected.view_of())
+
+    // An allocated but empty buffer grows to at least the requested spare.
+    let empty_alloc = Conn.open(Config {}, 0)
+    empty_alloc.rx.reserve(64u64)
+    assert empty_alloc.rx.cap() == 64u64 && empty_alloc.rx.len() == 0u64
+    conn_reserve_rx_wipe(mut empty_alloc, 200u64)
+    assert empty_alloc.rx.cap() >= 200u64 && empty_alloc.rx.len() == 0u64
+}
+
+test "prepare_rx_for_body grows a wipe-marked connection on the doubling branch" {
+    let cfg = Config {}
+    let app = Echo { hits: 0 }
+    let c = Conn.open(cfg, 0)
+    c.rx.reserve(SERVE_READ)
+    let cur: u64 = c.rx.cap()
+    let doubled: u64 = cur * 2u64
+    let head = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\n\r\n"
+    feed(mut c, mut app, "${head}a", 1)
+    assert has_body_len_hint(c) && c.at == 0u64
+    mark_wipe_rx(mut c)
+    let live_len: u64 = c.rx.len()
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(c.rx.view_of())
+    let spare: u64 = prepare_rx_for_body(mut c, cfg)
+    assert c.rx.cap() >= doubled
+    assert c.rx.len() == live_len && c.rx.view_of().eq(expected.view_of())
+    assert c.at == 0u64 && wants_wipe_rx(c) && spare > 0u64
+}
+
+test "compact, drop_rx, and release_drained clear mark_wipe_rx buffers and keep the flag" {
+    // Bytes.data is private; raw backing-storage zeroing is verified in std/bytes. Here we pin clearing, length and flag preservation.
+    let c1 = Conn.open(Config {}, 0)
+    c1.rx.reserve(64u64)
+    c1.rx.push_str("drained-secret")
+    c1.at = c1.rx.len()
+    mark_wipe_rx(mut c1)
+    compact(mut c1)
+    assert c1.rx.len() == 0u64 && c1.at == 0u64 && wants_wipe_rx(c1)
+
+    let c2 = Conn.open(Config {}, 0)
+    c2.rx.reserve(64u64)
+    c2.rx.push_str("drop-secret")
+    mark_wipe_rx(mut c2)
+    drop_rx(mut c2)
+    assert c2.rx.len() == 0u64 && c2.at == 0u64 && wants_wipe_rx(c2)
+
+    let c3 = Conn.open(Config {}, 0)
+    c3.rx.reserve(SERVE_READ)
+    c3.rx.push_str("drained-secret")
+    c3.at = c3.rx.len()
+    mark_wipe_rx(mut c3)
+    compact(mut c3)
+    assert c3.rx.len() == 0u64 && c3.rx.cap() > IDLE_CAP && wants_wipe_rx(c3)
+    release_drained(mut c3)
+    assert c3.rx.len() == 0u64 && c3.rx.cap() == 0u64 && wants_wipe_rx(c3)
+}
+
+test "feed_raw grows a wipe-marked upgraded rx with conn_reserve_rx_wipe capacity" {
+    // Bytes.data is private; raw backing-storage zeroing is verified in std/bytes. Here we pin the wipe-aware growth capacity.
+    let c = Conn.open(Config {}, 0)
+    c.rx.reserve(64u64)
+    c.rx.push_str("head")
+    c.enter_upgraded()
+    mark_wipe_rx(mut c)
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(std.text.repeat("r", 200))
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("head")
+    expected.push_bytes(raw.view_of())
+    c.feed_raw(raw.view_of())
+    assert wants_wipe_rx(c)
+    // max(64 * 2, 4 + 200) == 204 distinguishes conn_reserve_rx_wipe from unguarded Bytes.push_bytes doubling 64 -> 256.
+    assert c.rx.cap() == 204u64
+    assert c.rx.len() == expected.len() && c.rx.view_of().eq(expected.view_of())
+}
+

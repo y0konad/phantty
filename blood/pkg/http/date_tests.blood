@@ -1,0 +1,200 @@
+/// Tests for `date.blood`: RFC 9110 §5.6.7 HTTP-date parsing across IMF-fixdate, RFC 850, and
+/// ANSI C `asctime()`, `http.date_header` round-trips, RFC 850 pivot boundaries, strict
+/// calendar/weekday/leap-second validation, overflow, UTF-8, and zero-allocation checks.
+namespace http
+
+priv fn ts_secs(secs: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: secs * 1_000_000_000 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_date_zero_alloc(s: str) -> Option<std.time.Timestamp> {
+    http.parse_date(s)
+}
+
+test "parse_date accepts all three RFC 9110 formats with zero heap allocations" {
+    let want = Option<std.time.Timestamp>.Some(ts_secs(784_111_777))
+    assert parse_date_zero_alloc("Sun, 06 Nov 1994 08:49:37 GMT") == want
+    assert parse_date_zero_alloc("Sunday, 06-Nov-94 08:49:37 GMT") == want
+    assert parse_date_zero_alloc("Sun Nov  6 08:49:37 1994") == want
+    // RFC 9110 date3 also permits a zero-padded two-digit day in asctime().
+    assert parse_date_zero_alloc("Sun Nov 06 08:49:37 1994") == want
+    assert parse_date_zero_alloc("Wed Nov 16 08:49:37 1994") == .Some(ts_secs(784_975_777))
+
+    // All seven weekdays in RFC 850 (lengths 30..=33).
+    assert http.parse_date("Thursday, 01-Jan-70 00:00:00 GMT") == .Some(ts_secs(0))
+    assert http.parse_date("Friday, 02-Jan-70 00:00:00 GMT") == .Some(ts_secs(86_400))
+    assert http.parse_date("Saturday, 03-Jan-70 00:00:00 GMT") == .Some(ts_secs(172_800))
+    assert http.parse_date("Sunday, 04-Jan-70 00:00:00 GMT") == .Some(ts_secs(259_200))
+    assert http.parse_date("Monday, 05-Jan-70 00:00:00 GMT") == .Some(ts_secs(345_600))
+    assert http.parse_date("Tuesday, 06-Jan-70 00:00:00 GMT") == .Some(ts_secs(432_000))
+    assert http.parse_date("Wednesday, 07-Jan-70 00:00:00 GMT") == .Some(ts_secs(518_400))
+}
+
+test "parse_date round-trips http.date_header across pre-1970, epoch, post-2038, and bounds" {
+    let samples: [i64; 10] = [
+        -9_223_372_036,
+        -2_203_934_400,
+        -1,
+        0,
+        784_111_777,
+        951_782_400,
+        1_793_661_304,
+        2_147_483_648,
+        4_107_456_000,
+        9_223_372_036,
+    ]
+    for secs in samples {
+        let t = ts_secs(secs)
+        let line: [u8; 37] = http.date_header(t)
+        let value: str = std.bytes.to_str(line[6..35])?
+        assert http.parse_date(value) == .Some(t)
+        // Cross-check against std.time.format_civil for all three formats.
+        let dt = std.time.utc(t)
+        assert http.parse_date(std.time.format_civil(dt, "%a, %d %b %Y %T GMT")) == .Some(t)
+        assert http.parse_date(std.time.format_civil(dt, "%a %b %e %T %Y")) == .Some(t)
+    }
+
+    // All twelve months round-trip through date_header.
+    for m in 1u64..13u64 {
+        let d = std.time.date(2026, std.time.Month(m.to_u8()), std.time.Day(15))?
+        let t = ts_secs(std.time.days_from_civil(d) * 86_400 + 12 * 3_600)
+        let line: [u8; 37] = http.date_header(t)
+        assert http.parse_date(std.bytes.to_str(line[6..35])?) == .Some(t)
+    }
+}
+
+test "parse_date_at enforces the RFC 9110 50-year pivot for RFC 850" {
+    // Default (2019-12-31T23:59:59Z): 70..=99 -> 1970..=1999, 00..=69 -> 2000..=2069.
+    assert http.parse_date("Thursday, 01-Jan-70 00:00:00 GMT") == .Some(ts_secs(0))
+    assert http.parse_date("Friday, 31-Dec-99 23:59:59 GMT") == .Some(ts_secs(946_684_799))
+    assert http.parse_date("Saturday, 01-Jan-00 00:00:00 GMT") == .Some(ts_secs(946_684_800))
+    assert http.parse_date("Tuesday, 31-Dec-69 23:59:59 GMT") == .Some(ts_secs(3_155_759_999))
+
+    // Explicit 2026-12-19T12:30:00Z: cutoff is 2076-12-19T12:30:00Z.
+    let ref_2026 = ts_secs(1_797_683_400)
+    assert http.parse_date_at("Monday, 15-Jun-76 12:30:00 GMT", ref_2026) == .Some(ts_secs(3_359_449_800))
+    assert http.parse_date_at("Wednesday, 15-Jun-77 12:30:00 GMT", ref_2026) == .Some(ts_secs(235_225_800))
+    // Both sides of the exact anniversary (<= stays 2076; > wraps to 1976).
+    assert http.parse_date_at("Saturday, 19-Dec-76 12:29:59 GMT", ref_2026) == .Some(ts_secs(3_375_606_599))
+    assert http.parse_date_at("Saturday, 19-Dec-76 12:30:00 GMT", ref_2026) == .Some(ts_secs(3_375_606_600))
+    assert http.parse_date_at("Sunday, 19-Dec-76 12:30:01 GMT", ref_2026) == .Some(ts_secs(219_846_601))
+    assert http.parse_date_at("Saturday, 19-Dec-76 12:30:01 GMT", ref_2026) is .None
+    // Same year past the anniversary (2026-12-19T00:00:00Z -> 31-Dec-76 resolves to 1976, Friday).
+    let ref_2026_midnight = ts_secs(1_797_638_400)
+    assert http.parse_date_at("Friday, 31-Dec-76 00:00:00 GMT", ref_2026_midnight) == .Some(ts_secs(220_838_400))
+    assert http.parse_date_at("Thursday, 31-Dec-76 00:00:00 GMT", ref_2026_midnight) is .None
+    // Sub-second reference: whole-second candidate at the same second is still <= cutoff.
+    let ref_2026_sub = std.time.Timestamp { ns: ref_2026.ns + 999_999_999 }
+    assert http.parse_date_at("Saturday, 19-Dec-76 12:30:00 GMT", ref_2026_sub) == .Some(ts_secs(3_375_606_600))
+    assert http.parse_date_at("Sunday, 19-Dec-76 12:30:01 GMT", ref_2026_sub) == .Some(ts_secs(219_846_601))
+
+    // Explicit 2090-06-15T00:00:00Z: cutoff is 2140-06-15T00:00:00Z (wraps across century).
+    let ref_2090 = ts_secs(3_801_168_000)
+    assert http.parse_date_at("Sunday, 01-May-40 00:00:00 GMT", ref_2090) == .Some(ts_secs(5_375_116_800))
+    assert http.parse_date_at("Sunday, 01-Jul-40 00:00:00 GMT", ref_2090) == .Some(ts_secs(2_224_713_600))
+    assert http.parse_date_at("Wednesday, 01-May-41 00:00:00 GMT", ref_2090) == .Some(ts_secs(2_250_979_200))
+
+    // Leap year depends on resolved century (2000 is leap, 1900 and 2100 are not), including
+    // crossing the 2100-02-28 / 2100-03-01 cutoff in 2050.
+    assert http.parse_date_at("Tuesday, 29-Feb-00 00:00:00 GMT", ref_2026) == .Some(ts_secs(951_782_400))
+    assert http.parse_date_at("Thursday, 29-Feb-00 00:00:00 GMT", ts_secs(-1_374_278_400)) is .None
+    assert http.parse_date_at("Monday, 29-Feb-00 00:00:00 GMT", ts_secs(4_937_155_200)) is .None
+    assert http.parse_date_at("Tuesday, 29-Feb-00 00:00:00 GMT", ts_secs(2_529_705_599)) == .Some(ts_secs(951_782_400))
+    assert http.parse_date_at("Tuesday, 29-Feb-00 00:00:00 GMT", ts_secs(2_529_705_600)) is .None
+
+    // Leap-day reference clamps Feb 29 -> Feb 28 (2024-02-29T12:00:00Z -> cutoff 2074-02-28T12:00:00Z).
+    let ref_leap = ts_secs(1_709_208_000)
+    assert http.parse_date_at("Wednesday, 28-Feb-74 12:00:00 GMT", ref_leap) == .Some(ts_secs(3_287_044_800))
+    assert http.parse_date_at("Thursday, 28-Feb-74 12:00:01 GMT", ref_leap) == .Some(ts_secs(131_284_801))
+
+    // Leap second crosses an anniversary at 23:59:59 (2026-12-31T23:59:59Z -> cutoff 2076-12-31T23:59:59Z).
+    let ref_year_end = ts_secs(1_798_761_599)
+    assert http.parse_date_at("Thursday, 31-Dec-76 23:59:59 GMT", ref_year_end) == .Some(ts_secs(3_376_684_799))
+    assert http.parse_date_at("Friday, 31-Dec-76 23:59:60 GMT", ref_year_end) == .Some(ts_secs(220_924_800))
+    assert http.parse_date_at("Thursday, 31-Dec-76 23:59:60 GMT", ref_year_end) is .None
+
+    // Extreme Timestamp values must not overflow or trap.
+    let min_ts = std.time.Timestamp { ns: std.i64.MIN }
+    assert http.parse_date_at("Saturday, 20-Sep-27 00:00:00 GMT", min_ts) == .Some(ts_secs(-7_645_708_800))
+    assert http.parse_date_at("Wednesday, 22-Sep-27 00:00:00 GMT", min_ts) is .None
+    let max_ts = std.time.Timestamp { ns: std.i64.MAX }
+    assert http.parse_date_at("Wednesday, 10-Apr-12 00:00:00 GMT", max_ts) is .None
+    assert http.parse_date_at("Sunday, 12-Apr-12 00:00:00 GMT", max_ts) == .Some(ts_secs(7_645_536_000))
+}
+
+test "parse_date validates leap years, leap seconds, boundaries, and rejects malformed input" {
+    // Valid leap years and exact Timestamp second endpoints.
+    assert http.parse_date("Tue, 29 Feb 2000 00:00:00 GMT") == .Some(ts_secs(951_782_400))
+    assert http.parse_date("Thu, 29 Feb 2024 12:00:00 GMT") == .Some(ts_secs(1_709_208_000))
+    assert http.parse_date("Wed, 28 Feb 1900 12:00:00 GMT") == .Some(ts_secs(-2_203_934_400))
+    assert http.parse_date("Sun, 28 Feb 2100 00:00:00 GMT") == .Some(ts_secs(4_107_456_000))
+    assert http.parse_date("Tue, 21 Sep 1677 00:12:44 GMT") == .Some(ts_secs(-9_223_372_036))
+    assert http.parse_date("Fri, 11 Apr 2262 23:47:16 GMT") == .Some(ts_secs(9_223_372_036))
+
+    // Valid UTC month-end 23:59:60 leap seconds advance to the next second (matching parse_rfc3339).
+    assert http.parse_date("Sat, 31 Dec 2016 23:59:60 GMT") == .Some(ts_secs(1_483_228_800))
+    assert http.parse_date("Monday, 31-Dec-90 23:59:60 GMT") == .Some(ts_secs(662_688_000))
+    assert http.parse_date("Tue Feb 28 23:59:60 2023") == .Some(ts_secs(1_677_628_800))
+    assert http.parse_date("Thu, 29 Feb 2024 23:59:60 GMT") == .Some(ts_secs(1_709_251_200))
+
+    let bad: [str; 38] = [
+        "",
+        "not a date",
+        // Overflow past Timestamp i64 nanosecond bounds (1 second outside each endpoint).
+        "Tue, 21 Sep 1677 00:12:43 GMT",
+        "Fri, 11 Apr 2262 23:47:17 GMT",
+        "Fri, 31 Dec 9999 23:59:59 GMT",
+        "Sat, 01 Jan 0000 00:00:00 GMT",
+        // Non-leap Feb 29 and out-of-range calendar dates.
+        "Thu, 29 Feb 1900 00:00:00 GMT",
+        "Mon, 29 Feb 2100 00:00:00 GMT",
+        "Wed, 29 Feb 2023 00:00:00 GMT",
+        "Fri, 30 Feb 2024 00:00:00 GMT",
+        "Thu, 31 Apr 2026 00:00:00 GMT",
+        "Thu, 00 Jan 1970 00:00:00 GMT",
+        "Thu, 32 Jan 1970 00:00:00 GMT",
+        "Thu, 01 Foo 1970 00:00:00 GMT",
+        // Invalid clock fields and non-month-end leap seconds.
+        "Thu, 01 Jan 1970 24:00:00 GMT",
+        "Thu, 01 Jan 1970 00:60:00 GMT",
+        "Sat, 31 Dec 2016 23:59:61 GMT",
+        "Sat, 31 Dec 2016 23:58:60 GMT",
+        "Sat, 31 Dec 2016 12:34:60 GMT",
+        "Mon, 15 Jun 2026 23:59:60 GMT",
+        "Wed, 28 Feb 2024 23:59:60 GMT",
+        // Mismatched weekday.
+        "Mon, 06 Nov 1994 08:49:37 GMT",
+        "Monday, 06-Nov-94 08:49:37 GMT",
+        "Mon Nov  6 08:49:37 1994",
+        // Case sensitivity and non-GMT zone.
+        "sun, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:37 gmt",
+        "Sun, 06 Nov 1994 08:49:37 UTC",
+        // Whitespace, punctuation, and trailing/leading junk.
+        " Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:37 GMT ",
+        "Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+        "Sun, 06 Nov 1994 08:49:37 GMTx",
+        "Monday, 05-Jan-70 00:00:00 GMT!",
+        "Sun,\t06 Nov 1994 08:49:37 GMT",
+        "Sun Nov 6 08:49:37 1994",
+        "Sun Nov   6 08:49:37 1994",
+        "Sun Nov \t6 08:49:37 1994",
+        // Multibyte UTF-8 with same byte length (29 bytes: "é" is 2 bytes).
+        "Sün, 06 Nov 1994 08:49:37 GM",
+    ]
+    for s in bad {
+        assert http.parse_date(s) is .None
+    }
+    // Exact 29-byte, 30-byte, and 24-byte multibyte UTF-8 inputs (no OOB or slice trap).
+    assert http.parse_date("Sun, 06 Nov 1994 08:49:37 éT") is .None
+    assert http.parse_date("Sun, 06 Nov 1994 08:49:37 🎉") is .None
+    assert http.parse_date("Monday, 05-Jan-70 00:00:00 éT") is .None
+    assert http.parse_date("Sun Nov  6 08:49:37 19é") is .None
+    assert http.parse_date("Sun Nov  0 08:49:37 1994") is .None
+    assert http.parse_date("Sun, 06 Nov 1994 08:49:37 GMT\0") is .None
+    assert http.parse_date("Sun, -6 Nov 1994 08:49:37 GMT") is .None
+    assert http.parse_date("Sun, +6 Nov 1994 08:49:37 GMT") is .None
+}

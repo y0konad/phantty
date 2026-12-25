@@ -1,0 +1,173 @@
+/// Key lifecycle, record and post-handshake conformance with authenticated wire inputs.
+namespace tls
+
+test "both roles agree and clear the private scalar on success, bad length and invalid point" {
+    let seed: [u8; 32] = [0x29; 32]
+    let zeros: [u8; 65] = [0; 65]
+    for group in GROUPS {
+        let client: [u8; 32] = [0; 32]
+        let server: [u8; 32] = [0; 32]
+        hs_private_into(seed, group, .Client, mut client)
+        hs_private_into(seed, group, .Server, mut server)
+        assert !std.crypto.ct_eq(client, server)
+        let a = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        hs_push_share(client, group, mut a)
+        hs_push_share(server, group, mut b)
+        let left = Secret32.from_array([0; 32])
+        try {
+            hs_shared_into(mut client, group, b.view_of(), mut left)?
+        } catch {
+            err => {
+                left.wipe()
+                fail err
+            }
+        }
+        let expected = left.expose()
+        left.wipe()
+        let right = Secret32.from_array([0; 32])
+        try {
+            hs_shared_into(mut server, group, a.view_of(), mut right)?
+        } catch {
+            err => {
+                right.wipe()
+                fail err
+            }
+        }
+        let actual = right.expose()
+        right.wipe()
+        assert std.crypto.ct_eq(expected, actual)
+        assert std.crypto.ct_eq(client, zeros[0..32]) && std.crypto.ct_eq(server, zeros[0..32])
+        for n in [group.share_len() - 1, group.share_len()] {
+            let private: [u8; 32] = [0; 32]
+            hs_private_into(seed, group, .Client, mut private)
+            let unexpected = Secret32.from_array([0; 32])
+            let refused = try {
+                hs_shared_into(mut private, group, zeros[0..n], mut unexpected)?
+                false
+            } catch {
+                RuleBroken { rule } => rule == Rule.BadKeyShare
+            }
+            unexpected.wipe()
+            assert refused && std.crypto.ct_eq(private, zeros[0..32])
+        }
+    }
+}
+
+test "TLSInnerPlaintext counts its padding toward 16385 even under the ciphertext ceiling" {
+    provide { Arena } {
+        for suite in SUITES {
+            for n in [16385u64, 16386, 16624] {
+                let secret = std.slice.new<u8>(suite.hash().len(), 0x25)
+                let reader = HalfConn.from_secret(suite, secret)
+                let inner = std.slice.new<u8>(n, 0)
+                inner[0] = 'x'
+                inner[1] = RecordKind.ApplicationData.code()
+                let header: [u8; 5] = [23, 3, 3, 0, 0]
+                put_be16(mut header, 3, (n + 16).to_u16())
+                let wire = std.bytes.Bytes.new()
+                wire.push_bytes(header)
+                reader.key.seal(reader.nonce(), header, inner, mut wire)
+                let output = hex_bytes("cafe")
+                let verdict = try reader.open(wire.view_of(), mut output)
+                let seq = reader.seq()
+                reader.wipe()
+                if n == 16385 {
+                    assert verdict == .Ok(RecordKind.ApplicationData)
+                    assert holds_hex(output, "cafe78") && seq == 1
+                } else {
+                    assert verdict == .Err(RuleBroken { rule: .RecordOverflow })
+                    assert holds_hex(output, "cafe") && seq == 0
+                }
+            }
+        }
+    }
+}
+
+test "each AEAD rejects every one-bit tag difference without appending or advancing" {
+    provide { Arena } {
+        for suite in SUITES {
+            let secret = std.slice.new<u8>(suite.hash().len(), 0x71)
+            let writer = HalfConn.from_secret(suite, secret)
+            let reader = HalfConn.from_secret(suite, secret)
+            let wire = std.bytes.Bytes.new()
+            writer.seal(.ApplicationData, "abc", mut wire)
+            writer.wipe()
+            let output = hex_bytes("cafe")
+            for bit in 0..128 {
+                let offset = wire.len() - 16 + bit / 8
+                let byte = wire.byte(offset)
+                wire.set(offset, byte ^ (1u8 << (bit % 8).to_u8()))
+                let result = try reader.open(wire.view_of(), mut output)
+                wire.set(offset, byte)
+                assert result == .Err(RuleBroken { rule: .BadRecordMac })
+                assert holds_hex(output, "cafe") && reader.seq() == 0
+            }
+            let result = try reader.open(wire.view_of(), mut output)
+            reader.wipe()
+            assert result == .Ok(RecordKind.ApplicationData)
+            assert holds_hex(output, "cafe616263")
+        }
+    }
+}
+
+test "an explicit KeyUpdate asks once under the old key and the next record uses sequence number zero" {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(4096)
+    let session = hs_session(mut rx, mut tx)?
+    tx.clear()
+    let suite = session.state.suite
+    let before = hs_peer(suite, session.state.write_secret, 0)
+    let after = hs_peer(suite, hs_next(suite, session.state.write_secret), 0)
+    assert session.update_keys(.Requested, mut tx) is .Ok(_)
+    assert hs_reads(mut before, tx.view_of(), .Handshake, "1800000101")
+    before.wipe()
+    tx.clear()
+    assert session.seal("next", mut tx) is .Ok(_)
+    assert hs_reads(mut after, tx.view_of(), .ApplicationData, "6e657874")
+    after.wipe()
+    session.abort()
+}
+
+test "a coalesced ticket and fragmented KeyUpdate drain once and rotate at the record boundary" {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(4096)
+    let plain = std.bytes.Bytes.new()
+    let s = hs_session(mut rx, mut tx)?
+    tx.clear()
+    let secret = hs_next(s.state.suite, s.state.read_secret)
+    // A one-byte ticket with max_early_data_size = 256, then part of a KeyUpdate header.
+    assert hs_serve(mut s, .Handshake, "040000160000000000000000000001aa0008002a0004000001001800", mut rx, mut plain, mut tx) == HsOpened.Did { what: .Handled }
+    assert holds_hex(s.state.inbox, "1800")
+    assert hs_serve(mut s, .Handshake, "000100", mut rx, mut plain, mut tx) == HsOpened.Did { what: .Handled }
+    assert s.state.inbox.is_empty() && s.state.read.seq() == 0
+    assert hs_same48(secret, s.state.read_secret)
+    assert tx.is_empty() && plain.is_empty()
+    s.abort()
+}
+
+test "malformed ticket extensions or KeyUpdate lengths retire the session immediately" {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(4096)
+    let plain = hex_bytes("cafe")
+    // Bad early_data, extensions forbidden in tickets, duplicate unknown extension, oversized KeyUpdate.
+    for row in [
+        ("040000120000000000000000000001aa0004002a0000", Rule.Decode),
+        ("040000120000000000000000000001aa000400100000", Rule.IllegalParameter),
+        ("040000120000000000000000000001aa000400150000", Rule.IllegalParameter),
+        ("040000120000000000000000000001aa0004002d0000", Rule.IllegalParameter),
+        ("040000160000000000000000000001aa0008fffe0000fffe0000", Rule.IllegalParameter),
+        ("18004000", Rule.Decode),
+    ] {
+        rx.clear()
+        tx.clear()
+        let s = hs_session(mut rx, mut tx)?
+        tx.clear()
+        assert hs_serve(mut s, .Handshake, row.0, mut rx, mut plain, mut tx) == HsOpened.Failed { error: Error.Protocol { rule: row.1, at: .Connected } }
+        assert holds_hex(plain, "cafe") && !s.is_alive()
+        let len = tx.len()
+        assert s.update_keys(.Requested, mut tx) is .Err(_)
+        assert tx.len() == len
+        s.abort()
+    }
+}

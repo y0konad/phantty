@@ -1,0 +1,8 @@
+/// @derive(http.Api) must refuse a string literal for body_plan: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service BodyPlanStrApi {
+    @http.post(path: "/b", body_plan: "Buffer")
+    fn send(body: str) -> str
+}

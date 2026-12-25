@@ -1,0 +1,340 @@
+/// Pure unit tests for `http.Tls`, `TlsStream`, `TlsIssuer`, `TlsConnectConfig`, `TlsAlpn`,
+/// `TlsOpened`, and `TlsNone`.
+namespace http
+
+
+
+priv fn tls_test_is_kind(err: ClientError, want_kind: TlsErrorKind, want_url: str) -> bool {
+    match err {
+        ClientError.Request { method: _, url, kind } => match kind {
+            RequestError.Tls { kind: got_kind, detail } =>
+                got_kind == want_kind && url == want_url && detail.len() > 0u64,
+            _ => false,
+        },
+        ClientError.Response { .. } => false,
+    }
+}
+
+priv fn tls_test_foreign_error() -> ClientError {
+    ClientError.Request {
+        method: Method.Get,
+        url: "",
+        kind: RequestError.Tls {
+            kind: TlsErrorKind.Protocol,
+            detail: "foreign TLS stream issuer",
+        },
+    }
+}
+
+priv layer TlsTestStub(cap: TlsMintCap): http.Tls {
+    fn connect(fd_raw_or_token: u64, cfg: TlsConnectConfig) -> TlsOpened fails { ClientError } {
+        let alpn: TlsAlpn = if cfg.alpn_h2 { TlsAlpn.H2 } else { TlsAlpn.Http11 }
+        let slot: u32 = (fd_raw_or_token & 0xffff_ffffu64).to_u32()
+        let gen: u32 = if cfg.alpn_h2 { 2u32 } else { 1u32 }
+        TlsOpened {
+            stream: TlsStream.mint(cap, slot, gen),
+            alpn,
+        }
+    }
+
+    fn connect_start(fd_raw_or_token: u64, cfg: TlsConnectConfig) -> TlsStream fails { ClientError } {
+        let slot: u32 = (fd_raw_or_token & 0xffff_ffffu64).to_u32()
+        let gen: u32 = if cfg.alpn_h2 { 2u32 } else { 1u32 }
+        TlsStream.mint(cap, slot, gen)
+    }
+
+    fn handshake_within(s: TlsStream, timeout_ns: Option<u64>) -> Option<TlsAlpn> fails { ClientError } {
+        let .Some((_, gen)) = TlsStream.parts(cap, s) else {
+            fail tls_test_foreign_error()
+        }
+        if timeout_ns is Option.Some(0u64) {
+            return Option.None
+        }
+        Option.Some { value: if gen == 2u32 { TlsAlpn.H2 } else { TlsAlpn.Http11 } }
+    }
+
+    fn read_within(s: TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { ClientError } {
+        let .Some(_) = TlsStream.parts(cap, s) else {
+            fail tls_test_foreign_error()
+        }
+        if timeout_ns is Option.Some(0u64) && max_bytes > 0u64 {
+            return Option.None
+        }
+        let out: Vec<u8> = []
+        if max_bytes > 0u64 {
+            out.push(111u8)
+            if max_bytes > 1u64 {
+                out.push(107u8)
+            }
+        }
+        Option.Some(out)
+    }
+
+    fn write_some_within(s: TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { ClientError } {
+        let .Some(_) = TlsStream.parts(cap, s) else {
+            fail tls_test_foreign_error()
+        }
+        if timeout_ns is Option.Some(0u64) && data.len() > 0u64 {
+            return Option.None
+        }
+        Option.Some(data.len())
+    }
+
+    fn peer_info(s: TlsStream) -> TlsPeerInfo fails { ClientError } {
+        let .Some((_, gen)) = TlsStream.parts(cap, s) else { fail tls_test_foreign_error() }
+        TlsPeerInfo { server_name: "example.com", alpn: if gen == 2u32 { TlsAlpn.H2 } else { TlsAlpn.Http11 } }
+    }
+
+    fn close(move s: TlsStream) {
+        let _ = TlsStream.unpack(cap, move s)
+        ()
+    }
+}
+
+priv fn tls_test_connect_via_service(token: u64, alpn_h2: bool) -> TlsOpened needs { http.Tls } fails { ClientError } {
+    http.Tls.connect(token, TlsConnectConfig { server_name: "example.com", alpn_h2 })?
+}
+
+test "tls stream mint parts and unpack preserve slot and gen and reject foreign cap" {
+    let c1: TlsMintCap = TlsIssuer.next()
+    let c2: TlsMintCap = TlsIssuer.next()
+    assert c1 != c2 && c1.id() != 0u64 && c2.id() != 0u64
+    let s1: TlsStream = TlsStream.mint(c1, 42u32, 7u32)
+    assert TlsStream.parts(c1, s1) == .Some((42u32, 7u32))
+    assert TlsStream.parts(c2, s1) is Option.None
+    // `parts` borrows without consuming `s1`.
+    assert TlsStream.parts(c1, s1) == .Some((42u32, 7u32))
+    assert TlsStream.unpack(c1, move s1) == .Some((42u32, 7u32))
+
+    let s_max: TlsStream = TlsStream.mint(c1, 0xffff_ffffu32, 0xffff_ffffu32)
+    assert TlsStream.unpack(c2, move s_max) is Option.None
+}
+
+test "tls issuer next yields strictly distinct non-zero identifiers" {
+    let ids: Vec<u64> = []
+    for _i in 0u64..16u64 {
+        let id: u64 = TlsIssuer.next().id()
+        assert id != 0u64
+        for j in 0u64..ids.len() {
+            assert ids[j] != id
+        }
+        ids.push(id)
+    }
+    assert ids.len() == 16u64
+}
+
+test "tls none rejects connect read and write_some and consumes closed stream" {
+    provide { TlsNone } {
+        let connect_rejected: bool = try {
+            let opened: TlsOpened = http.Tls.connect(
+                17u64,
+                TlsConnectConfig { server_name: "api.example.com", alpn_h2: true },
+            )?
+            match opened {
+                TlsOpened { stream, alpn: _ } => http.Tls.close(move stream),
+            }
+            false
+        } catch {
+            err => {
+                assert !err.is_retryable()
+                assert err.status() is Option.None
+                tls_test_is_kind(err, TlsErrorKind.Disabled, "api.example.com")
+            },
+        }
+        assert connect_rejected
+
+        let issuer: TlsMintCap = TlsIssuer.next()
+        let s: TlsStream = TlsStream.mint(issuer, 3u32, 1u32)
+
+        let read_rejected: bool = try {
+            let _ = http.Tls.read(s, 1024u64)?
+            false
+        } catch {
+            err => {
+                assert !err.is_retryable()
+                tls_test_is_kind(err, TlsErrorKind.Disabled, "")
+            },
+        }
+        assert read_rejected
+
+        let payload: [u8; 4] = [112u8, 105u8, 110u8, 103u8]
+        let write_rejected: bool = try {
+            let _ = http.Tls.write_some(s, payload)?
+            false
+        } catch {
+            err => {
+                assert !err.is_retryable()
+                tls_test_is_kind(err, TlsErrorKind.Disabled, "")
+            },
+        }
+        assert write_rejected
+
+        let start_rejected: bool = try {
+            let hs: TlsStream = http.Tls.connect_start(
+                18u64,
+                TlsConnectConfig { server_name: "api.example.com", alpn_h2: false },
+            )?
+            http.Tls.close(move hs)
+            false
+        } catch {
+            err => tls_test_is_kind(err, TlsErrorKind.Disabled, "api.example.com"),
+        }
+        assert start_rejected
+
+        let hs_rejected: bool = try {
+            let _ = http.Tls.handshake_within(s, Option.None)?
+            false
+        } catch {
+            err => tls_test_is_kind(err, TlsErrorKind.Disabled, ""),
+        }
+        assert hs_rejected
+
+        assert TlsStream.parts(issuer, s) == .Some((3u32, 1u32))
+
+        http.Tls.close(move s)
+    }
+}
+
+test "tls stub layer negotiates alpn enforces issuer and closes or unpacks linear streams" {
+    assert TlsAlpn.None != TlsAlpn.Http11
+    assert TlsAlpn.Http11 != TlsAlpn.H2
+    assert TlsAlpn.None != TlsAlpn.H2
+
+    let cfg_a: TlsConnectConfig = TlsConnectConfig { server_name: "example.com", alpn_h2: true }
+    let cfg_b: TlsConnectConfig = TlsConnectConfig { server_name: "example.com", alpn_h2: false }
+    assert cfg_a != cfg_b
+    assert cfg_a == TlsConnectConfig { server_name: "example.com", alpn_h2: true }
+    assert cfg_a.timeout_ms == 0u64
+    let cfg_c: TlsConnectConfig = TlsConnectConfig { server_name: "example.com", alpn_h2: true, timeout_ms: 250u64 }
+    assert cfg_c != cfg_a && cfg_c.timeout_ms == 250u64
+
+    let stub_cap: TlsMintCap = TlsIssuer.next()
+    provide { TlsTestStub(stub_cap) } {
+        let payload: [u8; 4] = [112u8, 105u8, 110u8, 103u8]
+        let opened_h2: TlsOpened = tls_test_connect_via_service(5u64, true)?
+        let body: Vec<u8> = match opened_h2 {
+            TlsOpened { stream, alpn } => {
+                assert alpn == TlsAlpn.H2
+                assert TlsStream.parts(stub_cap, stream) == .Some((5u32, 2u32))
+                let wrote: u64 = try {
+                    http.Tls.write_some(stream, payload)?
+                } catch {
+                    err => {
+                        let _ = err
+                        0u64
+                    },
+                }
+                assert wrote == 4u64
+                let empty_read: Vec<u8> = try {
+                    http.Tls.read(stream, 0u64)?
+                } catch {
+                    err => {
+                        let _ = err
+                        let fallback: Vec<u8> = [0u8]
+                        fallback
+                    },
+                }
+                assert empty_read.len() == 0u64
+                let timed_read: Option<Vec<u8>> = try {
+                    http.Tls.read_within(stream, 16u64, Option.Some(0u64))?
+                } catch {
+                    err => {
+                        let _ = err
+                        Option.Some([1u8])
+                    },
+                }
+                assert timed_read is Option.None
+                let timed_write: Option<u64> = try {
+                    http.Tls.write_some_within(stream, payload, Option.Some(0u64))?
+                } catch {
+                    err => {
+                        let _ = err
+                        Option.Some(1u64)
+                    },
+                }
+                assert timed_write is Option.None
+                let got: Vec<u8> = try {
+                    http.Tls.read(stream, 16u64)?
+                } catch {
+                    err => {
+                        let _ = err
+                        Vec.new()
+                    },
+                }
+                http.Tls.close(move stream)
+                got
+            },
+        }
+        // `read` is declared `from {}`, so the returned `Vec<u8>` outlives `close(move stream)`.
+        assert body.len() == 2u64 && body[0] == 111u8 && body[1] == 107u8
+
+        // Linear stream returned from `connect` can also be consumed via `TlsStream.unpack`.
+        let started: TlsStream = http.Tls.connect_start(
+            12u64,
+            TlsConnectConfig { server_name: "example.com", alpn_h2: false },
+        )?
+        let hs_pending: bool = try {
+            http.Tls.handshake_within(started, Option.Some(0u64))? is Option.None
+        } catch {
+            ClientError.Request { .. } | ClientError.Response { .. } => false,
+        }
+        let hs_done: bool = try {
+            http.Tls.handshake_within(started, Option.Some(1_000_000u64))? == Option.Some(TlsAlpn.Http11)
+        } catch {
+            ClientError.Request { .. } | ClientError.Response { .. } => false,
+        }
+        http.Tls.close(move started)
+        assert hs_pending && hs_done
+
+        let opened_h1: TlsOpened = tls_test_connect_via_service(9u64, false)?
+        match opened_h1 {
+            TlsOpened { stream, alpn } => {
+                assert alpn == TlsAlpn.Http11
+                assert TlsStream.unpack(stub_cap, move stream) == .Some((9u32, 1u32))
+            },
+        }
+
+        // A handle minted under a different issuer is rejected on read/write and cleanly closed.
+        let foreign: TlsStream = TlsStream.mint(TlsIssuer.next(), 5u32, 1u32)
+        let bad_read: bool = try {
+            let _ = http.Tls.read(foreign, 8u64)?
+            false
+        } catch {
+            err => tls_test_is_kind(err, TlsErrorKind.Protocol, ""),
+        }
+        assert bad_read
+        let bad_write: bool = try {
+            let _ = http.Tls.write_some(foreign, payload)?
+            false
+        } catch {
+            err => tls_test_is_kind(err, TlsErrorKind.Protocol, ""),
+        }
+        assert bad_write
+        http.Tls.close(move foreign)
+    }
+
+    provide { TlsTestStub(stub_cap) } {
+        let opened: TlsOpened = http.Tls.connect(9u64, TlsConnectConfig { server_name: "example.com", alpn_h2: true })?
+        let TlsOpened { stream, alpn } = move opened
+        let info: TlsPeerInfo = try {
+            http.Tls.peer_info(stream)?
+        } catch {
+            err => { http.Tls.close(move stream); fail err },
+        }
+        http.Tls.close(move stream)
+        assert alpn == TlsAlpn.H2 && info.alpn == TlsAlpn.H2
+    }
+
+    // `TlsOpened` with `TlsAlpn.None` destructures and unpacks directly.
+    let direct_cap: TlsMintCap = TlsIssuer.next()
+    let direct: TlsOpened = TlsOpened {
+        stream: TlsStream.mint(direct_cap, 8u32, 9u32),
+        alpn: TlsAlpn.None,
+    }
+    match direct {
+        TlsOpened { stream, alpn } => {
+            assert alpn == TlsAlpn.None
+            assert TlsStream.unpack(direct_cap, move stream) == .Some((8u32, 9u32))
+        },
+    }
+}

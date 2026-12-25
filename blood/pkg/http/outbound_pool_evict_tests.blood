@@ -1,0 +1,962 @@
+/// Regression tests for `ClientReactorCore` idle-pool eviction, expiry pruning, LIFO checkout,
+/// generation-stamped lazy-deletion compaction, and `close_idle`
+/// (`pkg/http/h1/outbound_reactor_pool.blood`).
+namespace http
+
+priv fn ope_is_eof(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let probe: std.bytes.Bytes = std.bytes.Bytes.new()
+    (std.sys.Net.recv_upto(fd, mut probe, 16u64) ?? 1u64) == 0u64
+}
+
+priv fn ope_peer_eof(peers: [std.os.Fd], i: u64) -> bool needs { std.sys.Net } {
+    ope_is_eof(peers[i])
+}
+
+priv fn ope_peer_recv(peers: [std.os.Fd], i: u64) -> str needs { std.sys.Net } {
+    orc_recv_all_now(peers[i])
+}
+
+priv fn ope_peer_send(peers: [std.os.Fd], i: u64, s: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    orc_send_str(peers[i], s)?
+}
+
+priv fn ope_peer_shutdown_write(peers: [std.os.Fd], i: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.shutdown_write(peers[i])?
+}
+
+priv fn ope_submit_get(
+    mut core: ClientReactorCore,
+    cfg: ClientReactorConfig,
+    url: str,
+    now_ns: u64,
+) -> ReactorTicket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let prep: PreparedOpen = orc_prep_get(cfg, url)?
+    core.submit_open(move prep, now_ns)
+}
+
+priv fn ope_dial_peer(
+    mut core: ClientReactorCore,
+    cfg: ClientReactorConfig,
+    listener: std.os.Fd,
+    url: str,
+    now_ns: u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError, std.sys.IoError } {
+    let _ = ope_submit_get(mut core, cfg, url, now_ns)?
+    let peer: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?
+    let _ = orc_recv_all_now(peer)
+    peer
+}
+
+priv fn ope_complete_and_pool(
+    mut core: ClientReactorCore,
+    peer: std.os.Fd,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    orc_send_str(peer, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?
+    let _ = core.wait_poll(Option.Some(1_000u64))?
+    core.dispatch_ready(now_ns)
+    match orc_take_single_open(mut core) {
+        .Ok(op) => {
+            let (_, _, b): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move op)
+            let _ = core.submit_close(move b, false, now_ns)
+            orc_discard_events(mut core)
+        },
+        .Err(_) => fail std.sys.io_of(std.os.EIO, "expected open ok"),
+    }
+}
+
+priv fn ope_peer_complete_and_pool(
+    mut core: ClientReactorCore,
+    peers: [std.os.Fd],
+    i: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    ope_complete_and_pool(mut core, peers[i], now_ns)?
+}
+
+priv fn ope_open_many(
+    mut core: ClientReactorCore,
+    cfg: ClientReactorConfig,
+    listener: std.os.Fd,
+    port: u16,
+    count: u64,
+    now_ns: u64,
+    mut peers: Vec<std.os.Fd>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError, std.sys.IoError } {
+    for i in 0u64..count {
+        let peer: std.os.Fd = ope_dial_peer(mut core, cfg, listener, "http://127.0.0.1:${port}/r${i}", now_ns)?
+        peers.push_linear(move peer)
+    }
+}
+
+priv fn ope_http_origin(port: u16) -> str {
+    if port == 80u16 { "http://127.0.0.1" } else { "http://127.0.0.1:${port}" }
+}
+
+priv fn ope_host_bucket_len(core: ClientReactorCore, origin: str) -> u64 {
+    if core.inner.host_idle.get_view_str(origin) is .Some(bucket) { bucket.len() } else { 0u64 }
+}
+
+priv fn ope_host_bucket_live(core: ClientReactorCore, origin: str) -> u64 {
+    if core.inner.host_idle.get_view_str(origin) is .Some(bucket) {
+        if bucket.len() < IDLE_LIST_HDR { 0u64 } else { bucket[1u64].to_u64() }
+    } else {
+        0u64
+    }
+}
+
+priv fn ope_host_bucket_slot(core: ClientReactorCore, origin: str, idx: u64) -> u64 {
+    if core.inner.host_idle.get_view_str(origin) is .Some(bucket) {
+        bucket[IDLE_LIST_HDR + idx * 2u64].to_u64()
+    } else {
+        std.u64.MAX
+    }
+}
+
+priv fn ope_mark_other_key(mut core: ClientReactorCore, slot: u64) needs { std.sys.Net } {
+    let phase: ClientSlotPhase = take_slot_phase(mut core.inner, slot)
+    match move phase {
+        ClientSlotPhase.IdlePooled { key, transport, expires_ns } => {
+            let PoolKey { secure, origin, allow_private_ips, roots_digest: _ } = move key
+            let alt: PoolKey = PoolKey { secure, origin, allow_private_ips, roots_digest: [9u8; 32] }
+            put_slot_phase(mut core.inner, slot, ClientSlotPhase.IdlePooled { key: alt, transport, expires_ns })
+        },
+        other => put_slot_phase(mut core.inner, slot, move other),
+    }
+}
+
+test "outbound pool bulk prune clears all expired entries past compaction threshold" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let t0: u64 = 1_000_000_000u64
+        std.sim.ClockCtrl.set_mono(t0)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer orc_close_fd(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let count: u64 = 80u64
+        let cfg: ClientReactorConfig = orc_cfg_local()
+            .with_max_idle_per_host(count)
+            .with_max_idle_total(count)
+            .with_idle_pool_timeout_ms(200u64)
+        let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+        errdefer core.shutdown()
+
+        let peers: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer orc_close_fds(move peers)
+        ope_open_many(mut core, cfg, listener, port, count, t0, mut peers)?
+        for i in 0u64..count {
+            ope_peer_complete_and_pool(mut core, peers.view_linear(), i, t0)?
+        }
+        assert core.idle_count() == count && core.dials() == count
+        assert core.inner.earliest_idle_expiry_ns == t0 + 200_000_000u64
+
+        // One nanosecond before expiry: nothing is evicted.
+        core.prune_idle(t0 + 199_999_999u64)
+        assert core.idle_count() == count
+
+        // Exact expiry boundary: every entry is evicted and empty lists are reset.
+        let exp: u64 = t0 + 200_000_000u64
+        std.sim.ClockCtrl.set_mono(exp)
+        core.prune_idle(exp)
+        assert core.idle_count() == 0u64
+        assert core.inner.global_idle.len() == 0u64
+        assert core.inner.host_idle.len() == 0u64
+        assert core.inner.earliest_idle_expiry_ns == std.u64.MAX
+        assert core.inner.closed.len() == 0u64
+        for i in 0u64..count {
+            let eof: bool = ope_peer_eof(peers.view_linear(), i)
+            assert eof
+        }
+
+        // Pool remains usable after bulk expiry.
+        let fresh: std.os.Fd = ope_dial_peer(mut core, cfg, listener, "http://127.0.0.1:${port}/fresh", exp)?
+        defer orc_close_fd(move fresh)
+        ope_complete_and_pool(mut core, fresh, exp)?
+        assert core.idle_count() == 1u64
+        let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${port}/reuse", exp)?
+        assert core.reuses() == 1u64 && core.idle_count() == 0u64
+        assert orc_str_contains(orc_recv_all_now(fresh), "GET /reuse ")
+        core.shutdown()
+    }
+}
+
+test "outbound pool partial prune preserves unexpired LIFO order and refreshes earliest expiry" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let t0: u64 = 2_000_000_000u64
+        let t1: u64 = t0 + 100_000_000u64
+        std.sim.ClockCtrl.set_mono(t0)
+        let la: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer orc_close_fd(move la)
+        let lb: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer orc_close_fd(move lb)
+        let pa: u16 = std.sys.Net.local_port(la)?
+        let pb: u16 = std.sys.Net.local_port(lb)?
+        let cfg: ClientReactorConfig = orc_cfg_local()
+            .with_max_idle_per_host(8u64)
+            .with_max_idle_total(16u64)
+            .with_idle_pool_timeout_ms(200u64)
+        let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+        errdefer core.shutdown()
+
+        let a: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer orc_close_fds(move a)
+        let b: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer orc_close_fds(move b)
+        ope_open_many(mut core, cfg, la, pa, 4u64, t0, mut a)?
+        ope_open_many(mut core, cfg, lb, pb, 3u64, t0, mut b)?
+
+        // Batch 1 pooled at t0 (expires t0 + 200 ms): a0, b0, a1, b1.
+        ope_peer_complete_and_pool(mut core, a.view_linear(), 0u64, t0)?
+        ope_peer_complete_and_pool(mut core, b.view_linear(), 0u64, t0)?
+        ope_peer_complete_and_pool(mut core, a.view_linear(), 1u64, t0)?
+        ope_peer_complete_and_pool(mut core, b.view_linear(), 1u64, t0)?
+
+        // Batch 2 pooled at t1 = t0 + 100 ms (expires t0 + 300 ms): a2, b2, a3.
+        std.sim.ClockCtrl.set_mono(t1)
+        ope_peer_complete_and_pool(mut core, a.view_linear(), 2u64, t1)?
+        ope_peer_complete_and_pool(mut core, b.view_linear(), 2u64, t1)?
+        ope_peer_complete_and_pool(mut core, a.view_linear(), 3u64, t1)?
+        assert core.idle_count() == 7u64
+        assert core.inner.earliest_idle_expiry_ns == t0 + 200_000_000u64
+
+        core.prune_idle(t0 + 199_999_999u64)
+        assert core.idle_count() == 7u64
+
+        // Prune Batch 1 at exact boundary; Batch 2 survives and global_idle compacts dense.
+        let t2: u64 = t0 + 200_000_000u64
+        std.sim.ClockCtrl.set_mono(t2)
+        core.prune_idle(t2)
+        assert core.idle_count() == 3u64
+        assert core.inner.earliest_idle_expiry_ns == t0 + 300_000_000u64
+        assert core.inner.global_idle.len() == IDLE_LIST_HDR + 3u64 * 2u64
+        let eof_a0: bool = ope_peer_eof(a.view_linear(), 0u64)
+        let eof_b0: bool = ope_peer_eof(b.view_linear(), 0u64)
+        let eof_a1: bool = ope_peer_eof(a.view_linear(), 1u64)
+        let eof_b1: bool = ope_peer_eof(b.view_linear(), 1u64)
+        let eof_a2: bool = ope_peer_eof(a.view_linear(), 2u64)
+        let eof_b2: bool = ope_peer_eof(b.view_linear(), 2u64)
+        let eof_a3: bool = ope_peer_eof(a.view_linear(), 3u64)
+        assert eof_a0 && eof_b0 && eof_a1 && eof_b1
+        assert !eof_a2 && !eof_b2 && !eof_a3
+
+        // LIFO checkout on host A picks a3 then a2.
+        let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${pa}/first", t2)?
+        let got_a3: str = ope_peer_recv(a.view_linear(), 3u64)
+        let got_a2_idle: str = ope_peer_recv(a.view_linear(), 2u64)
+        assert orc_str_contains(got_a3, "GET /first ")
+        assert got_a2_idle.len() == 0u64
+        let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${pa}/second", t2)?
+        let got_a2: str = ope_peer_recv(a.view_linear(), 2u64)
+        assert orc_str_contains(got_a2, "GET /second ")
+        assert core.reuses() == 2u64 && core.dials() == 7u64
+        assert core.idle_count() == 1u64 && core.inner.host_idle.len() == 1u64
+
+        // Checkout on host B picks b2 and clears the pool.
+        let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${pb}/last", t2)?
+        let got_b2: str = ope_peer_recv(b.view_linear(), 2u64)
+        assert orc_str_contains(got_b2, "GET /last ")
+        assert core.idle_count() == 0u64
+        assert core.inner.global_idle.len() == 0u64
+        assert core.inner.host_idle.len() == 0u64
+        assert core.inner.earliest_idle_expiry_ns == std.u64.MAX
+        assert core.inner.closed.len() == 0u64
+        core.shutdown()
+    }
+}
+
+test "outbound pool enforces per-host and global oldest-first eviction and compacts past threshold" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let t0: u64 = 3_000_000_000u64
+        std.sim.ClockCtrl.set_mono(t0)
+
+        // (a) Exact interleaved per-host (2) and global (3) oldest-first eviction across 3 origins.
+        {
+            let l1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+            defer orc_close_fd(move l1)
+            let l2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+            defer orc_close_fd(move l2)
+            let l3: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+            defer orc_close_fd(move l3)
+            let p1: u16 = std.sys.Net.local_port(l1)?
+            let p2: u16 = std.sys.Net.local_port(l2)?
+            let p3: u16 = std.sys.Net.local_port(l3)?
+            let cfg: ClientReactorConfig = orc_cfg_local()
+                .with_max_idle_per_host(2u64)
+                .with_max_idle_total(3u64)
+                .with_idle_pool_timeout_ms(5_000u64)
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+
+            let a: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer orc_close_fds(move a)
+            let b: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer orc_close_fds(move b)
+            let c: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer orc_close_fds(move c)
+            ope_open_many(mut core, cfg, l1, p1, 3u64, t0, mut a)?
+            ope_open_many(mut core, cfg, l2, p2, 2u64, t0, mut b)?
+            ope_open_many(mut core, cfg, l3, p3, 2u64, t0, mut c)?
+
+            // Global order: a0, b0, a1.
+            ope_peer_complete_and_pool(mut core, a.view_linear(), 0u64, t0)?
+            ope_peer_complete_and_pool(mut core, b.view_linear(), 0u64, t0)?
+            ope_peer_complete_and_pool(mut core, a.view_linear(), 1u64, t0)?
+            assert core.idle_count() == 3u64
+
+            // Insert a2 -> per-host cap (2) evicts a0; global live: b0, a1, a2.
+            ope_peer_complete_and_pool(mut core, a.view_linear(), 2u64, t0)?
+            assert core.idle_count() == 3u64
+            let s1_a0: bool = ope_peer_eof(a.view_linear(), 0u64)
+            let s1_b0: bool = ope_peer_eof(b.view_linear(), 0u64)
+            let s1_a1: bool = ope_peer_eof(a.view_linear(), 1u64)
+            let s1_a2: bool = ope_peer_eof(a.view_linear(), 2u64)
+            assert s1_a0 && !s1_b0 && !s1_a1 && !s1_a2
+
+            // Insert c0 -> global cap (3) evicts b0 (skipping dead a0); global live: a1, a2, c0.
+            ope_peer_complete_and_pool(mut core, c.view_linear(), 0u64, t0)?
+            assert core.idle_count() == 3u64
+            let s2_b0: bool = ope_peer_eof(b.view_linear(), 0u64)
+            let s2_a1: bool = ope_peer_eof(a.view_linear(), 1u64)
+            let s2_a2: bool = ope_peer_eof(a.view_linear(), 2u64)
+            let s2_c0: bool = ope_peer_eof(c.view_linear(), 0u64)
+            assert s2_b0 && !s2_a1 && !s2_a2 && !s2_c0
+
+            // Checkout l1 picks a2 (LIFO); global live: a1, c0.
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${p1}/hit", t0)?
+            let got_hit: str = ope_peer_recv(a.view_linear(), 2u64)
+            let got_a1: str = ope_peer_recv(a.view_linear(), 1u64)
+            assert orc_str_contains(got_hit, "GET /hit ")
+            assert got_a1.len() == 0u64
+            assert core.idle_count() == 2u64
+
+            // Insert b1 (no eviction, live: a1, c0, b1), then c1 (evicts a1, live: c0, b1, c1).
+            ope_peer_complete_and_pool(mut core, b.view_linear(), 1u64, t0)?
+            ope_peer_complete_and_pool(mut core, c.view_linear(), 1u64, t0)?
+            assert core.idle_count() == 3u64
+            let s3_a1: bool = ope_peer_eof(a.view_linear(), 1u64)
+            let s3_c0: bool = ope_peer_eof(c.view_linear(), 0u64)
+            let s3_b1: bool = ope_peer_eof(b.view_linear(), 1u64)
+            let s3_c1: bool = ope_peer_eof(c.view_linear(), 1u64)
+            assert s3_a1 && !s3_c0 && !s3_b1 && !s3_c1
+
+            // Checkout l3 twice picks c1 then c0; only b1 remains.
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${p3}/c1", t0)?
+            let got_c1: str = ope_peer_recv(c.view_linear(), 1u64)
+            assert orc_str_contains(got_c1, "GET /c1 ")
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${p3}/c0", t0)?
+            let got_c0: str = ope_peer_recv(c.view_linear(), 0u64)
+            assert orc_str_contains(got_c0, "GET /c0 ")
+            assert core.idle_count() == 1u64 && core.inner.host_idle.len() == 1u64
+
+            core.close_idle(t0)
+            let eof_b1: bool = ope_peer_eof(b.view_linear(), 1u64)
+            assert core.idle_count() == 0u64 && eof_b1
+            assert core.inner.global_idle.len() == 0u64 && core.inner.host_idle.len() == 0u64
+            assert core.inner.earliest_idle_expiry_ns == std.u64.MAX
+            core.shutdown()
+        }
+
+        // (b) Sustained per-host eviction past IDLE_COMPACT_MIN_DEAD compacts both lists in place.
+        {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+            defer orc_close_fd(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let origin: str = ope_http_origin(port)
+            let cfg: ClientReactorConfig = orc_cfg_local()
+                .with_max_idle_per_host(2u64)
+                .with_max_idle_total(4u64)
+                .with_idle_pool_timeout_ms(5_000u64)
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+
+            let total: u64 = 72u64
+            let peers: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer orc_close_fds(move peers)
+            ope_open_many(mut core, cfg, listener, port, total, t0, mut peers)?
+            for i in 0u64..total {
+                ope_peer_complete_and_pool(mut core, peers.view_linear(), i, t0)?
+                if i >= 2u64 {
+                    let eof: bool = ope_peer_eof(peers.view_linear(), i - 2u64)
+                    assert eof
+                    assert core.idle_count() == 2u64
+                }
+            }
+            assert core.inner.global_idle.len() == IDLE_LIST_HDR + 8u64 * 2u64
+            assert core.inner.host_idle.len() == 1u64
+            assert ope_host_bucket_len(core, origin) == IDLE_LIST_HDR + 8u64 * 2u64
+            let eof_70: bool = ope_peer_eof(peers.view_linear(), 70u64)
+            let eof_71: bool = ope_peer_eof(peers.view_linear(), 71u64)
+            assert !eof_70 && !eof_71
+
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${port}/p71", t0)?
+            let got_71: str = ope_peer_recv(peers.view_linear(), 71u64)
+            assert orc_str_contains(got_71, "GET /p71 ")
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${port}/p70", t0)?
+            let got_70: str = ope_peer_recv(peers.view_linear(), 70u64)
+            assert orc_str_contains(got_70, "GET /p70 ")
+            assert core.idle_count() == 0u64 && core.inner.global_idle.len() == 0u64 && core.inner.host_idle.len() == 0u64
+            core.shutdown()
+        }
+
+        // (c) Sustained global eviction across two origins compacts global_idle.
+        {
+            let l1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+            defer orc_close_fd(move l1)
+            let l2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+            defer orc_close_fd(move l2)
+            let p1: u16 = std.sys.Net.local_port(l1)?
+            let p2: u16 = std.sys.Net.local_port(l2)?
+            let cfg: ClientReactorConfig = orc_cfg_local()
+                .with_max_idle_per_host(100u64)
+                .with_max_idle_total(4u64)
+                .with_idle_pool_timeout_ms(5_000u64)
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+
+            let peers: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer orc_close_fds(move peers)
+            for k in 0u64..80u64 {
+                let peer: std.os.Fd = if k % 2u64 == 0u64 {
+                    ope_dial_peer(mut core, cfg, l1, "http://127.0.0.1:${p1}/g${k}", t0)?
+                } else {
+                    ope_dial_peer(mut core, cfg, l2, "http://127.0.0.1:${p2}/g${k}", t0)?
+                }
+                peers.push_linear(move peer)
+            }
+            for k in 0u64..80u64 {
+                ope_peer_complete_and_pool(mut core, peers.view_linear(), k, t0)?
+                if k >= 4u64 {
+                    let eof: bool = ope_peer_eof(peers.view_linear(), k - 4u64)
+                    assert eof
+                    assert core.idle_count() == 4u64
+                }
+            }
+            assert core.inner.global_idle.len() == IDLE_LIST_HDR + 16u64 * 2u64
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${p1}/a78", t0)?
+            let got_78: str = ope_peer_recv(peers.view_linear(), 78u64)
+            assert orc_str_contains(got_78, "GET /a78 ")
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${p1}/a76", t0)?
+            let got_76: str = ope_peer_recv(peers.view_linear(), 76u64)
+            assert orc_str_contains(got_76, "GET /a76 ")
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${p2}/b79", t0)?
+            let got_79: str = ope_peer_recv(peers.view_linear(), 79u64)
+            assert orc_str_contains(got_79, "GET /b79 ")
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${p2}/b77", t0)?
+            let got_77: str = ope_peer_recv(peers.view_linear(), 77u64)
+            assert orc_str_contains(got_77, "GET /b77 ")
+            assert core.idle_count() == 0u64 && core.inner.global_idle.len() == 0u64 && core.inner.host_idle.len() == 0u64
+            core.shutdown()
+        }
+    }
+}
+
+test "outbound pool checkout skips stale entries and refreshes earliest expiry after middle removal" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let t0: u64 = 4_000_000_000u64
+        std.sim.ClockCtrl.set_mono(t0)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer orc_close_fd(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let origin: str = ope_http_origin(port)
+        let cfg: ClientReactorConfig = orc_cfg_local()
+            .with_max_idle_per_host(100u64)
+            .with_max_idle_total(100u64)
+            .with_idle_pool_timeout_ms(500u64)
+
+        // (a) Checkout skips two queued-FIN tail sockets via scan_hi and reuses the next LIFO entry.
+        {
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+            let peers: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer orc_close_fds(move peers)
+            ope_open_many(mut core, cfg, listener, port, 4u64, t0, mut peers)?
+            for i in 0u64..4u64 {
+                ope_peer_complete_and_pool(mut core, peers.view_linear(), i, t0)?
+            }
+            assert core.idle_count() == 4u64
+
+            ope_peer_shutdown_write(peers.view_linear(), 3u64)?
+            ope_peer_shutdown_write(peers.view_linear(), 2u64)?
+            assert core.wait_poll(Option.Some(1_000u64))? >= 2u64
+
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${port}/pick1", t0)?
+            assert core.reuses() == 1u64 && core.dials() == 4u64 && core.idle_count() == 1u64
+            let got_1: str = ope_peer_recv(peers.view_linear(), 1u64)
+            let got_0: str = ope_peer_recv(peers.view_linear(), 0u64)
+            let eof_2: bool = ope_peer_eof(peers.view_linear(), 2u64)
+            let eof_3: bool = ope_peer_eof(peers.view_linear(), 3u64)
+            assert orc_str_contains(got_1, "GET /pick1 ")
+            assert got_0.len() == 0u64
+            assert eof_2 && eof_3
+
+            // Stale queued FIN events in ready batch do not disturb peers[0] or peers[1].
+            core.dispatch_ready(t0)
+            let eof_0: bool = ope_peer_eof(peers.view_linear(), 0u64)
+            assert core.idle_count() == 1u64 && !eof_0
+
+            // When the final idle entry is also stale, checkout drains it and dials fresh.
+            ope_peer_shutdown_write(peers.view_linear(), 0u64)?
+            assert core.wait_poll(Option.Some(1_000u64))? >= 1u64
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${port}/dial5", t0)?
+            assert core.reuses() == 1u64 && core.dials() == 5u64 && core.idle_count() == 0u64
+            assert core.inner.global_idle.len() == 0u64 && core.inner.host_idle.len() == 0u64
+            assert core.inner.earliest_idle_expiry_ns == std.u64.MAX
+            let fresh: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?
+            defer orc_close_fd(move fresh)
+            assert orc_str_contains(orc_recv_all_now(fresh), "GET /dial5 ")
+            core.shutdown()
+        }
+
+        // (b) Evicting the earliest entry leaves earliest_idle_expiry_ns conservative until prune_idle.
+        {
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+            let c0: std.os.Fd = ope_dial_peer(mut core, cfg, listener, "http://127.0.0.1:${port}/e0", t0)?
+            defer orc_close_fd(move c0)
+            let c1: std.os.Fd = ope_dial_peer(mut core, cfg, listener, "http://127.0.0.1:${port}/e1", t0)?
+            defer orc_close_fd(move c1)
+            ope_complete_and_pool(mut core, c0, t0)?
+            let t1: u64 = t0 + 200_000_000u64
+            std.sim.ClockCtrl.set_mono(t1)
+            ope_complete_and_pool(mut core, c1, t1)?
+            assert core.inner.earliest_idle_expiry_ns == t0 + 500_000_000u64
+
+            orc_send_str(c0, "JUNK")?
+            let _ = core.wait_poll(Option.Some(1_000u64))?
+            core.dispatch_ready(t1)
+            assert core.idle_count() == 1u64 && ope_is_eof(c0) && !ope_is_eof(c1)
+
+            // Prune past c0's old expiry keeps c1 and tightens earliest_idle_expiry_ns to c1.
+            let t_mid: u64 = t0 + 550_000_000u64
+            std.sim.ClockCtrl.set_mono(t_mid)
+            core.prune_idle(t_mid)
+            assert core.idle_count() == 1u64 && core.inner.earliest_idle_expiry_ns == t0 + 700_000_000u64
+
+            core.prune_idle(t0 + 699_999_999u64)
+            assert core.idle_count() == 1u64
+            let t_end: u64 = t0 + 700_000_000u64
+            std.sim.ClockCtrl.set_mono(t_end)
+            core.prune_idle(t_end)
+            assert core.idle_count() == 0u64 && core.inner.earliest_idle_expiry_ns == std.u64.MAX && ope_is_eof(c1)
+            core.shutdown()
+        }
+
+        // (c) Removing 64 middle entries via peer events triggers compaction and preserves LIFO order.
+        {
+            let t_c: u64 = 5_000_000_000u64
+            std.sim.ClockCtrl.set_mono(t_c)
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+            let peers: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer orc_close_fds(move peers)
+            ope_open_many(mut core, cfg, listener, port, 68u64, t_c, mut peers)?
+            for i in 0u64..68u64 {
+                ope_peer_complete_and_pool(mut core, peers.view_linear(), i, t_c)?
+            }
+            for i in 1u64..65u64 {
+                ope_peer_send(peers.view_linear(), i, "X")?
+            }
+            let spins: u64 = 0u64
+            while core.idle_count() > 4u64 && spins < 16u64 {
+                let _ = core.wait_poll(Option.Some(1_000u64))?
+                core.dispatch_ready(t_c)
+                spins += 1u64
+            }
+            assert core.idle_count() == 4u64
+            assert core.inner.global_idle.len() == IDLE_LIST_HDR + 4u64 * 2u64
+            assert core.inner.host_idle.len() == 1u64
+            assert ope_host_bucket_len(core, origin) == IDLE_LIST_HDR + 4u64 * 2u64
+
+            let order: [u64; 4] = [67u64, 66u64, 65u64, 0u64]
+            for j in 0u64..4u64 {
+                let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${port}/ord${j}", t_c)?
+                let got: str = ope_peer_recv(peers.view_linear(), order[j])
+                assert orc_str_contains(got, "GET /ord${j} ")
+            }
+            assert core.idle_count() == 0u64 && core.inner.global_idle.len() == 0u64 && core.inner.host_idle.len() == 0u64
+            assert core.inner.earliest_idle_expiry_ns == std.u64.MAX
+            core.shutdown()
+        }
+    }
+}
+
+test "outbound pool generation stamps prevent ABA on slot reuse across eviction, close_idle, and idle timers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let t0: u64 = 6_000_000_000u64
+        std.sim.ClockCtrl.set_mono(t0)
+        let l1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer orc_close_fd(move l1)
+        let l2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer orc_close_fd(move l2)
+        let l3: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer orc_close_fd(move l3)
+        let l4: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer orc_close_fd(move l4)
+        let p1: u16 = std.sys.Net.local_port(l1)?
+        let p2: u16 = std.sys.Net.local_port(l2)?
+        let p3: u16 = std.sys.Net.local_port(l3)?
+        let p4: u16 = std.sys.Net.local_port(l4)?
+
+        // (a) Re-pooling onto a recycled slot is not prematurely evicted by its stale tombstone.
+        {
+            let cfg: ClientReactorConfig = orc_cfg_local()
+                .with_max_idle_per_host(4u64)
+                .with_max_idle_total(4u64)
+                .with_idle_pool_timeout_ms(5_000u64)
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+
+            let s0: std.os.Fd = ope_dial_peer(mut core, cfg, l1, "http://127.0.0.1:${p1}/s0", t0)?; defer orc_close_fd(move s0)
+            let s1: std.os.Fd = ope_dial_peer(mut core, cfg, l1, "http://127.0.0.1:${p1}/s1", t0)?; defer orc_close_fd(move s1)
+            let s2: std.os.Fd = ope_dial_peer(mut core, cfg, l1, "http://127.0.0.1:${p1}/s2", t0)?; defer orc_close_fd(move s2)
+            let b0: std.os.Fd = ope_dial_peer(mut core, cfg, l2, "http://127.0.0.1:${p2}/b0", t0)?; defer orc_close_fd(move b0)
+            let d0: std.os.Fd = ope_dial_peer(mut core, cfg, l3, "http://127.0.0.1:${p3}/d0", t0)?; defer orc_close_fd(move d0)
+            let e0: std.os.Fd = ope_dial_peer(mut core, cfg, l4, "http://127.0.0.1:${p4}/e0", t0)?; defer orc_close_fd(move e0)
+            let e1: std.os.Fd = ope_dial_peer(mut core, cfg, l4, "http://127.0.0.1:${p4}/e1", t0)?; defer orc_close_fd(move e1)
+
+            ope_complete_and_pool(mut core, s0, t0)?
+            ope_complete_and_pool(mut core, s1, t0)?
+            ope_complete_and_pool(mut core, s2, t0)?
+            ope_complete_and_pool(mut core, b0, t0)?
+            let s1_slot: u32 = core.inner.global_idle[IDLE_LIST_HDR + 2u64]
+
+            // Evict middle entry s1; its slot lands on top of the LIFO free list while its stale
+            // (s1_slot, old_gen) entry remains at index 1 in global_idle.
+            orc_send_str(s1, "X")?
+            let _ = core.wait_poll(Option.Some(1_000u64))?
+            core.dispatch_ready(t0)
+            assert core.idle_count() == 3u64 && ope_is_eof(s1)
+
+            // Completing d0 reuses s1_slot for its IdlePooled entry with a bumped generation.
+            ope_complete_and_pool(mut core, d0, t0)?
+            assert core.idle_count() == 4u64
+            let tail_slot: u32 = core.inner.global_idle[core.inner.global_idle.len() - 2u64]
+            assert tail_slot == s1_slot
+
+            // Two global evictions must close s0 and s2, skipping stale (s1_slot, old_gen) so d0 lives.
+            ope_complete_and_pool(mut core, e0, t0)?
+            assert ope_is_eof(s0) && !ope_is_eof(d0)
+            ope_complete_and_pool(mut core, e1, t0)?
+            assert ope_is_eof(s2) && !ope_is_eof(b0) && !ope_is_eof(d0) && !ope_is_eof(e0) && !ope_is_eof(e1)
+            assert core.idle_count() == 4u64
+            core.shutdown()
+        }
+
+        // (b) close_idle ignores stale tombstones even when the recycled slot is now active.
+        {
+            let cfg: ClientReactorConfig = orc_cfg_local()
+                .with_max_idle_per_host(4u64)
+                .with_max_idle_total(4u64)
+                .with_idle_pool_timeout_ms(5_000u64)
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+
+            let s0: std.os.Fd = ope_dial_peer(mut core, cfg, l1, "http://127.0.0.1:${p1}/a0", t0)?; defer orc_close_fd(move s0)
+            let s1: std.os.Fd = ope_dial_peer(mut core, cfg, l1, "http://127.0.0.1:${p1}/a1", t0)?; defer orc_close_fd(move s1)
+            let s2: std.os.Fd = ope_dial_peer(mut core, cfg, l1, "http://127.0.0.1:${p1}/a2", t0)?; defer orc_close_fd(move s2)
+            ope_complete_and_pool(mut core, s0, t0)?
+            ope_complete_and_pool(mut core, s1, t0)?
+            ope_complete_and_pool(mut core, s2, t0)?
+            let s1_slot: u32 = core.inner.global_idle[IDLE_LIST_HDR + 2u64]
+            orc_send_str(s1, "X")?
+            let _ = core.wait_poll(Option.Some(1_000u64))?
+            core.dispatch_ready(t0)
+            assert core.idle_count() == 2u64
+
+            let active_tk: ReactorTicket = ope_submit_get(mut core, cfg, "http://127.0.0.1:${p3}/act", t0)?
+            let active: std.os.Fd = std.sys.Net.accept_nonblocking(l3)?
+            defer orc_close_fd(move active)
+            let _ = orc_recv_all_now(active)
+            assert active_tk.slot == s1_slot
+            assert core.active_count() == 1u64
+
+            core.close_idle(t0)
+            assert core.idle_count() == 0u64 && core.active_count() == 1u64
+            assert core.inner.global_idle.len() == 0u64 && core.inner.host_idle.len() == 0u64
+            assert core.inner.earliest_idle_expiry_ns == std.u64.MAX
+            assert ope_is_eof(s0) && ope_is_eof(s2) && !ope_is_eof(active)
+
+            // Active request still completes cleanly, and repeated close_idle is a no-op.
+            ope_complete_and_pool(mut core, active, t0)?
+            assert core.idle_count() == 1u64 && core.active_count() == 0u64
+            core.close_idle(t0)
+            core.close_idle(t0)
+            assert core.idle_count() == 0u64 && ope_is_eof(active)
+            core.shutdown()
+        }
+
+        // (c) Idle timer callbacks untrack entries cleanly and reset empty lists.
+        {
+            let t_c: u64 = 7_000_000_000u64
+            std.sim.ClockCtrl.set_mono(t_c)
+            let cfg: ClientReactorConfig = orc_cfg_local()
+                .with_max_idle_per_host(4u64)
+                .with_max_idle_total(4u64)
+                .with_idle_pool_timeout_ms(100u64)
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+
+            let u0: std.os.Fd = ope_dial_peer(mut core, cfg, l1, "http://127.0.0.1:${p1}/u0", t_c)?; defer orc_close_fd(move u0)
+            let u1: std.os.Fd = ope_dial_peer(mut core, cfg, l1, "http://127.0.0.1:${p1}/u1", t_c)?; defer orc_close_fd(move u1)
+            ope_complete_and_pool(mut core, u0, t_c)?
+            let t_mid: u64 = t_c + 50_000_000u64
+            std.sim.ClockCtrl.set_mono(t_mid)
+            ope_complete_and_pool(mut core, u1, t_mid)?
+            assert core.idle_count() == 2u64
+
+            std.sim.ClockCtrl.set_mono(t_c + 120_000_000u64)
+            let _ = core.poll_once(Option.Some(1_000u64))?
+            assert core.idle_count() == 1u64 && ope_is_eof(u0) && !ope_is_eof(u1)
+
+            std.sim.ClockCtrl.set_mono(t_c + 200_000_000u64)
+            let _ = core.poll_once(Option.Some(1_000u64))?
+            assert core.idle_count() == 0u64 && ope_is_eof(u1)
+            assert core.inner.global_idle.len() == 0u64 && core.inner.host_idle.len() == 0u64
+            assert core.inner.earliest_idle_expiry_ns == std.u64.MAX
+            core.shutdown()
+        }
+    }
+}
+
+test "outbound pool generation wraparound compacts stale tombstones before slot reuse" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let t0: u64 = 8_000_000_000u64
+        std.sim.ClockCtrl.set_mono(t0)
+        let la: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer orc_close_fd(move la)
+        let lb: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer orc_close_fd(move lb)
+        let pa: u16 = std.sys.Net.local_port(la)?
+        let pb: u16 = std.sys.Net.local_port(lb)?
+        let orig_a: str = ope_http_origin(pa)
+        let orig_b: str = ope_http_origin(pb)
+        let cfg: ClientReactorConfig = orc_cfg_local()
+            .with_max_idle_per_host(3u64)
+            .with_max_idle_total(6u64)
+            .with_idle_pool_timeout_ms(5_000u64)
+
+        // (a) Wrap across 0x7fff_fffd -> 1 in alloc_slot purges stale (k, g0) in global_idle and
+        // host_idle[A] before k is re-pooled under origin B at the exact same generation g0.
+        {
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+
+            let s0: std.os.Fd = ope_dial_peer(mut core, cfg, la, "http://127.0.0.1:${pa}/s0", t0)?; defer orc_close_fd(move s0)
+            let s1: std.os.Fd = ope_dial_peer(mut core, cfg, la, "http://127.0.0.1:${pa}/s1", t0)?; defer orc_close_fd(move s1)
+            let s2: std.os.Fd = ope_dial_peer(mut core, cfg, la, "http://127.0.0.1:${pa}/s2", t0)?; defer orc_close_fd(move s2)
+            let b0: std.os.Fd = ope_dial_peer(mut core, cfg, lb, "http://127.0.0.1:${pb}/b0", t0)?; defer orc_close_fd(move b0)
+            let a3: std.os.Fd = ope_dial_peer(mut core, cfg, la, "http://127.0.0.1:${pa}/a3", t0)?; defer orc_close_fd(move a3)
+            let a4: std.os.Fd = ope_dial_peer(mut core, cfg, la, "http://127.0.0.1:${pa}/a4", t0)?; defer orc_close_fd(move a4)
+            let a5: std.os.Fd = ope_dial_peer(mut core, cfg, la, "http://127.0.0.1:${pa}/a5", t0)?; defer orc_close_fd(move a5)
+
+            ope_complete_and_pool(mut core, s0, t0)?
+            // Drain s0's released request slot so s1 lands on a fresh idle slot with g0 == 1.
+            let drain: std.os.Fd = ope_dial_peer(mut core, cfg, lb, "http://127.0.0.1:${pb}/drain", t0)?
+            defer orc_close_fd(move drain)
+            ope_complete_and_pool(mut core, s1, t0)?
+            ope_complete_and_pool(mut core, s2, t0)?
+            let k: u32 = core.inner.global_idle[IDLE_LIST_HDR + 2u64]
+            let g0: u32 = core.inner.global_idle[IDLE_LIST_HDR + 3u64]
+            assert g0 == 1u32
+            assert core.idle_count() == 3u64
+
+            // Evict middle entry s1; (k, g0) stays as a tombstone in global_idle and host_idle[A].
+            orc_send_str(s1, "X")?
+            let _ = core.wait_poll(Option.Some(1_000u64))?
+            core.dispatch_ready(t0)
+            assert core.idle_count() == 2u64 && ope_is_eof(s1)
+            assert core.inner.free.len() > 0u64 && core.inner.free[core.inner.free.len() - 1u64] == k
+            assert ope_host_bucket_len(core, orig_a) == IDLE_LIST_HDR + 3u64 * 2u64
+            assert ope_host_bucket_live(core, orig_a) == 2u64
+
+            // Arm wraparound on k: alloc_slot advances 0x7fff_fffd -> 1 (== g0) and compacts all.
+            core.inner.gens[k.to_u64()] = 0x7fff_fffdu32
+            ope_complete_and_pool(mut core, b0, t0)?
+            assert core.idle_count() == 3u64
+            assert core.inner.global_idle.len() == IDLE_LIST_HDR + 3u64 * 2u64
+            assert core.inner.global_idle[core.inner.global_idle.len() - 2u64] == k
+            assert core.inner.global_idle[core.inner.global_idle.len() - 1u64] == g0
+            assert ope_host_bucket_len(core, orig_a) == IDLE_LIST_HDR + 2u64 * 2u64
+            assert ope_host_bucket_live(core, orig_a) == 2u64
+            assert ope_host_bucket_slot(core, orig_a, 0u64) != k.to_u64()
+            assert ope_host_bucket_slot(core, orig_a, 1u64) != k.to_u64()
+            assert ope_host_bucket_len(core, orig_b) == IDLE_LIST_HDR + 1u64 * 2u64
+            assert ope_host_bucket_live(core, orig_b) == 1u64
+
+            // Evicting origin A past its per-host cap closes s0 and s2 without touching B's socket.
+            ope_complete_and_pool(mut core, a3, t0)?
+            ope_complete_and_pool(mut core, a4, t0)?
+            ope_complete_and_pool(mut core, a5, t0)?
+            assert ope_is_eof(s0) && ope_is_eof(s2) && !ope_is_eof(b0)
+            assert ope_host_bucket_live(core, orig_a) == 3u64 && ope_host_bucket_live(core, orig_b) == 1u64
+
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${pb}/b_alive", t0)?
+            assert core.reuses() == 1u64
+            assert orc_str_contains(orc_recv_all_now(b0), "GET /b_alive ")
+            core.shutdown()
+        }
+
+        // (b) Wrap occurring in release_slot (0x7fff_fffd -> 1, then 1 -> 2 in alloc_slot) compacts too.
+        {
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+
+            let x0: std.os.Fd = ope_dial_peer(mut core, cfg, la, "http://127.0.0.1:${pa}/x0", t0)?; defer orc_close_fd(move x0)
+            let x1: std.os.Fd = ope_dial_peer(mut core, cfg, la, "http://127.0.0.1:${pa}/x1", t0)?; defer orc_close_fd(move x1)
+            let x2: std.os.Fd = ope_dial_peer(mut core, cfg, la, "http://127.0.0.1:${pa}/x2", t0)?; defer orc_close_fd(move x2)
+            ope_complete_and_pool(mut core, x0, t0)?
+            ope_complete_and_pool(mut core, x1, t0)?
+            ope_complete_and_pool(mut core, x2, t0)?
+            let kx: u32 = core.inner.global_idle[IDLE_LIST_HDR + 2u64]
+            orc_send_str(x1, "X")?
+            let _ = core.wait_poll(Option.Some(1_000u64))?
+            core.dispatch_ready(t0)
+            assert core.inner.free.len() > 0u64 && core.inner.free[core.inner.free.len() - 1u64] == kx
+            assert ope_host_bucket_len(core, orig_a) == IDLE_LIST_HDR + 3u64 * 2u64
+
+            core.inner.gens[kx.to_u64()] = 1u32
+            let y0: std.os.Fd = ope_dial_peer(mut core, cfg, lb, "http://127.0.0.1:${pb}/y0", t0)?
+            defer orc_close_fd(move y0)
+            assert core.inner.gens[kx.to_u64()] == 2u32
+            assert core.inner.global_idle.len() == IDLE_LIST_HDR + 2u64 * 2u64
+            assert ope_host_bucket_len(core, orig_a) == IDLE_LIST_HDR + 2u64 * 2u64
+            assert ope_host_bucket_live(core, orig_a) == 2u64
+            core.shutdown()
+        }
+    }
+}
+
+test "outbound pool checkout trims dead suffix, preserves non-matching tail, and defers compaction" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let t0: u64 = 9_000_000_000u64
+        std.sim.ClockCtrl.set_mono(t0)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer orc_close_fd(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let origin: str = ope_http_origin(port)
+        let cfg: ClientReactorConfig = orc_cfg_local()
+            .with_max_idle_per_host(100u64)
+            .with_max_idle_total(100u64)
+            .with_idle_pool_timeout_ms(5_000u64)
+
+        // (a) Dead suffix exposed below a popped tail is trimmed on reverse scan without dropping
+        // a live non-matching tail key; scan_hi still steps past that tail and a queued-FIN match.
+        {
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+            let peers: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer orc_close_fds(move peers)
+            ope_open_many(mut core, cfg, listener, port, 6u64, t0, mut peers)?
+            for i in 0u64..6u64 {
+                ope_peer_complete_and_pool(mut core, peers.view_linear(), i, t0)?
+            }
+            let s2: u64 = ope_host_bucket_slot(core, origin, 2u64)
+            ope_mark_other_key(mut core, s2)
+
+            ope_peer_send(peers.view_linear(), 3u64, "X")?
+            ope_peer_send(peers.view_linear(), 4u64, "X")?
+            let spins: u64 = 0u64
+            while core.idle_count() > 4u64 && spins < 16u64 {
+                let _ = core.wait_poll(Option.Some(1_000u64))?
+                core.dispatch_ready(t0)
+                spins += 1u64
+            }
+            assert ope_host_bucket_len(core, origin) == IDLE_LIST_HDR + 6u64 * 2u64
+            assert ope_host_bucket_live(core, origin) == 4u64
+
+            // Pop the newest matching socket (5), leaving [0, 1, 2(alt), dead3, dead4].
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${port}/top", t0)?
+            assert ope_host_bucket_len(core, origin) == IDLE_LIST_HDR + 5u64 * 2u64
+            assert ope_host_bucket_live(core, origin) == 3u64
+
+            // Queue FIN on 1 so checkout must skip 2(alt), abort 1, and continue via scan_hi to 0.
+            ope_peer_shutdown_write(peers.view_linear(), 1u64)?
+            assert core.wait_poll(Option.Some(1_000u64))? >= 1u64
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${port}/skip", t0)?
+            assert core.reuses() == 2u64 && core.dials() == 6u64 && core.idle_count() == 1u64
+            let got_0: str = ope_peer_recv(peers.view_linear(), 0u64)
+            let eof_1: bool = ope_peer_eof(peers.view_linear(), 1u64)
+            let eof_2: bool = ope_peer_eof(peers.view_linear(), 2u64)
+            assert orc_str_contains(got_0, "GET /skip ")
+            assert eof_1 && !eof_2
+            assert ope_host_bucket_len(core, origin) == IDLE_LIST_HDR + 3u64 * 2u64
+            assert ope_host_bucket_live(core, origin) == 1u64
+            core.shutdown()
+        }
+
+        // (b) When crossing IDLE_COMPACT_MIN_DEAD mid-checkout behind a non-matching tail, compaction
+        // is deferred until after scan_hi reaches the earlier matching socket, then runs before return.
+        {
+            let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+            errdefer core.shutdown()
+            let peers: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer orc_close_fds(move peers)
+            ope_open_many(mut core, cfg, listener, port, 66u64, t0, mut peers)?
+            for i in 0u64..66u64 {
+                ope_peer_complete_and_pool(mut core, peers.view_linear(), i, t0)?
+            }
+            let s65: u64 = ope_host_bucket_slot(core, origin, 65u64)
+            ope_mark_other_key(mut core, s65)
+
+            for i in 1u64..64u64 {
+                ope_peer_send(peers.view_linear(), i, "X")?
+            }
+            let spins: u64 = 0u64
+            while core.idle_count() > 3u64 && spins < 32u64 {
+                let _ = core.wait_poll(Option.Some(1_000u64))?
+                core.dispatch_ready(t0)
+                spins += 1u64
+            }
+            assert core.idle_count() == 3u64
+            assert ope_host_bucket_len(core, origin) == IDLE_LIST_HDR + 66u64 * 2u64
+            assert ope_host_bucket_live(core, origin) == 3u64
+
+            ope_peer_shutdown_write(peers.view_linear(), 64u64)?
+            assert core.wait_poll(Option.Some(1_000u64))? >= 1u64
+            let _ = ope_submit_get(mut core, cfg, "http://127.0.0.1:${port}/defer", t0)?
+            assert core.reuses() == 1u64 && core.dials() == 66u64 && core.idle_count() == 1u64
+            let got_0: str = ope_peer_recv(peers.view_linear(), 0u64)
+            let eof_64: bool = ope_peer_eof(peers.view_linear(), 64u64)
+            let eof_65: bool = ope_peer_eof(peers.view_linear(), 65u64)
+            assert orc_str_contains(got_0, "GET /defer ")
+            assert eof_64 && !eof_65
+            assert ope_host_bucket_len(core, origin) == IDLE_LIST_HDR + 1u64 * 2u64
+            assert ope_host_bucket_live(core, origin) == 1u64
+            assert core.inner.global_idle.len() == IDLE_LIST_HDR + 2u64 * 2u64
+            assert idle_list_live(core.inner.global_idle) == 1u64
+            core.shutdown()
+        }
+    }
+}
+
+test "WaiterQueue removes middle/LIFO entries in O(1) while preserving FIFO order across compaction" {
+    let q = WaiterQueue { items: [], head: 0u64, pos: Map.new<u32, u64>() }
+    // Enqueue 0..100, remove all odd entries in reverse order (50 tombstones -> triggers compaction when live*2 <= n).
+    for i in 0u32..100u32 {
+        let _ = q.pos.put(i, q.items.len())
+        q.items.push(i)
+    }
+    for step in 0u32..50u32 {
+        let target: u32 = 99u32 - step * 2u32
+        if q.pos.remove(target) is .Some(idx) {
+            if idx == q.head { q.head += 1u64 } else { q.items[idx] = WAITER_TOMBSTONE }
+        }
+        let _ = waiter_queue_compact(mut q)
+    }
+    // Duplicate remove is a no-op and remaining live count is 50 (compacted: items.len() == 50, head == 0).
+    assert q.pos.remove(55u32) is .None && q.pos.len() == 50u64 && q.items.len() == 50u64 && q.head == 0u64
+    // Remove post-compaction interior entry 2 (creates a tombstone without triggering compaction) and 50.
+    if q.pos.remove(2u32) is .Some(i2) { q.items[i2] = WAITER_TOMBSTONE } else { assert false }
+    if q.pos.remove(50u32) is .Some(i50) { q.items[i50] = WAITER_TOMBSTONE } else { assert false }
+    assert !waiter_queue_compact(mut q) && q.pos.len() == 48u64
+    // Popping skips tombstones (2 and 50) and yields remaining evens in strict FIFO order.
+    let got: Vec<u32> = []
+    while q.head < q.items.len() {
+        let s: u32 = q.items[q.head]
+        q.head += 1u64
+        if s != WAITER_TOMBSTONE {
+            let _ = q.pos.remove(s)
+            got.push(s)
+        }
+    }
+    assert got.len() == 48u64 && got[0] == 0u32 && got[1] == 4u32 && got[47] == 98u32 && waiter_queue_compact(mut q)
+}

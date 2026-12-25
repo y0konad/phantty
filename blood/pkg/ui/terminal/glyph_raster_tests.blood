@@ -1,0 +1,1069 @@
+/// Unit tests for the pure-Blood custom glyph rasterizer (`glyph_raster.blood`):
+/// dimension clamping, 4x4 non-zero winding coverage, straight RGBA8 preservation, TrueType
+/// contour edge cases, size/alignment/padding layout, double-height slicing, and RLE spans.
+namespace ui.terminal
+
+priv fn gr_t_on(x: i32, y: i32) -> vt.GlyphPoint {
+    vt.GlyphPoint { x: x, y: y, on_curve: true }
+}
+
+priv fn gr_t_off(x: i32, y: i32) -> vt.GlyphPoint {
+    vt.GlyphPoint { x: x, y: y, on_curve: false }
+}
+
+priv fn gr_t_zero_pad() -> vt.GlyphPad {
+    vt.GlyphPad { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+}
+
+priv fn gr_t_entry(
+    upm: u32,
+    adv: u32,
+    lh: u32,
+    size: vt.GlyphSizeMode,
+    align_x: vt.GlyphAlignX,
+    align_y: vt.GlyphAlignY,
+    pad: vt.GlyphPad,
+    move outline: vt.GlyphOutline,
+) -> vt.GlyphEntry {
+    vt.GlyphEntry {
+        cp: 0xE000u32,
+        format: vt.GlyphFormat.Glyf,
+        upm: upm,
+        advance_width: adv,
+        line_height: lh,
+        cell_width: 1u8,
+        size: size,
+        align_x: align_x,
+        align_y: align_y,
+        pad: pad,
+        outline: move outline,
+    }
+}
+
+priv fn gr_t_rect_outline(
+    bx0: i16,
+    by0: i16,
+    bx1: i16,
+    by1: i16,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) -> vt.GlyphOutline {
+    let pts: Vec<vt.GlyphPoint> = [
+        gr_t_on(x0, y0),
+        gr_t_on(x0, y1),
+        gr_t_on(x1, y1),
+        gr_t_on(x1, y0),
+    ]
+    let ends: Vec<u16> = [3u16]
+    vt.GlyphOutline {
+        x_min: bx0,
+        y_min: by0,
+        x_max: bx1,
+        y_max: by1,
+        contour_ends: move ends,
+        points: move pts,
+    }
+}
+
+priv fn gr_t_expect(move opt: Option<RasterizedGlyph>) -> RasterizedGlyph {
+    match move opt {
+        .Some(rg) => rg,
+        .None => {
+            assert false
+            RasterizedGlyph { width: 0u32, height: 0u32, rgba: Vec.new<u8>() }
+        },
+    }
+}
+
+priv fn gr_t_alpha(rg: RasterizedGlyph, x: u32, y: u32) -> u8 {
+    rg.rgba[(y.to_u64() * rg.width.to_u64() + x.to_u64()) * 4u64 + 3u64]
+}
+
+priv fn gr_t_pixel_is(rg: RasterizedGlyph, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) -> bool {
+    let off: u64 = (y.to_u64() * rg.width.to_u64() + x.to_u64()) * 4u64
+    rg.rgba[off] == r
+        && rg.rgba[off + 1u64] == g
+        && rg.rgba[off + 2u64] == b
+        && rg.rgba[off + 3u64] == a
+}
+
+priv fn gr_t_lit_count(rg: RasterizedGlyph) -> u64 {
+    let total: u64 = rg.width.to_u64() * rg.height.to_u64()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total {
+        if rg.rgba[i * 4u64 + 3u64] > 0u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn gr_t_near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.0005
+}
+
+priv fn gr_t_abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn gr_t_box_rect_entry(
+    size: vt.GlyphSizeMode,
+    align_x: vt.GlyphAlignX,
+    align_y: vt.GlyphAlignY,
+) -> vt.GlyphEntry {
+    let outline: vt.GlyphOutline = gr_t_rect_outline(
+        100i16,
+        0i16,
+        900i16,
+        400i16,
+        100i32,
+        0i32,
+        900i32,
+        400i32,
+    )
+    gr_t_entry(1000u32, 1000u32, 1000u32, size, align_x, align_y, gr_t_zero_pad(), move outline)
+}
+
+test "glyph_raster_dims validates inputs, scales by DPI, and clamps" {
+    assert glyph_raster_dims(8.0, 16.0, 1.0) == (8u32, 16u32)
+    assert glyph_raster_dims(8.0, 16.0, 2.0) == (16u32, 32u32)
+    assert glyph_raster_dims(8.4, 16.2, 2.0) == (17u32, 32u32)
+    assert glyph_raster_dims(0.05, 0.1, 1.0) == (1u32, 1u32)
+    assert glyph_raster_dims(400.0, 600.0, 2.0) == (GLYPH_RASTER_MAX_DIM_PX, GLYPH_RASTER_MAX_DIM_PX)
+    assert glyph_raster_dims(1.0e30, 1.0e30, 1.0e30) == (GLYPH_RASTER_MAX_DIM_PX, GLYPH_RASTER_MAX_DIM_PX)
+    assert glyph_raster_dims(0.0, 16.0, 1.0) == (0u32, 0u32)
+    assert glyph_raster_dims(8.0, 0.0, 1.0) == (0u32, 0u32)
+    assert glyph_raster_dims(8.0, 16.0, 0.0) == (0u32, 0u32)
+    assert glyph_raster_dims(-8.0, 16.0, 1.0) == (0u32, 0u32)
+    assert glyph_raster_dims(8.0, -16.0, 1.0) == (0u32, 0u32)
+    assert glyph_raster_dims(8.0, 16.0, -2.0) == (0u32, 0u32)
+    assert glyph_raster_dims(std.f32.NAN, 16.0, 1.0) == (0u32, 0u32)
+    assert glyph_raster_dims(8.0, std.f32.INFINITY, 1.0) == (0u32, 0u32)
+    assert glyph_raster_dims(8.0, 16.0, std.f32.NEG_INFINITY) == (0u32, 0u32)
+}
+
+test "filled square and triangle preserve straight RGB on antialiased edge" {
+    let fg: Srgb = Srgb { r: 210u8, g: 85u8, b: 40u8 }
+    let sq_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        1000i16,
+        1000i16,
+        250i32,
+        250i32,
+        750i32,
+        750i32,
+    )
+    let sq_entry: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move sq_outline,
+    )
+    let sq_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        sq_entry,
+        fg,
+        16.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let sq: RasterizedGlyph = gr_t_expect(move sq_opt)
+    assert sq.width == 16u32 && sq.height == 16u32 && sq.rgba.len() == 1024u64
+    assert gr_t_pixel_is(sq, 8u32, 8u32, 210u8, 85u8, 40u8, 255u8)
+    assert gr_t_pixel_is(sq, 4u32, 4u32, 210u8, 85u8, 40u8, 255u8)
+    assert gr_t_pixel_is(sq, 11u32, 11u32, 210u8, 85u8, 40u8, 255u8)
+    assert gr_t_pixel_is(sq, 0u32, 0u32, 0u8, 0u8, 0u8, 0u8)
+    assert gr_t_pixel_is(sq, 15u32, 15u32, 0u8, 0u8, 0u8, 0u8)
+    assert gr_t_lit_count(sq) == 64u64
+
+    let tri_pts: Vec<vt.GlyphPoint> = [
+        gr_t_on(0i32, 0i32),
+        gr_t_on(1000i32, 0i32),
+        gr_t_on(0i32, 1000i32),
+    ]
+    let tri_ends: Vec<u16> = [2u16]
+    let tri_outline: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16,
+        y_min: 0i16,
+        x_max: 1000i16,
+        y_max: 1000i16,
+        contour_ends: move tri_ends,
+        points: move tri_pts,
+    }
+    let tri_entry: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move tri_outline,
+    )
+    let tri_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        tri_entry,
+        fg,
+        16.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let tri: RasterizedGlyph = gr_t_expect(move tri_opt)
+    assert gr_t_pixel_is(tri, 2u32, 13u32, 210u8, 85u8, 40u8, 255u8)
+    assert gr_t_pixel_is(tri, 13u32, 2u32, 0u8, 0u8, 0u8, 0u8)
+    let partial_count: u64 = 0u64
+    let all_straight: bool = true
+    let y: u32 = 0u32
+    while y < tri.height {
+        let x: u32 = 0u32
+        while x < tri.width {
+            let a: u8 = gr_t_alpha(tri, x, y)
+            if a > 0u8 && a < 255u8 {
+                partial_count += 1u64
+                if !gr_t_pixel_is(tri, x, y, fg.r, fg.g, fg.b, a) {
+                    all_straight = false
+                }
+            } else if a == 0u8 && !gr_t_pixel_is(tri, x, y, 0u8, 0u8, 0u8, 0u8) {
+                all_straight = false
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    assert partial_count == 16u64 && all_straight
+    let diag_a: u8 = gr_t_alpha(tri, 7u32, 7u32)
+    assert diag_a > 0u8 && diag_a < 255u8
+    assert gr_t_pixel_is(tri, 7u32, 7u32, fg.r, fg.g, fg.b, diag_a)
+}
+
+test "outer CW square with inner CCW hole follows non-zero winding" {
+    let fg: Srgb = Srgb { r: 255u8, g: 255u8, b: 255u8 }
+    let hole_pts: Vec<vt.GlyphPoint> = [
+        gr_t_on(0i32, 0i32),
+        gr_t_on(0i32, 1000i32),
+        gr_t_on(1000i32, 1000i32),
+        gr_t_on(1000i32, 0i32),
+        gr_t_on(250i32, 250i32),
+        gr_t_on(750i32, 250i32),
+        gr_t_on(750i32, 750i32),
+        gr_t_on(250i32, 750i32),
+    ]
+    let hole_ends: Vec<u16> = [3u16, 7u16]
+    let hole_outline: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16,
+        y_min: 0i16,
+        x_max: 1000i16,
+        y_max: 1000i16,
+        contour_ends: move hole_ends,
+        points: move hole_pts,
+    }
+    let hole_entry: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move hole_outline,
+    )
+    let hole_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        hole_entry,
+        fg,
+        16.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let hole: RasterizedGlyph = gr_t_expect(move hole_opt)
+    assert gr_t_alpha(hole, 8u32, 8u32) == 0u8
+    assert gr_t_alpha(hole, 5u32, 5u32) == 0u8
+    assert gr_t_alpha(hole, 1u32, 8u32) == 255u8
+    assert gr_t_alpha(hole, 14u32, 8u32) == 255u8
+    assert gr_t_alpha(hole, 8u32, 1u32) == 255u8
+    assert gr_t_alpha(hole, 8u32, 14u32) == 255u8
+    assert gr_t_lit_count(hole) == 192u64
+
+    // Same winding (both CW) sums to winding -2 inside, staying filled under non-zero rule.
+    let same_pts: Vec<vt.GlyphPoint> = [
+        gr_t_on(0i32, 0i32),
+        gr_t_on(0i32, 1000i32),
+        gr_t_on(1000i32, 1000i32),
+        gr_t_on(1000i32, 0i32),
+        gr_t_on(250i32, 250i32),
+        gr_t_on(250i32, 750i32),
+        gr_t_on(750i32, 750i32),
+        gr_t_on(750i32, 250i32),
+    ]
+    let same_ends: Vec<u16> = [3u16, 7u16]
+    let same_outline: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16,
+        y_min: 0i16,
+        x_max: 1000i16,
+        y_max: 1000i16,
+        contour_ends: move same_ends,
+        points: move same_pts,
+    }
+    let same_entry: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move same_outline,
+    )
+    let same_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        same_entry,
+        fg,
+        16.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let same: RasterizedGlyph = gr_t_expect(move same_opt)
+    assert gr_t_alpha(same, 8u32, 8u32) == 255u8
+    assert gr_t_lit_count(same) == 256u64
+}
+
+test "all-off-curve contour and first-off-last-on contour render cleanly" {
+    let fg: Srgb = Srgb { r: 100u8, g: 200u8, b: 150u8 }
+    // Zero header bbox forces point min/max fallback.
+    let off_pts: Vec<vt.GlyphPoint> = [
+        gr_t_off(0i32, 500i32),
+        gr_t_off(500i32, 1000i32),
+        gr_t_off(1000i32, 500i32),
+        gr_t_off(500i32, 0i32),
+    ]
+    let off_ends: Vec<u16> = [3u16]
+    let off_outline: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16,
+        y_min: 0i16,
+        x_max: 0i16,
+        y_max: 0i16,
+        contour_ends: move off_ends,
+        points: move off_pts,
+    }
+    let off_entry: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Contain,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move off_outline,
+    )
+    let off_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        off_entry,
+        fg,
+        16.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let off_rg: RasterizedGlyph = gr_t_expect(move off_opt)
+    assert gr_t_alpha(off_rg, 7u32, 7u32) == 255u8
+    assert gr_t_alpha(off_rg, 8u32, 8u32) == 255u8
+    assert gr_t_alpha(off_rg, 0u32, 0u32) == 0u8
+    assert gr_t_alpha(off_rg, 15u32, 0u32) == 0u8
+    assert gr_t_alpha(off_rg, 0u32, 15u32) == 0u8
+    assert gr_t_alpha(off_rg, 15u32, 15u32) == 0u8
+    assert gr_t_lit_count(off_rg) > 16u64
+    let sym_ok: bool = true
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let x: u32 = 0u32
+        while x < 8u32 {
+            let a_l: u8 = gr_t_alpha(off_rg, x, y)
+            let a_r: u8 = gr_t_alpha(off_rg, 15u32 - x, y)
+            if gr_t_abs_diff_u8(a_l, a_r) > 16u8 {
+                sym_ok = false
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    assert sym_ok
+
+    let arch_pts: Vec<vt.GlyphPoint> = [
+        gr_t_off(500i32, 1000i32),
+        gr_t_on(1000i32, 0i32),
+        gr_t_on(0i32, 0i32),
+    ]
+    let arch_ends: Vec<u16> = [2u16]
+    let arch_outline: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16,
+        y_min: 0i16,
+        x_max: 1000i16,
+        y_max: 1000i16,
+        contour_ends: move arch_ends,
+        points: move arch_pts,
+    }
+    let arch_entry: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move arch_outline,
+    )
+    let arch_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        arch_entry,
+        fg,
+        16.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let arch: RasterizedGlyph = gr_t_expect(move arch_opt)
+    assert gr_t_alpha(arch, 8u32, 14u32) == 255u8
+    assert gr_t_alpha(arch, 0u32, 0u32) == 0u8
+    assert gr_t_alpha(arch, 15u32, 0u32) == 0u8
+}
+
+test "all five GlyphSizeMode variants, alignments, baseline, and GlyphPad" {
+    let fg: Srgb = Srgb { r: 255u8, g: 255u8, b: 255u8 }
+
+    let contain_e: vt.GlyphEntry = gr_t_box_rect_entry(
+        vt.GlyphSizeMode.Contain,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+    )
+    let contain_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        contain_e,
+        fg,
+        20.0,
+        40.0,
+        30.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let contain: RasterizedGlyph = gr_t_expect(move contain_opt)
+    assert gr_t_alpha(contain, 0u32, 15u32) == 255u8
+    assert gr_t_alpha(contain, 19u32, 24u32) == 255u8
+    assert gr_t_alpha(contain, 10u32, 14u32) == 0u8
+    assert gr_t_alpha(contain, 10u32, 25u32) == 0u8
+    assert gr_t_lit_count(contain) == 200u64
+
+    let cover_e: vt.GlyphEntry = gr_t_box_rect_entry(
+        vt.GlyphSizeMode.Cover,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+    )
+    let cover_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        cover_e,
+        fg,
+        20.0,
+        40.0,
+        30.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let cover: RasterizedGlyph = gr_t_expect(move cover_opt)
+    assert gr_t_lit_count(cover) == 800u64
+
+    let stretch_e: vt.GlyphEntry = gr_t_box_rect_entry(
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+    )
+    let stretch_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        stretch_e,
+        fg,
+        20.0,
+        40.0,
+        30.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let stretch: RasterizedGlyph = gr_t_expect(move stretch_opt)
+    assert gr_t_lit_count(stretch) == 800u64
+
+    let height_e: vt.GlyphEntry = gr_t_box_rect_entry(
+        vt.GlyphSizeMode.Height,
+        vt.GlyphAlignX.Start,
+        vt.GlyphAlignY.Start,
+    )
+    let height_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        height_e,
+        fg,
+        20.0,
+        40.0,
+        30.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let height_rg: RasterizedGlyph = gr_t_expect(move height_opt)
+    assert gr_t_alpha(height_rg, 0u32, 0u32) == 255u8
+    assert gr_t_alpha(height_rg, 19u32, 15u32) == 255u8
+    assert gr_t_alpha(height_rg, 0u32, 16u32) == 0u8
+    assert gr_t_lit_count(height_rg) == 320u64
+
+    let adv_e: vt.GlyphEntry = gr_t_box_rect_entry(
+        vt.GlyphSizeMode.Advance,
+        vt.GlyphAlignX.Start,
+        vt.GlyphAlignY.End,
+    )
+    let adv_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        adv_e,
+        fg,
+        20.0,
+        40.0,
+        30.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let adv_rg: RasterizedGlyph = gr_t_expect(move adv_opt)
+    assert gr_t_alpha(adv_rg, 1u32, 35u32) == 0u8
+    assert gr_t_alpha(adv_rg, 2u32, 35u32) == 255u8
+    assert gr_t_alpha(adv_rg, 17u32, 35u32) == 255u8
+    assert gr_t_alpha(adv_rg, 18u32, 35u32) == 0u8
+    assert gr_t_alpha(adv_rg, 10u32, 31u32) == 0u8
+    assert gr_t_alpha(adv_rg, 10u32, 39u32) == 255u8
+
+    let end_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        200i16,
+        1000i16,
+        0i32,
+        0i32,
+        200i32,
+        1000i32,
+    )
+    let end_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Contain,
+        vt.GlyphAlignX.End,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move end_outline,
+    )
+    let end_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        end_e,
+        fg,
+        20.0,
+        20.0,
+        15.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let end_rg: RasterizedGlyph = gr_t_expect(move end_opt)
+    assert gr_t_alpha(end_rg, 15u32, 10u32) == 0u8
+    assert gr_t_alpha(end_rg, 16u32, 10u32) == 255u8
+    assert gr_t_alpha(end_rg, 19u32, 10u32) == 255u8
+
+    let base_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        500i16,
+        500i16,
+        0i32,
+        0i32,
+        500i32,
+        500i32,
+    )
+    let base_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Height,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Baseline,
+        gr_t_zero_pad(),
+        move base_outline,
+    )
+    let base_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        base_e,
+        fg,
+        20.0,
+        20.0,
+        15.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let base_rg: RasterizedGlyph = gr_t_expect(move base_opt)
+    assert gr_t_alpha(base_rg, 10u32, 4u32) == 0u8
+    assert gr_t_alpha(base_rg, 10u32, 5u32) == 255u8
+    assert gr_t_alpha(base_rg, 10u32, 14u32) == 255u8
+    assert gr_t_alpha(base_rg, 10u32, 15u32) == 0u8
+
+    let pad_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        1000i16,
+        1000i16,
+        0i32,
+        0i32,
+        1000i32,
+        1000i32,
+    )
+    let pad_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        vt.GlyphPad { top: 0.25, right: 0.25, bottom: 0.25, left: 0.25 },
+        move pad_outline,
+    )
+    let pad_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        pad_e,
+        fg,
+        16.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let pad_rg: RasterizedGlyph = gr_t_expect(move pad_opt)
+    assert gr_t_alpha(pad_rg, 3u32, 8u32) == 0u8
+    assert gr_t_alpha(pad_rg, 12u32, 8u32) == 0u8
+    assert gr_t_alpha(pad_rg, 8u32, 3u32) == 0u8
+    assert gr_t_alpha(pad_rg, 8u32, 12u32) == 0u8
+    assert gr_t_alpha(pad_rg, 4u32, 4u32) == 255u8
+    assert gr_t_alpha(pad_rg, 11u32, 11u32) == 255u8
+    assert gr_t_lit_count(pad_rg) == 64u64
+
+    let full_pad_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        1000i16,
+        1000i16,
+        0i32,
+        0i32,
+        1000i32,
+        1000i32,
+    )
+    let full_pad_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        vt.GlyphPad { top: 0.0, right: 0.5, bottom: 0.0, left: 0.6 },
+        move full_pad_outline,
+    )
+    assert rasterize_custom_glyph(full_pad_e, fg, 16.0, 16.0, 12.0, 1.0, vt.LineSize.Single) is .None
+
+    let nan_pad_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        1000i16,
+        1000i16,
+        0i32,
+        0i32,
+        1000i32,
+        1000i32,
+    )
+    let nan_pad_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        vt.GlyphPad { top: std.f32.NAN, right: -0.5, bottom: 0.0, left: 0.0 },
+        move nan_pad_outline,
+    )
+    let nan_pad_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        nan_pad_e,
+        fg,
+        8.0,
+        8.0,
+        6.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let nan_pad_rg: RasterizedGlyph = gr_t_expect(move nan_pad_opt)
+    assert gr_t_lit_count(nan_pad_rg) == 64u64
+}
+
+test "DoubleHeightTop and DoubleHeightBottom align seamlessly across row seam" {
+    let fg: Srgb = Srgb { r: 240u8, g: 240u8, b: 240u8 }
+    let bar_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        1000i16,
+        1000i16,
+        250i32,
+        0i32,
+        750i32,
+        1000i32,
+    )
+    let bar_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move bar_outline,
+    )
+    let top_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        bar_e,
+        fg,
+        8.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.DoubleHeightTop,
+    )
+    let bot_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        bar_e,
+        fg,
+        8.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.DoubleHeightBottom,
+    )
+    let top_rg: RasterizedGlyph = gr_t_expect(move top_opt)
+    let bot_rg: RasterizedGlyph = gr_t_expect(move bot_opt)
+    assert top_rg.width == 8u32 && top_rg.height == 16u32
+    assert bot_rg.width == 8u32 && bot_rg.height == 16u32
+    let seam_ok: bool = true
+    let x: u32 = 0u32
+    while x < 8u32 {
+        let want: u8 = if x >= 2u32 && x < 6u32 { 255u8 } else { 0u8 }
+        if gr_t_alpha(top_rg, x, 15u32) != want || gr_t_alpha(bot_rg, x, 0u32) != want {
+            seam_ok = false
+        }
+        x += 1u32
+    }
+    assert seam_ok
+
+    let upper_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        1000i16,
+        1000i16,
+        0i32,
+        750i32,
+        1000i32,
+        1000i32,
+    )
+    let upper_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move upper_outline,
+    )
+    let upper_top_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        upper_e,
+        fg,
+        8.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.DoubleHeightTop,
+    )
+    let upper_top: RasterizedGlyph = gr_t_expect(move upper_top_opt)
+    assert gr_t_alpha(upper_top, 4u32, 0u32) == 255u8
+    assert gr_t_alpha(upper_top, 4u32, 7u32) == 255u8
+    assert gr_t_alpha(upper_top, 4u32, 8u32) == 0u8
+    assert gr_t_alpha(upper_top, 4u32, 15u32) == 0u8
+    assert rasterize_custom_glyph(upper_e, fg, 8.0, 16.0, 12.0, 1.0, vt.LineSize.DoubleHeightBottom) is .None
+}
+
+test "empty, zero-area, invalid, and off-screen contours return None" {
+    let fg: Srgb = Srgb { r: 255u8, g: 255u8, b: 255u8 }
+    let empty_outline: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16,
+        y_min: 0i16,
+        x_max: 0i16,
+        y_max: 0i16,
+        contour_ends: Vec.new<u16>(),
+        points: Vec.new<vt.GlyphPoint>(),
+    }
+    let empty_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Contain,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move empty_outline,
+    )
+    assert rasterize_custom_glyph(empty_e, fg, 16.0, 16.0, 12.0, 1.0, vt.LineSize.Single) is .None
+
+    let one_pts: Vec<vt.GlyphPoint> = [gr_t_on(100i32, 100i32)]
+    let one_ends: Vec<u16> = [0u16]
+    let one_outline: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16,
+        y_min: 0i16,
+        x_max: 1000i16,
+        y_max: 1000i16,
+        contour_ends: move one_ends,
+        points: move one_pts,
+    }
+    let one_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move one_outline,
+    )
+    assert rasterize_custom_glyph(one_e, fg, 16.0, 16.0, 12.0, 1.0, vt.LineSize.Single) is .None
+
+    let bad_pts: Vec<vt.GlyphPoint> = [
+        gr_t_on(0i32, 0i32),
+        gr_t_on(1000i32, 0i32),
+        gr_t_on(1000i32, 1000i32),
+        gr_t_on(0i32, 1000i32),
+    ]
+    let bad_ends: Vec<u16> = [99u16]
+    let bad_outline: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16,
+        y_min: 0i16,
+        x_max: 1000i16,
+        y_max: 1000i16,
+        contour_ends: move bad_ends,
+        points: move bad_pts,
+    }
+    let bad_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move bad_outline,
+    )
+    assert rasterize_custom_glyph(bad_e, fg, 16.0, 16.0, 12.0, 1.0, vt.LineSize.Single) is .None
+
+    let flat_pts: Vec<vt.GlyphPoint> = [
+        gr_t_on(0i32, 500i32),
+        gr_t_on(500i32, 500i32),
+        gr_t_on(1000i32, 500i32),
+    ]
+    let flat_ends: Vec<u16> = [2u16]
+    let flat_outline: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16,
+        y_min: 0i16,
+        x_max: 1000i16,
+        y_max: 1000i16,
+        contour_ends: move flat_ends,
+        points: move flat_pts,
+    }
+    let flat_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move flat_outline,
+    )
+    assert rasterize_custom_glyph(flat_e, fg, 16.0, 16.0, 12.0, 1.0, vt.LineSize.Single) is .None
+
+    let ok_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        1000i16,
+        1000i16,
+        0i32,
+        0i32,
+        1000i32,
+        1000i32,
+    )
+    let ok_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move ok_outline,
+    )
+    assert rasterize_custom_glyph(ok_e, fg, 0.0, 16.0, 12.0, 1.0, vt.LineSize.Single) is .None
+    assert rasterize_custom_glyph(ok_e, fg, 16.0, 16.0, 12.0, std.f32.NAN, vt.LineSize.Single) is .None
+
+    let far_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        1000i16,
+        1000i16,
+        5000i32,
+        5000i32,
+        6000i32,
+        6000i32,
+    )
+    let far_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move far_outline,
+    )
+    assert rasterize_custom_glyph(far_e, fg, 16.0, 16.0, 12.0, 1.0, vt.LineSize.Single) is .None
+}
+
+test "rasterized_glyph_spans merges contiguous quantized runs and respects max_spans" {
+    let rgba: Vec<u8> = [
+        0u8, 0u8, 0u8, 0u8,
+        255u8, 255u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 250u8,
+        255u8, 255u8, 255u8, 128u8,
+        255u8, 255u8, 255u8, 1u8,
+        0u8, 0u8, 0u8, 0u8,
+        255u8, 255u8, 255u8, 200u8,
+        255u8, 255u8, 255u8, 200u8,
+    ]
+    let rg: RasterizedGlyph = RasterizedGlyph { width: 4u32, height: 2u32, rgba: move rgba }
+    let spans: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(rg, 8.0, 4.0, 16u64)
+    assert spans.len() == 4u64
+    let s0: GlyphAlphaSpan = spans[0u64]
+    assert gr_t_near(s0.x_pt, 2.0) && gr_t_near(s0.y_pt, 0.0)
+        && gr_t_near(s0.w_pt, 4.0) && gr_t_near(s0.h_pt, 2.0)
+        && gr_t_near(s0.alpha, 1.0)
+    let s1: GlyphAlphaSpan = spans[1u64]
+    assert gr_t_near(s1.x_pt, 6.0) && gr_t_near(s1.y_pt, 0.0)
+        && gr_t_near(s1.w_pt, 2.0) && gr_t_near(s1.h_pt, 2.0)
+        && gr_t_near(s1.alpha, 136.0 / 255.0)
+    let s2: GlyphAlphaSpan = spans[2u64]
+    assert gr_t_near(s2.x_pt, 0.0) && gr_t_near(s2.y_pt, 2.0)
+        && gr_t_near(s2.w_pt, 2.0) && gr_t_near(s2.h_pt, 2.0)
+        && gr_t_near(s2.alpha, 17.0 / 255.0)
+    let s3: GlyphAlphaSpan = spans[3u64]
+    assert gr_t_near(s3.x_pt, 4.0) && gr_t_near(s3.y_pt, 2.0)
+        && gr_t_near(s3.w_pt, 4.0) && gr_t_near(s3.h_pt, 2.0)
+        && gr_t_near(s3.alpha, 204.0 / 255.0)
+
+    let capped: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(rg, 8.0, 4.0, 2u64)
+    assert capped.len() == 2u64
+    assert capped[0u64] == s0 && capped[1u64] == s1
+
+    assert rasterized_glyph_spans(rg, 8.0, 4.0, 0u64).len() == 0u64
+    assert rasterized_glyph_spans(rg, 0.0, 4.0, 16u64).len() == 0u64
+
+    let huge: RasterizedGlyph = RasterizedGlyph {
+        width: 0xFFFF_FFFFu32,
+        height: 0xFFFF_FFFFu32,
+        rgba: Vec.new<u8>(),
+    }
+    assert rasterized_glyph_spans(huge, 8.0, 4.0, 16u64).len() == 0u64
+
+    let full_outline: vt.GlyphOutline = gr_t_rect_outline(
+        0i16,
+        0i16,
+        1000i16,
+        1000i16,
+        0i32,
+        0i32,
+        1000i32,
+        1000i32,
+    )
+    let full_e: vt.GlyphEntry = gr_t_entry(
+        1000u32,
+        1000u32,
+        1000u32,
+        vt.GlyphSizeMode.Stretch,
+        vt.GlyphAlignX.Center,
+        vt.GlyphAlignY.Center,
+        gr_t_zero_pad(),
+        move full_outline,
+    )
+    let full_opt: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        full_e,
+        Srgb { r: 10u8, g: 20u8, b: 30u8 },
+        8.0,
+        16.0,
+        12.0,
+        1.0,
+        vt.LineSize.Single,
+    )
+    let full_rg: RasterizedGlyph = gr_t_expect(move full_opt)
+    let full_spans: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(full_rg, 8.0, 16.0, 64u64)
+    assert full_spans.len() == 16u64
+    assert gr_t_near(full_spans[0u64].w_pt, 8.0) && gr_t_near(full_spans[0u64].alpha, 1.0)
+}
+
+test "rasterize_custom_glyph sorts reversed zigzag crossings and enforces work budget" {
+    // 128 alternating spikes inserted right-to-left (worst case for insertion sort).
+    let pts: Vec<vt.GlyphPoint> = Vec.with_capacity<vt.GlyphPoint>(256u64)
+    let i: i32 = 127i32
+    while i >= 0i32 {
+        let x0: i32 = i * 8i32
+        let x1: i32 = x0 + 4i32
+        pts.push(gr_t_on(x1, 0i32))
+        pts.push(gr_t_on(x0, 1000i32))
+        i -= 1i32
+    }
+    let ends: Vec<u16> = [(pts.len() - 1u64).to_u16()]
+    let zz: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16, y_min: 0i16, x_max: 1024i16, y_max: 1000i16,
+        contour_ends: move ends, points: move pts,
+    }
+    let e: vt.GlyphEntry = gr_t_entry(
+        1024u32, 1024u32, 1000u32,
+        vt.GlyphSizeMode.Stretch, vt.GlyphAlignX.Center, vt.GlyphAlignY.Center,
+        gr_t_zero_pad(), move zz,
+    )
+    let ok: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        e, Srgb { r: 255u8, g: 255u8, b: 255u8 }, 16.0, 16.0, 12.0, 1.0, vt.LineSize.Single,
+    )
+    assert ok is .Some(_)
+
+    // Exceeding gr_MAX_RASTER_WORK (n_edges * subrows > 4_000_000) returns .None.
+    // 4096 edges * (512 px * 4 subpixels = 2048 subrows) = 8_388_608 > 4_000_000.
+    let big_pts: Vec<vt.GlyphPoint> = Vec.with_capacity<vt.GlyphPoint>(4096u64)
+    let j: i32 = 0i32
+    while j < 4096i32 {
+        let y: i32 = if (j & 1i32) == 0i32 { 0i32 } else { 1000i32 }
+        big_pts.push(gr_t_on(j, y))
+        j += 1i32
+    }
+    let big_ends: Vec<u16> = [4095u16]
+    let big: vt.GlyphOutline = vt.GlyphOutline {
+        x_min: 0i16, y_min: 0i16, x_max: 4096i16, y_max: 1000i16,
+        contour_ends: move big_ends, points: move big_pts,
+    }
+    let big_e: vt.GlyphEntry = gr_t_entry(
+        4096u32, 4096u32, 1000u32,
+        vt.GlyphSizeMode.Stretch, vt.GlyphAlignX.Center, vt.GlyphAlignY.Center,
+        gr_t_zero_pad(), move big,
+    )
+    let capped: Option<RasterizedGlyph> = rasterize_custom_glyph(
+        big_e, Srgb { r: 255u8, g: 255u8, b: 255u8 }, 512.0, 512.0, 400.0, 1.0, vt.LineSize.Single,
+    )
+    assert capped is .None
+}

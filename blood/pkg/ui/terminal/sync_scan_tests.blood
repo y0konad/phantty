@@ -1,0 +1,129 @@
+/// End-to-end tests for deferred DEC 2026 pre-scan precision (`se_may_enable_sync_output`):
+/// verifies split non-private CSI sequences (e.g. SGR) do not prematurely flush a pending
+/// snapshot, while split DEC 2026 (`CSI ? ... 2026 ... h`) always flushes the pre-hold frame.
+namespace ui.terminal
+
+priv fn sst_assert_split_flushes(part1: str, part2: str, after: str) {
+    let s: PaneState = PaneState.new(4u64, 30u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.feed_deferred(std.bytes.of_str("before"), 1u64, mut actions)
+    let gen0: u64 = s.snap.generation
+    s.feed_deferred(std.bytes.of_str(part1), 2u64, mut actions)
+    assert s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str(part2), 3u64, mut actions)
+    assert s.sync_hold_since_ns is .Some(_)
+    assert s.snap.generation != gen0 && s.snap.rows[0u64].runs.len() > 0u64 && s.snap.rows[0u64].runs[0u64].text == "before"
+    s.feed_deferred(std.bytes.of_str(after), 4u64, mut actions)
+    assert s.snap.rows[0u64].runs.len() > 0u64 && s.snap.rows[0u64].runs[0u64].text == "before"
+}
+
+test "feed_deferred skips false-positive DEC 2026 flushes on split SGR and non-2026 private CSI" {
+    let s: PaneState = PaneState.new(4u64, 30u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let gen0: u64 = s.snap.generation
+
+    // Plain text and SGR containing digits/2026/'h' without `?` stay deferred.
+    s.feed_deferred(std.bytes.of_str("hello 2026 h\x1b[38;2;10"), 1u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    // Continuation of split non-private SGR containing `'h'` must NOT flush.
+    s.feed_deferred(std.bytes.of_str(";20;30mhello there\x1b[0m"), 2u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    // Split right after ESC [ (CsiEntry, private_prefix == 0) followed by SGR + `'h'`.
+    s.feed_deferred(std.bytes.of_str("\x1b["), 3u64, mut actions)
+    assert s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("31mhi\x1b[0m"), 4u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    // Split private CSI for another mode ending in `'l'` followed by `'h'` stops at `'l'`.
+    s.feed_deferred(std.bytes.of_str("\x1b[?25"), 5u64, mut actions)
+    assert s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("lhello"), 6u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    // Complete non-2026 private CSI (`?25h`) and DEC 2026 disable (`?2026l`) stay deferred.
+    s.feed_deferred(std.bytes.of_str("\x1b[?25h\x1b[?2026lhello"), 7u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    // CAN (0x18) and SUB (0x1a) cancel a pending `?2026` sequence before `'h'` (inline and split).
+    s.feed_deferred(std.bytes.of_str("\x1b[?2026\x18h\x1b[?2026\x1ah"), 8u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("\x1b[?2026"), 9u64, mut actions)
+    assert s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("\x18h\x1b[?2026"), 10u64, mut actions)
+    assert s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("\x1ah"), 11u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    // CsiIntermediate (`0x20`) and CsiIgnore (`?` repeated in param) leave private param state.
+    s.feed_deferred(std.bytes.of_str("\x1b[?2026 "), 12u64, mut actions)
+    assert s.snap.generation == gen0 && s.term.parser.state is .CsiIntermediate
+    s.feed_deferred(std.bytes.of_str("h"), 13u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("\x1b[?20?"), 14u64, mut actions)
+    assert s.snap.generation == gen0 && s.term.parser.state is .CsiIgnore
+    s.feed_deferred(std.bytes.of_str("h"), 15u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    // Non-matching ESC/final/CAN/SUB bytes reset stage -> 0 without enabling sync.
+    s.feed_deferred(std.bytes.of_str("foo?202\x1b6h"), 16u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("foo?202x2026h"), 17u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("foo?202\x186h"), 18u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("foo?202\x1a6h"), 19u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("foo?2026xh"), 20u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("foo?202x6h"), 21u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("foo?202\x1b2026h"), 22u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    // Stage 5 (`2026` matched) resets to stage 0 rather than stage 1 on final/CAN/SUB/ESC.
+    s.feed_deferred(std.bytes.of_str("foo?2026x2026h"), 23u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("foo?2026\x182026h"), 24u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("foo?2026\x1a2026h"), 25u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("foo?2026\x1b2026h"), 26u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    // Split `in_priv_csi` sequences canceled by ESC must not treat the tail as DEC 2026.
+    s.feed_deferred(std.bytes.of_str("\x1b[?2026"), 27u64, mut actions)
+    assert s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("\x1b6h"), 28u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("\x1b[?2026"), 29u64, mut actions)
+    assert s.snap.generation == gen0
+    s.feed_deferred(std.bytes.of_str("\x1b2026h"), 30u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    // 64-byte chunk without `?` stays deferred across the SIMD `find_byte` scan.
+    let pad64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    s.feed_deferred(std.bytes.of_str(pad64), 31u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+}
+
+test "feed_deferred flushes pre-hold snapshot across every split point of DEC 2026" {
+    sst_assert_split_flushes("", "\x1b[?2026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("\x1b", "[?2026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("\x1b[", "?2026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("\x1b[?", "2026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("\x1b[?202", "6h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("\x1b[?2026", "h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("\x1b[?25", "l\x1b[?2026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("\x1b[?25", "\x1b[?2026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("", "\x1b[?1000;2026;25h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("", "\x1b[?20\x0026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("", "foo?12?2026h\x1b[?2026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("\x1b[?2", "026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("\x1b[?20", "26h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("", "\x1b[?20\x7f26h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("", "foo?202\x1b[?2026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("", "foo?2026x\x1b[?2026h", "\x1b[2J\x1b[Hhidden")
+    sst_assert_split_flushes("", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1b[?2026h", "\x1b[2J\x1b[Hhidden")
+}

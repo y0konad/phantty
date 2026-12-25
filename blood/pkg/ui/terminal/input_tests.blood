@@ -1,0 +1,406 @@
+/// Unit tests for `input.blood`: cell metrics clamping, hit testing, multi-click tracking,
+/// modifier/key decoding, shortcuts, and `HostEvent` translation.
+namespace ui.terminal
+
+priv fn int_ev(kind: u32, mods: u32, a: i32, b: i32, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods, a, b, t_ns }
+}
+
+priv fn int_sent(actions: Vec<PaneAction>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for act in actions {
+        if act is PaneAction.SendBytes(b) {
+            out.push_bytes(b.view_of())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+test "CellMetrics.grid_for computes dimensions and clamps zero negative and NaN" {
+    let m: CellMetrics = CellMetrics {
+        cell_w: 10.0,
+        cell_h: 20.0,
+        ascent: 15.0,
+        descent: 5.0,
+        pad_x: 5.0,
+        pad_y: 10.0,
+    }
+    let g: vt.GridSize = m.grid_for(810.0, 500.0)
+    assert g.cols == 80u64 && g.rows == 24u64
+
+    let tiny: vt.GridSize = m.grid_for(4.0, 4.0)
+    assert tiny.cols == 1u64 && tiny.rows == 1u64
+
+    let nan: f32 = 0.0 / 0.0
+    let inf: f32 = 1.0 / 0.0
+    let bad_cell: CellMetrics = CellMetrics { cell_w: nan, cell_h: 0.0, ascent: 0.0, descent: 0.0, pad_x: 0.0, pad_y: 0.0 }
+    let bg: vt.GridSize = bad_cell.grid_for(800.0, 600.0)
+    assert bg.cols == 1u64 && bg.rows == 1u64
+
+    let neg_cell: CellMetrics = CellMetrics { cell_w: -8.0, cell_h: -16.0, ascent: 0.0, descent: 0.0, pad_x: -4.0, pad_y: nan }
+    let ng: vt.GridSize = neg_cell.grid_for(800.0, 600.0)
+    assert ng.cols == 1u64 && ng.rows == 1u64
+
+    let huge: vt.GridSize = m.grid_for(inf, nan)
+    assert huge.cols == 1u64 && huge.rows == 1u64
+}
+
+test "CellMetrics.hit_cell maps points inside padding and clamps out-of-range coordinates" {
+    let m: CellMetrics = CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 5.0, pad_y: 10.0 }
+    let size: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    assert m.hit_cell(0.0, 0.0, size) == (0u64, 0u64)
+    assert m.hit_cell(5.0, 10.0, size) == (0u64, 0u64)
+    assert m.hit_cell(25.0, 50.0, size) == (2u64, 2u64)
+    assert m.hit_cell(9999.0, 9999.0, size) == (79u64, 23u64)
+    assert m.hit_cell(-50.0, -50.0, size) == (0u64, 0u64)
+    let nan: f32 = 0.0 / 0.0
+    assert m.hit_cell(nan, nan, size) == (0u64, 0u64)
+}
+
+test "ClickTracker cycles single double triple single and respects window radius and button" {
+    let tr: ClickTracker = ClickTracker.new()
+    assert tr.record(.Left, 10.0, 10.0, 1_000_000_000u64) == .Single
+    assert tr.record(.Left, 12.0, 12.0, 1_200_000_000u64) == .Double
+    assert tr.record(.Left, 10.0, 10.0, 1_400_000_000u64) == .Triple
+    assert tr.record(.Left, 10.0, 10.0, 1_500_000_000u64) == .Single
+
+    // Button change resets.
+    assert tr.record(.Right, 10.0, 10.0, 1_600_000_000u64) == .Single
+    // Outside 4 pt radius resets.
+    assert tr.record(.Right, 20.0, 10.0, 1_700_000_000u64) == .Single
+    // Past 400 ms window resets.
+    assert tr.record(.Right, 20.0, 10.0, 2_200_000_000u64) == .Single
+    // Exactly at 400 ms and 4 pt still counts as double.
+    assert tr.record(.Right, 24.0, 10.0, 2_600_000_000u64) == .Double
+}
+
+test "mods_from_host maps wire bits per platform and ignores high wheel phase bits" {
+    let mac_primary: vt.KeyMods = mods_from_host_for(1u32, .MacOs)
+    assert mac_primary.super_key && !mac_primary.ctrl
+    let mac_ctrl: vt.KeyMods = mods_from_host_for(8u32, .MacOs)
+    assert mac_ctrl.ctrl && !mac_ctrl.super_key
+
+    let lin_primary: vt.KeyMods = mods_from_host_for(1u32, .Other)
+    assert lin_primary.ctrl && !lin_primary.super_key
+    let lin_super: vt.KeyMods = mods_from_host_for(8u32, .Other)
+    assert lin_super.super_key && !lin_super.ctrl
+
+    let all: vt.KeyMods = mods_from_host(1u32 | 2u32 | 4u32 | 8u32 | ui.engine.WHEEL_PRECISE)
+    assert all.super_key && all.shift && all.alt && all.ctrl && !all.caps_lock && !all.num_lock && all.alt_side == .Either
+    assert mods_from_host(1u32) == mods_from_host_for(1u32, HostPlatform.current())
+    let only_wheel: vt.KeyMods = mods_from_host(ui.engine.WHEEL_PRECISE | (3u32 << ui.engine.WHEEL_PHASE_SHIFT))
+    assert !only_wheel.super_key && !only_wheel.shift && !only_wheel.alt && !only_wheel.ctrl && only_wheel.alt_side == .Either
+}
+
+test "key_from_host maps navigation F1-F12 editing and Ctrl letters" {
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let ctrl: vt.KeyMods = vt.KeyMods { ctrl: true, ..none }
+    assert key_from_host(ui.engine.HOST_KEY_UP, none) == .Some(.Up)
+    assert key_from_host(ui.engine.HOST_KEY_DOWN, none) == .Some(.Down)
+    assert key_from_host(ui.engine.HOST_KEY_LEFT, none) == .Some(.Left)
+    assert key_from_host(ui.engine.HOST_KEY_RIGHT, none) == .Some(.Right)
+    assert key_from_host(ui.engine.HOST_KEY_F1, none) == .Some(.F(1u8))
+    assert key_from_host(ui.engine.HOST_KEY_F12, none) == .Some(.F(12u8))
+    assert key_from_host(ui.engine.HOST_KEY_DELETE, none) == .Some(.Delete)
+    assert key_from_host(ui.engine.HOST_KEY_HOME, none) == .Some(.Home)
+    assert key_from_host(ui.engine.HOST_KEY_END, none) == .Some(.End)
+    assert key_from_host(ui.engine.HOST_KEY_PAGE_UP, none) == .Some(.PageUp)
+    assert key_from_host(ui.engine.HOST_KEY_PAGE_DOWN, none) == .Some(.PageDown)
+    assert key_from_host(ui.engine.HOST_KEY_TAB, none) == .Some(.Tab)
+    assert key_from_host(ui.engine.HOST_KEY_ENTER, none) == .Some(.Enter)
+    assert key_from_host(ui.engine.HOST_KEY_ESCAPE, none) == .Some(.Escape)
+    assert key_from_host(ui.engine.HOST_KEY_BACKSPACE, none) == .Some(.Backspace)
+    assert key_from_host(ui.engine.HOST_KEY_SPACE, none) == .Some(.Char(32u32))
+    assert key_from_host(63271i32, none) == .Some(.Insert)
+    assert key_from_host(3i32, ctrl) == .Some(.Char(99u32))
+    assert key_from_host(10i32, ctrl) == .Some(.Char(106u32))
+    assert key_from_host(10i32, none) == .Some(.Enter)
+    assert key_from_host(0i32, none) is .None
+}
+
+test "shortcut_from_host recognizes platform shortcuts and leaves plain Ctrl free on Other" {
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let cmd: vt.KeyMods = vt.KeyMods { super_key: true, ..none }
+    let ctrl: vt.KeyMods = vt.KeyMods { ctrl: true, ..none }
+    let ctrl_shift: vt.KeyMods = vt.KeyMods { ctrl: true, shift: true, ..none }
+    let mac_idle: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .MacOs }
+    let mac_sel: InputContext = InputContext { overlay_open: false, has_selection: true, platform: .MacOs }
+    let mac_modal: InputContext = InputContext { overlay_open: true, has_selection: false, platform: .MacOs }
+    assert shortcut_from_host(102i32, cmd, mac_idle) == .Some(.OpenFind)
+    assert shortcut_from_host(70i32, ctrl_shift, mac_idle) == .Some(.OpenFind)
+    assert shortcut_from_host(99i32, cmd, mac_idle) == .Some(.Copy)
+    assert shortcut_from_host(99i32, ctrl_shift, mac_idle) is .None
+    assert shortcut_from_host(99i32, ctrl_shift, mac_sel) == .Some(.Copy)
+    assert shortcut_from_host(118i32, cmd, mac_idle) == .Some(.Paste(""))
+    assert shortcut_from_host(ui.engine.HOST_KEY_UP, cmd, mac_idle) == .Some(.JumpPrompt(-1i64))
+    assert shortcut_from_host(ui.engine.HOST_KEY_DOWN, cmd, mac_idle) == .Some(.JumpPrompt(1i64))
+    assert shortcut_from_host(ui.engine.HOST_KEY_ESCAPE, none, mac_idle) is .None
+    assert shortcut_from_host(ui.engine.HOST_KEY_ESCAPE, none, mac_modal) == .Some(.CloseOverlay)
+
+    let oth_idle: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .Other }
+    assert shortcut_from_host(102i32, ctrl_shift, oth_idle) == .Some(.OpenFind)
+    assert shortcut_from_host(99i32, ctrl_shift, oth_idle) == .Some(.Copy)
+    assert shortcut_from_host(118i32, ctrl_shift, oth_idle) == .Some(.Paste(""))
+    assert shortcut_from_host(ui.engine.HOST_KEY_UP, ctrl_shift, oth_idle) == .Some(.JumpPrompt(-1i64))
+    assert shortcut_from_host(ui.engine.HOST_KEY_DOWN, ctrl_shift, oth_idle) == .Some(.JumpPrompt(1i64))
+    assert shortcut_from_host(99i32, ctrl, oth_idle) is .None
+    assert shortcut_from_host(118i32, ctrl, oth_idle) is .None
+    assert shortcut_from_host(102i32, ctrl, oth_idle) is .None
+    assert shortcut_from_host(100i32, ctrl, oth_idle) is .None
+    assert shortcut_from_host(102i32, cmd, oth_idle) is .None
+}
+
+test "translate_host_event owns printable text once and accumulates precise scroll deltas" {
+    let m: CellMetrics = CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }
+    let size: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    let tracker: InputTracker = InputTracker.new()
+    let ctx: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .MacOs }
+
+    // Unmodified printable EV_KEY is suppressed so paired EV_KEY('a') + EV_TEXT('a') emits once.
+    assert translate_host_event(int_ev(ui.engine.EV_KEY, 0u32, 97i32, 0i32, 1u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .None
+    let t_ev: ui.engine.HostEvent = int_ev(ui.engine.EV_TEXT, 0u32, 0i32, 97i32, 2u64)
+    let .Some(PaneInput.Key(ke)) = translate_host_event(t_ev, m, size, 0.0, 0.0, ctx, "", mut tracker) else {
+        assert false
+        return
+    }
+    assert ke.key == vt.Key.Char(97u32) && ke.text == "a" && ke.action == vt.KeyAction.Press
+
+    // Standalone EV_TEXT('é') and named EV_KEY(Space) both translate cleanly.
+    let .Some(PaneInput.Key(ke_e)) = translate_host_event(int_ev(ui.engine.EV_TEXT, 0u32, 0i32, 0xE9i32, 3u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else {
+        assert false
+        return
+    }
+    assert ke_e.text == "é"
+    let .Some(PaneInput.Key(ke_sp)) = translate_host_event(int_ev(ui.engine.EV_KEY, 0u32, 32i32, 0i32, 4u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else {
+        assert false
+        return
+    }
+    assert ke_sp.key == vt.Key.Char(32u32) && ke_sp.text == " "
+
+    // 10 precise trackpad deltas of 0.2 lines (4.0 pt = 64/16 on cell_h=20) emit exactly 2 lines.
+    let precise_changed: u32 = ui.engine.WHEEL_PRECISE | (ui.engine.WHEEL_PHASE_CHANGED << ui.engine.WHEEL_PHASE_SHIFT)
+    let total_lines: i64 = 0i64
+    let i: u64 = 0u64
+    while i < 10u64 {
+        if translate_host_event(int_ev(ui.engine.EV_SCROLL, precise_changed, 0i32, 64i32, 10u64 + i), m, size, 35.0, 45.0, ctx, "", mut tracker) is .Some(PaneInput.Scroll { delta_lines, .. }) {
+            total_lines += delta_lines
+        }
+        i += 1u64
+    }
+    assert total_lines == 2i64
+
+    // Ending a gesture resets leftover fractional scroll.
+    let _ = translate_host_event(int_ev(ui.engine.EV_SCROLL, precise_changed, 0i32, 128i32, 25u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
+    let precise_end: u32 = ui.engine.WHEEL_PRECISE | (ui.engine.WHEEL_PHASE_ENDED << ui.engine.WHEEL_PHASE_SHIFT)
+    assert translate_host_event(int_ev(ui.engine.EV_SCROLL, precise_end, 0i32, 0i32, 26u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .None
+    assert tracker.scroll_accum_y == 0.0
+
+    // Non-precise discrete wheel emits lines directly with pane-relative coordinates.
+    let s_ev: ui.engine.HostEvent = int_ev(ui.engine.EV_SCROLL, 0u32, 0i32, 640i32, 30u64)
+    let .Some(PaneInput.Scroll { delta_lines, col, row, x_pt, y_pt, .. }) = translate_host_event(s_ev, m, size, 35.0, 45.0, ctx, "", mut tracker) else {
+        assert false
+        return
+    }
+    assert delta_lines == 3i64 && col == 3u64 && row == 2u64 && x_pt == 35.0 && y_pt == 45.0
+
+    // PointerDown and PointerUp carry pane-relative coordinates.
+    let .Some(PaneInput.PointerDown { x_pt: dx, y_pt: dy, .. }) = translate_host_event(int_ev(ui.engine.EV_DOWN, 0u32, 168i32, 336i32, 31u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else {
+        assert false
+        return
+    }
+    assert dx == 10.5 && dy == 21.0
+    let .Some(PaneInput.PointerUp { x_pt: ux, y_pt: uy, .. }) = translate_host_event(int_ev(ui.engine.EV_UP, 0u32, 168i32, 336i32, 32u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else {
+        assert false
+        return
+    }
+    assert ux == 10.5 && uy == 21.0
+
+    // ClickTracker never underflows when timestamp goes backward.
+    let back_clicks: ClickKind = tracker.clicks.record(.Left, 10.5, 21.0, 5u64)
+    assert back_clicks == .Single
+
+    let r_ev: ui.engine.HostEvent = int_ev(ui.engine.EV_RESIZE, 0u32, 6400i32, 3200i32, 35u64)
+    assert translate_host_event(r_ev, m, size, 0.0, 0.0, ctx, "", mut tracker) == .Some(PaneInput.Resize { width_pt: 400.0, height_pt: 200.0 })
+
+    let p_ev: ui.engine.HostEvent = int_ev(ui.engine.EV_PREEDIT, 3u32, 0i32, 3i32, 40u64)
+    assert translate_host_event(p_ev, m, size, 0.0, 0.0, ctx, "あ", mut tracker) == .Some(PaneInput.Preedit { text: "あ", cursor: 3u64 })
+
+    let c_ev: ui.engine.HostEvent = int_ev(ui.engine.EV_COMMIT, ui.engine.COMMIT_COMPOSED, 3i32, 0x3042i32, 50u64)
+    assert translate_host_event(c_ev, m, size, 0.0, 0.0, ctx, "あ", mut tracker) == .Some(PaneInput.Commit { text: "あ", composed: true, repeat: false })
+
+    // Uncomposed commits carry ui.engine.MOD_REPEAT from OS key auto-repeat; composed commits clear it.
+    let j_ev: ui.engine.HostEvent = int_ev(ui.engine.EV_COMMIT, 0u32, 1i32, 0x6Ai32, 51u64)
+    assert translate_host_event(j_ev, m, size, 0.0, 0.0, ctx, "j", mut tracker) == .Some(PaneInput.Commit { text: "j", composed: false, repeat: false })
+    let jr_ev: ui.engine.HostEvent = int_ev(ui.engine.EV_COMMIT, ui.engine.MOD_REPEAT, 1i32, 0x6Ai32, 52u64)
+    assert translate_host_event(jr_ev, m, size, 0.0, 0.0, ctx, "j", mut tracker) == .Some(PaneInput.Commit { text: "j", composed: false, repeat: true })
+    let cr_ev: ui.engine.HostEvent = int_ev(ui.engine.EV_COMMIT, ui.engine.COMMIT_COMPOSED | ui.engine.MOD_REPEAT, 3i32, 0x3042i32, 53u64)
+    assert translate_host_event(cr_ev, m, size, 0.0, 0.0, ctx, "あ", mut tracker) == .Some(PaneInput.Commit { text: "あ", composed: true, repeat: false })
+}
+
+test "translate_host_event accumulates small non-precise scroll deltas and tracks EV_MODS" {
+    let m: CellMetrics = CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }
+    let size: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    let tracker: InputTracker = InputTracker.new()
+    let ctx: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .Other }
+
+    // 2.0 pt (raw_b = 32) without WHEEL_PRECISE is 0.15 lines; 6 events sum to 0.90 (0 lines),
+    // and the 7th crosses 1.0 (1 line) instead of jumping 7 lines.
+    let sum_lines: i64 = 0i64
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let got: Option<PaneInput> = translate_host_event(int_ev(ui.engine.EV_SCROLL, 0u32, 0i32, 32i32, i), m, size, 10.0, 10.0, ctx, "", mut tracker)
+        if i < 6u64 {
+            assert got is .None
+        }
+        if got is .Some(PaneInput.Scroll { delta_lines, .. }) {
+            sum_lines += delta_lines
+        }
+        i += 1u64
+    }
+    assert sum_lines == 1i64
+
+    // EV_MODS updates tracked modifier bits (masking high bits), merged into pointer/scroll events,
+    // and EV_BLUR clears tracked_mods.
+    assert translate_host_event(int_ev(ui.engine.EV_MODS, 2u32 | ui.engine.WHEEL_PRECISE, 0i32, 0i32, 20u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .None
+    assert tracker.tracked_mods == 2u32
+    assert translate_host_event(int_ev(ui.engine.EV_MOVE, 0u32, 160i32, 160i32, 21u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .Some(PaneInput.PointerMove { mods: vt.KeyMods { shift: true, .. }, .. })
+    assert translate_host_event(int_ev(ui.engine.EV_DOWN, 0u32, 160i32, 160i32, 22u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .Some(PaneInput.PointerDown { mods: vt.KeyMods { shift: true, .. }, .. })
+    assert translate_host_event(int_ev(ui.engine.EV_UP, 0u32, 160i32, 160i32, 23u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .Some(PaneInput.PointerUp { mods: vt.KeyMods { shift: true, .. }, .. })
+    assert translate_host_event(int_ev(ui.engine.EV_BLUR, 0u32, 0i32, 0i32, 24u64), m, size, 0.0, 0.0, ctx, "", mut tracker) == .Some(PaneInput.Focus(false))
+    assert tracker.tracked_mods == 0u32
+    assert translate_host_event(int_ev(ui.engine.EV_MOVE, 0u32, 160i32, 160i32, 25u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .Some(PaneInput.PointerMove { mods: vt.KeyMods { shift: false, .. }, .. })
+}
+
+test "EV_KEY_UP pairs with EV_TEXT scalar for shifted symbols, rollover, chords, and EV_BLUR" {
+    let m: CellMetrics = CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }
+    let size: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    let ctx: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .MacOs }
+    let shift: u32 = 2u32
+    let ctrl: u32 = 8u32
+    let tracker: InputTracker = InputTracker.new()
+
+    // Paired suppressed EV_KEY + EV_TEXT + EV_KEY_UP keeps '@' (64) instead of '2' (50).
+    assert translate_host_event(int_ev(ui.engine.EV_KEY, shift, 50i32, 19i32, 1u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .None
+    let .Some(PaneInput.Key(p1)) = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 0i32, 64i32, 2u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    let .Some(PaneInput.Key(r1)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, shift, 50i32, 19i32, 3u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert p1.key == vt.Key.Char(64u32) && r1.key == vt.Key.Char(64u32) && r1.action == vt.KeyAction.Release
+
+    // Kitty CSI-u encoding emits matching keycode 64 on press and release.
+    let cfg: vt.KeyEncodeConfig = vt.KeyEncodeConfig {
+        modes: vt.Modes.default(),
+        kitty: vt.KittyFlags.from_bits(11u8),
+        option_as_alt: vt.OptionAsAlt.None,
+    }
+    let enc_p: std.bytes.Bytes = std.bytes.Bytes.new()
+    let enc_r: std.bytes.Bytes = std.bytes.Bytes.new()
+    vt.encode_key_into(p1, cfg, mut enc_p)
+    vt.encode_key_into(r1, cfg, mut enc_r)
+    assert (enc_p.to_str() ?? "").contains("64;")
+    assert (enc_r.to_str() ?? "").contains("64;")
+
+    // Releasing Shift before releasing '2' still pairs the release with '@'.
+    assert translate_host_event(int_ev(ui.engine.EV_KEY, shift, 50i32, 19i32, 4u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .None
+    let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 0i32, 64i32, 5u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
+    let .Some(PaneInput.Key(r2)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, 0u32, 50i32, 19i32, 6u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert r2.key == vt.Key.Char(64u32)
+
+    // Overlapping Shift+2 ('@') and Shift+3 ('#') pair independently by physical key.
+    assert translate_host_event(int_ev(ui.engine.EV_KEY, shift, 50i32, 19i32, 7u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .None
+    let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 0i32, 64i32, 8u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
+    assert translate_host_event(int_ev(ui.engine.EV_KEY, shift, 51i32, 20i32, 9u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .None
+    let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 0i32, 35i32, 10u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
+    let .Some(PaneInput.Key(ra)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, shift, 50i32, 19i32, 11u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    let .Some(PaneInput.Key(rb)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, shift, 51i32, 20i32, 12u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert ra.key == vt.Key.Char(64u32) && rb.key == vt.Key.Char(35u32)
+
+    // EV_TEXT carrying unshifted key in a pairs directly without a preceding EV_KEY.
+    let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 50i32, 64i32, 13u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
+    let .Some(PaneInput.Key(rd)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, 0u32, 50i32, 0i32, 14u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert rd.key == vt.Key.Char(64u32)
+
+    // Standalone EV_TEXT with a == 0 (macOS shell) pairs with EV_KEY_UP and does not hijack Ctrl+c or named keys.
+    let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 0i32, 64i32, 15u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
+    let _ = translate_host_event(int_ev(ui.engine.EV_KEY, ctrl, 99i32, 8i32, 16u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
+    let .Some(PaneInput.Key(rc)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, ctrl, 99i32, 8i32, 17u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    let .Some(PaneInput.Key(rn)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, 0u32, ui.engine.HOST_KEY_ENTER, 36i32, 18u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    let .Some(PaneInput.Key(rm)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, shift, 50i32, 19i32, 19u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert rc.key == vt.Key.Char(99u32) && rn.key == vt.Key.Enter && rm.key == vt.Key.Char(64u32)
+
+    // Auto-repeats deduplicate and EV_BLUR clears pending active keys.
+    let rep: u64 = 0u64
+    while rep < 12u64 {
+        let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 0i32, 64i32, 20u64 + rep), m, size, 0.0, 0.0, ctx, "", mut tracker)
+        rep += 1u64
+    }
+    let .Some(PaneInput.Key(rr1)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, shift, 50i32, 19i32, 40u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    let .Some(PaneInput.Key(rr2)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, shift, 50i32, 19i32, 41u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert rr1.key == vt.Key.Char(64u32) && rr2.key == vt.Key.Char(50u32)
+
+    let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 0i32, 64i32, 42u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
+    let _ = translate_host_event(int_ev(ui.engine.EV_BLUR, 0u32, 0i32, 0i32, 43u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
+    let .Some(PaneInput.Key(rb_after)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, shift, 50i32, 19i32, 44u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert rb_after.key == vt.Key.Char(50u32)
+
+    // 4-byte scalar maps through std.text.from_scalar (#42).
+    let .Some(PaneInput.Key(pe)) = translate_host_event(int_ev(ui.engine.EV_TEXT, 0u32, 0i32, 0x1F600i32, 45u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert pe.key == vt.Key.Char(0x1F600u32) && pe.text == "😀"
+}
+
+test "translate_host_event maps UI_MOD_REPEAT to KeyAction.Repeat and guards SafePaste" {
+    let m: CellMetrics = CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }
+    let size: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    let ctx: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .MacOs }
+    let modal: InputContext = InputContext { overlay_open: true, has_selection: false, platform: .MacOs }
+    let repeat: u32 = ui.engine.MOD_REPEAT
+    let tracker: InputTracker = InputTracker.new()
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+
+    s.handle_input(PaneInput.Paste("a\nb"), 10u64, mut actions)
+    s.mark_presented()
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+    let .Some(PaneInput.Key(rep_enter)) = translate_host_event(int_ev(ui.engine.EV_KEY, repeat, ui.engine.HOST_KEY_ENTER, 36i32, 11u64), m, size, 0.0, 0.0, modal, "", mut tracker) else { assert false; return }
+    assert rep_enter.key == vt.Key.Enter && rep_enter.action is vt.KeyAction.Repeat
+    s.handle_input(PaneInput.Key(rep_enter), 12u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+    let .Some(PaneInput.Key(press_enter)) = translate_host_event(int_ev(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 36i32, 13u64), m, size, 0.0, 0.0, modal, "", mut tracker) else { assert false; return }
+    assert press_enter.action is vt.KeyAction.Press
+    s.handle_input(PaneInput.Key(press_enter), 14u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert int_sent(actions) == "a\rb"
+    actions.clear()
+
+    let .Some(PaneInput.Key(rep_esc)) = translate_host_event(int_ev(ui.engine.EV_KEY, repeat, ui.engine.HOST_KEY_ESCAPE, 53i32, 20u64), m, size, 0.0, 0.0, modal, "", mut tracker) else { assert false; return }
+    assert rep_esc.key is vt.Key.Escape && rep_esc.action is vt.KeyAction.Repeat
+    s.handle_input(PaneInput.Paste("c\nd"), 21u64, mut actions)
+    s.mark_presented()
+    s.handle_input(PaneInput.Key(rep_esc), 22u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+    let .Some(esc_close) = translate_host_event(int_ev(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ESCAPE, 53i32, 23u64), m, size, 0.0, 0.0, modal, "", mut tracker) else { assert false; return }
+    assert esc_close is PaneInput.CloseOverlay
+    s.handle_input(esc_close, 24u64, mut actions)
+    assert s.overlay is Overlay.None && actions.len() == 0u64
+    s.set_find_query("needle")
+    assert s.overlay is Overlay.Find(_)
+    let .Some(PaneInput.Key(find_rep_esc)) = translate_host_event(int_ev(ui.engine.EV_KEY, repeat, ui.engine.HOST_KEY_ESCAPE, 53i32, 25u64), m, size, 0.0, 0.0, modal, "", mut tracker) else { assert false; return }
+    assert find_rep_esc.key is vt.Key.Escape && find_rep_esc.action is vt.KeyAction.Repeat
+    s.handle_input(PaneInput.Key(find_rep_esc), 26u64, mut actions)
+    assert s.overlay is Overlay.None && actions.len() == 0u64
+
+    let s2: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let .Some(PaneInput.Key(rep_text)) = translate_host_event(int_ev(ui.engine.EV_TEXT, repeat, 0i32, 97i32, 30u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert rep_text.key == vt.Key.Char(97u32) && rep_text.action is vt.KeyAction.Repeat
+    s2.handle_input(PaneInput.Key(rep_text), 31u64, mut actions)
+    assert int_sent(actions) == "a"
+    actions.clear()
+
+    let t2: InputTracker = InputTracker.new()
+    assert translate_host_event(int_ev(ui.engine.EV_MODS, 1u32 | repeat, 0i32, 0i32, 40u64), m, size, 0.0, 0.0, ctx, "", mut t2) is .None
+    assert t2.tracked_mods == 1u32 && (t2.tracked_mods & repeat) == 0u32
+    let .Some(PaneInput.Key(fresh_key)) = translate_host_event(int_ev(ui.engine.EV_KEY, t2.tracked_mods, ui.engine.HOST_KEY_ENTER, 36i32, 41u64), m, size, 0.0, 0.0, ctx, "", mut t2) else { assert false; return }
+    assert fresh_key.action is vt.KeyAction.Press
+
+    let t3: InputTracker = InputTracker.new()
+    let .Some(PaneInput.Key(rel_key)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, repeat, ui.engine.HOST_KEY_ENTER, 36i32, 50u64), m, size, 0.0, 0.0, ctx, "", mut t3) else { assert false; return }
+    assert rel_key.action is vt.KeyAction.Release
+}

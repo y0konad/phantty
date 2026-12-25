@@ -1,0 +1,130 @@
+/// The production bit-sliced AES-GCM implementation against the same vectors as the scalar reference.
+namespace tls
+
+test "native AES-GCM agrees with every AES-GCM vector of the package" {
+    assert gcm_first_failure(GcmImpl.Native) == 0
+    assert gcm_first_refusal_missed(GcmImpl.Native) == 0
+}
+
+test "an AeadKey over native AES-GCM (GCM specification test cases)" {
+    assert aead_case(AeadAlg.Aes128Gcm, "00000000000000000000000000000000", "000000000000000000000000", "", "", "58e2fccefa7e3061367f1d57a4e7455a") // GCM specification test case 1
+    assert aead_case(AeadAlg.Aes128Gcm, "00000000000000000000000000000000", "000000000000000000000000", "", "00000000000000000000000000000000", "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf") // GCM specification test case 2
+    assert aead_case(AeadAlg.Aes128Gcm, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f59854d5c2af327cd64a62cf35abd2ba6fab4") // GCM specification test case 3
+    assert aead_case(AeadAlg.Aes128Gcm, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47") // GCM specification test case 4
+    assert aead_case(AeadAlg.Aes256Gcm, "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000", "", "", "530f8afbc74536b9a963b4f1c4cb738b") // GCM specification test case 13
+    assert aead_case(AeadAlg.Aes256Gcm, "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000", "", "00000000000000000000000000000000", "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919") // GCM specification test case 14
+    assert aead_case(AeadAlg.Aes256Gcm, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255", "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015adb094dac5d93471bdec1a502270e3cc6c") // GCM specification test case 15
+    assert aead_case(AeadAlg.Aes256Gcm, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b") // GCM specification test case 16
+}
+
+test "native AES-GCM at every length around a block, up to a whole record" {
+    // Independent tags at block boundaries and at the AEAD input limit.
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 0, "cd283bb85dbb30cedb520a94bb472d75")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 1, "520c1aa6b025a49b85a753e2e1a3a65c")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 15, "08731d4f5b8f8ad2170bd6687bc6bc9f")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 16, "25e3de03fa5b30a8a1bb8995267f7167")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 17, "f707e46d0f40c4b887ff21e854743f3d")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 63, "39f0757ed42344c5527953058c478820")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 64, "1b1d1dae30025737868db8a2153c53ec")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 65, "cac8fe3ac866cc17d4984c96d198dad9")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 127, "9a384f599d1de5f3417fabf9af2bc8c3")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 128, "4b6ec267db034800e6bf3f793667a44b")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 129, "e5c6624e54af76c1e41f42876a7b7690")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 1000, "b37cf6b9dca6e422b78ba78e8a1b437c")
+    assert aead_ramp_case(AeadAlg.Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 16640, "2339942c93fb717af74454c8d418acb5")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 0, "d104a4075905290e7648443eba18a70d")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 1, "e04da7a726316412911e5472d1d6ba6e")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 15, "1daf1598649a801a5af5585b6d478920")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 16, "1527d7d224c513be9fa36bbbbd8eea61")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 17, "28fb66ad17cb9dc266d29f451bd56061")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 63, "bea23bbabf9ee0a310091f7439a62b9e")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 64, "0d06f3058833cc2bcadc44b7bbeca625")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 65, "b7da56845d7954e69a52f872f6a9abb1")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 127, "b12e240e66f82744998680f2cccc6c10")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 128, "dc7a5c5fb9ee23227fc752bc09bceff5")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 129, "9290e3747557fc2c537dd27173ea08cf")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 1000, "b4d3cd87e11444a3ed265a571de7029a")
+    assert aead_ramp_case(AeadAlg.Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", 16640, "1cf629086305bc97d6f33391ce5f46d9")
+}
+
+test "native AES-GCM refuses more than its input budget before decryption" {
+    let big: Vec<u8> = Vec.filled(16640 + 16 + 1, 0u8)
+    let key: Vec<u8> = hex("feffe9928665731c6d6a8f9467308308")
+    let out = hex_bytes("5a5a")
+    let refused: bool = try {
+        aes_gcm_open(key.view_of(), hex12("070000004041424344454647"), "", big.view_of(), mut out)?
+        false
+    } catch { BadTag { .. } => true }
+    assert refused
+    assert holds_hex(out, "5a5a")
+}
+
+test "AeadKey AES-GCM seal and open run across forked worker threads" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ok: bool = scope {
+            let t1 = fork {
+                aead_case(
+                    AeadAlg.Aes128Gcm,
+                    "feffe9928665731c6d6a8f9467308308",
+                    "cafebabefacedbaddecaf888",
+                    "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+                    "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+                    "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47",
+                )
+            }
+            let t2 = fork {
+                aead_case(
+                    AeadAlg.Aes256Gcm,
+                    "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+                    "cafebabefacedbaddecaf888",
+                    "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+                    "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+                    "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b",
+                )
+            }
+            let r1: bool = std.tasks.Task.join(move t1).ok() ?? false
+            let r2: bool = std.tasks.Task.join(move t2).ok() ?? false
+            r1 && r2
+        }
+        assert ok
+    }
+}
+
+test "AES-GCM open preserves out on bad tag and reuses cleared capacity across calls" {
+    let key: [u8; 16] = [1; 16]
+    let nonce1: [u8; 12] = [2; 12]
+    let nonce2: [u8; 12] = [3; 12]
+    let aad: [u8] = b"hdr"
+    let plain1: Vec<u8> = []
+    let plain2: Vec<u8> = []
+    for i in 0..300u32 { plain1.push((i * 7 + 3).to_u8()) }
+    for i in 0..273u32 { plain2.push((i * 19 + 91).to_u8()) }
+    let sealed = hex_bytes("dead")
+    aes_gcm_seal(key, nonce1, aad, plain1.view_of(), mut sealed)
+    assert sealed.len() == 2 + 300 + AEAD_TAG_LEN
+    assert is_hex(sealed.view_of()[0..2], "dead")
+    let ct: Vec<u8> = std.slice.to_vec(sealed.view_of()[2..sealed.len()])
+    ct[ct.len() - 1] = ct[ct.len() - 1] ^ 1
+    let out = hex_bytes("beef")
+    let rejected: bool = try { aes_gcm_open(key, nonce1, aad, ct.view_of(), mut out)?; false } catch { BadTag {} => true }
+    assert rejected && out.len() == 2 && is_hex(out.view_of(), "beef")
+    out.clear()
+    aes_gcm_open(key, nonce1, aad, sealed.view_of()[2..sealed.len()], mut out)?
+    assert std.bytes.eq(out.view_of(), plain1.view_of())
+
+    // Poison both seal and open buffers with 0x5A, clear, and reuse with a distinct message at 0 allocs.
+    for i in 0..sealed.len() { sealed.set(i, 0x5au8) }
+    sealed.clear()
+    let a_seal = std.perf.heap_allocs()
+    aes_gcm_seal(key, nonce2, aad, plain2.view_of(), mut sealed)
+    assert std.perf.heap_allocs() == a_seal && sealed.len() == 273 + AEAD_TAG_LEN
+    let sealed_ref = std.bytes.Bytes.new()
+    aes_gcm_seal(key, nonce2, aad, plain2.view_of(), mut sealed_ref)
+    assert std.bytes.eq(sealed.view_of(), sealed_ref.view_of())
+    for i in 0..out.len() { out.set(i, 0x5au8) }
+    out.clear()
+    let a_open = std.perf.heap_allocs()
+    aes_gcm_open(key, nonce2, aad, sealed.view_of(), mut out)?
+    assert std.perf.heap_allocs() == a_open
+    assert std.bytes.eq(out.view_of(), plain2.view_of())
+}

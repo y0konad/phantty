@@ -1,0 +1,656 @@
+/// Tests for incremental chunked decoding, WHATWG Server-Sent Events parsing, and
+/// streaming HTTP/SSE over `std.sys.Net` loopback sockets.
+namespace http
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_str(s)
+    b
+}
+
+priv fn decode_chunked_by(wire: str, step: u64) -> str fails { http.BadReply } {
+    let raw: std.bytes.Bytes = bytes_of(wire)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    {
+        let all: [u8] = raw.view_of()
+        loop (pos: u64 = 0) {
+            if pos >= all.len || dec.is_done() { break }
+            let end: u64 = if pos + step < all.len { pos + step } else { all.len }
+            let used: u64 = dec.feed(all[pos..end], mut out)?
+            continue(pos + used)
+        }
+    }
+    dec.finish()?
+    try { (out).to_str()? } catch { std.Malformed { at } => fail http.BadReply { at } }
+}
+
+priv fn chunked_bad(wire: str, step: u64) -> bool {
+    try { let _ = decode_chunked_by(wire, step)?; false } catch { http.BadReply { .. } => true }
+}
+
+priv fn parse_sse_by(wire: str, step: u64, stop_after: u64, mut retry_seen: Option<u64>) -> Vec<http.SseEvent> fails { http.BadReply } {
+    let raw: std.bytes.Bytes = bytes_of(wire)
+    let p: http.SseParser = http.SseParser.new()
+    let out: Vec<http.SseEvent> = Vec.new()
+    loop (pos: u64 = 0) {
+        if pos >= raw.len() { break }
+        let end: u64 = if pos + step < raw.len() { pos + step } else { raw.len() }
+        let keep: bool = p.feed(raw, pos, end, |ev: http.SseEvent| -> bool {
+            out.push(ev.clone())
+            stop_after == 0 || out.len() < stop_after
+        })?
+        if !keep { break }
+        continue(end)
+    }
+    retry_seen = p.retry_ms
+    out
+}
+
+priv fn repeat_str(unit: str, times: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(unit.len * times)
+    for _i in 0..times { b.push_str(unit) }
+    try { (b).to_str()? } catch { std.Malformed { .. } => "bad-utf8" }
+}
+
+test "chunked decoder handles 1-byte chunks, split CRLFs, extensions, and trailers" {
+    let wire: str = "5;ext=1\r\nhello\r\n7  ;a=b\r\n, world\r\nA\r\n0123456789\r\n0\r\nTrailer: x\r\nFoo: y\r\n\r\n"
+    let want: str = "hello, world0123456789"
+    assert (try { decode_chunked_by(wire, wire.len)? == want } catch { http.BadReply { .. } => false })
+    assert (try { decode_chunked_by(wire, 1)? == want } catch { http.BadReply { .. } => false })
+    assert (try { decode_chunked_by(wire, 2)? == want } catch { http.BadReply { .. } => false })
+    assert (try { decode_chunked_by(wire, 7)? == want } catch { http.BadReply { .. } => false })
+    assert (try { decode_chunked_by("0\r\n\r\n", 1)? == "" } catch { http.BadReply { .. } => false })
+    let tail: std.bytes.Bytes = bytes_of("3\r\nabc\r\n0\r\n\r\nEXTRA")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let used: u64 = try { dec.feed(tail.view_of(), mut out)? } catch { http.BadReply { .. } => 0 }
+    assert used == 13
+    assert dec.is_done()
+    assert (try { (out).to_str()? == "abc" } catch { std.Malformed { .. } => false })
+}
+
+test "chunked decoder rejects malformed sizes, overflow, bad CRLFs, and premature EOF" {
+    assert chunked_bad("xyz\r\n\r\n", 1)
+    assert chunked_bad(";ext\r\n\r\n", 1)
+    assert chunked_bad("5 bad\r\nhello\r\n0\r\n\r\n", 1)
+    assert chunked_bad("5\nhello\r\n0\r\n\r\n", 1)
+    assert chunked_bad("5\r\nhello\n0\r\n\r\n", 1)
+    assert chunked_bad("FFFFFFFFFFFFFFFFF\r\nx\r\n0\r\n\r\n", 1)
+    assert chunked_bad("10\r\nshort", 3)
+    assert chunked_bad("0\r\nTrailer: x\r\n", 1)
+}
+
+test "chunked decoder streams payloads over 64 KiB without truncation" {
+    let payload: str = repeat_str("0123456789abcdef", 6144)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len + 64)
+    wire.push_str("10000\r\n")
+    wire.push_str(payload[0..65536])
+    wire.push_str("\r\n8000\r\n")
+    wire.push_str(payload[65536..98304])
+    wire.push_str("\r\n0\r\n\r\n")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let ok: bool = {
+        let all: [u8] = wire.view_of()
+        try {
+            loop (pos: u64 = 0) {
+                if pos >= all.len || dec.is_done() { break }
+                let end: u64 = if pos + 4099 < all.len { pos + 4099 } else { all.len }
+                let used: u64 = dec.feed(all[pos..end], mut out)?
+                continue(pos + used)
+            }
+            dec.finish()?
+            true
+        } catch { http.BadReply { .. } => false }
+    }
+    assert ok
+    assert out.len() == 98304
+    assert (try { (out).to_str()? == payload } catch { std.Malformed { .. } => false })
+}
+
+test "sse parser handles fields, comments, multi-line data, BOM, line endings, and 1-byte UTF-8 splits" {
+    let bom: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom.push_byte(0xef)
+    bom.push_byte(0xbb)
+    bom.push_byte(0xbf)
+    bom.push_str(": keepalive comment\r\n")
+    bom.push_str("event: delta\r\n")
+    bom.push_str("id: 42\r\n")
+    bom.push_str("retry: 2500\r\n")
+    bom.push_str("data: café 🦀\r\n")
+    bom.push_str("data:  two spaces\r\n\r\n")
+    bom.push_str("event: ignored-without-data\n\n")
+    bom.push_str("retry: not-a-number\n")
+    bom.push_str("data:second\rdata: 日本語\r\r")
+    bom.push_str("id: reset\n")
+    bom.push_str("data\n\n")
+    bom.push_str("data: unterminated-at-eof")
+    let wire: str = try { (bom).to_str()? } catch { std.Malformed { .. } => "bad-utf8" }
+    let retry_whole: Option<u64> = Option.None
+    let retry_one: Option<u64> = Option.None
+    let whole: Vec<http.SseEvent> = try { parse_sse_by(wire, wire.len, 0, mut retry_whole)? } catch { http.BadReply { .. } => Vec.new() }
+    let by1: Vec<http.SseEvent> = try { parse_sse_by(wire, 1, 0, mut retry_one)? } catch { http.BadReply { .. } => Vec.new() }
+    assert whole.len() == 3
+    assert by1 == whole
+    assert retry_one == Option.Some(2500)
+    assert by1[0] == http.SseEvent { event: "delta", data: "café 🦀\n two spaces", id: "42", retry: Option.Some(2500) }
+    assert by1[1] == http.SseEvent { event: "message", data: "second\n日本語", id: "42", retry: Option.None }
+    assert by1[2] == http.SseEvent { event: "message", data: "", id: "reset", retry: Option.None }
+}
+
+test "sse parser ignores NUL in id and supports mid-stream cancellation" {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str("id: ok-1\ndata: first\n\nid: bad")
+    wire.push_byte(0)
+    wire.push_str("nul\ndata: second\n\ndata: third\n\ndata: fourth\n\n")
+    let p: http.SseParser = http.SseParser.new()
+    let got: Vec<http.SseEvent> = Vec.new()
+    let kept1: bool = try {
+        p.feed(wire, 0, wire.len(), |ev: http.SseEvent| -> bool {
+            got.push(ev.clone())
+            got.len() < 2
+        })?
+    } catch { http.BadReply { .. } => true }
+    let more: std.bytes.Bytes = bytes_of("data: fifth\n\n")
+    let kept2: bool = try {
+        p.feed(more, 0, more.len(), |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })?
+    } catch { http.BadReply { .. } => true }
+    assert !kept1
+    assert !kept2
+    assert p.cancelled
+    assert got.len() == 2
+    assert got[0].id == "ok-1" && got[0].data == "first"
+    assert got[1].id == "ok-1" && got[1].data == "second"
+}
+
+test "sse parser handles events larger than 64 KiB without truncation" {
+    let big: str = repeat_str("abcdefghij", 8000)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(big.len + 64)
+    wire.push_str("event: big\ndata: ")
+    wire.push_str(big)
+    wire.push_str("\n\n")
+    let retry_seen: Option<u64> = Option.None
+    let text: str = try { (wire).to_str()? } catch { std.Malformed { .. } => "bad-utf8" }
+    let events: Vec<http.SseEvent> = try { parse_sse_by(text, 4096, 0, mut retry_seen)? } catch { http.BadReply { .. } => Vec.new() }
+    assert events.len() == 1
+    assert events[0].event == "big"
+    assert events[0].data.len == 80000
+    assert events[0].data == big
+}
+
+test "chunked decoder composed with sse parser handles 1-byte wire splits" {
+    let sse: str = "event: tok\nid: 7\ndata: hello\ndata: world\n\n"
+    let c1: str = sse[0..19].clone()
+    let c2: str = sse[19..sse.len].clone()
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str("13\r\n")
+    wire.push_str(c1)
+    wire.push_str("\r\n")
+    wire.push_hex(c2.len, 0, std.enc.Case.Lower)
+    wire.push_str("\r\n")
+    wire.push_str(c2)
+    wire.push_str("\r\n0\r\n\r\n")
+    let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let p: http.SseParser = http.SseParser.new()
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: Vec<http.SseEvent> = Vec.new()
+    let ok: bool = {
+        let all: [u8] = wire.view_of()
+        try {
+            for i in 0..all.len {
+                body.clear()
+                let _ = dec.feed(all[i..i + 1], mut body)?
+                if body.len() > 0 {
+                    let _ = p.feed(body, 0, body.len(), |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })?
+                }
+            }
+            dec.finish()?
+            true
+        } catch { http.BadReply { .. } => false }
+    }
+    assert ok
+    assert got.len() == 1
+    assert got[0] == http.SseEvent { event: "tok", data: "hello\nworld", id: "7", retry: Option.None }
+}
+
+/// Red-green: a non-UTF-8 `event` or `id` field refused its line without clearing it or moving past
+/// it, so `p.line` kept the poisoned bytes and every later line was prefixed with them and refused
+/// too — the parser was bricked for the rest of the stream, and a retry re-read the same bytes.
+test "a non-UTF-8 event or id field clears its line and the next event still parses" {
+    for field in ["event", "id"] {
+        for ending in ["\n", "\r\n"] {
+            let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+            bad.push_str("data: before${ending}${ending}")
+            bad.push_str("${field}: ")
+            bad.push_byte(0xff)
+            bad.push_str("${ending}${ending}")
+            let p: http.SseParser = http.SseParser.new()
+            let got: Vec<http.SseEvent> = Vec.new()
+            let refused: bool = try {
+                let _ = p.feed(bad, 0, bad.len(), |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })?
+                false
+            } catch { http.BadReply { .. } => true }
+            assert refused && got.len() == 1 && got[0].data == "before"
+            assert p.line.len() == 0 && !p.has_data && p.data.len() == 0 && p.event_type.len == 0
+            assert !p.pending_lf && !p.cancelled
+            // The next chunk must parse: the refusal left nothing for it to be prefixed with.
+            let good: std.bytes.Bytes = bytes_of("data: after${ending}${ending}")
+            let kept: bool = try {
+                p.feed(good, 0, good.len(), |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })?
+            } catch { http.BadReply { .. } => false }
+            assert kept
+            assert got.len() == 2 && got[1].data == "after"
+        }
+    }
+}
+
+test "sse feed clamps a byte window outside its source instead of trapping" {
+    let wire: std.bytes.Bytes = bytes_of("data: a\n\ndata: b\n\ndata: c\n\n")
+    let p: http.SseParser = http.SseParser.new()
+    let got: Vec<http.SseEvent> = Vec.new()
+    let ok: bool = try {
+        let _ = p.feed(wire, 0, wire.len() + 64, |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })?
+        let past: std.bytes.Bytes = bytes_of("data: d\n\n")
+        let _ = p.feed(past, past.len() + 8, past.len() + 16, |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })?
+        true
+    } catch { http.BadReply { .. } => false }
+    assert ok
+    assert got.len() == 3
+    assert got[0].data == "a" && got[2].data == "c"
+    assert p.line.len() == 0
+}
+
+test "a rejected malformed event leaves no data for the next line to concatenate onto" {
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad.push_str("data: ok\ndata: ")
+    bad.push_byte(0xff)
+    bad.push_str("\n\n")
+    let p: http.SseParser = http.SseParser.new()
+    let got: Vec<http.SseEvent> = Vec.new()
+    let refused: bool = try {
+        let _ = p.feed(bad, 0, bad.len(), |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })?
+        false
+    } catch { http.BadReply { .. } => true }
+    assert refused && got.len() == 0
+    assert !p.has_data && p.data.len() == 0 && p.line.len() == 0
+    let good: std.bytes.Bytes = bytes_of("data: clean\n\n")
+    let kept: bool = try {
+        p.feed(good, 0, good.len(), |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })?
+    } catch { http.BadReply { .. } => false }
+    assert kept
+    assert got.len() == 1 && got[0].data == "clean"
+}
+
+/// A peer that never writes a newline (or dispatches gigabytes of data without one) must be
+/// refused at a fixed bound instead of buffered until the process dies.
+test "an sse line or data field past its cap is refused instead of buffered" {
+    let line: str = "data: ".concat(repeat_str("x", http.SSE_LINE_MAX))
+    let retry_line: Option<u64> = Option.None
+    let refused_line: bool = try { let _ = parse_sse_by(line.concat("\n\n"), 65536, 0, mut retry_line)?; false } catch { http.BadReply { .. } => true }
+    assert refused_line
+    // Five data lines of one million bytes each: every line is inside the line cap, their joined
+    // value is past the 4 MiB data cap.
+    let unit: str = repeat_str("x", 1000000)
+    let wire: str = "data: ${unit}\ndata: ${unit}\ndata: ${unit}\ndata: ${unit}\ndata: ${unit}\n\n"
+    let retry_data: Option<u64> = Option.None
+    let refused_data: bool = try { let _ = parse_sse_by(wire, 65536, 0, mut retry_data)?; false } catch { http.BadReply { .. } => true }
+    assert refused_data
+    // An event under both caps still parses whole.
+    let ok: std.bytes.Bytes = bytes_of("data: ".concat(repeat_str("y", 65536)).concat("\n\n"))
+    let p: http.SseParser = http.SseParser.new()
+    let got: Vec<http.SseEvent> = Vec.new()
+    let kept: bool = try { p.feed(ok, 0, ok.len(), |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })? } catch { http.BadReply { .. } => false }
+    assert kept && got.len() == 1 && got[0].data.len == 65536
+}
+
+/// Red-green: an over-long line that arrives in pieces is refused through the same reset a
+/// non-UTF-8 field uses — the accumulated line and the event being built cleared, the position
+/// moved past the line — so the same parser still reads the next event. The old test fed one
+/// chunk to a fresh parser, so nothing had accumulated and it passed without the fix.
+test "a multi-chunk over-long sse line clears itself and the next event still parses" {
+    let p: http.SseParser = http.SseParser.new()
+    let got: Vec<http.SseEvent> = Vec.new()
+    let head: std.bytes.Bytes = bytes_of("data: ".concat(repeat_str("x", 1000)))
+    let head_ok: bool = try { let _ = p.feed(head, 0, head.len(), |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })?; true } catch { http.BadReply { .. } => false }
+    assert head_ok && got.len() == 0 && p.line.len() == 1006
+    let tail: std.bytes.Bytes = bytes_of(repeat_str("x", http.SSE_LINE_MAX).concat("\n"))
+    let refused: bool = try { let _ = p.feed(tail, 0, tail.len(), |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })?; false } catch { http.BadReply { .. } => true }
+    assert refused && got.len() == 0 && p.line.len() == 0 && p.data.len() == 0 && !p.has_data && p.event_type == ""
+    let good: std.bytes.Bytes = bytes_of("data: after\n\n")
+    let kept: bool = try { p.feed(good, 0, good.len(), |ev: http.SseEvent| -> bool { got.push(ev.clone()); true })? } catch { http.BadReply { .. } => false }
+    assert kept && got.len() == 1 && got[0].data == "after"
+}
+
+/// Red-green: `Clock.now() + ms * 1_000_000` trapped on a budget past `u64`'s range instead of
+/// meaning "wait forever"; the deadline now saturates.
+test "a stream read budget past the clock's range saturates instead of overflowing" {
+    assert http.read_deadline(0u64, std.u64.MAX) == std.u64.MAX
+    assert http.read_deadline(std.u64.MAX - 1u64, 1000u64) == std.u64.MAX
+    assert http.read_deadline(5u64, 2u64) == 2000005u64
+    assert http.read_deadline(100u64, 5u64) == 5000100u64
+    assert http.read_deadline(100u64, 0u64) == 100u64
+}
+
+
+priv fn chunked_bytes_bad(raw: std.bytes.Bytes, step: u64) -> bool {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    {
+        let all: [u8] = raw.view_of()
+        try {
+            loop (pos: u64 = 0) {
+                if pos >= all.len || dec.is_done() { break }
+                let end: u64 = if pos + step < all.len { pos + step } else { all.len }
+                let used: u64 = dec.feed(all[pos..end], mut out)?
+                continue(pos + used)
+            }
+            dec.finish()?
+            false
+        } catch { http.BadReply { .. } => true }
+    }
+}
+
+test "chunked decoder rejects NUL/CTL in extensions and non-header or NUL trailer lines" {
+    // 5;\x00x\r\nhello\r\n0\r\n\r\n and other CTLs (0x01, 0x1f, 0x7f) in chunk extensions.
+    for ctl in [0u8, 1u8, 31u8, 127u8] {
+        let bad_ext: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_ext.push_str("5;")
+        bad_ext.push_byte(ctl)
+        bad_ext.push_str("x\r\nhello\r\n0\r\n\r\n")
+        assert chunked_bytes_bad(bad_ext, bad_ext.len())
+        assert chunked_bytes_bad(bad_ext, 1)
+    }
+    // HTAB in chunk extension is still allowed (is_field_byte).
+    assert (try { decode_chunked_by("5;\text=1\r\nhello\r\n0\r\n\r\n", 1)? == "hello" } catch { http.BadReply { .. } => false })
+
+    // 0\r\nnot_a_header\x00\r\n\r\n
+    let bad_tr_nul: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_tr_nul.push_str("0\r\nnot_a_header")
+    bad_tr_nul.push_byte(0u8)
+    bad_tr_nul.push_str("\r\n\r\n")
+    assert chunked_bytes_bad(bad_tr_nul, bad_tr_nul.len())
+    assert chunked_bytes_bad(bad_tr_nul, 1)
+
+    // NUL/DEL inside trailer field value.
+    for ctl in [0u8, 1u8, 127u8] {
+        let bad_val: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_val.push_str("0\r\nX-Ok: a")
+        bad_val.push_byte(ctl)
+        bad_val.push_str("b\r\n\r\n")
+        assert chunked_bytes_bad(bad_val, bad_val.len())
+        assert chunked_bytes_bad(bad_val, 1)
+    }
+
+    // Missing colon, empty name, space in name, obs-fold, bare LF in trailer.
+    for bad in [
+        "0\r\nnot_a_header\r\n\r\n",
+        "0\r\n: empty-name\r\n\r\n",
+        "0\r\nBad Name: v\r\n\r\n",
+        "0\r\n folded: 1\r\n\r\n",
+        "0\r\nX-Ok: a\nX-B: b\r\n\r\n",
+    ] {
+        assert chunked_bad(bad, bad.len)
+        assert chunked_bad(bad, 1)
+    }
+    // Valid empty-value trailer still accepted.
+    assert (try { decode_chunked_by("0\r\nEmpty:\r\n\r\n", 1)? == "" } catch { http.BadReply { .. } => false })
+}
+
+test "chunked feed_bounded fails BodyTooLarge before accumulating an oversized chunk" {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str("5\r\nhello\r\n64\r\n")
+    for _: u64 in 0..100 { wire.push_byte(97u8) }
+    wire.push_str("\r\n0\r\n\r\n")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let refused: bool = try {
+        let _ = dec.feed_bounded(wire.view_of(), mut out, 8u64)?
+        false
+    } catch {
+        http.BodyTooLarge { len, max } => len == 105u64 && max == 8u64,
+        http.BadReply { .. } => false,
+    }
+    assert refused && out.len() == 5u64
+
+    // Declared chunk size header alone (no payload bytes yet) fails immediately.
+    let hdr_only: std.bytes.Bytes = bytes_of("10\r\n")
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dec2: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let refused2: bool = try {
+        let _ = dec2.feed_bounded(hdr_only.view_of(), mut out2, 8u64)?
+        false
+    } catch {
+        http.BodyTooLarge { len, max } => len == 16u64 && max == 8u64,
+        http.BadReply { .. } => false,
+    }
+    assert refused2 && out2.len() == 0u64
+}
+
+test "chunked decoder bounds size digits, extension length, and total trailer bytes" {
+    // Leading zeros: 32 hex digits accepted, 33 rejected (even without CRLF).
+    let ok_zeros: str = repeat_str("0", 31).concat("5\r\nhello\r\n0\r\n\r\n")
+    let bad_zeros: str = repeat_str("0", 32).concat("5\r\nhello\r\n0\r\n\r\n")
+    assert (try { decode_chunked_by(ok_zeros, ok_zeros.len)? == "hello" } catch { http.BadReply { .. } => false })
+    assert (try { decode_chunked_by(ok_zeros, 1)? == "hello" } catch { http.BadReply { .. } => false })
+    assert chunked_bad(bad_zeros, bad_zeros.len)
+    assert chunked_bad(bad_zeros, 1)
+    assert chunked_bad(repeat_str("0", 33), 1)
+
+    // Extensions: 4096 bytes (including ';') accepted, 4097+ rejected (including BWS before ';').
+    let ok_ext: str = "5;".concat(repeat_str("a", 4095)).concat("\r\nhello\r\n0\r\n\r\n")
+    let bad_ext: str = "5;".concat(repeat_str("a", 4096)).concat("\r\nhello\r\n0\r\n\r\n")
+    let big_ext: str = "5;".concat(repeat_str("a", 5000))
+    let bad_bws: str = "5".concat(repeat_str(" ", 4096)).concat(";a=1\r\nhello\r\n0\r\n\r\n")
+    assert (try { decode_chunked_by(ok_ext, ok_ext.len)? == "hello" } catch { http.BadReply { .. } => false })
+    assert (try { decode_chunked_by(ok_ext, 1)? == "hello" } catch { http.BadReply { .. } => false })
+    assert chunked_bad(bad_ext, bad_ext.len)
+    assert chunked_bad(bad_ext, 1)
+    assert chunked_bad(big_ext, 64)
+    assert chunked_bad(bad_bws, bad_bws.len)
+
+    // Trailers: 16384 total bytes across lines accepted, 16385+ rejected.
+    let ok_tr: str = "0\r\n".concat(repeat_str("X:\r\n", 4096)).concat("\r\n")
+    let bad_tr_many: str = "0\r\n".concat(repeat_str("X-Pad: aaaaaaaaaaaaaaaa\r\n", 700)).concat("\r\n")
+    let bad_tr_one: str = "0\r\nX-Pad: ".concat(repeat_str("a", 16380))
+    assert (try { decode_chunked_by(ok_tr, ok_tr.len)? == "" } catch { http.BadReply { .. } => false })
+    assert (try { decode_chunked_by(ok_tr, 1)? == "" } catch { http.BadReply { .. } => false })
+    assert chunked_bad(bad_tr_many, bad_tr_many.len)
+    assert chunked_bad(bad_tr_many, 1)
+    assert chunked_bad(bad_tr_one, 128)
+}
+
+test "chunked decoder rejects trailing whitespace before CRLF per RFC 9112" {
+    for bad in [
+        "5 \r\nhello\r\n0\r\n\r\n",
+        "5   \r\nhello\r\n0\r\n\r\n",
+        "5\t\r\nhello\r\n0\r\n\r\n",
+        "0 \r\n\r\n",
+        "5;ext=1   \r\nhello\r\n0\r\n\r\n",
+        "5;ext=1\t\r\nhello\r\n0\r\n\r\n",
+        "5;   \r\nhello\r\n0\r\n\r\n",
+        "5;a=\"1 \" \r\nhello\r\n0\r\n\r\n",
+    ] {
+        assert chunked_bad(bad, bad.len)
+        assert chunked_bad(bad, 1)
+    }
+    for ok_wire in [
+        "5  ;a=b\r\nhello\r\n0\r\n\r\n",
+        "5;\text=1\r\nhello\r\n0\r\n\r\n",
+        "5;a=1 ;b=2\r\nhello\r\n0\r\n\r\n",
+        "5;a=\"1 \"\r\nhello\r\n0\r\n\r\n",
+    ] {
+        assert (try { decode_chunked_by(ok_wire, 1)? == "hello" } catch { http.BadReply { .. } => false })
+    }
+}
+
+
+test "over-long sse line discards remaining tail until newline preventing field injection" {
+    // Split mid-line: chunk 1 overflows without newline; chunk 2 carries injected "event: evil\n".
+    let p1: http.SseParser = http.SseParser.new()
+    let got1: Vec<http.SseEvent> = Vec.new()
+    let over: std.bytes.Bytes = bytes_of("data: ".concat(repeat_str("a", http.SSE_LINE_MAX)))
+    let r1: bool = try { let _ = p1.feed(over, 0, over.len(), |ev: http.SseEvent| -> bool { got1.push(ev.clone()); true })?; false } catch { http.BadReply { .. } => true }
+    assert r1 && got1.len() == 0
+    let inj1: std.bytes.Bytes = bytes_of("event: evil\ndata: after\n\n")
+    let ok1: bool = try { p1.feed(inj1, 0, inj1.len(), |ev: http.SseEvent| -> bool { got1.push(ev.clone()); true })? } catch { http.BadReply { .. } => false }
+    assert ok1 && got1.len() == 1 && got1[0].event == "message" && got1[0].data == "after"
+
+    // Split mid-line where the injected tail itself is a data line: must be completely dropped.
+    let p2: http.SseParser = http.SseParser.new()
+    let got2: Vec<http.SseEvent> = Vec.new()
+    let r2: bool = try { let _ = p2.feed(over, 0, over.len(), |ev: http.SseEvent| -> bool { got2.push(ev.clone()); true })?; false } catch { http.BadReply { .. } => true }
+    assert r2
+    let inj2: std.bytes.Bytes = bytes_of("data: pwn\n\n")
+    let ok2: bool = try { p2.feed(inj2, 0, inj2.len(), |ev: http.SseEvent| -> bool { got2.push(ev.clone()); true })? } catch { http.BadReply { .. } => false }
+    assert ok2 && got2.len() == 0
+
+    // Multi-chunk tail with no newline in middle chunk and CRLF ending in third chunk.
+    let p3: http.SseParser = http.SseParser.new()
+    let got3: Vec<http.SseEvent> = Vec.new()
+    let r3: bool = try { let _ = p3.feed(over, 0, over.len(), |ev: http.SseEvent| -> bool { got3.push(ev.clone()); true })?; false } catch { http.BadReply { .. } => true }
+    assert r3
+    let mid: std.bytes.Bytes = bytes_of("still-part-of-overlong-line")
+    let end_c: std.bytes.Bytes = bytes_of("event: forged\r\ndata: clean\r\n\r\n")
+    let ok3a: bool = try { p3.feed(mid, 0, mid.len(), |ev: http.SseEvent| -> bool { got3.push(ev.clone()); true })? } catch { http.BadReply { .. } => false }
+    let ok3b: bool = try { p3.feed(end_c, 0, end_c.len(), |ev: http.SseEvent| -> bool { got3.push(ev.clone()); true })? } catch { http.BadReply { .. } => false }
+    assert ok3a && ok3b && got3.len() == 1 && got3[0].event == "message" && got3[0].data == "clean"
+}
+
+
+test "chunked decoder rejects bare semicolon empty chunk extensions per RFC 9112" {
+    assert chunked_bad("5;\r\nhello\r\n0\r\n\r\n", 1)
+    assert chunked_bad("5;\r\nhello\r\n0\r\n\r\n", 64)
+    assert chunked_bad("5  ;\r\nhello\r\n0\r\n\r\n", 1)
+    assert chunked_bad("5\t;\r\nhello\r\n0\r\n\r\n", 1)
+    assert (try { decode_chunked_by("5;\text=1\r\nhello\r\n0\r\n\r\n", 1)? == "hello" } catch { http.BadReply { .. } => false })
+    assert (try { decode_chunked_by("5;a=\";\"\r\nhello\r\n0\r\n\r\n", 1)? == "hello" } catch { http.BadReply { .. } => false })
+}
+
+
+test "chunked decoder fast path matches 1-byte feeding across edge cases and error offsets" {
+    let valid: Vec<str> = [
+        "0\r\n\r\n",
+        "0000\r\n\r\n",
+        "1\r\na\r\n0\r\n\r\n",
+        "0005\r\nhello\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n",
+        "4\r\npart\r\n0\r\nX-Tr: ok\r\n\r\nTRAILING",
+        "5;ext=1\r\nhello\r\n3\r\nbye\r\n0\r\n\r\n",
+    ]
+    for sample in valid {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(sample)
+        {
+            let src: [u8] = raw.view_of()
+            let d_fast = http.ChunkedDecoder.new()
+            let o_fast = std.bytes.Bytes.new()
+            let u_fast: u64 = d_fast.feed_bounded(src, mut o_fast, 1024)?
+            let d_slow = http.ChunkedDecoder.new()
+            let o_slow = std.bytes.Bytes.new()
+            let u_slow: u64 = 0
+            while u_slow < src.len && !d_slow.is_done() {
+                u_slow = u_slow + d_slow.feed_bounded(src[u_slow..u_slow + 1], mut o_slow, 1024)?
+            }
+            assert u_fast == u_slow && d_fast.offset == d_slow.offset && d_fast.is_done() && d_slow.is_done()
+            assert std.bytes.eq(o_fast.view_of(), o_slow.view_of())
+        }
+    }
+    let bads: Vec<str> = [
+        "5\r\nhelloXX",
+        "FFFFFFFFFFFFFFFFF\r\n",
+        "000000000000000000000000000000001\r\na\r\n0\r\n\r\n",
+        "5\nhello\r\n0\r\n\r\n",
+    ]
+    for sample in bads {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(sample)
+        {
+            let src: [u8] = raw.view_of()
+            let d_fast = http.ChunkedDecoder.new()
+            let o_fast = std.bytes.Bytes.new()
+            let e_fast: u64 = try { let _ = d_fast.feed_bounded(src, mut o_fast, 1024)?; 999999 } catch {
+                http.BadReply { at } => at,
+                http.BodyTooLarge { .. } => 888888,
+            }
+            let d_slow = http.ChunkedDecoder.new()
+            let o_slow = std.bytes.Bytes.new()
+            let e_slow: u64 = try {
+                for k in 0..src.len {
+                    let _ = d_slow.feed_bounded(src[k..k + 1], mut o_slow, 1024)?
+                }
+                999999
+            } catch {
+                http.BadReply { at } => at,
+                http.BodyTooLarge { .. } => 888888,
+            }
+            assert e_fast == e_slow && e_fast < 888888
+        }
+    }
+}
+
+test "chunked decoder enforces RFC 9112 §7.1.1 chunk-ext grammar" {
+    let ok_cases: Vec<str> = [
+        "5;flag\r\nhello\r\n0\r\n\r\n",
+        "5;a=1;b=2\r\nhello\r\n0\r\n\r\n",
+        "5 ; a = \"hi; =\\\"there\" ; flag\r\nhello\r\n0\r\n\r\n",
+        "5;empty=\"\"\r\nhello\r\n0\r\n\r\n",
+    ]
+    for wire in ok_cases {
+        assert (try { decode_chunked_by(wire, wire.len)? == "hello" } catch { http.BadReply { .. } => false })
+        assert (try { decode_chunked_by(wire, 1)? == "hello" } catch { http.BadReply { .. } => false })
+    }
+    let bad_cases: Vec<str> = [
+        "5 \r\nhello\r\n0\r\n\r\n",
+        "5;\r\nhello\r\n0\r\n\r\n",
+        "5;;\r\nhello\r\n0\r\n\r\n",
+        "5;=val\r\nhello\r\n0\r\n\r\n",
+        "5;bad ext!\r\nhello\r\n0\r\n\r\n",
+        "5;a=\r\nhello\r\n0\r\n\r\n",
+        "5;a=1=2\r\nhello\r\n0\r\n\r\n",
+        "5;a=\"unclosed\r\nhello\r\n0\r\n\r\n",
+        "5;a=\"esc\\\r\nhello\r\n0\r\n\r\n",
+        "5;a=\"1\"x\r\nhello\r\n0\r\n\r\n",
+        "5;a=1 \r\nhello\r\n0\r\n\r\n",
+    ]
+    for wire in bad_cases {
+        assert chunked_bad(wire, wire.len)
+        assert chunked_bad(wire, 1)
+    }
+}
+
+test "chunked decoder handles final-chunk extensions, max_body zero, and pipelined trailing bytes after trailers" {
+    for wire in ["0;flag\r\n\r\n", "0;a=\"x;=\\\"y\"\r\n\r\n"] {
+        assert (try { decode_chunked_by(wire, wire.len)? == "" } catch { http.BadReply { .. } => false })
+        assert (try { decode_chunked_by(wire, 1)? == "" } catch { http.BadReply { .. } => false })
+    }
+    assert chunked_bad("0;a=1 \r\n\r\n", 11)
+    assert chunked_bad("0;a=1 \r\n\r\n", 1)
+
+    let zero_src: std.bytes.Bytes = bytes_of("0\r\n\r\n")
+    let d0: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let out0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let used0: u64 = d0.feed_bounded(zero_src.view_of(), mut out0, 0u64)?
+    assert used0 == 5u64 && d0.is_done() && out0.len() == 0u64
+
+    let one_src: std.bytes.Bytes = bytes_of("1\r\na\r\n0\r\n\r\n")
+    let d1: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let out1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let too_big: bool = try {
+        let _ = d1.feed_bounded(one_src.view_of(), mut out1, 0u64)?
+        false
+    } catch {
+        http.BodyTooLarge { len, max } => len == 1 && max == 0,
+        http.BadReply { .. } => false,
+    }
+    assert too_big && out1.len() == 0u64
+
+    let pipe_src: std.bytes.Bytes = bytes_of("3\r\nabc\r\n0\r\nX-T: 1\r\n\r\nHTTP/1.1 200 OK\r\n")
+    let dp: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let outp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let usedp: u64 = dp.feed_bounded(pipe_src.view_of(), mut outp, 64u64)?
+    assert dp.is_done() && usedp == 21u64
+    assert (outp).to_str()? == "abc"
+    let tail: str = http.text(pipe_src.view_of(), usedp, pipe_src.len())?
+    assert tail == "HTTP/1.1 200 OK\r\n"
+}
+

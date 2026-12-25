@@ -1,0 +1,398 @@
+namespace tls
+
+test "the cipher suites are those of RFC 8446 §B.4, in the order offered" {
+    assert CipherSuite.Aes128GcmSha256.code() == 0x1301
+    assert CipherSuite.Aes256GcmSha384.code() == 0x1302
+    assert CipherSuite.ChaCha20Poly1305Sha256.code() == 0x1303
+    assert SUITES[0] == CipherSuite.Aes128GcmSha256
+    assert SUITES[1] == CipherSuite.Aes256GcmSha384
+    assert SUITES[2] == CipherSuite.ChaCha20Poly1305Sha256
+    for s in SUITES { assert CipherSuite.from_code(s.code()) == Option.Some(s) }
+    // TLS_AES_128_CCM_SHA256, TLS_AES_128_CCM_8_SHA256, a TLS 1.2 suite, and nothing.
+    assert CipherSuite.from_code(0x1304) is Option.None
+    assert CipherSuite.from_code(0x1305) is Option.None
+    assert CipherSuite.from_code(0xc02f) is Option.None
+    assert CipherSuite.from_code(0) is Option.None
+}
+
+test "a suite names its hash and its AEAD, and each knows its lengths" {
+    assert CipherSuite.Aes128GcmSha256.hash() == HashAlg.Sha256
+    assert CipherSuite.Aes256GcmSha384.hash() == HashAlg.Sha384
+    assert CipherSuite.ChaCha20Poly1305Sha256.hash() == HashAlg.Sha256
+    assert CipherSuite.Aes128GcmSha256.aead() == AeadAlg.Aes128Gcm
+    assert CipherSuite.Aes256GcmSha384.aead() == AeadAlg.Aes256Gcm
+    assert CipherSuite.ChaCha20Poly1305Sha256.aead() == AeadAlg.ChaCha20Poly1305
+    assert AeadAlg.Aes128Gcm.key_len() == 16
+    assert AeadAlg.Aes256Gcm.key_len() == 32
+    assert AeadAlg.ChaCha20Poly1305.key_len() == 32
+    assert AEAD_NONCE_LEN == 12
+    assert AEAD_TAG_LEN == 16
+    assert HashAlg.Sha256.len() == 32
+    assert HashAlg.Sha384.len() == 48
+    assert HashAlg.Sha512.len() == 64
+    assert HashAlg.Sha256.block_len() == 64
+    assert HashAlg.Sha384.block_len() == 128
+    assert HashAlg.Sha512.block_len() == 128
+    assert HASH_MAX_LEN == HashAlg.Sha512.len()
+    // No suite's secret outgrows the 48 bytes the handshake keeps for one.
+    for s in SUITES { assert s.hash().len() <= 48 }
+}
+
+test "the groups are X25519 then secp256r1 (RFC 8446 §4.2.7)" {
+    assert Group.X25519.code() == 0x001d
+    assert Group.Secp256r1.code() == 0x0017
+    assert GROUPS[0] == Group.X25519
+    assert GROUPS[1] == Group.Secp256r1
+    assert Group.X25519.share_len() == 32
+    assert Group.Secp256r1.share_len() == 65
+    for g in GROUPS { assert Group.from_code(g.code()) == Option.Some(g) }
+    assert Group.Secp384r1.code() == 0x0018
+    assert Group.Secp384r1.share_len() == 97
+    // secp384r1, x448 and X25519MLKEM768 are not offered.
+    assert Group.from_code(0x0018) is Option.None
+    assert Group.from_code(0x001e) is Option.None
+    assert Group.from_code(0x11ec) is Option.None
+}
+
+test "the signature schemes are those of RFC 8446 §4.2.3 a handshake may use" {
+    assert SigScheme.EcdsaP256Sha256.code() == 0x0403
+    assert SigScheme.EcdsaP384Sha384.code() == 0x0503
+    assert SigScheme.Ed25519.code() == 0x0807
+    assert SigScheme.RsaPssRsaeSha256.code() == 0x0804
+    assert SigScheme.RsaPssRsaeSha384.code() == 0x0805
+    assert SigScheme.RsaPssRsaeSha512.code() == 0x0806
+    assert SigScheme.RsaPssPssSha256.code() == 0x0809
+    assert SigScheme.RsaPssPssSha384.code() == 0x080a
+    assert SigScheme.RsaPssPssSha512.code() == 0x080b
+    assert SIG_SCHEMES[0] == SigScheme.EcdsaP256Sha256
+    assert SIG_SCHEMES[8] == SigScheme.RsaPssPssSha512
+    for s in SIG_SCHEMES { assert SigScheme.from_code(s.code()) == Option.Some(s) }
+    // RSASSA-PKCS1-v1_5 is offered for certificates and is no scheme of a handshake.
+    assert SIG_CERT_ONLY[0] == 0x0401
+    assert SIG_CERT_ONLY[1] == 0x0501
+    assert SIG_CERT_ONLY[2] == 0x0601
+    for code in SIG_CERT_ONLY { assert SigScheme.from_code(code) is Option.None }
+    // SHA-1 (rsa_pkcs1_sha1, ecdsa_sha1), P-521, Ed448, and nothing.
+    assert SigScheme.from_code(0x0201) is Option.None
+    assert SigScheme.from_code(0x0203) is Option.None
+    assert SigScheme.from_code(0x0603) is Option.None
+    assert SigScheme.from_code(0x0808) is Option.None
+    assert SigScheme.from_code(0) is Option.None
+}
+
+test "a scheme stands for one signature algorithm" {
+    assert SigScheme.EcdsaP256Sha256.alg() == SigAlg.Ecdsa { hash: HashAlg.Sha256 }
+    assert SigScheme.EcdsaP384Sha384.alg() == SigAlg.Ecdsa { hash: HashAlg.Sha384 }
+    assert SigScheme.Ed25519.alg() == SigAlg.Ed25519
+    assert SigScheme.RsaPssRsaeSha256.alg() == SigAlg.RsaPss { hash: HashAlg.Sha256 }
+    assert SigScheme.RsaPssRsaeSha384.alg() == SigAlg.RsaPss { hash: HashAlg.Sha384 }
+    assert SigScheme.RsaPssRsaeSha512.alg() == SigAlg.RsaPss { hash: HashAlg.Sha512 }
+    // The two RSA-PSS families differ in the key they take, not in the signature.
+    assert SigScheme.RsaPssPssSha256.alg() == SigScheme.RsaPssRsaeSha256.alg()
+    assert SigScheme.RsaPssPssSha384.alg() == SigScheme.RsaPssRsaeSha384.alg()
+    assert SigScheme.RsaPssPssSha512.alg() == SigScheme.RsaPssRsaeSha512.alg()
+    // No scheme is PKCS#1 v1.5.
+    for s in SIG_SCHEMES { assert !(s.alg() is SigAlg.RsaPkcs1) }
+}
+
+test "a scheme takes exactly one kind of key (RFC 8446 §4.2.3)" {
+    let none = std.bytes.Span { off: 0, len: 0 }
+    let p256 = PublicKey.P256 { point: none }
+    let p384 = PublicKey.P384 { point: none }
+    let ed = PublicKey.Ed25519 { key: none }
+    let rsae = PublicKey.Rsa { n: none, e: none, form: RsaForm.Rsae }
+    let pss = PublicKey.Rsa { n: none, e: none, form: RsaForm.Pss }
+    let pss256 = PublicKey.Rsa { n: none, e: none, form: RsaForm.PssFixed { hash: HashAlg.Sha256 } }
+    let pss384 = PublicKey.Rsa { n: none, e: none, form: RsaForm.PssFixed { hash: HashAlg.Sha384 } }
+    // An ECDSA scheme names its curve.
+    assert SigScheme.EcdsaP256Sha256.takes(p256)
+    assert !SigScheme.EcdsaP256Sha256.takes(p384)
+    assert SigScheme.EcdsaP384Sha384.takes(p384)
+    assert !SigScheme.EcdsaP384Sha384.takes(p256)
+    assert SigScheme.Ed25519.takes(ed)
+    // rsa_pss_rsae takes an rsaEncryption key and rsa_pss_pss an id-RSASSA-PSS one.
+    assert SigScheme.RsaPssRsaeSha256.takes(rsae)
+    assert !SigScheme.RsaPssRsaeSha256.takes(pss)
+    assert SigScheme.RsaPssPssSha256.takes(pss)
+    assert !SigScheme.RsaPssPssSha256.takes(rsae)
+    assert SigScheme.RsaPssPssSha256.takes(pss256)
+    assert !SigScheme.RsaPssPssSha384.takes(pss256)
+    assert !SigScheme.RsaPssRsaeSha256.takes(pss256)
+    assert SigScheme.RsaPssPssSha384.takes(pss384)
+    assert !SigScheme.RsaPssPssSha256.takes(pss384)
+    for s in SIG_SCHEMES {
+        let n: u64 = 0
+        if s.takes(p256) { n = n + 1 }
+        if s.takes(p384) { n = n + 1 }
+        if s.takes(ed) { n = n + 1 }
+        if s.takes(rsae) { n = n + 1 }
+        if s.takes(pss) { n = n + 1 }
+        assert n == 1
+    }
+}
+
+test "the alerts have the codes of RFC 8446 §6" {
+    assert Alert.CloseNotify.code() == 0
+    assert Alert.UnexpectedMessage.code() == 10
+    assert Alert.BadRecordMac.code() == 20
+    assert Alert.RecordOverflow.code() == 22
+    assert Alert.BadCertificate.code() == 42
+    assert Alert.UnsupportedCertificate.code() == 43
+    assert Alert.CertificateExpired.code() == 45
+    assert Alert.IllegalParameter.code() == 47
+    assert Alert.UnknownCa.code() == 48
+    assert Alert.DecodeError.code() == 50
+    assert Alert.DecryptError.code() == 51
+    assert Alert.ProtocolVersion.code() == 70
+    assert Alert.InternalError.code() == 80
+    assert Alert.HandshakeFailure.code() == 40
+    assert Alert.InsufficientSecurity.code() == 71
+    assert Alert.UnrecognizedName.code() == 112
+    assert Alert.CertificateRequired.code() == 116
+    assert Alert.NoApplicationProtocol.code() == 120
+    assert Alert.MissingExtension.code() == 109
+    assert Alert.UnsupportedExtension.code() == 110
+    assert ALERT_USER_CANCELED == 90
+}
+
+test "a broken rule is refused with the alert RFC 8446 names for it" {
+    // §5.2: a record the AEAD refuses, and §5.1: one that is too long.
+    assert Rule.BadRecordMac.alert() == Alert.BadRecordMac
+    assert Rule.RecordOverflow.alert() == Alert.RecordOverflow
+    // §5: a record or a change_cipher_spec that has no place.
+    assert Rule.BadRecord.alert() == Alert.UnexpectedMessage
+    assert Rule.BadChangeCipherSpec.alert() == Alert.UnexpectedMessage
+    assert Rule.UnexpectedMessage.alert() == Alert.UnexpectedMessage
+    assert Rule.KeyBoundary.alert() == Alert.UnexpectedMessage
+    // §4.1.4: a second HelloRetryRequest.
+    assert Rule.SecondHelloRetry.alert() == Alert.UnexpectedMessage
+    assert Rule.Renegotiation.alert() == Alert.UnexpectedMessage
+    // §6.2: what does not parse, and what parses and is not allowed.
+    assert Rule.Decode.alert() == Alert.DecodeError
+    assert Rule.IllegalParameter.alert() == Alert.IllegalParameter
+    // §4.2.8.2: a share that is not on its curve; §4.2.11: a PSK never offered; §4.4.3: a scheme
+    // never offered.
+    assert Rule.BadKeyShare.alert() == Alert.IllegalParameter
+    assert Rule.UnsupportedPsk.alert() == Alert.IllegalParameter
+    assert Rule.BadSignatureScheme.alert() == Alert.IllegalParameter
+    // §4.2.1: a version this client does not speak.
+    assert Rule.VersionDowngrade.alert() == Alert.ProtocolVersion
+    assert Rule.NoCommonSuite.alert() == Alert.HandshakeFailure
+    assert Rule.NoCommonSignature.alert() == Alert.HandshakeFailure
+    assert Rule.NoCommonGroup.alert() == Alert.HandshakeFailure
+    // §4.2: an extension never asked for; §9.2: one that must be there.
+    assert Rule.UnsupportedExtension.alert() == Alert.UnsupportedExtension
+    assert Rule.MissingExtension.alert() == Alert.MissingExtension
+    // §4.4.3, §4.4.4: a signature or a Finished that does not verify.
+    assert Rule.BadCertificateVerify.alert() == Alert.DecryptError
+    assert Rule.BadFinished.alert() == Alert.DecryptError
+    assert Rule.ChainTooLarge.alert() == Alert.BadCertificate
+    assert Rule.SeqOverflow.alert() == Alert.InternalError
+    assert Rule.InternalError.alert() == Alert.InternalError
+}
+
+test "a refused certificate path is answered with a certificate alert" {
+    assert CertError.Expired.alert() == Alert.CertificateExpired
+    assert CertError.NotYetValid.alert() == Alert.CertificateExpired
+    assert CertError.UnknownIssuer.alert() == Alert.UnknownCa
+    assert CertError.NotVersion3.alert() == Alert.UnsupportedCertificate
+    assert CertError.UnsupportedKey.alert() == Alert.UnsupportedCertificate
+    assert CertError.UnsupportedSignature.alert() == Alert.UnsupportedCertificate
+    assert CertError.UnknownCriticalExtension.alert() == Alert.UnsupportedCertificate
+    assert CertError.BadEncoding.alert() == Alert.BadCertificate
+    assert CertError.BadSignature.alert() == Alert.BadCertificate
+    assert CertError.NotCa.alert() == Alert.BadCertificate
+    assert CertError.CaAsLeaf.alert() == Alert.BadCertificate
+    assert CertError.PathLenExceeded.alert() == Alert.BadCertificate
+    assert CertError.ChainTooDeep.alert() == Alert.BadCertificate
+    assert CertError.KeyUsage.alert() == Alert.BadCertificate
+    assert CertError.ExtendedKeyUsage.alert() == Alert.BadCertificate
+    assert CertError.NameMismatch.alert() == Alert.BadCertificate
+    assert CertError.NameConstraints.alert() == Alert.BadCertificate
+    assert CertError.ConstraintBudget.alert() == Alert.BadCertificate
+    assert CertError.SignatureBudget.alert() == Alert.BadCertificate
+}
+
+test "a failure has an alert only when the peer is there to be told" {
+    let cert = Error.Cert { fault: CertError.UnknownIssuer, depth: 1 }
+    let rule = Error.Protocol { rule: Rule.BadFinished, at: Phase.Finished }
+    let theirs = Error.Alert { code: 40, at: Phase.ServerHello }
+    let cut = Error.Truncated { at: Phase.Connected }
+    let io = Error.Io { fault: std.sys.io_of(2, "/nowhere") }
+    assert cert.alert() == Option.Some(Alert.UnknownCa)
+    assert rule.alert() == Option.Some(Alert.DecryptError)
+    // The peer's own alert is never answered, and a dead transport cannot be.
+    assert theirs.alert() is Option.None
+    assert cut.alert() is Option.None
+    assert io.alert() is Option.None
+}
+
+test "the record content types are those of RFC 8446 §5.1" {
+    assert RecordKind.ChangeCipherSpec.code() == 20
+    assert RecordKind.Alert.code() == 21
+    assert RecordKind.Handshake.code() == 22
+    assert RecordKind.ApplicationData.code() == 23
+    assert RecordKind.from_code(20) == Option.Some(RecordKind.ChangeCipherSpec)
+    assert RecordKind.from_code(21) == Option.Some(RecordKind.Alert)
+    assert RecordKind.from_code(22) == Option.Some(RecordKind.Handshake)
+    assert RecordKind.from_code(23) == Option.Some(RecordKind.ApplicationData)
+    // invalid (0), heartbeat (24), and what an SSLv2 hello or plain HTTP starts with.
+    assert RecordKind.from_code(0) is Option.None
+    assert RecordKind.from_code(19) is Option.None
+    assert RecordKind.from_code(24) is Option.None
+    assert RecordKind.from_code(0x80) is Option.None
+    assert RecordKind.from_code(0x47) is Option.None
+}
+
+test "a secret shows as redacted and gives its bytes only when asked" {
+    let s = Secret32.from_array(hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+    let shown: str = ""
+    s.show(mut shown)
+    assert shown == "<REDACTED>"
+    assert is_hex32(s.expose(), "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    s.wipe()
+}
+
+test "zeroize wipes a Secret32's inline bytes in place" {
+    let s = Secret32.from_array(hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+    assert is_hex32(s.bytes, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    s.zeroize()
+    assert is_hex32(s.bytes, "0000000000000000000000000000000000000000000000000000000000000000")
+    s.wipe()
+}
+
+test "Secret48 redacts Show output, exposes bytes, and zeroes in place" {
+    let raw: [u8; 48] = [0u8; 48]
+    for i: u64 in 0..48 { raw[i] = i.to_u8() }
+    let s = Secret48.from_array(raw)
+    let shown: str = ""
+    s.show(mut shown)
+    assert shown == "<REDACTED>"
+    let exposed: [u8; 48] = s.expose()
+    assert std.bytes.eq(exposed, raw)
+    s.zeroize()
+    for i: u64 in 0..48 { assert s.bytes[i] == 0 }
+    s.wipe()
+}
+
+test "a client offers no ALPN unless it names some" {
+    let plain = ClientConfig { server_name: ServerName.Dns { name: "example.test" }, roots: TrustStore.new() }
+    assert plain.alpn.len() == 0
+    assert plain.roots.len() == 0
+    let web = ClientConfig { server_name: ServerName.Ip4 { addr: 0xc0000207 }, roots: TrustStore.new(), alpn: ["h2", "http/1.1"] }
+    assert web.alpn.len() == 2
+    assert web.server_name == ServerName.Ip4 { addr: 0xc0000207 }
+}
+
+test "checks ServerKey kind, in-place zeroize, and P-256 Secret32 handoff" {
+    let k: ServerKey = ServerKey.ed25519([0x5a; 32])
+    assert k.kind() == ServerKeyKind.Ed25519 && k.secret.len() == 32
+    k.zeroize()
+    assert k.secret.is_empty()
+    tls.internal.disarm_server_key(move k)
+
+    let d: [u8; 32] = hex32("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    let pk: ServerKey = ServerKey.p256(d)?
+    assert pk.kind() == ServerKeyKind.P256
+    let sec: Secret32 = pk.into_p256_secret()?
+    assert is_hex32(sec.expose(), "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    sec.wipe()
+
+    let wrong: ServerKey = ServerKey.ed25519([0x11; 32])
+    let bad: Result<Secret32, ServerConfigError> = try {
+        Result<Secret32, ServerConfigError>.Ok { value: wrong.into_p256_secret()? }
+    } catch {
+        err => Result<Secret32, ServerConfigError>.Err { error: err }
+    }
+    match move bad {
+        Result.Err { error: err } => assert err == ServerConfigError.UnsupportedKey
+        Result.Ok { value: leaked } => { leaked.wipe(); assert false }
+    }
+}
+
+test "checks ServerConfig wipe consumes all configured identities" {
+    let cfg: ServerConfig = ServerConfig {
+        identities: [
+            ServerIdentity { chain: [], key: ServerKey.ed25519([1; 32]), names: ["a.test"] },
+            ServerIdentity { chain: [], key: ServerKey.ed25519([2; 32]), names: ["b.test"] },
+        ],
+    }
+    assert cfg.identities.len_linear() == 2
+    cfg.wipe()
+}
+
+priv fn assert_bad_sig_on_sign(key: ServerKey, scheme: SigScheme) {
+    let seed: [u8; 32] = [0; 32]
+    let rejected_sign: bool = try { let _ = key.sign("msg")?; false } catch { BadSignature {} => true }
+    let rejected_seeded: bool = try { let _ = key.sign_seeded("msg", seed)?; false } catch { BadSignature {} => true }
+    let rejected_scheme: bool = try { let _ = key.sign_scheme(scheme, "msg", seed)?; false } catch { BadSignature {} => true }
+    assert rejected_sign && rejected_seeded && rejected_scheme
+}
+
+priv fn assert_bad_sig_raw(kind: ServerKeyKind, secret: [u8], scheme: SigScheme) {
+    let seed: [u8; 32] = [0; 32]
+    let rejected: bool = try { let _ = sign_scheme_raw(kind, secret, scheme, "msg", seed)?; false } catch { BadSignature {} => true }
+    assert rejected
+}
+
+test "signing fails BadSignature on zeroized or wrong-length ServerKey" {
+    let ed: ServerKey = ServerKey.ed25519([0x5a; 32])
+    ed.zeroize()
+    assert_bad_sig_on_sign(ed, SigScheme.Ed25519)
+    tls.internal.disarm_server_key(move ed)
+
+    let d256: [u8; 32] = hex32("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    let p256: ServerKey = ServerKey.p256(d256)?
+    p256.zeroize()
+    assert_bad_sig_on_sign(p256, SigScheme.EcdsaP256Sha256)
+    tls.internal.disarm_server_key(move p256)
+
+    let d384: [u8; 48] = [0; 48]
+    d384[47] = 1
+    let p384: ServerKey = ServerKey.p384(d384)?
+    p384.zeroize()
+    assert_bad_sig_on_sign(p384, SigScheme.EcdsaP384Sha384)
+    tls.internal.disarm_server_key(move p384)
+
+    assert_bad_sig_raw(ServerKeyKind.Ed25519, [0u8; 31], SigScheme.Ed25519)
+    assert_bad_sig_raw(ServerKeyKind.Ed25519, [0u8; 33], SigScheme.Ed25519)
+    assert_bad_sig_raw(ServerKeyKind.P256, [0u8; 31], SigScheme.EcdsaP256Sha256)
+    assert_bad_sig_raw(ServerKeyKind.P256, [0u8; 33], SigScheme.EcdsaP256Sha256)
+    assert_bad_sig_raw(ServerKeyKind.P384, [0u8; 47], SigScheme.EcdsaP384Sha384)
+    assert_bad_sig_raw(ServerKeyKind.P384, [0u8; 49], SigScheme.EcdsaP384Sha384)
+}
+
+test "ServerKey.matches returns false instead of trapping on out-of-bounds PublicKey spans" {
+    let tiny: [u8; 4] = [0; 4]
+    let oob_off = std.bytes.Span { off: 10u32, len: 1u32 }
+    let oob_len = std.bytes.Span { off: 2u32, len: 10u32 }
+    let oob_wrap = std.bytes.Span { off: 0xffffffffu32, len: 2u32 }
+    let in_bounds = std.bytes.Span { off: 0u32, len: 3u32 }
+
+    let ed: ServerKey = ServerKey.ed25519([7u8; 32])
+    assert !ed.matches(PublicKey.Ed25519 { key: oob_off }, tiny)
+    assert !ed.matches(PublicKey.Ed25519 { key: oob_len }, tiny)
+    assert !ed.matches(PublicKey.Ed25519 { key: oob_wrap }, tiny)
+    ed.wipe()
+
+    let d256: [u8; 32] = hex32("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    let p256: ServerKey = ServerKey.p256(d256)?
+    assert !p256.matches(PublicKey.P256 { point: oob_off }, tiny)
+    assert !p256.matches(PublicKey.P256 { point: oob_len }, tiny)
+    assert !p256.matches(PublicKey.P256 { point: oob_wrap }, tiny)
+    p256.wipe()
+
+    let d384: [u8; 48] = [0; 48]; d384[47] = 1
+    let p384: ServerKey = ServerKey.p384(d384)?
+    assert !p384.matches(PublicKey.P384 { point: oob_off }, tiny)
+    assert !p384.matches(PublicKey.P384 { point: oob_len }, tiny)
+    assert !p384.matches(PublicKey.P384 { point: oob_wrap }, tiny)
+    p384.wipe()
+
+    let rsa_pem: Vec<u8> = std.bytes.of_str(RSRP_RSA2048_KEY)
+    let rsa: ServerKey = ServerKey.from_pem(rsa_pem.view_of())?
+    assert !rsa.matches(PublicKey.Rsa { n: oob_off, e: in_bounds, form: RsaForm.Rsae }, tiny)
+    assert !rsa.matches(PublicKey.Rsa { n: in_bounds, e: oob_len, form: RsaForm.Rsae }, tiny)
+    assert !rsa.matches(PublicKey.Rsa { n: oob_wrap, e: in_bounds, form: RsaForm.Rsae }, tiny)
+    rsa.wipe()
+}
