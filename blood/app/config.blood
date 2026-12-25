@@ -1,0 +1,146 @@
+/// phantty configuration: flat `key = value` file, compatible with the phantty config.
+namespace phantty
+
+pub const VERSION: str = "phantty 0.2.0-blood"
+
+pub struct Config {
+    font_family: str = "OpenMono Nerd",
+    font_size: f32 = 11.25,
+    theme: str = "phantty-default",
+    window_width: u32 = 960u32,
+    window_height: u32 = 600u32,
+    pad_x: f32 = 8.0,
+    pad_y: f32 = 5.0,
+    scrollback: u64 = 10000u64,
+    shell: str = "",
+    background_opacity: f32 = 0.75,
+}
+
+pub fn default_config() -> Config {
+    Config {}
+}
+
+pub fn theme_kind(name: str) -> ui.terminal.ThemeKind {
+    if std.text.contains(name, "light") { ui.terminal.ThemeKind.Light } else { ui.terminal.ThemeKind.Dark }
+}
+
+pub fn strip_quotes(v: str) -> str {
+    if v.len() >= 2u64 {
+        return std.text.trim_matches(v, "\"'")
+    }
+    v.clone()
+}
+
+priv fn parse_f32_or(v: str, fallback: f32) -> f32 {
+    try {
+        std.num.parse_f32(v)?
+    } catch {
+        _ => fallback,
+    }
+}
+
+priv fn parse_u64_or(v: str, fallback: u64) -> u64 {
+    try {
+        std.text.parse_u64(v)?
+    } catch {
+        _ => fallback,
+    }
+}
+
+/// Applies `text` over `base`; unknown keys are ignored so phantty configs load as-is.
+pub fn parse_into(text: str, move base: Config) -> Config {
+    let cfg: Config = move base
+    for line in std.text.split(text, "\n") {
+        let raw: str = std.text.trim(line)
+        if raw.len() == 0u64 { continue }
+        let parts: Vec<str> = std.text.splitn(raw, "=", 2u64)
+        if parts.len() < 2u64 { continue }
+        let key: str = std.text.trim(parts[0])
+        let val: str = std.text.trim(parts[1])
+        if key == "font-family" {
+            cfg.font_family = strip_quotes(val)
+        } else if key == "font-size" {
+            cfg.font_size = parse_f32_or(val, cfg.font_size)
+        } else if key == "theme" {
+            cfg.theme = strip_quotes(val)
+        } else if key == "window-width" {
+            cfg.window_width = parse_u64_or(val, cfg.window_width.to_u64()).to_u32()
+        } else if key == "window-height" {
+            cfg.window_height = parse_u64_or(val, cfg.window_height.to_u64()).to_u32()
+        } else if key == "window-padding-x" {
+            cfg.pad_x = parse_f32_or(val, cfg.pad_x)
+        } else if key == "window-padding-y" {
+            cfg.pad_y = parse_f32_or(val, cfg.pad_y)
+        } else if key == "scrollback-limit" {
+            cfg.scrollback = parse_u64_or(val, cfg.scrollback)
+        } else if key == "shell" {
+            cfg.shell = strip_quotes(val)
+        } else if key == "command" {
+            if cfg.shell.len() == 0u64 { cfg.shell = strip_quotes(val) }
+        } else if key == "background-opacity" {
+            if std.text.contains(val, "%") {
+                let num: str = std.text.trim_matches(val, "%")
+                cfg.background_opacity = parse_f32_or(num, cfg.background_opacity * 100.0) / 100.0
+            } else {
+                cfg.background_opacity = parse_f32_or(val, cfg.background_opacity)
+            }
+        }
+        // line-trim, cursor-style, background/foreground/cursor-color, palette,
+        // selection-* are accepted phantty keys and intentionally ignored for now.
+    }
+    cfg
+}
+
+pub fn default_config_path() -> Option<str> needs { std.sys.Env } {
+    let xdg: Option<str> = std.sys.Env.var("XDG_CONFIG_HOME")
+    match xdg {
+        .Some(d) => if d.len() > 0u64 { .Some(std.text.concat(d, "/phantty/config")) } else { .None },
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => if h.len() > 0u64 { .Some(std.text.concat(h, "/.config/phantty/config")) } else { .None },
+            .None => .None,
+        },
+    }
+}
+
+pub fn load_config(path: Option<str>) -> Config needs { std.sys.Env, std.sys.Fs } {
+    let chosen: Option<str> = match path {
+        .Some(p) => .Some(p.clone()),
+        .None => default_config_path(),
+    }
+    let .Some(file_path) = move chosen else {
+        return default_config()
+    }
+    let read: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(file_path, 262_144u64)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(bytes) = move read else {
+        return default_config()
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        _ => return default_config(),
+    }
+    parse_into(text, default_config())
+}
+
+test "config parses known keys and ignores unknown ones" {
+    let text = "font-family = \"OpenMono Nerd\"\nfont-size = 13\nwindow-width = 800\nwindow-height = 500\nscrollback-limit = 2000\nbackground-opacity = 80%\nline-trim = 2\n"
+    let cfg = parse_into(text, default_config())
+    assert cfg.font_family == "OpenMono Nerd"
+    assert cfg.font_size == 13.0
+    assert cfg.window_width == 800u32
+    assert cfg.window_height == 500u32
+    assert cfg.scrollback == 2000u64
+    assert cfg.background_opacity == 0.8
+}
+
+test "config theme maps light names and keeps quotes off" {
+    assert theme_kind("phantty-default") is ui.terminal.ThemeKind.Dark
+    assert theme_kind("phantty-light") is ui.terminal.ThemeKind.Light
+    let cfg = parse_into("theme = \"nord\"\nfont-family = 'Mono'\n", default_config())
+    assert cfg.theme == "nord"
+    assert cfg.font_family == "Mono"
+}

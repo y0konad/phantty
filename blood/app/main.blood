@@ -1,13 +1,27 @@
 /// phantty: terminal emulator in Blood on `pkg/ui` (GPU) + `pkg/ui/terminal` + `pkg/vt` + `pkg/pty`.
 namespace phantty
 
-priv const FONT_SIZE_PT: f32 = 11.25
 priv const EVENT_BUF_CAP: u64 = 32u64
 priv const RX_CAP: u64 = 65_536u64
 priv const IDLE_WAIT_MS: u64 = 1_000u64
 /// Posted by the host when the PTY master becomes readable (`Window.watch_fd`).
 priv const EV_PTY_WAKE: u32 = 0x4002u32
 priv const MAX_ACTIONS_PER_TURN: u64 = 16u64
+
+priv enum Action {
+    Run,
+    ShowConfig,
+    ListThemes,
+    Version,
+    Help,
+    Invalid { msg: str },
+}
+
+priv struct Cli {
+    action: Action = Action.Run,
+    command: Option<str> = .None,
+    config_path: Option<str> = .None,
+}
 
 priv struct App {
     pane: ui.terminal.PaneState,
@@ -25,6 +39,82 @@ priv fn on(mut _app: App, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> 
     cmds
 }
 
+priv fn help_text() -> str {
+    "phantty 0.2.0-blood\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n"
+}
+
+priv fn themes_text() -> str {
+    "phantty-default\ncatppuccin-mocha\ntokyo-night\ngruvbox-dark\ndracula\nnord\n"
+}
+
+priv fn show_config_output(cfg: Config) -> str {
+    "font-family = \"${cfg.font_family}\"\nfont-size = ${cfg.font_size}\ntheme = ${cfg.theme}\nwindow-width = ${cfg.window_width}\nwindow-height = ${cfg.window_height}\nwindow-padding-x = ${cfg.pad_x}\nwindow-padding-y = ${cfg.pad_y}\nscrollback-limit = ${cfg.scrollback}\nshell = \"${cfg.shell}\"\nbackground-opacity = ${cfg.background_opacity}\n"
+}
+
+priv fn write_out(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn write_err(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(text)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn parse_argv(words: Vec<str>) -> Cli {
+    let cli: Cli = Cli {}
+    let i: u64 = 0u64
+    let done: bool = false
+    while i < words.len() && !done {
+        let w: str = words[i].clone()
+        if w == "-e" || w == "--cmd" {
+            if i + 1u64 < words.len() {
+                cli.command = .Some(words[i + 1u64].clone())
+                i += 2u64
+            } else {
+                cli.action = .Invalid { msg: "missing argument for -e" }
+                done = true
+            }
+        } else if w == "-c" || w == "--config" {
+            if i + 1u64 < words.len() {
+                cli.config_path = .Some(words[i + 1u64].clone())
+                i += 2u64
+            } else {
+                cli.action = .Invalid { msg: "missing argument for --config" }
+                done = true
+            }
+        } else if w == "+show-config" {
+            cli.action = .ShowConfig
+            i += 1u64
+            done = true
+        } else if w == "+list-themes" {
+            cli.action = .ListThemes
+            i += 1u64
+            done = true
+        } else if w == "-v" || w == "--version" {
+            cli.action = .Version
+            i += 1u64
+            done = true
+        } else if w == "-h" || w == "--help" {
+            cli.action = .Help
+            i += 1u64
+            done = true
+        } else {
+            cli.action = .Invalid { msg: "unknown argument: ${w}" }
+            done = true
+        }
+    }
+    cli
+}
+
 priv fn window_scale(sh: ui.Window) -> f32 needs { ui.WindowHost } {
     let backing: f32 = match sh.window_display() {
         .Some(dm) => if std.f32.is_finite(dm.scale) && dm.scale > 0.0 { dm.scale } else { 1.0 },
@@ -36,15 +126,15 @@ priv fn window_scale(sh: ui.Window) -> f32 needs { ui.WindowHost } {
     if std.f32.is_finite(total) && total > 0.0 { total } else { 1.0 }
 }
 
-priv fn measure_metrics(sh: ui.Window, defaults: ui.terminal.CellMetrics) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+priv fn measure_metrics(sh: ui.Window, defaults: ui.terminal.CellMetrics, font_size: f32) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
     let scale_factor: f32 = window_scale(sh)
-    let sample_w: f32 = sh.measure_text("MMMMMMMMMM", FONT_SIZE_PT, ui.FACE_MONO, "")
+    let sample_w: f32 = sh.measure_text("MMMMMMMMMM", font_size, ui.FACE_MONO, "")
     let cell_w: f32 = if std.f32.is_finite(sample_w) && sample_w >= 20.0 {
         sample_w / 10.0
     } else {
         defaults.cell_w
     }
-    match sh.font_metrics(FONT_SIZE_PT, ui.FACE_MONO) {
+    match sh.font_metrics(font_size, ui.FACE_MONO) {
         .Some(fm) => {
             if fm.valid() {
                 let raw_h: f32 = fm.line_h()
@@ -77,7 +167,7 @@ priv fn idle_wait_ms(pane: ui.terminal.PaneState, now_ns: u64) -> u64 {
     }
 }
 
-priv fn run() -> u8
+priv fn run(cfg: Config, command: Option<str>) -> u8
     needs {
         ui.WindowHost,
         pty.PtySys,
@@ -91,24 +181,44 @@ priv fn run() -> u8
 {
     let platform: ui.terminal.HostPlatform = ui.terminal.HostPlatform.current()
     let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
-    let win_w: f32 = 960.0
-    let win_h: f32 = 600.0
-    let sh: ui.Window = ui.Window.open(win_w, win_h, "phantty", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { start_hidden: false, min_w_pt: 240.0, min_h_pt: 140.0 })
+    let win_w: f32 = cfg.window_width.to_f32()
+    let win_h: f32 = cfg.window_height.to_f32()
+    let theme_kind_val: ui.terminal.ThemeKind = theme_kind(cfg.theme)
+    let ui_theme: ui.tokens.Theme = match theme_kind_val {
+        .Dark => ui.tokens.Theme.Dark,
+        .Light => ui.tokens.Theme.Light,
+    }
+    let sh: ui.Window = ui.Window.open(win_w, win_h, "phantty", ui_theme, ui.SurfaceMode.Standard { start_hidden: false, min_w_pt: 240.0, min_h_pt: 140.0 })
     if !sh.is_open() {
         return 1u8
     }
-    let metrics: ui.terminal.CellMetrics = measure_metrics(sh, defaults)
+    let _ = sh.font(ui.FACE_MONO, cfg.font_family, 0u8)
+    let measured: ui.terminal.CellMetrics = measure_metrics(sh, defaults, cfg.font_size)
+    let metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics {
+        pad_x: cfg.pad_x,
+        pad_y: cfg.pad_y,
+        ..measured
+    }
     let size: vt.GridSize = metrics.grid_for(win_w, win_h)
-    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(size.rows, size.cols, ui.terminal.ThemeKind.Dark)
-    pane.set_metrics(metrics, FONT_SIZE_PT)
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(size.rows, size.cols, theme_kind_val, cfg.scrollback, platform)
+    pane.set_metrics(metrics, cfg.font_size)
 
     let shell_env: Option<str> = std.sys.Env.var("SHELL")
-    let program: str = match shell_env {
+    let env_shell: str = match shell_env {
         .Some(s) => if s.len() > 0u64 { s } else { "/bin/bash" },
         .None => "/bin/bash",
     }
+    let program: str = if cfg.shell.len() > 0u64 { cfg.shell.clone() } else { env_shell }
+    let spawn_args: Vec<str> = Vec.new<str>()
+    match command {
+        .Some(cmd) => {
+            spawn_args.push("-c")
+            spawn_args.push(cmd.clone())
+        }
+        .None => {}
+    }
     let session: ui.terminal.LocalSession = try {
-        ui.terminal.LocalSession.spawn(program, [], "", size)?
+        ui.terminal.LocalSession.spawn(program, spawn_args.view_of(), "", size)?
     } catch {
         _ => {
             sh.close()
@@ -158,7 +268,6 @@ priv fn run() -> u8
 
         app.pane.tick(now_ns, mut actions)
 
-        // Dispatch emulator replies, PTY-side effects, clipboard and follow-ups.
         let rounds: u64 = 0u64
         while actions.len() > 0u64 && rounds < MAX_ACTIONS_PER_TURN {
             rounds += 1u64
@@ -266,6 +375,27 @@ priv fn run() -> u8
 }
 
 pub fn main() -> u8 {
+    let words: Vec<str> = provide { std.sys.SystemEnv } { std.os.args() }
+    let cli: Cli = parse_argv(words)
+    let cfg: Config = provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs } {
+        load_config(cli.config_path)
+    }
+    let early: Option<u8> = provide { std.sys.SystemStdio } {
+        match cli.action {
+            .Version => .Some(if write_out(std.text.concat(VERSION, "\n")) { 0u8 } else { 1u8 }),
+            .Help => .Some(if write_out(help_text()) { 0u8 } else { 1u8 }),
+            .ListThemes => .Some(if write_out(themes_text()) { 0u8 } else { 1u8 }),
+            .ShowConfig => .Some(if write_out(show_config_output(cfg)) { 0u8 } else { 1u8 }),
+            .Invalid { msg } => {
+                write_err(std.text.concat(msg, "\n"))
+                .Some(2u8)
+            }
+            .Run => .None,
+        }
+    }
+    if early is .Some(code) {
+        return code
+    }
     provide {
         std.sys.SystemEnv,
         std.sys.FsSys,
@@ -285,6 +415,17 @@ pub fn main() -> u8 {
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         std.sys.Process.ignore_sigpipe()
-        run()
+        run(cfg, cli.command)
     }
+}
+
+test "cli parses -e and --config and rejects unknown args" {
+    let cli = parse_argv(["-e", "ls -la", "--config", "/tmp/x"])
+    assert cli.command is .Some(_)
+    assert cli.config_path is .Some(_)
+    assert cli.action is .Run
+    let bad = parse_argv(["--nope"])
+    assert bad.action is .Invalid { .. }
+    let ver = parse_argv(["--version"])
+    assert ver.action is .Version
 }
