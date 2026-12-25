@@ -7,6 +7,8 @@ priv const IDLE_WAIT_MS: u64 = 1_000u64
 /// Posted by the host when the PTY master becomes readable (`Window.watch_fd`).
 priv const EV_PTY_WAKE: u32 = 0x4002u32
 priv const MAX_ACTIONS_PER_TURN: u64 = 16u64
+priv const MAX_READS_PER_FRAME: u64 = 16u64
+priv const MAX_BYTES_PER_FRAME: u64 = 1_048_576u64
 
 priv enum Action {
     Run,
@@ -252,18 +254,27 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
     while open {
         let now_ns: u64 = std.sys.Clock.now()
         // Drain PTY output first so a fresh prompt paints in this same turn.
-        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
-        let got: u64 = try {
-            match sess.poll_read(mut chunk)? {
-                .Ready(n) => n,
-                .Pending => 0u64,
-                .Eof => 0u64,
+        // Bounded per frame: at most MAX_READS_PER_FRAME * RX_CAP (~1 MiB), so a
+        // flood cannot starve input and presentation.
+        let got: u64 = 0u64
+        let reads: u64 = 0u64
+        while reads < MAX_READS_PER_FRAME && got < MAX_BYTES_PER_FRAME {
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
+            let n: u64 = try {
+                match sess.poll_read(mut chunk)? {
+                    .Ready(k) => k,
+                    .Pending => 0u64,
+                    .Eof => 0u64,
+                }
+            } catch {
+                _ => 0u64,
             }
-        } catch {
-            _ => 0u64,
-        }
-        if got > 0u64 {
+            if n == 0u64 {
+                break
+            }
             app.pane.feed_local(chunk.view_of(), now_ns, kitty_limits, mut actions)
+            got += n
+            reads += 1u64
         }
 
         app.pane.tick(now_ns, mut actions)
