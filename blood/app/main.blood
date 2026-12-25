@@ -409,24 +409,35 @@ priv fn finish_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slo
     }
 }
 
-priv fn spawn_session(program: str, command: Option<str>, size: vt.GridSize) -> Option<ui.terminal.LocalSession> needs { pty.PtySys, std.os.Libc } {
+priv fn spawn_session(program: str, command: Option<str>, size: vt.GridSize) -> Option<ui.terminal.LocalSession> needs { pty.PtySys, std.os.Libc, std.sys.Env } {
     let spawn_args: Vec<str> = Vec.new<str>()
     match command {
         .Some(cmd) => {
             spawn_args.push("-c")
             spawn_args.push(cmd.clone())
         }
-        .None => {}
+        .None => {
+            // Port launches a login shell in $HOME; bash_profile sources bashrc.
+            spawn_args.push("-l")
+        }
     }
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => if h.len() > 0u64 { h.clone() } else { "".clone() },
+        .None => "".clone(),
+    }
+    let extra_env: [(str, str)] = [
+        ("TERM_PROGRAM", "phantty"),
+        ("TERM_PROGRAM_VERSION", "0.2.0-blood"),
+    ]
     try {
-        .Some(ui.terminal.LocalSession.spawn(program, spawn_args.view_of(), "", size)?)
+        .Some(ui.terminal.LocalSession.spawn_with_env(program, spawn_args.view_of(), home, size, extra_env, .None)?)
     } catch {
         _ => .None,
     }
 }
 
 priv fn open_tab(sh: ui.Window, program: str, command: Option<str>, size: vt.GridSize) -> Option<Slot>
-    needs { ui.WindowHost, pty.PtySys, std.os.Libc }
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env }
 {
     let sess_opt: Option<ui.terminal.LocalSession> = spawn_session(program, command, size)
     let .Some(session) = move sess_opt else {
