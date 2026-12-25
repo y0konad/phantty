@@ -4,8 +4,10 @@ namespace phantty
 priv const FONT_SIZE_PT: f32 = 11.25
 priv const EVENT_BUF_CAP: u64 = 32u64
 priv const RX_CAP: u64 = 65_536u64
-priv const IDLE_WAIT_MS: u64 = 8u64
-priv const BUSY_GRACE_NS: u64 = 4_000_000u64
+priv const IDLE_WAIT_MS: u64 = 1_000u64
+/// Posted by the host when the PTY master becomes readable (`Window.watch_fd`).
+priv const EV_PTY_WAKE: u32 = 0x4002u32
+priv const MAX_ACTIONS_PER_TURN: u64 = 16u64
 
 priv struct App {
     pane: ui.terminal.PaneState,
@@ -64,8 +66,28 @@ priv fn measure_metrics(sh: ui.Window, defaults: ui.terminal.CellMetrics) -> ui.
     }
 }
 
+priv fn idle_wait_ms(pane: ui.terminal.PaneState, now_ns: u64) -> u64 {
+    let ms: u64 = IDLE_WAIT_MS
+    match pane.next_tick_deadline_ns(now_ns) {
+        .Some(dl) => {
+            let rem: u64 = if dl > now_ns { (dl - now_ns + 999_999u64) / 1_000_000u64 } else { 0u64 }
+            if rem < ms { rem } else { ms }
+        }
+        .None => ms,
+    }
+}
+
 priv fn run() -> u8
-    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    needs {
+        ui.WindowHost,
+        pty.PtySys,
+        ui.terminal.KittyTransferSys,
+        std.os.Libc,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Stdio,
+    }
 {
     let platform: ui.terminal.HostPlatform = ui.terminal.HostPlatform.current()
     let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
@@ -94,6 +116,16 @@ priv fn run() -> u8
         },
     }
     let sess: ui.terminal.LocalSession = move session
+    let kitty_limits: ui.terminal.KittyTransferLimits = ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))
+
+    // Watch the PTY master fd: the host wakes `poll` when output arrives, so the
+    // UI thread sleeps in the kernel when idle (0% CPU) and reacts on the next
+    // tick, with no reader thread and no coalescing delay.
+    let pty_fd: i32 = match sess.wait_handle().as_raw_fd() {
+        .Some(fd) => fd,
+        .None => -1i32,
+    }
+    let wake: Option<ui.FdWake> = if pty_fd >= 0i32 { sh.watch_fd(pty_fd, EV_PTY_WAKE) } else { .None }
 
     let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
         EVENT_BUF_CAP,
@@ -105,7 +137,6 @@ priv fn run() -> u8
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
     let tracker: ui.terminal.InputTracker = ui.terminal.InputTracker.new()
     let open: bool = true
-    let busy_until_ns: u64 = 0u64
     let first_frame: bool = true
 
     while open {
@@ -122,14 +153,15 @@ priv fn run() -> u8
             _ => 0u64,
         }
         if got > 0u64 {
-            app.pane.feed(chunk.view_of(), now_ns, mut actions)
-            busy_until_ns = now_ns + BUSY_GRACE_NS
+            app.pane.feed_local(chunk.view_of(), now_ns, kitty_limits, mut actions)
         }
 
         app.pane.tick(now_ns, mut actions)
 
-        // Dispatch emulator replies and PTY-side effects.
-        if actions.len() > 0u64 {
+        // Dispatch emulator replies, PTY-side effects, clipboard and follow-ups.
+        let rounds: u64 = 0u64
+        while actions.len() > 0u64 && rounds < MAX_ACTIONS_PER_TURN {
+            rounds += 1u64
             let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
             for act in move drained {
                 match move act {
@@ -153,9 +185,15 @@ priv fn run() -> u8
                     .TitleChanged(title) => {
                         let _ = sh.set_title(title)
                     }
+                    .CopyText(text) => {
+                        let _ = sh.clipboard_write(text)
+                    }
+                    .RequestPaste => {
+                        if sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
+                            app.pane.handle_input(ui.terminal.PaneInput.Paste(clip), now_ns, mut actions)
+                        }
+                    }
                     .Bell => {}
-                    .CopyText(_) => {}
-                    .RequestPaste => {}
                     .OpenLink(_) => {}
                     .OscExt(_) => {}
                     .CwdChanged(_) => {}
@@ -167,18 +205,28 @@ priv fn run() -> u8
         if app.pane.has_pending_snapshot() {
             app.pane.flush_snapshot()
         }
-        if app.pane.has_pending_media_sync() {
-            app.pane.sync_gpu_media(mut sh)
-        }
 
-        let wait_ms: u64 = if now_ns < busy_until_ns { 0u64 } else { IDLE_WAIT_MS }
+        let wait_ms: u64 = if got > 0u64 || actions.len() > 0u64 || app.pane.has_pending_snapshot() || app.pane.has_pending_media_sync() || first_frame || sess.has_pending_tx() {
+            0u64
+        } else {
+            idle_wait_ms(app.pane, now_ns)
+        }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut(mut ev_buf, 0u64, EVENT_BUF_CAP)
         let count: u64 = sh.poll(wait_ms, mut into)
+
+        // Re-arm the one-shot PTY watch after draining, before handling new host events.
+        if wake is .Some(w) {
+            let _ = ui.FdWake.rearm(w)
+        }
+
         for i in 0..count {
             let ev: ui.engine.HostEvent = ev_buf.get(i)
             if ev.kind == ui.engine.EV_QUIT {
                 open = false
                 break
+            }
+            if ev.kind == EV_PTY_WAKE {
+                continue
             }
             let ev_mono_ns: u64 = std.sys.Clock.now()
             let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: ev_mono_ns, ..ev }
@@ -192,6 +240,10 @@ priv fn run() -> u8
             }
         }
 
+        if app.pane.has_pending_media_sync() {
+            app.pane.sync_gpu_media(mut sh)
+        }
+
         let need_draw: bool = app.pane.dirty || first_frame
         if need_draw {
             app.pane.dirty = false
@@ -202,6 +254,9 @@ priv fn run() -> u8
         }
     }
 
+    if wake is .Some(w) {
+        w.close()
+    }
     if app.pane.has_pending_media_sync() {
         app.pane.release_gpu_media(mut sh)
     }
@@ -225,6 +280,7 @@ pub fn main() -> u8 {
         std.sys.Dns.Live,
         std.os.Libc,
         pty.PtySys,
+        ui.terminal.KittyTransferSys,
         ui.WindowHost,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
