@@ -3,7 +3,9 @@ namespace phantty
 
 priv const EVENT_BUF_CAP: u64 = 32u64
 priv const RX_CAP: u64 = 65_536u64
-priv const IDLE_WAIT_MS: u64 = 1_000u64
+priv const IDLE_WAIT_MS: u64 = 16u64
+priv const PRESENT_GATE_NS: u64 = 0u64
+priv const DRAIN_ROUNDS: u64 = 8u64
 /// Posted by the host when the PTY master becomes readable (`Window.watch_fd`).
 priv const EV_PTY_WAKE: u32 = 0x4002u32
 priv const MAX_ACTIONS_PER_TURN: u64 = 16u64
@@ -407,6 +409,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         .None => false,
     }
     let first_byte_ns: u64 = 0u64
+    let run_start_ns: u64 = std.sys.Clock.now()
 
     let first_slot: Option<Slot> = open_tab(sh, metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform, program, command)
     let .Some(s0) = move first_slot else {
@@ -430,27 +433,55 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let tracker: ui.terminal.InputTracker = ui.terminal.InputTracker.new()
     let open: bool = true
     let first_frame: bool = true
+    let last_present_ns: u64 = 0u64
 
     while open {
         let now_ns: u64 = std.sys.Clock.now()
-        // Pump every tab (bounded per frame) before handling input; the active
-        // tab's fresh prompt paints in this same turn.
-        let t_i: u64 = 0u64
-        while t_i < app.panes.len() {
-            let rt: u64 = pump_tab(sh, mut app.panes[t_i], mut slots[t_i], now_ns, kitty_limits)
-            if rt > 0u64 && first_byte_ns == 0u64 {
-                first_byte_ns = rt
+        // Drain every tab in up to DRAIN_ROUNDS passes so all chunks that
+        // arrived during the previous present coalesce into one frame.
+        let drain_rounds: u64 = 0u64
+        let round_got: bool = true
+        while drain_rounds < DRAIN_ROUNDS && round_got {
+            round_got = false
+            let t_i: u64 = 0u64
+            while t_i < app.panes.len() {
+                let rt: u64 = pump_tab(sh, mut app.panes[t_i], mut slots[t_i], now_ns, kitty_limits)
+                if rt > 0u64 {
+                    round_got = true
+                    if first_byte_ns == 0u64 {
+                        first_byte_ns = rt
+                    }
+                }
+                t_i += 1u64
             }
-            t_i += 1u64
+            if round_got {
+                drain_rounds += 1u64
+            }
         }
 
-        let wait_ms: u64 = if app.panes[app.active].dirty || app.panes[app.active].has_pending_snapshot() || app.panes[app.active].has_pending_media_sync() || first_frame || slots[app.active].sess.has_pending_tx() {
+        let frame_work: bool = app.panes[app.active].dirty || first_frame || app.panes[app.active].has_pending_media_sync()
+        let now_wait: u64 = std.sys.Clock.now()
+        let gate_rem_ns: u64 = if last_present_ns == 0u64 {
             0u64
+        } else if now_wait >= last_present_ns && (now_wait - last_present_ns) >= PRESENT_GATE_NS {
+            0u64
+        } else if now_wait >= last_present_ns {
+            PRESENT_GATE_NS - (now_wait - last_present_ns)
+        } else {
+            0u64
+        }
+        let wait_ms: u64 = if app.panes[app.active].has_pending_snapshot() || slots[app.active].sess.has_pending_tx() {
+            0u64
+        } else if frame_work {
+            if gate_rem_ns > 0u64 { (gate_rem_ns + 999_999u64) / 1_000_000u64 } else { 0u64 }
         } else {
             idle_wait_ms(app.panes[app.active], now_ns)
         }
+        let trace_poll_start: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut(mut ev_buf, 0u64, EVENT_BUF_CAP)
         let count: u64 = sh.poll(wait_ms, mut into)
+        let trace_poll_ns: u64 = if trace_on { std.sys.Clock.now() - trace_poll_start } else { 0u64 }
+        let had_ui_event: bool = false
 
         for j in 0..count {
             let ev: ui.engine.HostEvent = ev_buf.get(j)
@@ -461,6 +492,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             if ev.kind == EV_PTY_WAKE {
                 continue
             }
+            had_ui_event = true
             if ev.kind == ui.engine.EV_RESIZE {
                 let nw: f32 = ev.a.to_f32() / 16.0
                 let nh: f32 = ev.b.to_f32() / 16.0
@@ -596,19 +628,43 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         }
 
         let need_draw: bool = app.panes[app.active].dirty || first_frame
-        if need_draw {
+        let now_step_ns: u64 = std.sys.Clock.now()
+        let elapsed_present: u64 = if last_present_ns == 0u64 {
+            PRESENT_GATE_NS
+        } else if now_step_ns >= last_present_ns {
+            now_step_ns - last_present_ns
+        } else {
+            0u64
+        }
+        let present_due: bool = last_present_ns == 0u64 || had_ui_event || elapsed_present >= PRESENT_GATE_NS
+        if need_draw && present_due {
+            let was_first_frame: bool = first_frame
             app.panes[app.active].dirty = false
             first_frame = false
             scene.invalidate()
+            let step_start: u64 = std.sys.Clock.now()
             let kind: ui.engine.FrameKind = scene.step_host_with(app, mut sh, draw)
-            let _ = sh.present(mut scene, kind, scene.wants_frame())
+            let step_ns: u64 = std.sys.Clock.now() - step_start
+            let present_ns: u64 = 0u64
+            if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+                let p_start: u64 = std.sys.Clock.now()
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+                present_ns = std.sys.Clock.now() - p_start
+            }
+            last_present_ns = now_step_ns
+            if was_first_frame && trace_on {
+                write_err("startup_ms=${(std.sys.Clock.now() - run_start_ns) / 1_000_000u64} present_ns=${present_ns}\n")
+            }
             if first_byte_ns > 0u64 {
                 if trace_on {
                     let lat: u64 = std.sys.Clock.now() - first_byte_ns
-                    write_err("latency_ns=${lat}\n")
+                    write_err("latency_ns=${lat} poll_ns=${trace_poll_ns} step_ns=${step_ns} present_ns=${present_ns}\n")
                 }
                 first_byte_ns = 0u64
             }
+        } else {
+            let _ = trace_poll_ns
+            let _ = now_step_ns
         }
     }
 

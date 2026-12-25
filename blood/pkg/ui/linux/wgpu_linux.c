@@ -476,7 +476,7 @@ static bool configure_targets(UiGpu *g) {
     cfg.viewFormatCount = g->view_fmt != g->surface_fmt ? 1 : 0;
     cfg.viewFormats = &g->view_fmt;
     cfg.alphaMode = g->alpha_mode;
-    cfg.presentMode = WGPUPresentMode_Fifo;
+    cfg.presentMode = WGPUPresentMode_Mailbox;
     wgpuSurfaceConfigure(g->surface, &cfg);
     g->px_w = pw; g->px_h = ph;
     g->surface_ok = true;
@@ -775,6 +775,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
 
     WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
     aopts.backendType = WGPUBackendType_Vulkan;
+    aopts.powerPreference = WGPUPowerPreference_HighPerformance;
     aopts.compatibleSurface = g->surface;
     AdapterWait *aw = calloc(1, sizeof(*aw));
     if (!aw) { ui_gpu_destroy(g); return NULL; }
