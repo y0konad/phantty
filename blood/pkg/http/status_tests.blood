@@ -1,0 +1,179 @@
+/// `http.Status`: each error a derived route lists answers with the status its value maps to.
+namespace http
+
+/// A title a route refuses.
+pub struct BadTitle { raw: str }
+
+impl Status for BadTitle {
+    fn status(_e: Self) -> u16 { 422 }
+}
+
+/// Try again later, and already taken.
+@derive(Copy)
+pub struct Busy { after_s: u64 }
+
+@derive(Copy)
+pub struct Taken {}
+
+impl Status for Busy {
+    fn status(_e: Self) -> u16 { 503 }
+}
+
+impl Status for Taken {
+    fn status(_e: Self) -> u16 { 409 }
+}
+
+/// Single enum error returning distinct HTTP status codes per variant.
+priv enum ItemErr {
+    Missing,
+    Conflict { slug: str },
+    Limit(u64),
+    Note(str),
+}
+
+impl Status for ItemErr {
+    fn status(e: Self) -> u16 {
+        match e {
+            .Missing => 404,
+            .Conflict { .. } => 409,
+            .Limit(n) => if n == 0 { 403 } else { 429 },
+            .Note(msg) => if msg.len() > 0 { 422 } else { 400 },
+        }
+    }
+}
+
+/// Multi-error route placing `ItemErr` before `NotFound` so both the pattern-rebuilt and
+/// final-binder catch arms are exercised (including non-Copy struct and tuple payloads).
+@derive(Route)
+priv fn get_item_err_by_kind(kind: str) -> str fails { ItemErr, NotFound } {
+    if kind == "missing" {
+        fail ItemErr.Missing
+    } else if kind == "conflict" {
+        fail ItemErr.Conflict { slug: "dup" }
+    } else if kind == "zero" {
+        fail ItemErr.Limit(0)
+    } else if kind == "rate" {
+        fail ItemErr.Limit(5)
+    } else if kind == "note" {
+        fail ItemErr.Note("bad field")
+    } else if kind == "nf" {
+        fail NotFound {}
+    }
+    kind.clone()
+}
+
+/// `GET /titles/{raw}`: fails a different way for each `raw`, or answers it.
+@derive(Route)
+pub fn get_titles_by_raw(raw: str) -> str fails { BadTitle, Busy, Taken, NotFound, std.Malformed, std.Overflow, std.sys.IoError } {
+    if raw == "blank" {
+        fail BadTitle { raw: raw.clone() }
+    } else if raw == "busy" {
+        fail Busy { after_s: 30 }
+    } else if raw == "taken" {
+        fail Taken {}
+    } else if raw == "gone" {
+        fail NotFound {}
+    } else if raw == "odd" {
+        fail std.Malformed { at: 0 }
+    } else if raw == "huge" {
+        fail std.Overflow {}
+    } else if raw == "disk" {
+        fail std.sys.io(std.sys.IoKind.Other { code: 5 }, "/secret/titles.db")
+    }
+    raw.clone()
+}
+
+@derive(std.Json)
+pub struct Title { text: str, len: u64 }
+
+/// `POST /titles`, `201 Created`: the body is a `Title`, answered with its length filled in.
+@derive(Route)
+pub fn post_titles(@Route(body: true, status: 201) new: Title) -> Title fails { BadTitle } {
+    if new.text.len == 0 {
+        fail BadTitle { raw: new.text.clone() }
+    }
+    Title { text: new.text.clone(), len: new.text.len }
+}
+
+/// The derived `POST /titles` route's answer to `body`.
+priv fn posted(body: str) -> Response {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST /titles HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.len}\r\n\r\n${body}")
+    let scan: u64 = 0
+    let unit: () = ()
+    match next_request(rx.view_of(), mut scan, 1024) {
+        Parsed.Whole { req } => Route_for_post_titles(mut unit, Hit { index: 0, params: Vec.new(), query: "" }, req, rx.view_of()),
+        _ => Response.status(500),
+    }
+}
+
+/// The derived route's answer when its path value is `raw`.
+priv fn titled(raw: str) -> Response {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /titles/x HTTP/1.1\r\nHost: x\r\n\r\n")
+    let scan: u64 = 0
+    let unit: () = ()
+    match next_request(rx.view_of(), mut scan, 1024) {
+        Parsed.Whole { req } => Route_for_get_titles_by_raw(mut unit, Hit { index: 0, params: [Param { name: "raw", value: raw.clone() }], query: "" }, req, rx.view_of()),
+        _ => Response.status(500),
+    }
+}
+
+test "status_of reads each error value including per-variant enum statuses" {
+    assert status_of(BadTitle { raw: "x" }) == 422 && status_of(Busy { after_s: 1 }) == 503 && status_of(Taken {}) == 409
+    let io_err = std.sys.io(std.sys.IoKind.Other { code: 2 }, "/tmp/x")
+    assert status_of(NotFound {}) == 404 && status_of(std.Malformed { at: 0 }) == 400 && status_of(std.Overflow {}) == 400 && status_of(io_err) == 500
+
+    assert status_of(ItemErr.Missing) == 404
+    assert status_of(ItemErr.Conflict { slug: "a" }) == 409
+    assert status_of(ItemErr.Limit(0)) == 403
+    assert status_of(ItemErr.Limit(10)) == 429
+
+    let j404 = Response.status_json_of(ItemErr.Missing)
+    let j409 = Response.status_json_of(ItemErr.Conflict { slug: "secret-slug" })
+    assert j404.status == 404 && j404.body == Response.status_json(404).body
+    assert j409.status == 409 && j409.body == Response.status_json(409).body
+    assert !resp_body_text(j409.body).contains("secret-slug")
+}
+
+test "a derived route dispatches distinct statuses for enum variants alongside other errors" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /item/err/x HTTP/1.1\r\nHost: x\r\n\r\n")
+    let scan: u64 = 0
+    let Parsed.Whole { req } = next_request(rx.view_of(), mut scan, 1024) else { assert false; return }
+    let unit: () = ()
+    for (kind, want) in [("missing", 404u16), ("conflict", 409u16), ("zero", 403u16), ("rate", 429u16), ("note", 422u16), ("nf", 404u16)] {
+        let ans = Route_for_get_item_err_by_kind(mut unit, Hit { index: 0, params: [Param { name: "kind", value: kind.clone() }], query: "" }, req, rx.view_of())
+        assert is_status(ans, want)
+    }
+    let ok = Route_for_get_item_err_by_kind(mut unit, Hit { index: 0, params: [Param { name: "kind", value: "ok" }], query: "" }, req, rx.view_of())
+    assert ok.status == 200 && ok.body == Body.Text("ok")
+}
+
+test "an app's error answers with the status its own impl states" {
+    assert titled("blank").status == 422
+    assert titled("blank").body == Body.Text("Unprocessable Content\n")
+    assert titled("busy").status == 503 && titled("taken").status == 409
+}
+
+/// Whether `a` is `status` with its reason phrase as the body.
+priv fn is_status(a: Response, status: u16) -> bool {
+    let want: Response = Response.status(status)
+    a.status == status && a.body == want.body && a.content_type == want.content_type && a.headers == ""
+}
+
+test "the std errors keep the statuses they had" {
+    assert is_status(titled("gone"), 404)
+    assert is_status(titled("odd"), 400)
+    assert is_status(titled("huge"), 400)
+    assert is_status(titled("disk"), 500)
+    assert titled("milk").status == 200 && titled("milk").body == Body.Text("milk")
+}
+
+test "a derived route reads a JSON body, answers JSON, and refuses with the error's status" {
+    let made: Response = posted("{\"text\":\"milk\",\"len\":0}")
+    assert made.status == 201 && made.content_type == "application/json" && made.body == Body.Text("{\"text\":\"milk\",\"len\":4}")
+    assert posted("{\"text\":\"\",\"len\":0}").status == 422
+    let malformed: Response = posted("{\"text\":")
+    assert malformed.status == 422 && malformed.content_type == PROBLEM_MEDIA_TYPE
+}

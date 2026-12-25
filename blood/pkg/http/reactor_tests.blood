@@ -1,0 +1,2314 @@
+/// `http.Reactor` over `std.sys.Poll.Test` and `MemNet`, a transport of in-memory peers: a test
+/// queues connections, says which descriptors are ready, moves the clock, and reads what each
+/// peer was sent. No socket and no system call.
+namespace http
+
+/// The listener's descriptor in these tests; peer `i` is descriptor `100 + i`.
+pub const MEM_LISTENER: i32 = 3
+
+/// One in-memory peer.
+pub struct MemPeer {
+    /// Sent by the peer and not yet read by the server.
+    inbox: str,
+    /// Everything the server wrote to it.
+    got: str,
+    /// Bytes its socket still takes before it is full.
+    room: u64,
+    /// It closed its side.
+    gone: bool,
+    /// Its socket failed (a reset): a real I/O error, not a clean end.
+    reset: bool,
+    shut: bool,
+    closed: bool,
+}
+
+pub struct MemNet {
+    /// Connections waiting to be accepted.
+    backlog: Vec<i32>,
+    peers: Vec<MemPeer>,
+    reads: u64,
+    /// Accepts that fail as a kernel out of descriptors does, drawing none from `backlog`.
+    starve: u64,
+}
+
+impl Transport for MemNet {
+    fn accept(mut t: Self) -> Accepted {
+        if t.starve > 0 { t.starve = t.starve - 1; Accepted.Starved }
+        else if t.backlog.len() == 0 { Accepted.Empty }
+        else { Accepted.Conn { fd: t.backlog.remove(0) ?? -1 } }
+    }
+    fn read(mut t: Self, fd: i32, mut rx: std.bytes.Bytes) -> Flow {
+        t.reads = t.reads + 1
+        let i: u64 = (fd - 100).to_u64()
+        let n: u64 = t.peers[i].inbox.len
+        if n > 0 {
+            rx.push_str(t.peers[i].inbox)
+            t.peers[i].inbox = ""
+            Flow.Moved { n }
+        } else if t.peers[i].gone {
+            Flow.Ended
+        } else if t.peers[i].reset {
+            Flow.Failed
+        } else {
+            Flow.Blocked
+        }
+    }
+    fn write(mut t: Self, fd: i32, tx: std.bytes.Bytes, from: u64) -> Flow {
+        let i: u64 = (fd - 100).to_u64()
+        let n: u64 = std.num.min<u64>(t.peers[i].room, tx.len() - from)
+        if t.peers[i].reset {
+            Flow.Failed
+        } else if n == 0 {
+            Flow.Blocked
+        } else {
+            let part: str = {
+                let all: [u8] = tx.view_of()
+                std.bytes.to_str(all[from..from + n]) ?? ""
+            }
+            t.peers[i].got.push(part)
+            t.peers[i].room = t.peers[i].room - n
+            Flow.Moved { n }
+        }
+    }
+    fn shutdown_write(mut t: Self, fd: i32) {
+        t.peers[(fd - 100).to_u64()].shut = true
+    }
+    fn close(mut t: Self, fd: i32) {
+        t.peers[(fd - 100).to_u64()].closed = true
+    }
+}
+
+@derive(Copy)
+pub struct Greet {
+    hits: u64,
+}
+
+priv service GreetCtrl {
+    fn hits() -> u64;
+}
+
+priv layer GreetLayer: App, GreetCtrl {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/", 0u32)?
+    }
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        let _ = count.fetch_add(1, std.sync.Ordering.AcqRel)
+        Response.text(200, move "hi\n")
+    }
+    fn hits() -> u64 { std.sync.Atomic.load(count, std.sync.Ordering.Acquire) }
+}
+
+priv fn dispatch_greet<T: Transport>(mut r: Reactor, mut t: T, mut app: Greet, _routes: Vec<Endpoint>, now: Now) needs { std.sys.Poll } fails { std.sys.IoError } {
+    provide { GreetLayer } {
+        let router: Router = must_compile_app()
+        let res: Result<(), std.sys.IoError> = try r.dispatch_service(mut t, router, now)
+        app.hits = app.hits + GreetCtrl.hits()
+        if res is .Err(err) { fail err }
+    }
+}
+
+priv fn dispatch_greet_sockets(mut r: Reactor, t: SocketTransport, mut app: Greet, _routes: Vec<Endpoint>, now: Now) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    provide { GreetLayer } {
+        let router: Router = must_compile_app()
+        let res: Result<(), std.sys.IoError> = try r.dispatch_service_sockets(t, router, now)
+        app.hits = app.hits + GreetCtrl.hits()
+        if res is .Err(err) { fail err }
+    }
+}
+
+priv fn greet_routes() -> Vec<Endpoint> {
+    [get_route("/")]
+}
+
+/// `n` peers whose sockets take `room` bytes each, all waiting to be accepted.
+priv fn mem_net(n: u64, room: u64) -> MemNet {
+    let t = MemNet { backlog: Vec.new(), peers: Vec.new(), reads: 0, starve: 0 }
+    for i in 0..n {
+        t.backlog.push(100 + i.to_i32())
+        t.peers.push(MemPeer { inbox: "", got: "", room, gone: false, reset: false, shut: false, closed: false })
+    }
+    t
+}
+
+priv fn clock(ms: u64) -> Now {
+    Now { ms, date: date_header(std.time.Timestamp { ns: 1793661304000000000 + ms.to_i64() * 1000000 }) }
+}
+
+/// One turn at `ms`: `fds` (the listener among them, to accept) report `ready`, then the reactor
+/// waits and dispatches.
+priv fn turn(mut r: Reactor, mut t: MemNet, mut app: Greet, fds: Vec<i32>, ready: std.sys.ReadySet, ms: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    for fd in fds {
+        std.sys.test_poll_ready(mut r.poll, fd, ready)?
+    }
+    r.wait(ms)?
+    dispatch_greet(mut r, mut t, mut app, greet_routes(), clock(ms))?
+}
+
+priv fn reactor_with(n: u64, room: u64, mut t: MemNet, mut app: Greet) -> Reactor needs { std.sys.Poll } fails { std.sys.IoError } {
+    t = mem_net(n, room)
+    let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10000)?
+    turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+    r
+}
+
+test "the reactor serves many connections and touches only the ready ones" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(0, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = reactor_with(1000, 1 << 20, mut t, mut app)?
+        assert r.open == 1000 && std.sys.test_poll_count(r.poll) == 1001
+        t.peers[7].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        t.peers[9].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [107, 109], std.sys.ReadySet.of(.Readable), 5)?
+        assert t.reads == 2
+        assert t.peers[7].got.split("HTTP/1.1 200 OK").len() == 2
+        assert t.peers[9].got.split("HTTP/1.1 200 OK").len() == 3
+        assert t.peers[8].got == "" && app.hits == 3
+        assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(59995u64 * 1000000)
+    }
+}
+
+/// A connect flood spends at most [[ACCEPT_BUDGET]] of one turn on the listener: the ready
+/// connection and the deadline due in that same turn still run, and the backlog left over is
+/// accepted on the next one (the listener is level-triggered, so it reports ready again).
+test "one turn accepts at most ACCEPT_BUDGET and still serves the ready connection and due timer" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(2, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config { read_progress_ms: 30 }, MEM_LISTENER, 100000)?
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert r.open == 2 && t.backlog.len() == 0
+        t.peers[1].inbox = "GET / HT"
+        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Readable), 1)?
+        assert r.slots[1].conn.phase() == Phase.Reading { until_ms: 31 }
+        let flood: u64 = ACCEPT_BUDGET + 76
+        for i in 0..flood {
+            t.backlog.push(102 + i.to_i32())
+            t.peers.push(MemPeer { inbox: "", got: "", room: 1 << 20, gone: false, reset: false, shut: false, closed: false })
+        }
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [MEM_LISTENER, 100], std.sys.ReadySet.of(.Readable), 31)?
+        assert r.open == 2 + ACCEPT_BUDGET && t.backlog.len() == flood - ACCEPT_BUDGET
+        assert t.peers[0].got.split("HTTP/1.1 200 OK").len() == 2 && app.hits == 1
+        assert r.slots[1].conn.phase() == Phase.Writing { keep: false, until_ms: 30031 }
+        assert std.sys.test_poll_registered(r.poll, MEM_LISTENER)
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 32)?
+        assert t.backlog.len() == 0 && r.open == 2 + flood && !t.peers[1 + flood].closed
+    }
+}
+
+test "an idle connection closes at idle_ms, and a stalled request is told 408 first" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(0, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = reactor_with(2, 1 << 20, mut t, mut app)?
+        t.peers[1].inbox = "GET / HT"
+        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Readable), 10)?
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 59999)?
+        assert !t.peers[0].closed && r.open == 2
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 60000)?
+        assert t.peers[0].closed && t.peers[0].got == "" && r.open == 1
+        assert t.peers[1].got == "" && r.slots[1].conn.phase() == Phase.Writing { keep: false, until_ms: 90000 }
+        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Writable), 60001)?
+        assert t.peers[1].got.starts_with("HTTP/1.1 408 ") && t.peers[1].shut && !t.peers[1].closed
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 62001)?
+        assert t.peers[1].closed && r.open == 0
+    }
+}
+
+test "a peer that stops reading is not read from and is closed at write_ms" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(0, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = reactor_with(1, 10, mut t, mut app)?
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1)?
+        assert t.peers[0].got.len == 10 && r.slots[0].conn.phase() == Phase.Writing { keep: true, until_ms: 30001 }
+        assert std.sys.test_poll_interest(r.poll, 100) == Option.Some(std.sys.Interest.of(.Writable))
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable).with(.Writable), 2)?
+        assert t.reads == 1 && t.peers[0].got.len == 10 && app.hits == 1
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 30001)?
+        assert t.peers[0].closed && r.open == 0
+    }
+}
+
+/// A pipelined burst that fills [[PIPE_CAP]] leaves whole requests in `rx`; the reactor answers
+/// them on later `Writable` wakes (the peer reading), so it never flips to `Readable` while
+/// requests are buffered and never parks until `idle_ms` sends a bogus `408`.
+test "a pipelined burst past PIPE_CAP drains across writable wakes, never stalling on readable" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(0, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = reactor_with(1, 4096, mut t, mut app)?
+        let burst: str = ""
+        for _i: u64 in 0..4000 { burst.push("GET / HTTP/1.1\r\nHost: x\r\n\r\n") }
+        t.peers[0].inbox = burst
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1)?
+        assert app.hits > 0 && app.hits < 4000
+        assert r.slots[0].conn.phase() is Phase.Writing { keep: _, until_ms: _ }
+        assert r.slots[0].conn.tx.len() >= PIPE_CAP && r.slots[0].conn.rx.len() > r.slots[0].conn.at
+        assert std.sys.test_poll_interest(r.poll, 100) == Option.Some(std.sys.Interest.of(.Writable))
+        let rounds: u64 = loop (n: u64 = 0, ms: u64 = 2) {
+            if r.slots[0].conn.phase() is Phase.Reading { until_ms: _ } && r.slots[0].conn.rx.len() == r.slots[0].conn.at {
+                break n
+            }
+            let before: u64 = t.peers[0].got.len
+            t.peers[0].room = t.peers[0].room + 65536
+            turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Writable), ms)?
+            assert t.peers[0].got.len > before
+            if r.slots[0].conn.rx.len() > r.slots[0].conn.at {
+                assert std.sys.test_poll_interest(r.poll, 100) == Option.Some(std.sys.Interest.of(.Writable))
+            }
+            continue(n + 1, ms + 1)
+        }
+        assert rounds >= 2 && app.hits == 4000
+        assert r.slots[0].conn.phase() is Phase.Reading { until_ms: _ } && r.slots[0].conn.rx.len() == 0
+        assert !t.peers[0].got.contains("408")
+    }
+}
+
+test "a closing connection lingers, drops what the peer still sends, and closes on its EOF" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(0, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = reactor_with(1, 1 << 20, mut t, mut app)?
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1)?
+        assert t.peers[0].shut && !t.peers[0].closed && app.hits == 1
+        assert r.slots[0].conn.phase() == Phase.Closing { until_ms: 2001 }
+        t.peers[0].inbox = "junk"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 2)?
+        assert !t.peers[0].closed && app.hits == 1 && r.slots[0].conn.rx.len() == 0
+        t.peers[0].gone = true
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable).with(.Hangup), 3)?
+        assert t.peers[0].closed && r.open == 0 && t.peers[0].got.split("HTTP/1.1 200 OK").len() == 2
+    }
+}
+
+test "a freed slot is reused by the next accept, and accepts past max_conns are closed" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(3, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 2)?
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert r.open == 2 && t.peers[2].closed
+        t.peers[0].gone = true
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1)?
+        assert r.open == 1 && r.free.len() == 1 && r.slots[0].state is SlotState.Free
+        t.backlog.push(102)
+        t.peers[2].closed = false
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 2)?
+        assert r.open == 2 && r.slots.len() == 2 && r.slots[0].state is SlotState.Open { fd: 102 } && !t.peers[2].closed
+    }
+}
+
+test "a connection the queue will not watch is closed and its slot stays free for the next" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(2, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        std.sys.Poll.register(mut r.poll, 100, std.sys.Token { raw: 99 }, std.sys.Interest.of(.Readable))?
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert t.peers[0].closed && !t.peers[1].closed
+        assert r.open == 1 && r.slots.len() == 1 && r.slots[0].state is SlotState.Open { fd: 101 } && r.free.len() == 0
+    }
+}
+
+test "a connection the queue will not re-register is closed and its slot freed" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(0, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = reactor_with(1, 0, mut t, mut app)?
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(1)?
+        std.sys.Poll.deregister(mut r.poll, 100)?
+        dispatch_greet(mut r, mut t, mut app, greet_routes(), clock(1))?
+        assert app.hits == 1 && t.peers[0].closed
+        assert r.open == 0 && r.slots[0].state is SlotState.Free && r.free.len() == 1 && r.timers.next() is Option.None
+    }
+}
+
+test "the timer heap pops deadlines in order through moves and removals" {
+    let h = std.sys.TimerHeap.new()
+    let dues: Vec<u64> = [50, 10, 40, 30, 20, 60, 5]
+    for i in 0..dues.len() {
+        h.set(i, Option.Some(dues[i]))
+    }
+    h.set(6, Option.None)
+    h.set(5, Option.Some(1))
+    h.set(1, Option.Some(45))
+    assert h.next() == Option.Some(1u64)
+    let order: Vec<u64> = []
+    loop {
+        if h.pop_due(1000) is Option.Some { value } { order.push(value); continue } else { break }
+    }
+    assert order == [5, 4, 3, 2, 1, 0]
+    assert h.pop_due(1000) is Option.None && h.next() is Option.None
+}
+
+test "10,000 idle connections fit in 1.5 MiB of slab and timers" {
+    let per_conn: u64 = std.mem.size_of<ConnSlot>() + 16
+    assert per_conn * 10000 <= 1572864
+}
+
+test "the reactor answers a real loopback socket through SocketTransport and Poll.Live" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let l: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move l) ?? () }
+        let port: u16 = std.sys.Net.local_port(l)?
+        std.sys.Net.set_nonblocking(l, true)?
+        let listener: i32 = l.borrow().raw_fd()
+        let r: Reactor = Reactor.open(Config { idle_ms: 50 }, listener, 16)?
+        let t = SocketTransport { listener }
+        let app = Greet { hits: 0 }
+        let got = std.bytes.Bytes.new()
+        let n: u64 = {
+            let cf: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+            defer { std.sys.Net.close(move cf) ?? () }
+            let req = std.bytes.Bytes.new()
+            req.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            std.sys.Net.send(cf, req.view_of())?
+            for k: u64 in 0..4 {
+                r.wait(k)?
+                dispatch_greet_sockets(mut r, t, mut app, greet_routes(), clock(k))?
+            }
+            assert app.hits == 1 && r.open == 1
+            try { std.sys.Net.recv_upto(cf, mut got, 4096)? } catch { std.sys.IoError { .. } => 0 }
+        }
+        let text: str = std.bytes.to_str(got.view_of()) ?? ""
+        assert n > 0 && text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with("hi\n")
+        r.wait(4)?
+        dispatch_greet_sockets(mut r, t, mut app, greet_routes(), clock(4))?
+        assert r.open == 0
+    }
+}
+
+
+test "a listener the kernel cannot accept from is unwatched until the backoff, so no turn spins" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(1, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        assert accept_answer(std.os.EINTR) == Accepted.Retry && accept_answer(std.os.EMFILE) == Accepted.Starved
+        assert accept_answer(std.os.EAGAIN) == Accepted.Empty && accept_answer(std.os.EBADF) == Accepted.Failed { code: std.os.EBADF }
+        t.starve = 1
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert r.open == 0 && t.backlog.len() == 1 && !std.sys.test_poll_registered(r.poll, MEM_LISTENER)
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 50)?
+        assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(50u64 * 1000000)
+        r.wait(100)?
+        assert r.accept_paused is Option.None && std.sys.test_poll_registered(r.poll, MEM_LISTENER)
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 100)?
+        assert r.open == 1 && t.backlog.len() == 0
+    }
+}
+
+test "a reset connection fails and closes at once, while a peer's clean EOF is not a failure" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(0, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = reactor_with(2, 1 << 20, mut t, mut app)?
+        assert moved(0u64) == Flow.Ended && moved(3u64) == Flow.Moved { n: 3u64 }
+        assert socket_flow(std.os.EINTR) == Flow.Blocked && socket_flow(std.os.ECONNRESET) == Flow.Failed
+        t.peers[0].reset = true
+        t.peers[1].gone = true
+        turn(mut r, mut t, mut app, [100, 101], std.sys.ReadySet.of(.Readable), 1)?
+        assert t.peers[0].closed && t.peers[1].closed && r.open == 0 && r.failed == 1
+    }
+}
+
+test "shutdown_write ends a real socket's write side, so its peer reads a clean EOF" {
+    provide { std.sys.Net.Live } {
+        let l: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move l) ?? () }
+        let port: u16 = std.sys.Net.local_port(l)?
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+        defer { std.sys.Net.close(move client) ?? () }
+        let server: std.os.Fd = std.sys.Net.accept(l)?
+        defer { std.sys.Net.close(move server) ?? () }
+        let t = SocketTransport { listener: 0 }
+        let sraw: i32 = server.borrow().raw_fd()
+        SocketTransport.shutdown_write(t, sraw)
+        let got = std.bytes.Bytes.new()
+        let n: u64 = try { std.sys.Net.recv_upto(client, mut got, 16)? } catch { std.sys.IoError { .. } => 1u64 }
+        assert n == 0u64
+    }
+}
+
+test "a peer that resets or aborts its handshake before accept is stepped over, never fatal to the reactor" {
+    assert accept_answer(std.os.ECONNRESET) == Accepted.Retry && accept_answer(std.os.EINVAL) == Accepted.Retry
+    assert accept_answer(std.os.ECONNABORTED) == Accepted.Retry && accept_answer(std.os.EPROTO) == Accepted.Retry
+    assert accept_answer(std.os.EBADF) == Accepted.Failed { code: std.os.EBADF }
+}
+
+
+@derive(Copy)
+pub struct RawBin { hits: u64 }
+
+impl Handler for RawBin {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.hits = h.hits + 1
+        let body: Vec<u8> = [0x4fu8, 0x4bu8]
+        write_bytes_response(mut tx, 200, "application/octet-stream", body.view_of(), date, close)
+    }
+}
+
+/// A linear member makes the whole state non-`Discard`: `dispatch` and `dispatch_with` borrow it
+/// as any other state, and the caller still owns and consumes it.
+pub linear struct Gate {
+    opened: u64,
+}
+
+pub fn Gate.close(move gate: Gate) -> u64 {
+    let Gate { opened } = gate
+    opened
+}
+
+pub struct LinearState {
+    gate: Gate,
+    hits: u64,
+}
+
+pub fn LinearState.close(move state: LinearState) -> (u64, u64) {
+    let LinearState { gate, hits } = state
+    (Gate.close(move gate), hits)
+}
+
+impl Handler for LinearState {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.hits = h.hits + 1
+        h.gate.opened = h.gate.opened + 1
+        let body: Vec<u8> = [0x6fu8, 0x6bu8]
+        write_bytes_response(mut tx, 200, "text/plain", body.view_of(), date, close)
+    }
+}
+
+pub linear struct LinearApp {
+    hits: u64,
+}
+
+pub fn LinearApp.close(move app: LinearApp) -> u64 {
+    let LinearApp { hits } = app
+    hits
+}
+
+priv fn dispatch_linear<T: Transport>(mut r: Reactor, mut t: T, mut app: LinearApp, _routes: Vec<Endpoint>, now: Now) needs { std.sys.Poll } fails { std.sys.IoError } {
+    provide { GreetLayer } {
+        let router: Router = must_compile_app()
+        let res: Result<(), std.sys.IoError> = try r.dispatch_service(mut t, router, now)
+        app.hits = app.hits + GreetCtrl.hits()
+        if res is .Err(err) { fail err }
+    }
+}
+
+test "a state holding a linear member is served by dispatch_with" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(1, 1 << 20)
+        let state = LinearState { gate: Gate { opened: 0 }, hits: 0 }
+        defer { let _ = LinearState.close(move state) }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 8)?
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(0)?
+        r.dispatch_with(mut t, mut state, clock(0))?
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(1)?
+        r.dispatch_with(mut t, mut state, clock(1))?
+        assert t.peers[0].got.ends_with("\r\n\r\nok")
+        assert state.hits == 1 && state.gate.opened == 1
+    }
+}
+
+test "a linear app state is served by dispatch" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(1, 1 << 20)
+        let app = LinearApp { hits: 0 }
+        defer { let _ = LinearApp.close(move app) }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 8)?
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(0)?
+        dispatch_linear(mut r, mut t, mut app, greet_routes(), clock(0))?
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(1)?
+        dispatch_linear(mut r, mut t, mut app, greet_routes(), clock(1))?
+        assert t.peers[0].got.ends_with("\r\n\r\nhi\n")
+        assert app.hits == 1
+    }
+}
+
+test "queue_at_cap pauses the listener at max_conns and re-arms on slot free via dispatch_with" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(3, 1 << 20)
+        let h = RawBin { hits: 0 }
+        let r: Reactor = Reactor.open(Config { queue_at_cap: true }, MEM_LISTENER, 2)?
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(0)?
+        r.dispatch_with(mut t, mut h, clock(0))?
+        assert r.open == 2 && !r.listen_armed && !std.sys.test_poll_registered(r.poll, MEM_LISTENER)
+        assert !t.peers[2].closed && t.backlog.len() == 1
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(1)?
+        r.dispatch_with(mut t, mut h, clock(1))?
+        assert h.hits == 1 && t.peers[0].got.ends_with("\r\n\r\nOK")
+        t.peers[0].gone = true
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(2)?
+        r.dispatch_with(mut t, mut h, clock(2))?
+        assert r.open == 1 && r.listen_armed && std.sys.test_poll_registered(r.poll, MEM_LISTENER)
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(3)?
+        r.dispatch_with(mut t, mut h, clock(3))?
+        assert r.open == 2 && !r.listen_armed && t.backlog.len() == 0
+    }
+}
+
+priv layer FailWaitPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sys.test_poller()
+    }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } { () }
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "stop")
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
+}
+
+test "Reactor.wait saturates huge deadline ns, Reactor.close releases slots, and serve helpers clean up on error" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(2, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config { idle_ms: std.u64.MAX }, MEM_LISTENER, 4)?
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(0)?
+        dispatch_greet(mut r, mut t, mut app, greet_routes(), clock(100))?
+        assert r.open == 2
+        // Wait with u64.MAX deadline saturates ms->ns to u64.MAX instead of trapping.
+        r.wait(100)?
+        assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(std.u64.MAX)
+        // Reactor.close closes every open peer slot and drains r.closed.
+        r.close(mut t)
+        assert r.open == 0 && r.closed.len() == 0 && t.peers[0].closed && t.peers[1].closed
+    }
+    // Exercise patch_route, ANY_ADDR, serve, serve_with error cleanup path (0 leaked fds).
+    let pr: Endpoint = patch_route("/items/{id}")
+    assert pr.method == Method.Patch && pr.path == "/items/{id}" && ANY_ADDR == 0u32
+    provide { std.sys.Net.Live, FailWaitPoll, std.sys.Clock.Live, GreetLayer } {
+        let stopped: bool = try { serve(0u16)?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+        assert stopped
+        let stopped_at: bool = try { serve_with(0u16, ServeOptions { addr: LOOPBACK }, |_ms: u64| -> TickAction { TickAction.Continue })?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+        assert stopped_at
+    }
+}
+
+test "Reactor pools and reuses SERVE_READ receive buffers across keep-alive turns and connection close" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(2, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 16)?
+        defer r.close(mut t)
+        assert r.pooled_rx_buffers() == 0
+
+        // Accept peer 0 (fd 100) and peer 1 (fd 101).
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert r.open == 2 && r.pooled_rx_buffers() == 0
+
+        // Reserve SERVE_READ (4088 B > IDLE_CAP = 2048 B) on peer 0 as SocketTransport.read does.
+        r.slots[0].conn.rx.reserve(SERVE_READ)
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1)?
+        assert app.hits == 1 && r.pooled_rx_buffers() == 1 && r.slots[0].conn.rx.cap() == 0
+
+        // Second keep-alive request on peer 0 pops that 4088 B pooled buffer, answers, and returns it on drain.
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 2)?
+        assert app.hits == 2 && r.pooled_rx_buffers() == 1 && r.slots[0].conn.rx.cap() == 0
+
+        // Peer 1 holds a SERVE_READ buffer with a partial request, while rx_pool still holds 1 buffer;
+        // when peer 1 resets, release recycles peer 1's buffer into rx_pool too (pool size 1 -> 2).
+        r.slots[1].conn.rx.reserve(SERVE_READ)
+        t.peers[1].inbox = "GET / HTTP/1.1\r\n"
+        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Readable), 3)?
+        assert r.slots[1].conn.rx.cap() > IDLE_CAP && r.pooled_rx_buffers() == 1
+        t.peers[1].reset = true
+        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Readable), 4)?
+        assert r.open == 1 && r.pooled_rx_buffers() == 2
+    }
+}
+
+pub linear struct ShardedLinearApp {
+    shard_id: u64,
+    hits: u64,
+}
+
+impl Handler for ShardedLinearApp {
+    fn check_head(mut _app: Self, _head: RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut app: Self, _req: WireRequest, _rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        app.hits += 1
+        write_bytes_response(mut tx, 200, "text/plain", b"ok\n", date, close)
+    }
+}
+
+pub fn close_sharded_linear_app(move app: ShardedLinearApp) -> (u64, u64) {
+    let ShardedLinearApp { shard_id, hits } = move app
+    (shard_id, hits)
+}
+
+test "serve_sharded_until serves concurrent loopback clients across 4 SO_REUSEPORT shards with linear ?Discard state" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listeners: ListenerShards = listen_shards(LOOPBACK, 0, 4)?
+        let listener_count: u64 = listeners.len()
+        let port: u16 = listeners.port()
+        let borrowed: Vec<std.os.BorrowedFd> = listeners.borrowed()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let opened_mask: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let closed_mask: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let total_hits: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let client_ok: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+        let run_err: Option<std.sys.IoError> = try {
+            scope {
+                let cli_task: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                    // Issue 16 requests across 8 connections (2 keep-alive requests per connection).
+                    for _c in 0..8 {
+                        let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), .None)?
+                        defer { std.sys.Net.close(move cli) ?? () }
+                        for req_i in 0..2 {
+                            let msg: [u8] = if req_i == 0 {
+                                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                            } else {
+                                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                            }
+                            std.sys.Net.send(cli, msg)?
+                            let rx = std.bytes.Bytes.new()
+                            loop {
+                                let n: u64 = std.sys.Net.recv_upto(cli, mut rx, 512)?
+                                if n == 0 { break }
+                                let view: [u8] = rx.view_of()
+                                if view.len >= 4 && std.bytes.eq(view[view.len - 3..view.len], b"ok\n") {
+                                    break
+                                }
+                            }
+                            let text: str = std.bytes.to_str(rx.view_of()) ?? ""
+                            if text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with("\r\n\r\nok\n") {
+                                let _ = client_ok.fetch_add(1, std.sync.Ordering.AcqRel)
+                            }
+                        }
+                    }
+                }
+
+                let srv_res: Result<(), std.sys.IoError> = try serve_sharded_until<ShardedLinearApp>(
+                    borrowed,
+                    stop,
+                    5,
+                    |sid: u64| -> ShardedLinearApp {
+                        let _ = opened_mask.fetch_or(1u64 << sid, std.sync.Ordering.AcqRel)
+                        ShardedLinearApp { shard_id: sid, hits: 0 }
+                    },
+                    |move app: ShardedLinearApp| -> () {
+                        let (sid, hits) = close_sharded_linear_app(move app)
+                        let _ = total_hits.fetch_add(hits, std.sync.Ordering.AcqRel)
+                        let _ = closed_mask.fetch_or(1u64 << sid, std.sync.Ordering.AcqRel)
+                    },
+                )
+                let cli_res: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move cli_task)
+                if srv_res is .Err(err) { fail err }
+                if cli_res is .Err(err) { fail err }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+
+        listeners.close()
+        let _ = std.sync.Atomic.into_inner<bool>(move stop)
+        let opened: u64 = std.sync.Atomic.into_inner<u64>(move opened_mask)
+        let closed: u64 = std.sync.Atomic.into_inner<u64>(move closed_mask)
+        let hits: u64 = std.sync.Atomic.into_inner<u64>(move total_hits)
+        let ok_reqs: u64 = std.sync.Atomic.into_inner<u64>(move client_ok)
+        if run_err is .Some(err) { fail err }
+        assert listener_count == 4 && port > 0
+        assert opened == 0x0fu64 && closed == 0x0fu64
+        assert ok_reqs == 16 && hits == 16
+    }
+}
+
+priv shareable service RealShardPoll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError };
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError };
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError };
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError };
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError };
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError };
+}
+
+priv layer RealShardPollSys: RealShardPoll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { std.sys.Poll.deregister(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+}
+
+priv const SHARD_FAIL_TAG_TOKEN: u64 = 0x51a4_d001
+
+priv shareable service ShardPollCtl {
+    fn set_fail_wait(fail_fd: i32, probe_fd: i32);
+    fn set_reject_wait(v: bool);
+    fn reject_wait() -> bool;
+    fn fail_wait_fd() -> i32;
+    fn probe_fd() -> i32;
+    fn on_open();
+    fn on_close();
+    fn on_wait(timeout_ns: Option<u64>);
+    fn wait_all_parked() -> bool;
+    fn all_parked() -> bool;
+    fn opens() -> u64;
+    fn closes() -> u64;
+    fn parked() -> u64;
+    fn none_timeouts() -> u64;
+}
+
+priv layer ShardPollCtlMem: ShardPollCtl {
+    let target_fd: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(-1)
+    let tag_fd: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(-1)
+    let open_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let close_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let none_seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let reject: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let ready: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    fn set_fail_wait(fail_fd: i32, probe_fd: i32) {
+        target_fd.store(fail_fd, std.sync.Ordering.Release)
+        tag_fd.store(probe_fd, std.sync.Ordering.Release)
+    }
+    fn set_reject_wait(v: bool) { reject.store(v, std.sync.Ordering.Release) }
+    fn reject_wait() -> bool { reject.load(std.sync.Ordering.Acquire) }
+    fn fail_wait_fd() -> i32 { target_fd.load(std.sync.Ordering.Acquire) }
+    fn probe_fd() -> i32 { tag_fd.load(std.sync.Ordering.Acquire) }
+    fn on_open() { let _ = open_count.fetch_add(1, std.sync.Ordering.AcqRel) }
+    fn on_close() { let _ = close_count.fetch_add(1, std.sync.Ordering.AcqRel) }
+    fn on_wait(timeout_ns: Option<u64>) {
+        if timeout_ns is .None {
+            let _ = none_seen.fetch_add(1, std.sync.Ordering.AcqRel)
+        }
+        if seen.fetch_add(1, std.sync.Ordering.AcqRel) + 1 == 3 {
+            ready.notify_all()
+        }
+    }
+    fn wait_all_parked() -> bool {
+        ready.wait_timeout(2_000_000_000)
+    }
+    fn all_parked() -> bool { ready.is_set() }
+    fn opens() -> u64 { open_count.load(std.sync.Ordering.Acquire) }
+    fn closes() -> u64 { close_count.load(std.sync.Ordering.Acquire) }
+    fn parked() -> u64 { seen.load(std.sync.Ordering.Acquire) }
+    fn none_timeouts() -> u64 { none_seen.load(std.sync.Ordering.Acquire) }
+}
+
+priv layer FailingShardPoll: std.sys.Poll needs { RealShardPoll, ShardPollCtl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let p: std.sys.Poller = RealShardPoll.open()?
+        ShardPollCtl.on_open()
+        p
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if fd < 0 {
+            fail std.sys.io_of(std.os.EMFILE, "shard-init")
+        }
+        RealShardPoll.register(mut p, fd, token, interest)?
+        let target: i32 = ShardPollCtl.fail_wait_fd()
+        let probe: i32 = ShardPollCtl.probe_fd()
+        if target >= 0 && probe >= 0 && fd == target {
+            RealShardPoll.register(mut p, probe, std.sys.Token { raw: SHARD_FAIL_TAG_TOKEN }, std.sys.Interest.of(.Readable))?
+        }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        RealShardPoll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        RealShardPoll.deregister(mut p, fd)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if ShardPollCtl.reject_wait() {
+            fail std.sys.io_of(std.os.EAGAIN, "shard-unexpected-wait")
+        }
+        let probe: i32 = ShardPollCtl.probe_fd()
+        if probe >= 0 {
+            let is_target: bool = try {
+                RealShardPoll.modify(mut p, probe, std.sys.Token { raw: SHARD_FAIL_TAG_TOKEN }, std.sys.Interest.of(.Readable))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if is_target {
+                let _ = ShardPollCtl.wait_all_parked()
+                fail std.sys.io_of(std.os.EMFILE, "shard-wait")
+            }
+        }
+        ShardPollCtl.on_wait(timeout_ns)
+        RealShardPoll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        ShardPollCtl.on_close()
+        RealShardPoll.close(mut p)?
+    }
+}
+
+priv fn watchdog_wait(
+    started: std.sync.Atomic<u64>,
+    want: u64,
+    ready: std.sync.WaitFlag,
+    done: std.sync.WaitFlag,
+    release: std.sync.WaitFlag,
+    timed_out: std.sync.Atomic<bool>,
+    stop: std.sync.Atomic<bool>,
+    tok: std.tasks.CancelToken,
+    timeout_ns: u64,
+) needs { std.tasks.Tasks } {
+    if started.fetch_add(1, std.sync.Ordering.AcqRel) + 1 == want {
+        ready.notify_all()
+    }
+    if !done.wait_timeout(timeout_ns) {
+        timed_out.store(true, std.sync.Ordering.Release)
+        stop.store(true, std.sync.Ordering.Release)
+        std.tasks.CancelToken.cancel(tok)
+        release.notify_all()
+    }
+}
+
+priv fn run_bounded_startup(
+    listeners: [std.os.BorrowedFd],
+    stop: std.sync.Atomic<bool>,
+    timed_out: std.sync.Atomic<bool>,
+    started: std.sync.Atomic<u64>,
+    ready: std.sync.WaitFlag,
+    release: std.sync.WaitFlag,
+    done: std.sync.WaitFlag,
+    tok: std.tasks.CancelToken,
+) -> (Option<std.sys.IoError>, u64, u64, u64, bool) needs { std.sys.Net, RealShardPoll, std.sys.Clock, std.tasks.Tasks } {
+    let want: u64 = 1u64
+    scope {
+        let wd_job: std.tasks.Task<(), std.tasks.NoError> = fork {
+            watchdog_wait(started, want, ready, done, release, timed_out, stop, tok, 2_000_000_000)
+        }
+        let saturated: bool = ready.wait_timeout(2_000_000_000)
+        let out: (Option<std.sys.IoError>, u64, u64, u64) = provide { ShardPollCtlMem } {
+            provide { FailingShardPoll } {
+                let res: Option<std.sys.IoError> = try {
+                    serve_sharded_until<ShardedLinearApp>(
+                        listeners,
+                        stop,
+                        0,
+                        |sid: u64| -> ShardedLinearApp { ShardedLinearApp { shard_id: sid, hits: 0 } },
+                        |move app: ShardedLinearApp| -> () { let _ = close_sharded_linear_app(move app) },
+                    )?
+                    .None
+                } catch {
+                    err => .Some(err),
+                }
+                (res, ShardPollCtl.parked(), ShardPollCtl.opens(), ShardPollCtl.closes())
+            }
+        }
+        done.notify_all()
+        release.notify_all()
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move wd_job)
+        (out.0, out.1, out.2, out.3, saturated)
+    }
+}
+
+test "serve_sharded_until wakes idle shards with idle_poll_ms = 0 when wait fails at any shard position" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { RealShardPollSys } {
+            let shards: u64 = 4
+            let probe: ListenerShards = listen_shards(LOOPBACK, 0, 1)?
+            defer probe.close()
+            let probe_fd: i32 = probe.borrowed()[0].raw_fd()
+            for fail_idx in 0..shards {
+                let good: ListenerShards = listen_shards(LOOPBACK, 0, shards)?
+                let listeners: Vec<std.os.BorrowedFd> = good.borrowed()
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                let opened_mask: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+                let closed_mask: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+                let dup_open: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+                let dup_close: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+                let (got_err, elapsed_ms, parked, none_waits, all_parked, opens, closes): (Option<std.sys.IoError>, u64, u64, u64, bool, u64, u64) = provide { ShardPollCtlMem } {
+                    ShardPollCtl.set_fail_wait(listeners[fail_idx].raw_fd(), probe_fd)
+                    provide { FailingShardPoll } {
+                        let t0: u64 = std.sys.Clock.now()
+                        let res: Option<std.sys.IoError> = try {
+                            serve_sharded_until<ShardedLinearApp>(
+                                listeners,
+                                stop,
+                                0,
+                                |sid: u64| -> ShardedLinearApp {
+                                    let one: u64 = 1
+                                    let bit: u64 = one << sid
+                                    if (opened_mask.fetch_or(bit, std.sync.Ordering.AcqRel) & bit) != 0 {
+                                        let _ = dup_open.fetch_add(1, std.sync.Ordering.AcqRel)
+                                    }
+                                    ShardedLinearApp { shard_id: sid, hits: 0 }
+                                },
+                                |move app: ShardedLinearApp| -> () {
+                                    let (sid, _hits) = close_sharded_linear_app(move app)
+                                    let one: u64 = 1
+                                    let bit: u64 = one << sid
+                                    if (closed_mask.fetch_or(bit, std.sync.Ordering.AcqRel) & bit) != 0 {
+                                        let _ = dup_close.fetch_add(1, std.sync.Ordering.AcqRel)
+                                    }
+                                },
+                            )?
+                            .None
+                        } catch {
+                            err => .Some(err),
+                        }
+                        let dt_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
+                        (res, dt_ms, ShardPollCtl.parked(), ShardPollCtl.none_timeouts(), ShardPollCtl.all_parked(), ShardPollCtl.opens(), ShardPollCtl.closes())
+                    }
+                }
+                good.close()
+                let stopped: bool = std.sync.Atomic.into_inner<bool>(move stop)
+                let opened: u64 = std.sync.Atomic.into_inner<u64>(move opened_mask)
+                let closed: u64 = std.sync.Atomic.into_inner<u64>(move closed_mask)
+                let dups_o: u64 = std.sync.Atomic.into_inner<u64>(move dup_open)
+                let dups_c: u64 = std.sync.Atomic.into_inner<u64>(move dup_close)
+                assert stopped && all_parked
+                assert parked >= 3 && none_waits >= 3
+                assert opens == shards && closes == shards
+                assert elapsed_ms < 5000
+                assert opened == closed && opened == 0x0f
+                assert dups_o == 0 && dups_c == 0
+                assert got_err is .Some(err) && errno_of(err) == std.os.EMFILE && err.path == "shard-wait"
+            }
+        }
+    }
+}
+
+test "serve_sharded_until fails startup before parking at any shard position and with insufficient workers" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { RealShardPollSys } {
+            let shards: u64 = 4
+            for fail_idx in 0..shards {
+                let good: ListenerShards = listen_shards(LOOPBACK, 0, 3)?
+                let good_fds: Vec<std.os.BorrowedFd> = good.borrowed()
+                let neg: std.os.Fd = std.os.from_raw(-1)
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                let app_calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+                let (got_err, parked, opens, closes): (Option<std.sys.IoError>, u64, u64, u64) = provide { ShardPollCtlMem } {
+                    provide { FailingShardPoll } {
+                        let listeners: Vec<std.os.BorrowedFd> = Vec.with_capacity(shards)
+                        let gi: u64 = 0
+                        for pos in 0..shards {
+                            if pos == fail_idx {
+                                listeners.push(neg.borrow())
+                            } else {
+                                listeners.push(good_fds[gi])
+                                gi += 1
+                            }
+                        }
+                        let res: Option<std.sys.IoError> = try {
+                            serve_sharded_until<ShardedLinearApp>(
+                                listeners,
+                                stop,
+                                0,
+                                |sid: u64| -> ShardedLinearApp {
+                                    let _ = app_calls.fetch_add(1, std.sync.Ordering.AcqRel)
+                                    ShardedLinearApp { shard_id: sid, hits: 0 }
+                                },
+                                |move app: ShardedLinearApp| -> () {
+                                    let _ = close_sharded_linear_app(move app)
+                                },
+                            )?
+                            .None
+                        } catch {
+                            err => .Some(err),
+                        }
+                        (res, ShardPollCtl.parked(), ShardPollCtl.opens(), ShardPollCtl.closes())
+                    }
+                }
+                let _ = std.os.into_raw(move neg)
+                good.close()
+                let stopped: bool = std.sync.Atomic.into_inner<bool>(move stop)
+                let apps: u64 = std.sync.Atomic.into_inner<u64>(move app_calls)
+                assert stopped && parked == 0 && apps == 0
+                assert opens == fail_idx + 1 && closes == fail_idx + 1
+                assert got_err is .Some(err) && errno_of(err) == std.os.EMFILE && err.path == "shard-init"
+            }
+
+            // Watchdog-guarded PoolTasks startup failure for [good, good, bad] (3 listeners): the
+            // watchdog fork wakes through PoolTasks and the startup failure must surface without
+            // parking or leaking pollers.
+            let good2: ListenerShards = listen_shards(LOOPBACK, 0, 2)?
+            let good2_fds: Vec<std.os.BorrowedFd> = good2.borrowed()
+            let neg2: std.os.Fd = std.os.from_raw(-1)
+            let stop2: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let timed_out: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let started: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+            let ready: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            let release: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            let (got_err2, parked2, opens2, closes2, sat2): (Option<std.sys.IoError>, u64, u64, u64, bool) = {
+                let listeners: Vec<std.os.BorrowedFd> = Vec.with_capacity(3)
+                listeners.push(good2_fds[0])
+                listeners.push(good2_fds[1])
+                listeners.push(neg2.borrow())
+                scope {
+                    let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    run_bounded_startup(listeners, stop2, timed_out, started, ready, release, done, tok)
+                }
+            }
+            std.sync.WaitFlag.close(move done)
+            std.sync.WaitFlag.close(move release)
+            std.sync.WaitFlag.close(move ready)
+            let _ = std.sync.Atomic.into_inner<u64>(move started)
+            let _ = std.os.into_raw(move neg2)
+            good2.close()
+            let did_timeout: bool = std.sync.Atomic.into_inner<bool>(move timed_out)
+            let stopped2: bool = std.sync.Atomic.into_inner<bool>(move stop2)
+            assert sat2 && !did_timeout && stopped2 && parked2 == 0 && opens2 == 3 && closes2 == 3
+            assert got_err2 is .Some(err) && errno_of(err) == std.os.EMFILE && err.path == "shard-init"
+
+            // Watchdog-guarded PoolTasks startup failure for 66 listeners (65 good + 1 bad): the
+            // failure must surface without parking or leaking pollers, independent of pool width.
+            let good65: ListenerShards = listen_shards(LOOPBACK, 0, 1)?
+            let good65_fd: std.os.BorrowedFd = good65.borrowed()[0]
+            let neg66: std.os.Fd = std.os.from_raw(-1)
+            let stop66: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let timed_out66: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let started66: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+            let ready66: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            let release66: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            let done66: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            let (got_err66, parked66, opens66, closes66, sat66): (Option<std.sys.IoError>, u64, u64, u64, bool) = {
+                let listeners: Vec<std.os.BorrowedFd> = Vec.with_capacity(66)
+                for _i in 0..65 {
+                    listeners.push(good65_fd)
+                }
+                listeners.push(neg66.borrow())
+                scope {
+                    let tok66: std.tasks.CancelToken = std.tasks.scope_token()
+                    run_bounded_startup(listeners, stop66, timed_out66, started66, ready66, release66, done66, tok66)
+                }
+            }
+            std.sync.WaitFlag.close(move done66)
+            std.sync.WaitFlag.close(move release66)
+            std.sync.WaitFlag.close(move ready66)
+            let _ = std.sync.Atomic.into_inner<u64>(move started66)
+            let _ = std.os.into_raw(move neg66)
+            good65.close()
+            let did_timeout66: bool = std.sync.Atomic.into_inner<bool>(move timed_out66)
+            let stopped66: bool = std.sync.Atomic.into_inner<bool>(move stop66)
+            assert sat66 && !did_timeout66 && stopped66 && parked66 == 0 && opens66 == 66 && closes66 == 66
+            assert got_err66 is .Some(err) && errno_of(err) == std.os.EMFILE && err.path == "shard-init"
+        }
+    }
+
+    // Zero-worker inline scheduler: Tasks.Deterministic runs forks inline with no detached workers
+    // and ShardPollCtl rejects wait outright, so a regressed serve_sharded_until that ever parks
+    // fails immediately with shard-unexpected-wait instead of hanging.
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        provide { RealShardPollSys } {
+            let good3: ListenerShards = listen_shards(LOOPBACK, 0, 2)?
+            let good3_fds: Vec<std.os.BorrowedFd> = good3.borrowed()
+            let neg3: std.os.Fd = std.os.from_raw(-1)
+            let stop3: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let apps3: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+            let (got_err3, parked3, opens3, closes3): (Option<std.sys.IoError>, u64, u64, u64) = provide { ShardPollCtlMem } {
+                ShardPollCtl.set_reject_wait(true)
+                provide { FailingShardPoll } {
+                    let listeners: Vec<std.os.BorrowedFd> = Vec.with_capacity(3)
+                    listeners.push(good3_fds[0])
+                    listeners.push(good3_fds[1])
+                    listeners.push(neg3.borrow())
+                    let res: Option<std.sys.IoError> = try {
+                        serve_sharded_until<ShardedLinearApp>(
+                            listeners,
+                            stop3,
+                            0,
+                            |sid: u64| -> ShardedLinearApp {
+                                let _ = apps3.fetch_add(1, std.sync.Ordering.AcqRel)
+                                ShardedLinearApp { shard_id: sid, hits: 0 }
+                            },
+                            |move app: ShardedLinearApp| -> () {
+                                let _ = close_sharded_linear_app(move app)
+                            },
+                        )?
+                        .None
+                    } catch {
+                        err => .Some(err),
+                    }
+                    (res, ShardPollCtl.parked(), ShardPollCtl.opens(), ShardPollCtl.closes())
+                }
+            }
+            let _ = std.os.into_raw(move neg3)
+            good3.close()
+            let stopped3: bool = std.sync.Atomic.into_inner<bool>(move stop3)
+            let apps3_v: u64 = std.sync.Atomic.into_inner<u64>(move apps3)
+            assert stopped3 && parked3 == 0 && opens3 == 3 && closes3 == 3 && apps3_v == 0
+            assert got_err3 is .Some(err) && errno_of(err) == std.os.EMFILE && err.path == "shard-init"
+
+            let good66i: ListenerShards = listen_shards(LOOPBACK, 0, 1)?
+            let good66i_fd: std.os.BorrowedFd = good66i.borrowed()[0]
+            let neg66i: std.os.Fd = std.os.from_raw(-1)
+            let stop66i: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let apps66i: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+            let (got_err66i, parked66i, opens66i, closes66i): (Option<std.sys.IoError>, u64, u64, u64) = provide { ShardPollCtlMem } {
+                ShardPollCtl.set_reject_wait(true)
+                provide { FailingShardPoll } {
+                    let listeners: Vec<std.os.BorrowedFd> = Vec.with_capacity(66)
+                    for _i in 0..65 {
+                        listeners.push(good66i_fd)
+                    }
+                    listeners.push(neg66i.borrow())
+                    let res: Option<std.sys.IoError> = try {
+                        serve_sharded_until<ShardedLinearApp>(
+                            listeners,
+                            stop66i,
+                            0,
+                            |sid: u64| -> ShardedLinearApp {
+                                let _ = apps66i.fetch_add(1, std.sync.Ordering.AcqRel)
+                                ShardedLinearApp { shard_id: sid, hits: 0 }
+                            },
+                            |move app: ShardedLinearApp| -> () {
+                                let _ = close_sharded_linear_app(move app)
+                            },
+                        )?
+                        .None
+                    } catch {
+                        err => .Some(err),
+                    }
+                    (res, ShardPollCtl.parked(), ShardPollCtl.opens(), ShardPollCtl.closes())
+                }
+            }
+            let _ = std.os.into_raw(move neg66i)
+            good66i.close()
+            let stopped66i: bool = std.sync.Atomic.into_inner<bool>(move stop66i)
+            let apps66i_v: u64 = std.sync.Atomic.into_inner<u64>(move apps66i)
+            assert stopped66i && parked66i == 0 && opens66i == 66 && closes66i == 66 && apps66i_v == 0
+            assert got_err66i is .Some(err) && errno_of(err) == std.os.EMFILE && err.path == "shard-init"
+        }
+    }
+}
+
+test "an idle reactor waits without a timeout and honors the wait cap it is given" {
+    provide { std.sys.Poll.Test } {
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 0)?
+        r.wait_until(1000, Option.None)?
+        assert std.sys.test_poll_last_timeout(r.poll) is Option.None
+        r.wait_until(1000, Option.Some(50u64))?
+        assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(50_000_000u64)
+    }
+}
+
+test "a live server with no clients ticks on its interval and stops on the third tick" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let listener: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let options: ServeOptions = ServeOptions { tick_ms: Option.Some(10u64), drain_ms: 100u64 }
+        let t0: u64 = std.sys.Clock.now()
+        let served: Option<std.sys.IoError> = provide { GreetLayer } {
+            try {
+                serve_on(listener, options, |_ms: u64| -> TickAction {
+                    let n: u64 = ticks.fetch_add(1, std.sync.Ordering.AcqRel) + 1u64
+                    if n == 3u64 { TickAction.Stop } else { TickAction.Continue }
+                })?;
+                Option.None
+            } catch {
+                std.sys.IoError { kind, path } => Option.Some { value: std.sys.io(kind, path) },
+                _ => { assert false; Option.None },
+            }
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert served is Option.None
+        assert std.sync.Atomic.into_inner<u64>(move ticks) == 3u64
+        assert elapsed_ms >= 20u64
+    }
+}
+
+test "a drain answers the request in flight at once and refuses the connection still waiting" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(3, 1 << 20)
+        let _ = t.backlog.remove(2) ?? 0
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        t.peers[0].inbox = "GET / HTTP/1.1\r\n"
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert r.open == 2u64
+        assert t.peers[1].got == ""
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1000)?
+        assert app.hits == 0u64
+        assert !t.peers[0].closed
+        t.backlog.push(102)
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(1000)?
+        r.begin_drain(mut t, 1000, 500)
+        assert !r.listen_armed
+        assert r.is_draining()
+        assert t.peers[1].closed
+        assert r.slots[1].state is SlotState.Free
+        assert r.open == 1u64
+        assert !r.is_drained()
+        dispatch_greet(mut r, mut t, mut app, greet_routes(), clock(1000))?
+        assert t.backlog.len() == 1u64
+        assert !t.peers[2].closed
+        t.peers[0].inbox = "Host: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1100)?
+        assert app.hits == 1u64
+        assert t.peers[0].shut
+        assert !t.peers[0].closed
+        assert r.slots[0].conn.phase() == Phase.Closing { until_ms: 3100u64 }
+        t.peers[0].gone = true
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable).with(.Hangup), 1200)?
+        assert t.peers[0].closed
+        assert r.open == 0u64
+        assert r.is_drained()
+        assert t.peers[0].got.contains("200 OK")
+        assert t.peers[0].got.contains("Connection: close\r\n")
+        assert t.peers[0].got.contains("hi\n")
+    }
+}
+
+test "a drain finishes a half-written answer and closes once its peer reads it all" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(1, 10)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1000)?
+        assert r.slots[0].conn.phase() == Phase.Writing { keep: true, until_ms: 31000u64 }
+        assert t.peers[0].got.len == 10u64
+        assert app.hits == 1u64
+        r.begin_drain(mut t, 1000, 500)
+        assert r.open == 1u64
+        assert !r.is_drained()
+        assert r.slots[0].conn.phase() == Phase.Writing { keep: false, until_ms: 31000u64 }
+        t.peers[0].room = 200
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Writable), 1050)?
+        assert t.peers[0].shut
+        assert !t.peers[0].closed
+        assert t.peers[0].got.contains("hi\n")
+        t.peers[0].gone = true
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable).with(.Hangup), 1060)?
+        assert t.peers[0].closed
+        assert r.open == 0u64
+        assert r.is_drained()
+    }
+}
+
+test "a drain deadline bounds a slow request and a stalled answer so shutdown cannot hang" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(2, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox = "GET / "
+        t.peers[1].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100, 101], std.sys.ReadySet.of(.Readable), 1000)?
+        assert r.slots[0].conn.phase() == Phase.Reading { until_ms: 60000u64 }
+        assert r.slots[1].conn.phase() == Phase.Writing { keep: true, until_ms: 31000u64 }
+        r.begin_drain(mut t, 1000, 250)
+        assert r.open == 2u64
+        assert !r.is_drained()
+        r.wait_until(1000, Option.None)?
+        assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(250_000_000u64)
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 1249)?
+        assert r.open == 2u64
+        assert !r.is_drained()
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 1250)?
+        assert t.peers[0].closed
+        assert t.peers[1].closed
+        assert r.open == 0u64
+        assert r.is_drained()
+    }
+}
+
+test "a zero drain window closes the connection in flight at once" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(1, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox = "GET / "
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1000)?
+        assert r.open == 1u64
+        assert !r.is_drained()
+        r.begin_drain(mut t, 1000, 0)
+        assert t.peers[0].closed
+        assert r.open == 0u64
+        assert r.is_drained()
+    }
+}
+
+test "a waker ends the reactor's wait, and dispatch skips its wake token" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(0, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        let w: std.sys.Waker = r.waker()?
+        defer w.release()
+        w.wake()
+        r.wait_until(1000, Option.None)?
+        assert r.ready.len() == 1u64
+        assert r.ready[0].token.raw == std.sys.WAKE_TOKEN.raw
+        dispatch_greet(mut r, mut t, mut app, greet_routes(), clock(1000))?
+        assert r.failed == 0u64
+        r.close(mut t)
+    }
+}
+
+test "a signal descriptor ends the wait, starts a drain, and leaves no watcher open" {
+    provide { std.sys.Poll.Test, std.sys.Signals.Test } {
+        let t = mem_net(0, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        let w: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        assert std.sys.Signals.poll_fd(w) is Option.None
+        let sfd_raw: i32 = 9001
+        let sfd_owner: std.os.Fd = std.os.from_raw(sfd_raw)
+        let got: Option<std.sys.Signal> = Option.None
+        let failed: Option<std.sys.IoError> = try {
+            let sfd: std.os.BorrowedFd = sfd_owner.borrow()
+            r.watch_signal_fd(sfd)?
+            std.sys.Signals.Test.inject(std.sys.Signal.Term)
+            std.sys.test_poll_ready(mut r.poll, sfd_raw, std.sys.ReadySet.of(.Readable))?
+            r.wait_until(1000, Option.None)?
+            assert r.ready.len() == 1u64
+            assert r.ready[0].token.raw == SIGNAL_TOKEN
+            got = std.sys.Signals.try_recv(w)?
+            r.unwatch_signal_fd(sfd)
+            r.begin_drain(mut t, 1000, 500)
+            dispatch_greet(mut r, mut t, mut app, greet_routes(), clock(1000))?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some { value: std.sys.io(kind, path) },
+        }
+        let _ = std.os.into_raw(move sfd_owner)
+        std.sys.Signals.close(move w)?
+        if failed is Option.Some { value } { fail value }
+        assert got == Option.Some(std.sys.Signal.Term)
+        assert r.failed == 0u64
+        assert r.is_drained()
+        assert std.sys.Signals.Test.open_count() == 0u64
+    }
+}
+
+test "serve_on_signals runs cleanly with Poll.Live, Signals.Test, and tick_ms without EBADF" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let listener: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let sig: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { std.sys.Signals.close(move sig) ?? () }
+        assert std.sys.Signals.poll_fd(sig) is Option.None
+        // 1. With no pending signal, serve_on_signals ticks on Poll.Live without EBADF and stops via on_tick.
+        let ticks1: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let options: ServeOptions = ServeOptions { tick_ms: Option.Some(10u64), drain_ms: 100u64 }
+        provide { GreetLayer } {
+            serve_on_signals(listener, sig, options, |_ms: u64| -> TickAction {
+                let n: u64 = ticks1.fetch_add(1, std.sync.Ordering.AcqRel) + 1u64
+                if n >= 2u64 { TickAction.Stop } else { TickAction.Continue }
+            })?
+        }
+        assert std.sync.Atomic.into_inner<u64>(move ticks1) == 2u64
+        // 2. With a signal injected on Signals.Test, serve_on_signals drains immediately without waiting for tick_ms.
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let ticks2: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let long_tick: ServeOptions = ServeOptions { tick_ms: Option.Some(60000u64), drain_ms: 100u64 }
+        provide { GreetLayer } {
+            serve_on_signals(listener, sig, long_tick, |_ms: u64| -> TickAction {
+                let _ = ticks2.fetch_add(1, std.sync.Ordering.AcqRel)
+                TickAction.Continue
+            })?
+        }
+        assert std.sync.Atomic.into_inner<u64>(move ticks2) == 0u64
+    }
+}
+
+test "a signal sent before serving drains a live server without waiting for its tick" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Signals.Live } {
+        let listener: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let sig: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?
+        let app = LinearApp { hits: 0 }
+        let options: ServeOptions = ServeOptions { tick_ms: Option.Some(60000u64), drain_ms: 200u64 }
+        let failed: Option<std.sys.IoError> = try {
+            std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.number(std.sys.Signal.Usr1))?
+            provide { GreetLayer } {
+                serve_on_signals(listener, sig, options, |_ms: u64| -> TickAction { TickAction.Continue })?
+                app.hits = app.hits + GreetCtrl.hits()
+            }
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some { value: std.sys.io(kind, path) },
+            std.os.Errno { code } => Option.Some { value: std.sys.io_of(code, "SIGUSR1") },
+            _ => { assert false; Option.None },
+        }
+        let hits: u64 = LinearApp.close(move app)
+        let close_failed: Option<std.sys.IoError> = try {
+            std.sys.Signals.close(move sig)?;
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some { value: std.sys.io(kind, path) },
+        }
+        if failed is Option.Some { value } { fail value }
+        if close_failed is Option.Some { value } { fail value }
+        assert hits == 0u64
+    }
+}
+
+test "serve_on_signals with Signals.Test and tick_ms None or Some(0) bounds waits without hanging or spinning" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let listener: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let sig: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { std.sys.Signals.close(move sig) ?? () }
+        // 1. Default ServeOptions (tick_ms = None) with poll_fd == None wakes on NO_FD_SIGNAL_POLL_MS (50ms).
+        let t0: u64 = std.sys.Clock.now()
+        let ticks1: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        provide { GreetLayer } {
+            serve_on_signals(listener, sig, ServeOptions { tick_ms: Option.None, drain_ms: 100u64 }, |_ms: u64| -> TickAction {
+                let _ = ticks1.fetch_add(1, std.sync.Ordering.AcqRel)
+                TickAction.Stop
+            })?
+        }
+        let dt1_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert std.sync.Atomic.into_inner<u64>(move ticks1) == 1u64
+        assert dt1_ms >= 35u64
+        // 2. tick_ms = Some(0) normalizes to None (never busy-spins with 0ms timeout).
+        let t1: u64 = std.sys.Clock.now()
+        let ticks2: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        provide { GreetLayer } {
+            serve_on_signals(listener, sig, ServeOptions { tick_ms: Option.Some(0u64), drain_ms: 100u64 }, |_ms: u64| -> TickAction {
+                let _ = ticks2.fetch_add(1, std.sync.Ordering.AcqRel)
+                TickAction.Stop
+            })?
+        }
+        let dt2_ms: u64 = (std.sys.Clock.now() - t1) / 1_000_000u64
+        assert std.sync.Atomic.into_inner<u64>(move ticks2) == 1u64
+        assert dt2_ms >= 35u64
+    }
+}
+
+/// A `Handler` with its own routes: `200` for `GET /`, `405` for any other method on it and a
+/// catch-all `404` body, all written straight into `tx`. Its `Gate` is linear, so this state is
+/// never droppable and the server can only ever borrow it.
+pub struct OwnRoutes {
+    gate: Gate,
+    hits: u64,
+}
+
+pub fn OwnRoutes.close(move h: OwnRoutes) -> (u64, u64) {
+    let OwnRoutes { gate, hits } = move h
+    (Gate.close(move gate), hits)
+}
+
+impl Handler for OwnRoutes {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.gate.opened = h.gate.opened + 1u64
+        h.hits = h.hits + 1u64
+        let off: u64 = req.head.target.off.to_u64()
+        let p_end: u64 = off + req.head.path_len.to_u64()
+        let path_ok: bool = p_end <= rx.len && std.bytes.is_valid_utf8(rx[off..p_end])
+        let path: [u8] = if path_ok { rx[off..p_end] } else { b"" }
+        if !std.bytes.eq(path, b"/") {
+            write_bytes_response(mut tx, 404, "text/plain", b"gone\n", date, close)
+        } else if req.head.method is Method.Get {
+            write_bytes_response(mut tx, 200, "text/plain", b"ok\n", date, close)
+        } else {
+            write_bytes_response(mut tx, 405, "text/plain", b"no\n", date, close)
+        }
+    }
+}
+
+/// A tick hook carrying a linear handle of its own: it counts its turns and stops the server after
+/// a budget long enough for the client's three requests and short enough to fail rather than hang.
+pub struct StopAfter {
+    ticks: u64,
+    gate: Gate,
+}
+
+pub fn StopAfter.close(move h: StopAfter) -> (u64, u64) {
+    let StopAfter { ticks, gate } = move h
+    (ticks, Gate.close(move gate))
+}
+
+impl TickHook for StopAfter {
+    fn on_tick(mut h: Self, now_ms: u64) -> TickAction {
+        h.ticks = h.ticks + 1u64
+        h.gate.opened = h.gate.opened + 1u64
+        let _ = now_ms
+        if h.ticks >= 200u64 { TickAction.Stop } else { TickAction.Continue }
+    }
+}
+
+/// Whether one request on its own loopback connection came back with `status` and `body`, read to
+/// the peer's close (every request here asks for `Connection: close`).
+priv fn ask(port: u16, request: [u8], status: u16, body: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), .None)?
+    defer { std.sys.Net.close(move cli) ?? () }
+    std.sys.Net.send(cli, request)?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(cli, mut rx, 1024)?
+        if n == 0u64 { break }
+    }
+    let text: str = std.bytes.to_str(rx.view_of()) ?? ""
+    text.starts_with("HTTP/1.1 ${status} ") && text.contains("\r\n\r\n${body}")
+}
+
+test "serve_on_signals_handler serves a linear Handler's own 200/405/404 and drains on its TickHook" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let sig: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { std.sys.Signals.close(move sig) ?? () }
+        let handler: OwnRoutes = OwnRoutes { gate: Gate { opened: 0 }, hits: 0 }
+        let hook: StopAfter = StopAfter { ticks: 0, gate: Gate { opened: 0 } }
+        let client_ok: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let failed: Option<std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    let got: bool = ask(port, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 200, "ok\n")?
+                    if got { let _ = client_ok.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                    let no_method: bool = ask(port, b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 405, "no\n")?
+                    if no_method { let _ = client_ok.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                    let missed: bool = ask(port, b"GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 404, "gone\n")?
+                    if missed { let _ = client_ok.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                }
+                let served: Result<(), std.sys.IoError> = try serve_on_signals_handler<OwnRoutes, StopAfter>(
+                    listener,
+                    mut handler,
+                    sig,
+                    ServeOptions { tick_ms: Option.Some(2u64), drain_ms: 200u64 },
+                    mut hook,
+                )
+                let joined: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if served is .Err(err) { fail err }
+                if joined is .Err(err) { fail err }
+            }
+            Option.None
+        } catch { err => Option.Some(err) }
+        let (opened, answered) = OwnRoutes.close(move handler)
+        let (ticks, hook_opened) = StopAfter.close(move hook)
+        let oks: u64 = std.sync.Atomic.into_inner<u64>(move client_ok)
+        if failed is Option.Some(err) { fail err }
+        assert oks == 3u64
+        assert answered == 3u64
+        assert opened == 3u64
+        assert ticks >= 200u64 && hook_opened == ticks
+    }
+}
+
+/// A tick hook that stops on a fixed turn and counts every turn it is handed, so a drain that kept
+/// ticking shows: once the server returns, `ticks` must equal `stop_at` exactly.
+pub struct StopAt {
+    ticks: u64,
+    stop_at: u64,
+    gate: Gate,
+}
+
+pub fn StopAt.close(move h: StopAt) -> (u64, u64, u64) {
+    let StopAt { ticks, stop_at, gate } = move h
+    (ticks, stop_at, Gate.close(move gate))
+}
+
+impl TickHook for StopAt {
+    fn on_tick(mut h: Self, now_ms: u64) -> TickAction {
+        h.ticks = h.ticks + 1u64
+        h.gate.opened = h.gate.opened + 1u64
+        let _ = now_ms
+        if h.ticks >= h.stop_at { TickAction.Stop } else { TickAction.Continue }
+    }
+}
+
+/// Whether a request whose head goes out now and whose last line waits `hold_ms` still came back
+/// `200 ok` with `Connection: close`: the hold keeps one connection in flight across the turns a
+/// stop begins, so the answer is written by the drain rather than by serving.
+priv fn ask_held(port: u16, hold_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), .None)?
+    defer { std.sys.Net.close(move cli) ?? () }
+    std.sys.Net.send(cli, b"GET / HTTP/1.1\r\nHost: x\r\n")?
+    let t0: u64 = std.sys.Clock.now()
+    loop {
+        if std.sys.Clock.now() - t0 >= hold_ms * 1_000_000u64 { break }
+    }
+    std.sys.Net.send(cli, b"\r\n")?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(cli, mut rx, 1024)?
+        if n == 0u64 { break }
+    }
+    let text: str = std.bytes.to_str(rx.view_of()) ?? ""
+    text.starts_with("HTTP/1.1 200 ") && text.contains("\r\n\r\nok\n") && text.contains("Connection: close\r\n")
+}
+
+test "a drain never ticks: on_tick is not called again once it returns Stop with a request in flight" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let sig: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { std.sys.Signals.close(move sig) ?? () }
+        let handler: OwnRoutes = OwnRoutes { gate: Gate { opened: 0 }, hits: 0 }
+        let hook: StopAt = StopAt { ticks: 0, stop_at: 40u64, gate: Gate { opened: 0 } }
+        let answered: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let failed: Option<std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    let got: bool = ask_held(port, 250u64)?
+                    if got { let _ = answered.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                }
+                let served: Result<(), std.sys.IoError> = try serve_on_signals_handler<OwnRoutes, StopAt>(
+                    listener,
+                    mut handler,
+                    sig,
+                    ServeOptions { tick_ms: Option.Some(2u64), drain_ms: 2000u64 },
+                    mut hook,
+                )
+                let joined: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if served is .Err(err) { fail err }
+                if joined is .Err(err) { fail err }
+            }
+            Option.None
+        } catch { err => Option.Some(err) }
+        let (opened, hits) = OwnRoutes.close(move handler)
+        let (ticks, stop_at, hook_opened) = StopAt.close(move hook)
+        let oks: u64 = std.sync.Atomic.into_inner<u64>(move answered)
+        if failed is Option.Some(err) { fail err }
+        assert oks == 1u64
+        assert opened == 1u64 && hits == 1u64
+        // The drain served the request still in flight, and no turn after the `Stop` reached the
+        // hook: a tick that ran while draining would show here as `ticks > stop_at`.
+        assert ticks == stop_at
+        assert hook_opened == ticks
+    }
+}
+
+test "serve_on_signals_handler_plain drains at once for a signal that arrived before serving" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let listener: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let sig: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { std.sys.Signals.close(move sig) ?? () }
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let handler: OwnRoutes = OwnRoutes { gate: Gate { opened: 0 }, hits: 0 }
+        let failed: Option<std.sys.IoError> = try {
+            serve_on_signals_handler_plain<OwnRoutes>(
+                listener,
+                mut handler,
+                sig,
+                ServeOptions { tick_ms: Option.None, drain_ms: 50u64 },
+            )?
+            Option.None
+        } catch { err => Option.Some(err) }
+        let (opened, answered) = OwnRoutes.close(move handler)
+        if failed is Option.Some(err) { fail err }
+        assert opened == 0u64
+        assert answered == 0u64
+    }
+}
+
+test "a drain answers a pipelined request waiting past PIPE_CAP with Connection close instead of dropping it" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(1, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        // Pack enough pipelined GETs to exceed PIPE_CAP so at least one whole request stays owed in rx.
+        let one: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        let burst: str = ""
+        for _k in 0u64..3600u64 { burst.push(one) }
+        t.peers[0].inbox = burst
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1000)?
+        let before_drain_hits: u64 = app.hits
+        assert before_drain_hits > 0u64 && before_drain_hits < 3600u64
+        assert r.slots[0].conn.owed()
+        // Trigger drain while tx is full and owed requests remain in rx: keep stays true until tx flushes.
+        r.begin_drain(mut t, 1000, 500)
+        assert r.open == 1u64
+        assert r.slots[0].conn.phase() == Phase.Writing { keep: true, until_ms: 31000u64 }
+        // Give ample write room: tx flushes, then flush_owed invokes received_closing for the owed request.
+        t.peers[0].room = 1 << 22
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Writable), 1050)?
+        assert app.hits == before_drain_hits + 1u64
+        assert t.peers[0].shut
+        assert t.peers[0].got.contains("Connection: close\r\n")
+        t.peers[0].gone = true
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable).with(.Hangup), 1060)?
+        assert t.peers[0].closed
+        assert r.is_drained()
+    }
+}
+
+test "dispatch_with drains a Handler with linear state, emits Connection close, and refuses new accepts" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(3, 1 << 20)
+        let _ = t.backlog.remove(2) ?? 0
+        let state = LinearState { gate: Gate { opened: 0 }, hits: 0 }
+        defer { let _ = LinearState.close(move state) }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        defer r.close(mut t)
+        t.peers[0].inbox = "GET / HTTP/1.1\r\n"
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(0)?
+        r.dispatch_with(mut t, mut state, clock(0))?
+        assert r.open == 2u64
+        assert t.peers[1].got == ""
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(1000)?
+        r.dispatch_with(mut t, mut state, clock(1000))?
+        assert state.hits == 0u64
+        // Push peer 2 and arm listener event, then start drain: idle peer 1 closes and peer 2 is not accepted.
+        t.backlog.push(102)
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(1000)?
+        r.begin_drain(mut t, 1000, 500)
+        assert t.peers[1].closed
+        assert t.peers[1].got == ""
+        assert r.open == 1u64
+        r.dispatch_with(mut t, mut state, clock(1000))?
+        assert t.backlog.len() == 1u64
+        assert !t.peers[2].closed
+        // Complete peer 0's request during drain: received_with_closing passes close=true to Handler.
+        t.peers[0].inbox = "Host: x\r\n\r\n"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(1100)?
+        r.dispatch_with(mut t, mut state, clock(1100))?
+        assert state.hits == 1u64
+        assert t.peers[0].shut
+        assert t.peers[0].got.contains("200 OK")
+        assert t.peers[0].got.contains("Connection: close\r\n")
+        assert t.peers[0].got.contains("ok")
+        t.peers[0].gone = true
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable).with(.Hangup))?
+        r.wait(1200)?
+        r.dispatch_with(mut t, mut state, clock(1200))?
+        assert t.peers[0].closed
+        assert r.is_drained()
+    }
+}
+
+test "serve_with binds an ephemeral loopback port and stops cleanly on a tick" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let options: ServeOptions = ServeOptions { tick_ms: Option.Some(10u64), drain_ms: 100u64 }
+        provide { GreetLayer } {
+            serve_with(0u16, options, |_ms: u64| -> TickAction {
+                let n: u64 = ticks.fetch_add(1, std.sync.Ordering.AcqRel) + 1u64
+                if n >= 2u64 { TickAction.Stop } else { TickAction.Continue }
+            })?
+        }
+        assert std.sync.Atomic.into_inner<u64>(move ticks) == 2u64
+    }
+}
+
+test "a live OS signal raised mid-loop wakes Poll.Live via BorrowedFd and drains immediately" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Signals.Live } {
+        let listener: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let sig: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?
+        defer { std.sys.Signals.close(move sig) ?? () }
+        assert std.sys.Signals.poll_fd(sig) is Option.Some { .. }
+        let pid: u64 = std.sys.Process.pid().to_u64()
+        let sig_num: i32 = std.sys.Signal.number(std.sys.Signal.Usr1)
+        // Launch a detached timer subprocess that signals us after serve_on_signals enters Poll.wait.
+        let cmd: std.sys.Command = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "(sleep 0.05; kill -${sig_num} ${pid}) </dev/null >/dev/null 2>&1 &")
+        let _ = std.sys.Process.run_status(cmd)?
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let t0: u64 = std.sys.Clock.now()
+        provide { GreetLayer } {
+            serve_on_signals(
+                listener,
+                sig,
+                ServeOptions { tick_ms: Option.Some(60_000u64), drain_ms: 200u64 },
+                |_ms: u64| -> TickAction {
+                    let _ = ticks.fetch_add(1, std.sync.Ordering.AcqRel)
+                    TickAction.Continue
+                },
+            )?
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert std.sync.Atomic.into_inner<u64>(move ticks) == 0u64
+        assert elapsed_ms >= 20u64 && elapsed_ms < 5000u64
+    }
+}
+
+test "listen_shards uses ordinary Net.listen (not SO_REUSEPORT) for 0 or 1 shard" {
+    provide { std.sys.Net.Live } {
+        let s1: ListenerShards = listen_shards(LOOPBACK, 0, 1)?
+        let p1: u16 = s1.port()
+        assert s1.len() == 1u64
+        assert p1 != 0u16
+        let plain1_failed: bool = try {
+            let extra: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), p1), std.sys.ListenOptions { backlog: SHARD_BACKLOG })?
+            std.sys.Net.close(move extra) ?? ()
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        let reuse1_failed: bool = try {
+            let extra: std.os.Fd = listen_reuseport_on(LOOPBACK, p1)?
+            std.sys.Net.close(move extra) ?? ()
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        s1.close()
+        assert plain1_failed
+        assert reuse1_failed
+
+        let s0: ListenerShards = listen_shards(LOOPBACK, 0, 0)?
+        let p0: u16 = s0.port()
+        assert s0.len() == 1u64
+        assert p0 != 0u16
+        let plain0_failed: bool = try {
+            let extra: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), p0), std.sys.ListenOptions { backlog: SHARD_BACKLOG })?
+            std.sys.Net.close(move extra) ?? ()
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        let reuse0_failed: bool = try {
+            let extra: std.os.Fd = listen_reuseport_on(LOOPBACK, p0)?
+            std.sys.Net.close(move extra) ?? ()
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        s0.close()
+        assert plain0_failed
+        assert reuse0_failed
+    }
+}
+
+test "cap_wait_ms bounds no-fd signal waits even with a long tick_ms" {
+    assert cap_wait_ms(Option.None, NO_FD_SIGNAL_POLL_MS) == Option.Some(50u64)
+    assert cap_wait_ms(Option.Some(10u64), NO_FD_SIGNAL_POLL_MS) == Option.Some(10u64)
+    assert cap_wait_ms(Option.Some(50u64), NO_FD_SIGNAL_POLL_MS) == Option.Some(50u64)
+    assert cap_wait_ms(Option.Some(60_000u64), NO_FD_SIGNAL_POLL_MS) == Option.Some(50u64)
+    let long_rem: Option<u64> = next_wait_cap(false, Option.Some(60_000u64), 1000u64, 61_000u64)
+    assert cap_wait_ms(long_rem, NO_FD_SIGNAL_POLL_MS) == Option.Some(50u64)
+    let short_rem: Option<u64> = next_wait_cap(false, Option.Some(60_000u64), 60_988u64, 61_000u64)
+    assert cap_wait_ms(short_rem, NO_FD_SIGNAL_POLL_MS) == Option.Some(12u64)
+    let due_rem: Option<u64> = next_wait_cap(false, Option.Some(60_000u64), 61_000u64, 61_000u64)
+    assert cap_wait_ms(due_rem, NO_FD_SIGNAL_POLL_MS) == Option.Some(0u64)
+}
+
+test "accept_answer maps std.os listen errnos to Retry and Starved" {
+    assert accept_answer(std.os.ECONNABORTED) == Accepted.Retry
+    assert accept_answer(std.os.EPROTO) == Accepted.Retry
+    assert accept_answer(std.os.ENOBUFS) == Accepted.Starved
+    assert accept_answer(std.os.ENFILE) == Accepted.Starved
+}
+
+test "Reactor R10: Connection: close pools rx, STATE_POOL_RX persists, settle drops excess" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(3, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 16)?
+        defer r.close(mut t)
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert r.open == 3 && r.pooled_rx_buffers() == 0
+
+        // STATE_POOL_RX survives a keep-alive Reading -> Writing -> Reading cycle.
+        assert (r.slots[2].conn.state.flags & STATE_POOL_RX) != 0
+        t.peers[2].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [102], std.sys.ReadySet.of(.Readable), 1)?
+        assert r.slots[2].conn.phase() is Phase.Reading { .. } && (r.slots[2].conn.state.flags & STATE_POOL_RX) != 0
+
+        r.slots[0].conn.rx.reserve(SERVE_READ)
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 2)?
+        assert app.hits == 2 && r.pooled_rx_buffers() == 1 && r.slots[0].conn.rx.cap() == 0
+        assert r.slots[0].conn.phase() is Phase.Closing { .. }
+
+        let standalone: Conn = Conn.open(Config {}, 0)
+        standalone.rx.reserve(SERVE_READ)
+        assert standalone.rx.cap() > IDLE_CAP
+        drop_rx(mut standalone)
+        assert standalone.rx.cap() == 0
+
+        // When rx_pool is full, settle drops excess drained rx instead of pinning it.
+        while r.rx_pool.len() < RX_POOL_CAP {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SERVE_READ)
+            r.rx_pool.push(move b)
+        }
+        r.slots[1].conn.rx.reserve(SERVE_READ)
+        provide { NoSocketTransport } { settle(mut r, mut t, 1, r.slots[1].conn.phase()) }
+        assert r.slots[1].conn.rx.cap() == 0 && r.rx_pool.len() == RX_POOL_CAP
+    }
+}
+
+test "Reactor R10: Phase.Closing hangup-only skips read, Readable+Hangup still drains" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(2, 1 << 20)
+        let h = RawBin { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 16)?
+        defer r.close(mut t)
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(0)?
+        r.dispatch_with(mut t, mut h, clock(0))?
+        assert r.open == 2
+
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        t.peers[1].inbox = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        std.sys.test_poll_ready(mut r.poll, 101, std.sys.ReadySet.of(.Readable))?
+        r.wait(1)?
+        r.dispatch_with(mut t, mut h, clock(1))?
+        assert h.hits == 2 && r.slots[0].conn.phase() is Phase.Closing { .. } && r.slots[1].conn.phase() is Phase.Closing { .. }
+
+        // Hangup-only closes without calling Transport.read, without allocating rx, and without bumping r.failed.
+        let reads0: u64 = t.reads
+        let fail0: u64 = r.failed
+        let pooled0: u64 = r.pooled_rx_buffers()
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Hangup))?
+        r.wait(2)?
+        r.dispatch_with(mut t, mut h, clock(2))?
+        assert t.reads == reads0 && r.failed == fail0 && r.open == 1 && t.peers[0].closed && r.pooled_rx_buffers() == pooled0
+
+        // ReadySet.of(.Readable).with(.Hangup) preserves the drain path so queued trailing bytes are read before closing.
+        t.peers[1].inbox = "\r\n"
+        let reads1: u64 = t.reads
+        std.sys.test_poll_ready(mut r.poll, 101, std.sys.ReadySet.of(.Readable).with(.Hangup))?
+        r.wait(3)?
+        r.dispatch_with(mut t, mut h, clock(3))?
+        assert t.reads == reads1 + 1 && t.peers[1].inbox.len == 0 && r.open == 1 && r.failed == fail0
+        assert r.slots[1].conn.phase() is Phase.Closing { .. }
+    }
+}
+
+test "Reactor R10: release recycles tx_spare up to TX_SPARE_MAX keeping larger spare" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(4, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 16)?
+        defer r.close(mut t)
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+
+        r.tx_spare = std.bytes.Bytes.new()
+        r.slots[0].conn.tx = std.bytes.Bytes.with_capacity(4096)
+        r.slots[0].conn.tx.push_str("partial")
+        t.peers[0].reset = true
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1)?
+        assert r.tx_spare.cap() == 4096 && r.tx_spare.len() == 0
+
+        r.slots[1].conn.tx = std.bytes.Bytes.with_capacity(TX_SPARE_MAX)
+        r.slots[1].conn.tx.push_str("secret")
+        t.peers[1].reset = true
+        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Readable), 2)?
+        assert r.tx_spare.cap() == TX_SPARE_MAX && r.tx_spare.len() == 0
+
+        r.slots[2].conn.tx = std.bytes.Bytes.with_capacity(4096)
+        t.peers[2].reset = true
+        turn(mut r, mut t, mut app, [102], std.sys.ReadySet.of(.Readable), 3)?
+        assert r.tx_spare.cap() == TX_SPARE_MAX
+
+        r.tx_spare = std.bytes.Bytes.new()
+        r.slots[3].conn.tx = std.bytes.Bytes.with_capacity(TX_SPARE_MAX * 2)
+        t.peers[3].reset = true
+        turn(mut r, mut t, mut app, [103], std.sys.ReadySet.of(.Readable), 4)?
+        assert r.open == 0 && r.tx_spare.cap() == 0
+    }
+}
+
+priv service FakeLiveCtrl {
+    fn reset(rem_bytes: u64, end_kind: u64)
+    fn next_read(mut rx: std.bytes.Bytes, spare: u64) -> Flow
+    fn next_accept() -> Accepted
+    fn mark_closed()
+    fn reads() -> u64
+    fn total_bytes() -> u64
+    fn closed() -> bool
+}
+
+priv layer FakeLiveCtrlLayer: FakeLiveCtrl {
+    let accepted: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let rem: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let end_kind: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let reads_n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let total_n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let closed_f: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn reset(rem_bytes: u64, kind: u64) {
+        std.sync.Atomic.store(accepted, 0, std.sync.Ordering.Release)
+        std.sync.Atomic.store(rem, rem_bytes, std.sync.Ordering.Release)
+        std.sync.Atomic.store(end_kind, kind, std.sync.Ordering.Release)
+        std.sync.Atomic.store(reads_n, 0, std.sync.Ordering.Release)
+        std.sync.Atomic.store(total_n, 0, std.sync.Ordering.Release)
+        std.sync.Atomic.store(closed_f, 0, std.sync.Ordering.Release)
+    }
+    fn next_read(mut rx: std.bytes.Bytes, spare: u64) -> Flow {
+        let _ = reads_n.fetch_add(1, std.sync.Ordering.AcqRel)
+        let avail: u64 = std.sync.Atomic.load(rem, std.sync.Ordering.Acquire)
+        if avail > 0 {
+            let n: u64 = if avail < spare { avail } else { spare }
+            std.sync.Atomic.store(rem, avail - n, std.sync.Ordering.Release)
+            let z: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
+            rx.push_bytes(z.view_of())
+            let _ = total_n.fetch_add(n, std.sync.Ordering.AcqRel)
+            Flow.Moved { n }
+        } else {
+            let k: u64 = std.sync.Atomic.load(end_kind, std.sync.Ordering.Acquire)
+            if k == 1 { Flow.Ended } else if k == 2 { Flow.Failed } else { Flow.Blocked }
+        }
+    }
+    fn next_accept() -> Accepted {
+        if accepted.fetch_add(1, std.sync.Ordering.AcqRel) == 0 { Accepted.Conn { fd: 200 } } else { Accepted.Empty }
+    }
+    fn mark_closed() { std.sync.Atomic.store(closed_f, 1, std.sync.Ordering.Release) }
+    fn reads() -> u64 { std.sync.Atomic.load(reads_n, std.sync.Ordering.Acquire) }
+    fn total_bytes() -> u64 { std.sync.Atomic.load(total_n, std.sync.Ordering.Acquire) }
+    fn closed() -> bool { std.sync.Atomic.load(closed_f, std.sync.Ordering.Acquire) != 0 }
+}
+priv layer FakeLiveSocketOps: SocketTransportOps needs { FakeLiveCtrl } {
+    fn accept() -> Option<Accepted> { .Some(FakeLiveCtrl.next_accept()) }
+    fn read(_fd: i32, mut rx: std.bytes.Bytes, spare: u64) -> Option<Flow> { .Some(FakeLiveCtrl.next_read(mut rx, spare)) }
+    fn write(_fd: i32, tx: std.bytes.Bytes, from: u64) -> Option<Flow> { .Some(Flow.Moved { n: tx.len() - from }) }
+    fn shutdown_write(_fd: i32) -> bool { true }
+    fn close(_fd: i32) -> bool { FakeLiveCtrl.mark_closed(); true }
+    fn is_live() -> bool { true }
+}
+
+test "Reactor R10: shrink_oversized_rx guard and bounded live multi-read budget" {
+    provide { std.sys.Poll.Test, FakeLiveCtrlLayer, FakeLiveSocketOps, NoConnHandlerOps } {
+        let cfg = Config {}
+        let none: NoTransport = NoTransport {}
+
+        // 1. shrink_oversized_rx preserves pre-parse oversized rx while Content-Length body is incomplete,
+        //    and shrinks once REQ_BODY_LEN is cleared with a small live remainder.
+        let h0 = RawBin { hits: 0 }
+        let bc: Conn = Conn.open(cfg, 0)
+        bc.rx = std.bytes.Bytes.with_capacity(PIPE_CAP + 4096)
+        let cap_pre: u64 = bc.rx.cap()
+        assert cap_pre > PIPE_CAP
+        bc.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 400000\r\n\r\na")
+        received_with(mut bc, mut h0, cfg, clock(0))
+        assert bc.rx.cap() == cap_pre && bc.head_checked() && has_body_len_hint(bc)
+        shrink_oversized_rx(mut bc)
+        assert bc.rx.cap() == cap_pre && h0.hits == 0
+        bc.req_state.flags = bc.req_state.flags & (255u8 - REQ_BODY_LEN)
+        shrink_oversized_rx(mut bc)
+        assert bc.rx.cap() <= PIPE_CAP
+
+        // 2. Bounded live socket path loops while n == spare, stops strictly at RX_BODY_READ_MAX (262,144),
+        //    and resumes on the next turn without losing the remainder.
+        let h1 = RawBin { hits: 0 }
+        FakeLiveCtrl.reset(400_000u64, 0u64)
+        let r: Reactor = Reactor.open(cfg, MEM_LISTENER, 4)?
+        defer r.close(mut none)
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(0)?
+        dispatch_with_core(mut r, mut none, mut h1, clock(0))?
+        r.slots[0].conn.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 400001\r\n\r\na")
+        received_with(mut r.slots[0].conn, mut h1, cfg, clock(1))
+        assert has_body_len_hint(r.slots[0].conn)
+        std.sys.test_poll_ready(mut r.poll, 200, std.sys.ReadySet.of(.Readable))?
+        r.wait(2)?
+        dispatch_with_core(mut r, mut none, mut h1, clock(2))?
+        assert FakeLiveCtrl.total_bytes() == RX_BODY_READ_MAX && h1.hits == 0
+        std.sys.test_poll_ready(mut r.poll, 200, std.sys.ReadySet.of(.Readable))?
+        r.wait(3)?
+        dispatch_with_core(mut r, mut none, mut h1, clock(3))?
+        assert FakeLiveCtrl.total_bytes() == 400_000 && h1.hits == 1
+
+        // 3. Short read (n < spare) stops loop immediately without a second read; next turn fills exact
+        //    initial spare then hits Flow.Ended, closing without dispatching a truncated body.
+        let h2 = RawBin { hits: 0 }
+        FakeLiveCtrl.reset(16u64, 0u64)
+        let r2: Reactor = Reactor.open(cfg, MEM_LISTENER, 4)?
+        defer r2.close(mut none)
+        std.sys.test_poll_ready(mut r2.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r2.wait(0)?
+        dispatch_with_core(mut r2, mut none, mut h2, clock(0))?
+        r2.slots[0].conn.rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 50000\r\n\r\na")
+        received_with(mut r2.slots[0].conn, mut h2, cfg, clock(1))
+        std.sys.test_poll_ready(mut r2.poll, 200, std.sys.ReadySet.of(.Readable))?
+        r2.wait(2)?
+        dispatch_with_core(mut r2, mut none, mut h2, clock(2))?
+        assert FakeLiveCtrl.reads() == 1 && FakeLiveCtrl.total_bytes() == 16 && r2.open == 1 && h2.hits == 0
+        // Reset with one exact-spare step followed by Flow.Ended on the second iteration.
+        let next_spare: u64 = prepare_rx_for_body(mut r2.slots[0].conn, cfg)
+        FakeLiveCtrl.reset(next_spare, 1u64)
+        std.sys.test_poll_ready(mut r2.poll, 200, std.sys.ReadySet.of(.Readable))?
+        r2.wait(3)?
+        dispatch_with_core(mut r2, mut none, mut h2, clock(3))?
+        assert FakeLiveCtrl.reads() == 2 && r2.open == 0 && FakeLiveCtrl.closed() && h2.hits == 0
+    }
+}
+
+priv shareable service AcceptErrnoCtrl {
+    fn reset(code: u64, fails: u64, then_fd: u64)
+    fn next_accept() -> std.os.Fd fails { std.sys.IoError }
+    fn calls() -> u64
+}
+
+priv layer AcceptErrnoCtrlLayer: AcceptErrnoCtrl {
+    let err_code: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let rem_fails: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let next_fd: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let call_n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn reset(code: u64, fails: u64, then_fd: u64) {
+        std.sync.Atomic.store(err_code, code, std.sync.Ordering.Release)
+        std.sync.Atomic.store(rem_fails, fails, std.sync.Ordering.Release)
+        std.sync.Atomic.store(next_fd, then_fd, std.sync.Ordering.Release)
+        std.sync.Atomic.store(call_n, 0, std.sync.Ordering.Release)
+    }
+    fn next_accept() -> std.os.Fd fails { std.sys.IoError } {
+        let idx: u64 = call_n.fetch_add(1, std.sync.Ordering.AcqRel)
+        if idx < std.sync.Atomic.load(rem_fails, std.sync.Ordering.Acquire) {
+            let code: i32 = std.sync.Atomic.load(err_code, std.sync.Ordering.Acquire).to_i32()
+            fail std.sys.io_of(code, "mock accept")
+        }
+        let fd: u64 = std.sync.Atomic.load(next_fd, std.sync.Ordering.Acquire)
+        if fd == 0u64 {
+            fail std.sys.io_of(std.os.EAGAIN, "mock empty")
+        }
+        std.os.from_raw(fd.to_i32())
+    }
+    fn calls() -> u64 { std.sync.Atomic.load(call_n, std.sync.Ordering.Acquire) }
+}
+
+priv layer AcceptErrnoMockNet: std.sys.Net needs { AcceptErrnoCtrl } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { AcceptErrnoCtrl.next_accept()? }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "mock") }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+}
+
+priv layer AcceptErrnoMockUnix: std.sys.Unix needs { AcceptErrnoCtrl } {
+    fn listen(_path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn listen_with_mode(_path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect(_path: str) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { AcceptErrnoCtrl.next_accept()? }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+}
+
+test "accept_answer and Poll reactor retry unclassified accept errnos and back off on exhaustion" {
+    assert accept_answer(std.os.EAGAIN) == Accepted.Empty
+    assert accept_answer(std.os.EMFILE) == Accepted.Starved
+    assert accept_answer(std.os.ENFILE) == Accepted.Starved
+    assert accept_answer(std.os.ENOBUFS) == Accepted.Starved
+    assert accept_answer(std.os.ENOMEM) == Accepted.Starved
+
+    let fatal_codes: Vec<i32> = [std.os.EBADF, std.os.ENOTSOCK, std.os.ENOSYS]
+    for code in fatal_codes {
+        assert accept_answer(code) == Accepted.Failed { code }
+    }
+
+    let retry_codes: Vec<i32> = [
+        std.os.EINTR,
+        std.os.ECONNABORTED,
+        std.os.EPROTO,
+        std.os.ECONNRESET,
+        std.os.EINVAL,
+        std.os.EHOSTUNREACH,
+        std.os.ENETUNREACH,
+        std.os.ENOPROTOOPT,
+        std.os.ENOTSUP,
+        std.os.EPERM,
+        std.os.EIO,
+        999,
+    ]
+    for code in retry_codes {
+        assert accept_answer(code) == Accepted.Retry
+    }
+
+    provide { std.sys.Poll.Test, AcceptErrnoCtrlLayer, AcceptErrnoMockNet, AcceptErrnoMockUnix } {
+        let t = SocketTransport { listener: MEM_LISTENER }
+
+        // Transient unclassified errnos retry under SocketTransport.accept (including EPERM,
+        // which std.sys.io_of maps to IoKind.Denied and errno_of folds to EIO).
+        provide { LiveSocketTransport(t) } {
+            AcceptErrnoCtrl.reset(std.os.EPERM.to_u64(), 1u64, 0u64)
+            let got_eperm: Accepted = SocketTransportOps.accept() ?? Accepted.Failed { code: -1 }
+            assert got_eperm == Accepted.Empty && AcceptErrnoCtrl.calls() == 2u64
+
+            AcceptErrnoCtrl.reset(999u64, 1u64, 205u64)
+            let got_conn: Accepted = SocketTransportOps.accept() ?? Accepted.Failed { code: -1 }
+            assert got_conn == Accepted.Conn { fd: 205 } && AcceptErrnoCtrl.calls() == 2u64
+        }
+
+        // Transient EHOSTUNREACH does not exit the Poll dispatch loop.
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 4)?
+        defer r.close_sockets(t)
+        let h = RawBin { hits: 0 }
+        AcceptErrnoCtrl.reset(std.os.EHOSTUNREACH.to_u64(), 2u64, 0u64)
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(10u64)?
+        r.dispatch_with_sockets(t, mut h, clock(10u64))?
+        assert AcceptErrnoCtrl.calls() == 3u64 && r.accept_paused is Option.None && r.listen_armed
+
+        // Persistent unclassified errno stops after ACCEPT_RETRIES retries and pauses the
+        // listener via Accepted.Starved instead of busy-spinning or exiting.
+        AcceptErrnoCtrl.reset(999u64, 1000u64, 0u64)
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(20u64)?
+        r.dispatch_with_sockets(t, mut h, clock(20u64))?
+        assert AcceptErrnoCtrl.calls() == ACCEPT_RETRIES + 1u64
+        assert r.accept_paused == Option.Some(20u64 + ACCEPT_BACKOFF_MS)
+        assert !r.listen_armed && !std.sys.test_poll_registered(r.poll, MEM_LISTENER)
+
+        // UnixServerAccept shares the same exhaustion backoff and fatal pass-through.
+        AcceptErrnoCtrl.reset(999u64, 1000u64, 0u64)
+        let unix_exhaust: Accepted = provide { UnixServerAccept } { ServerAcceptOps.accept(MEM_LISTENER) }
+        assert unix_exhaust == Accepted.Starved && AcceptErrnoCtrl.calls() == ACCEPT_RETRIES + 1u64
+
+        AcceptErrnoCtrl.reset(std.os.ENOTSOCK.to_u64(), 10u64, 0u64)
+        let unix_fatal: Accepted = provide { UnixServerAccept } { ServerAcceptOps.accept(MEM_LISTENER) }
+        assert unix_fatal == Accepted.Failed { code: std.os.ENOTSOCK } && AcceptErrnoCtrl.calls() == 1u64
+
+        // Listener-is-gone errnos fail immediately without retrying.
+        let rf: Reactor = Reactor.open(Config {}, MEM_LISTENER, 4)?
+        defer rf.close_sockets(t)
+        for code in fatal_codes {
+            AcceptErrnoCtrl.reset(code.to_u64(), 10u64, 0u64)
+            std.sys.test_poll_ready(mut rf.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+            rf.wait(30u64)?
+            let got: i32 = try {
+                rf.dispatch_with_sockets(t, mut h, clock(30u64))?
+                0
+            } catch {
+                err => errno_of(err),
+            }
+            assert got == code && AcceptErrnoCtrl.calls() == 1u64
+        }
+    }
+}

@@ -1,0 +1,1129 @@
+/// Live loopback TCP and deterministic poll-slice cancellation tests for `HttpStream` and
+/// `http.get_text`, verifying `std.tasks.scope_cancelled()`, `std.tasks.scope_watches(tok)`,
+/// `Poll.Live.wait` `CancelHub` wakeups, and leak-free socket/poller cleanup.
+namespace http;
+
+priv const SCC_LOOPBACK: u32 = 0x7f00_0001u32;
+priv const SCC_LONG_MS: u64 = 60_000u64;
+priv const SCC_WAKE_LIMIT_NS: u64 = 1_000_000_000u64;
+
+priv fn scc_is_cancelled(err: ClientError) -> bool {
+    err is ClientError.Request { kind: RequestError.Cancelled, .. }
+}
+
+priv fn scc_long_timeout() -> ClientTimeout {
+    ClientTimeout {
+        connect_ms: SCC_LONG_MS,
+        headers_ms: SCC_LONG_MS,
+        total_ms: SCC_LONG_MS,
+        idle_ms: SCC_LONG_MS,
+    }
+}
+
+priv fn scc_no_timeout() -> ClientTimeout {
+    ClientTimeout {
+        connect_ms: 0u64,
+        headers_ms: 0u64,
+        total_ms: 0u64,
+        idle_ms: 0u64,
+    }
+}
+
+priv fn scc_read_request_head(fd: std.os.Fd, max_wait_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(fd, true) ?? return
+    let poll: std.sys.Poller = std.sys.Poll.open() ?? return
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) ?? return
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let deadline: u64 = std.sys.Clock.now() + max_wait_ns
+    loop {
+        if std.sys.Clock.now() >= deadline { break }
+        let step: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut buf, 4096u64)?)
+        } catch {
+            err => if fetch_is_errno(err, std.os.EAGAIN) || fetch_is_errno(err, std.os.EINTR) {
+                Option.None
+            } else {
+                Option.Some(0u64)
+            },
+        }
+        match step {
+            .Some(0u64) => break,
+            .Some(_) => {
+                let text: str = std.bytes.to_str(buf.view_of()) ?? ""
+                if text.contains("\r\n\r\n") { break }
+            },
+            .None => {
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline { break }
+                let left: u64 = deadline - now
+                let slice: u64 = std.num.min<u64>(left, 50_000_000u64)
+                let _ = try { std.sys.Poll.wait(mut poll, mut events, Option.Some(slice))? } catch { std.sys.IoError { .. } => 0u64 }
+            },
+        }
+    }
+}
+
+priv fn scc_send_str(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.sys.Net.send(fd, bytes.view_of()) ?? ()
+}
+
+@derive(Copy)
+priv struct SccSpyState {
+    net_connects: u64 = 0u64,
+    net_closes: u64 = 0u64,
+    poll_opens: u64 = 0u64,
+    poll_closes: u64 = 0u64,
+    poll_waits: u64 = 0u64,
+    poll_saw_none: bool = false,
+    poll_max_timeout: u64 = 0u64,
+    poll_saw_writable: bool = false,
+    fail_connect_econnrefused: bool = false,
+    cancel_gate: u8 = 0u8,
+    cancel_on_connect: bool = false,
+}
+
+priv fn scc_spy_waits(state: std.sync.Shared<std.sync.Mutex<SccSpyState>>) -> u64 {
+    std.sync.Shared.with_mutex<SccSpyState, u64>(state, |mut st: SccSpyState| -> u64 { st.poll_waits })
+}
+
+priv fn scc_spy_gate_get(state: std.sync.Shared<std.sync.Mutex<SccSpyState>>) -> u8 {
+    std.sync.Shared.with_mutex<SccSpyState, u8>(state, |mut st: SccSpyState| -> u8 { st.cancel_gate })
+}
+
+priv fn scc_spy_gate_set(state: std.sync.Shared<std.sync.Mutex<SccSpyState>>, v: u8) {
+    std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () { st.cancel_gate = v })
+}
+
+priv fn scc_wait_for_poll(
+    state: std.sync.Shared<std.sync.Mutex<SccSpyState>>,
+    want: u64,
+    tok: std.tasks.CancelToken,
+) -> bool needs { std.tasks.Tasks } {
+    loop (spins: u64 = 0u64) {
+        if scc_spy_waits(state) >= want { break true }
+        if spins >= 2_000u64 { break false }
+        let _ = tok.wait_timeout(1_000_000u64)
+        continue(spins + 1u64)
+    }
+}
+
+priv fn scc_wait_for_gate(
+    state: std.sync.Shared<std.sync.Mutex<SccSpyState>>,
+    tok: std.tasks.CancelToken,
+) needs { std.tasks.Tasks } {
+    loop (spins: u64 = 0u64) {
+        if scc_spy_gate_get(state) != 0u8 || spins >= 2_000u64 { break }
+        let _ = tok.wait_timeout(1_000_000u64)
+        continue(spins + 1u64)
+    }
+}
+
+priv shareable service SccSpy {
+    fn share_state() -> std.sync.Shared<std.sync.Mutex<SccSpyState>>;
+    fn reset_waits();
+    fn reset_all();
+    fn on_connect();
+    fn should_fail_connect() -> bool;
+    fn set_fail_connect(on: bool);
+    fn set_cancel_on_connect(on: bool);
+    fn wait_connect_cancel_gate();
+    fn on_close();
+    fn on_poll_open();
+    fn on_poll_close();
+    fn on_poll_interest(writable: bool);
+    fn on_poll_wait(timeout_ns: Option<u64>);
+    fn net_counts() -> (u64, u64);
+    fn poll_counts() -> (u64, u64, u64);
+    fn poll_timeout_stats() -> (bool, u64, bool);
+}
+
+priv layer SccSpyMem: SccSpy {
+    let state: std.sync.Shared<std.sync.Mutex<SccSpyState>> = std.sync.Shared.new_mutex<SccSpyState>(SccSpyState {})
+
+    fn share_state() -> std.sync.Shared<std.sync.Mutex<SccSpyState>> {
+        std.sync.Shared.share<std.sync.Mutex<SccSpyState>>(state)
+    }
+
+    fn reset_waits() {
+        std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () {
+            st.poll_waits = 0u64
+            st.poll_saw_none = false
+            st.poll_max_timeout = 0u64
+            st.poll_saw_writable = false
+        })
+    }
+
+    fn reset_all() {
+        std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () {
+            st = SccSpyState {}
+        })
+    }
+
+    fn on_connect() {
+        std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () {
+            st.net_connects += 1u64
+        })
+    }
+
+    fn should_fail_connect() -> bool {
+        std.sync.Shared.with_mutex<SccSpyState, bool>(state, |mut st: SccSpyState| -> bool {
+            st.fail_connect_econnrefused
+        })
+    }
+
+    fn set_fail_connect(on: bool) {
+        std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () {
+            st.fail_connect_econnrefused = on
+        })
+    }
+
+    fn set_cancel_on_connect(on: bool) {
+        std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () {
+            st.cancel_on_connect = on
+            st.cancel_gate = 0u8
+        })
+    }
+
+    fn wait_connect_cancel_gate() {
+        let armed: bool = std.sync.Shared.with_mutex<SccSpyState, bool>(state, |mut st: SccSpyState| -> bool {
+            if st.cancel_on_connect && st.cancel_gate == 0u8 {
+                st.cancel_on_connect = false
+                st.cancel_gate = 1u8
+                true
+            } else {
+                false
+            }
+        })
+        if !armed { return }
+        while scc_spy_gate_get(state) == 1u8 { () }
+    }
+
+    fn on_close() {
+        std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () {
+            st.net_closes += 1u64
+        })
+    }
+
+    fn on_poll_open() {
+        std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () {
+            st.poll_opens += 1u64
+        })
+    }
+
+    fn on_poll_close() {
+        std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () {
+            st.poll_closes += 1u64
+        })
+    }
+
+    fn on_poll_interest(writable: bool) {
+        if !writable { return }
+        std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () {
+            st.poll_saw_writable = true
+        })
+    }
+
+    fn on_poll_wait(timeout_ns: Option<u64>) {
+        std.sync.Shared.with_mutex<SccSpyState, ()>(state, |mut st: SccSpyState| -> () {
+            st.poll_waits += 1u64
+            match timeout_ns {
+                .None => st.poll_saw_none = true,
+                .Some(ns) => if ns > st.poll_max_timeout { st.poll_max_timeout = ns },
+            }
+        })
+    }
+
+    fn net_counts() -> (u64, u64) {
+        std.sync.Shared.with_mutex<SccSpyState, (u64, u64)>(state, |mut st: SccSpyState| -> (u64, u64) {
+            (st.net_connects, st.net_closes)
+        })
+    }
+
+    fn poll_counts() -> (u64, u64, u64) {
+        std.sync.Shared.with_mutex<SccSpyState, (u64, u64, u64)>(state, |mut st: SccSpyState| -> (u64, u64, u64) {
+            (st.poll_opens, st.poll_closes, st.poll_waits)
+        })
+    }
+
+    fn poll_timeout_stats() -> (bool, u64, bool) {
+        std.sync.Shared.with_mutex<SccSpyState, (bool, u64, bool)>(state, |mut st: SccSpyState| -> (bool, u64, bool) {
+            (st.poll_saw_none, st.poll_max_timeout, st.poll_saw_writable)
+        })
+    }
+}
+
+priv shareable service SccBasePoll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError };
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError };
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError };
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError };
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError };
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError };
+}
+
+priv layer SccBasePollFwd: SccBasePoll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { std.sys.Poll.deregister(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+}
+
+priv layer SccSpyPoll: std.sys.Poll needs { SccBasePoll, SccSpy } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let p: std.sys.Poller = SccBasePoll.open()?
+        SccSpy.on_poll_open()
+        p
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        SccSpy.on_poll_interest(interest.contains(.Writable))
+        SccBasePoll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        SccSpy.on_poll_interest(interest.contains(.Writable))
+        SccBasePoll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        SccBasePoll.deregister(mut p, fd)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        SccSpy.on_poll_wait(timeout_ns)
+        SccBasePoll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        SccSpy.on_poll_close()
+        SccBasePoll.close(mut p)?
+    }
+}
+
+priv shareable service SccBaseNet {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd from {} fails { std.sys.IoError };
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd from {} fails { std.sys.IoError };
+    fn accept(listener: std.os.Fd) -> std.os.Fd from {} fails { std.sys.IoError };
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd from {} fails { std.sys.IoError };
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd from {} fails { std.sys.IoError };
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart from {} fails { std.sys.IoError };
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError };
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError };
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError };
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError };
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError };
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError };
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError };
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> from { fd };
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError };
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError };
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError };
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError };
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError };
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError };
+}
+
+priv layer SccBaseNetFwd: SccBaseNet needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.connect(addr, timeout)? }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { std.sys.Net.connect_start(addr)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } { std.sys.Net.try_sendfile_os(fd, file, offset, len)? }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { std.sys.Net.native_fd(fd) }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, spare)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { std.sys.Net.recv_from(fd, mut into, max)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.close(move fd)? }
+}
+
+priv layer SccSpyNet: std.sys.Net needs { SccBaseNet, SccSpy } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { SccBaseNet.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { SccBaseNet.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { SccBaseNet.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { SccBaseNet.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        SccSpy.on_connect()
+        if SccSpy.should_fail_connect() {
+            SccSpy.wait_connect_cancel_gate()
+            fail std.sys.io_of(std.os.ECONNREFUSED, "scc-refused")
+        }
+        let fd: std.os.Fd = SccBaseNet.connect(addr, timeout)?
+        SccSpy.wait_connect_cancel_gate()
+        fd
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { SccBaseNet.connect_start(addr)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { SccBaseNet.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { SccBaseNet.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { SccBaseNet.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { SccBaseNet.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { SccBaseNet.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { SccBaseNet.send_vectored2(fd, a, b)? }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } { SccBaseNet.try_sendfile_os(fd, file, offset, len)? }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { SccBaseNet.native_fd(fd) }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } { SccBaseNet.recv_upto(fd, mut into, spare)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { SccBaseNet.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { SccBaseNet.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { SccBaseNet.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { SccBaseNet.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { SccBaseNet.recv_from(fd, mut into, max)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        SccSpy.on_close()
+        SccBaseNet.close(move fd)?
+    }
+}
+
+priv layer SccTwoAddrLookup: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } {
+        ["127.0.0.1", "127.0.0.2"]
+    }
+}
+
+priv fn scc_accept_and_stall(
+    listener: std.os.Fd,
+    reply: Option<str>,
+    done: std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let peer_res: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if move peer_res is .Some(peer) {
+        scc_read_request_head(peer, 3_000_000_000u64)
+        if reply is .Some(text) {
+            scc_send_str(peer, text)
+        }
+        let _ = done.wait_timeout(5_000_000_000u64)
+        std.sys.Net.close(move peer) ?? ()
+    }
+}
+
+priv fn scc_run_stalled_read_case(
+    use_token: bool,
+    timeout: ClientTimeout,
+    drain_all: bool,
+) -> bool
+    needs { SccSpy, SccBaseNet, SccBasePoll, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    SccSpy.reset_all()
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SCC_LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer done.close()
+    let shared: std.sync.Shared<std.sync.Mutex<SccSpyState>> = SccSpy.share_state()
+    defer std.sync.Shared.release_mutex<SccSpyState>(move shared)
+    let url: str = "http://127.0.0.1:$port/stream"
+    let req: ClientRequest = ClientRequest.get(url).with_timeout(timeout)
+    let config: StreamConfig = StreamConfig { allow_http: true, allow_private_ips: true }
+    let reply_str: str = if drain_all {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n"
+    } else {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    }
+
+    let (watched, ok_cancelled, closed_eager, finished_after, wake_ns): (bool, bool, bool, bool, u64) = scope {
+        let server = fork {
+            scc_accept_and_stall(listener, Option.Some(reply_str.clone()), done)
+        }
+        defer {
+            done.notify_all()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+        }
+        let read_armed: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        defer read_armed.close()
+        let cancel_at: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let res: (bool, bool, bool, bool, u64) = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let canceler = fork {
+                if read_armed.wait_timeout(3_000_000_000u64) {
+                    if scc_wait_for_poll(shared, 1u64, tok) {
+                        let _ = tok.wait_timeout(15_000_000u64)
+                        cancel_at.store(std.sys.Clock.now(), std.sync.Ordering.Release)
+                        tok.cancel()
+                    }
+                }
+            }
+            let inner_res: (bool, bool, bool, bool, u64) = scope {
+                let is_watched: bool = std.tasks.scope_watches(tok)
+                provide { SccSpyNet, SccSpyPoll } {
+                    let stream_res: Result<(bool, bool, bool, u64), ClientError> = try {
+                        let stream: HttpStream = if use_token {
+                            HttpStream.open_with_cancel(req, config, tok)?
+                        } else {
+                            HttpStream.open(req, config)?
+                        }
+                        defer HttpStream.close(move stream)
+                        SccSpy.reset_waits()
+                        read_armed.notify_all()
+                        let got_cancelled: bool = try {
+                            if drain_all {
+                                let _ = stream.read_all_bytes()?
+                            } else if use_token {
+                                let _ = stream.next_chunk_with_cancel(tok)?
+                            } else {
+                                let _ = stream.next_chunk()?
+                            }
+                            false
+                        } catch {
+                            err => scc_is_cancelled(err),
+                        }
+                        let woke_at: u64 = std.sys.Clock.now()
+                        let t_cancel: u64 = cancel_at.load(std.sync.Ordering.Acquire)
+                        let elapsed: u64 = if t_cancel > 0u64 && woke_at >= t_cancel { woke_at - t_cancel } else { 0u64 }
+                        let eager: bool = stream.is_closed() && stream.is_done() && SccSpy.net_counts().1 == 1u64 && SccSpy.poll_counts().1 == 1u64
+                        let after_none: bool = stream.next_chunk()? is Option.None && stream.read_all_bytes()?.len() == 0u64
+                        Result.Ok((got_cancelled, eager, after_none, elapsed))
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match move stream_res {
+                        .Ok((g, e, a, el)) => (is_watched, g, e, a, el),
+                        .Err(_) => (is_watched, false, false, false, SCC_WAKE_LIMIT_NS),
+                    }
+                }
+            }
+            read_armed.notify_all()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+            inner_res
+        }
+        res
+    }
+
+    let (connects, closes): (u64, u64) = SccSpy.net_counts()
+    let (opens, pcloses, waits): (u64, u64, u64) = SccSpy.poll_counts()
+    let (saw_none, max_to, _): (bool, u64, bool) = SccSpy.poll_timeout_stats()
+    let counts_ok: bool = connects == 1u64 && closes == 1u64 && opens == 1u64 && pcloses == 1u64
+    let w_ok: bool = waits >= 1u64 && waits <= 4u64
+    let slice_ok: bool = if timeout.idle_ms == 0u64 && timeout.total_ms == 0u64 {
+        w_ok && saw_none
+    } else {
+        w_ok && !saw_none && max_to > STREAM_CANCEL_SLICE_NS && max_to <= SCC_LONG_MS * 1_000_000u64
+    }
+    watched && ok_cancelled && closed_eager && finished_after && wake_ns < SCC_WAKE_LIMIT_NS && counts_ok && slice_ok
+}
+
+test "stream client wakes promptly on loopback TCP read cancel without 50 ms polling" {
+    // Native-only: `scope_watches`/`scope_cancelled` are false under VM fibers (`std.rt` is sealed).
+    if std.perf.steps() != 0u64 { return }
+    provide { SccSpyMem, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, TlsNone, LiteralLookup } {
+        provide { SccBaseNetFwd, SccBasePollFwd } {
+            // 1. Explicit watched (ancestor) token, 60 s idle/total deadline.
+            assert scc_run_stalled_read_case(true, scc_long_timeout(), false)?
+            // 2. Explicit watched token, no deadline (idle_ms == 0, total_ms == 0).
+            assert scc_run_stalled_read_case(true, scc_no_timeout(), false)?
+            // 3. Ambient scope cancel on plain next_chunk() (no CancelToken argument), 60 s deadline.
+            assert scc_run_stalled_read_case(false, scc_long_timeout(), false)?
+            // 4. Ambient scope cancel on plain next_chunk() with no deadline (idle_ms == 0, total_ms == 0).
+            assert scc_run_stalled_read_case(false, scc_no_timeout(), false)?
+            // 5. Ambient scope cancel mid-drain on plain read_all_bytes() after partial chunk.
+            assert scc_run_stalled_read_case(false, scc_long_timeout(), true)?
+        }
+    }
+}
+
+priv fn scc_case_pre_cancel_before_read() -> bool
+    needs { SccSpy, SccBaseNet, SccBasePoll, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    SccSpy.reset_all()
+    let config: StreamConfig = StreamConfig { allow_http: true, allow_private_ips: true }
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SCC_LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer done.close()
+    let req: ClientRequest = ClientRequest.get("http://127.0.0.1:$port/pre").with_timeout(scc_long_timeout())
+
+    let ok: bool = scope {
+        let server = fork {
+            let p1: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+            if move p1 is .Some(peer1) {
+                scc_read_request_head(peer1, 3_000_000_000u64)
+                scc_send_str(peer1, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n")
+                let p2: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+                if move p2 is .Some(peer2) {
+                    scc_read_request_head(peer2, 3_000_000_000u64)
+                    scc_send_str(peer2, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n")
+                    let _ = done.wait_timeout(5_000_000_000u64)
+                    std.sys.Net.close(move peer2) ?? ()
+                }
+                std.sys.Net.close(move peer1) ?? ()
+            }
+        }
+        defer {
+            done.notify_all()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+        }
+        let ok1: bool = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            provide { SccSpyNet, SccSpyPoll } {
+                try {
+                    let s1: HttpStream = HttpStream.open_with_cancel(req, config, tok)?
+                    defer HttpStream.close(move s1)
+                    let got_hi: bool = sc_chunk_str(s1.next_chunk_with_cancel(tok)?) == "hi"
+                    SccSpy.reset_waits()
+                    tok.cancel()
+                    let c1: bool = try { let _ = s1.next_chunk_with_cancel(tok)?; false } catch { err => scc_is_cancelled(err) }
+                    got_hi && c1 && SccSpy.poll_counts().2 == 0u64 && s1.is_closed() && s1.is_done() && s1.next_chunk()? is Option.None
+                } catch { ClientError.Request { .. } | ClientError.Response { .. } => false }
+            }
+        }
+        let close1: bool = SccSpy.net_counts().1 == 1u64 && SccSpy.poll_counts().1 == 1u64
+        SccSpy.reset_all()
+        let ok2: bool = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            provide { SccSpyNet, SccSpyPoll } {
+                try {
+                    let s2: HttpStream = HttpStream.open(req, config)?
+                    defer HttpStream.close(move s2)
+                    let got_ok: bool = sc_chunk_str(s2.next_chunk()?) == "ok"
+                    SccSpy.reset_waits()
+                    tok.cancel()
+                    let c2: bool = try { let _ = s2.next_chunk()?; false } catch { err => scc_is_cancelled(err) }
+                    got_ok && c2 && SccSpy.poll_counts().2 == 0u64 && s2.is_closed() && s2.is_done() && s2.next_chunk()? is Option.None
+                } catch { ClientError.Request { .. } | ClientError.Response { .. } => false }
+            }
+        }
+        let close2: bool = SccSpy.net_counts().1 == 1u64 && SccSpy.poll_counts().1 == 1u64
+        ok1 && close1 && ok2 && close2
+    }
+    ok
+}
+
+priv fn scc_case_cancel_during_header_read() -> bool
+    needs { SccSpy, SccBaseNet, SccBasePoll, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    SccSpy.reset_all()
+    let config: StreamConfig = StreamConfig { allow_http: true, allow_private_ips: true }
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SCC_LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer done.close()
+    let shared: std.sync.Shared<std.sync.Mutex<SccSpyState>> = SccSpy.share_state()
+    defer std.sync.Shared.release_mutex<SccSpyState>(move shared)
+    let req: ClientRequest = ClientRequest.get("http://127.0.0.1:$port/hdr").with_timeout(scc_long_timeout())
+
+    let (ok, dt): (bool, u64) = scope {
+        let server = fork {
+            scc_accept_and_stall(listener, Option.None, done)
+        }
+        let cancel_at: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let res: (bool, u64) = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let canceler = fork {
+                if scc_wait_for_poll(shared, 1u64, tok) {
+                    let _ = tok.wait_timeout(15_000_000u64)
+                    cancel_at.store(std.sys.Clock.now(), std.sync.Ordering.Release)
+                    tok.cancel()
+                }
+            }
+            let got: bool = provide { SccSpyNet, SccSpyPoll } {
+                try {
+                    let s: HttpStream = HttpStream.open(req, config)?
+                    HttpStream.close(move s)
+                    false
+                } catch {
+                    err => scc_is_cancelled(err),
+                }
+            }
+            let woke: u64 = std.sys.Clock.now()
+            let tc: u64 = cancel_at.load(std.sync.Ordering.Acquire)
+            let elapsed: u64 = if tc > 0u64 && woke >= tc { woke - tc } else { 0u64 }
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+            (got, elapsed)
+        }
+        done.notify_all()
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+        res
+    }
+    let (saw_none, max_to, _): (bool, u64, bool) = SccSpy.poll_timeout_stats()
+    ok && dt < SCC_WAKE_LIMIT_NS
+        && SccSpy.net_counts().0 == 1u64 && SccSpy.net_counts().1 == 1u64
+        && SccSpy.poll_counts().0 == 1u64 && SccSpy.poll_counts().1 == 1u64
+        && !saw_none && max_to > STREAM_CANCEL_SLICE_NS
+}
+
+priv fn scc_case_cancel_during_connect() -> bool
+    needs { SccSpy, SccBaseNet, SccBasePoll, http.Tls, http.HostLookup, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let config: StreamConfig = StreamConfig { allow_http: true, allow_private_ips: true }
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SCC_LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let shared: std.sync.Shared<std.sync.Mutex<SccSpyState>> = SccSpy.share_state()
+    defer std.sync.Shared.release_mutex<SccSpyState>(move shared)
+    let req: ClientRequest = ClientRequest.get("http://127.0.0.1:$port/conn").with_timeout(scc_long_timeout())
+
+    // (a) Pre-cancelled ambient scope never dials.
+    SccSpy.reset_all()
+    let ok_pre: bool = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        tok.cancel()
+        provide { SccSpyNet, SccSpyPoll } {
+            try {
+                let s: HttpStream = HttpStream.open(req, config)?
+                HttpStream.close(move s)
+                false
+            } catch { err => scc_is_cancelled(err) }
+        }
+    }
+    let counts_pre: bool = SccSpy.net_counts().0 == 0u64 && SccSpy.net_counts().1 == 0u64 && SccSpy.poll_counts().0 == 0u64
+
+    // (b) Ambient cancel firing as Net.connect returns Ok(fd) closes fd without opening Poll.
+    SccSpy.reset_all()
+    SccSpy.set_cancel_on_connect(true)
+    let ok_conn: bool = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let canceler = fork {
+            scc_wait_for_gate(shared, tok)
+            if scc_spy_gate_get(shared) == 1u8 {
+                tok.cancel()
+                scc_spy_gate_set(shared, 2u8)
+            } else {
+                scc_spy_gate_set(shared, 3u8)
+            }
+        }
+        let got: bool = provide { SccSpyNet, SccSpyPoll } {
+            try {
+                let s: HttpStream = HttpStream.open(req, config)?
+                HttpStream.close(move s)
+                false
+            } catch { err => scc_is_cancelled(err) }
+        }
+        scc_spy_gate_set(shared, 3u8)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+        got
+    }
+    let counts_conn: bool = SccSpy.net_counts().0 == 1u64 && SccSpy.net_counts().1 == 1u64 && SccSpy.poll_counts().0 == 0u64
+
+    // (c) Ambient cancel firing as Net.connect returns ECONNREFUSED on addr 1 skips addr 2.
+    SccSpy.reset_all()
+    SccSpy.set_fail_connect(true)
+    SccSpy.set_cancel_on_connect(true)
+    let multi_req: ClientRequest = ClientRequest.get("http://multi.local:$port/conn").with_timeout(scc_long_timeout())
+    let ok_ref: bool = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let canceler = fork {
+            scc_wait_for_gate(shared, tok)
+            if scc_spy_gate_get(shared) == 1u8 {
+                tok.cancel()
+                scc_spy_gate_set(shared, 2u8)
+            } else {
+                scc_spy_gate_set(shared, 3u8)
+            }
+        }
+        let got: bool = provide { SccSpyNet, SccSpyPoll, SccTwoAddrLookup } {
+            try {
+                let s: HttpStream = HttpStream.open(multi_req, config)?
+                HttpStream.close(move s)
+                false
+            } catch { err => scc_is_cancelled(err) }
+        }
+        scc_spy_gate_set(shared, 3u8)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+        got
+    }
+    let counts_ref: bool = SccSpy.net_counts().0 == 1u64 && SccSpy.net_counts().1 == 0u64 && SccSpy.poll_counts().0 == 0u64
+
+    ok_pre && counts_pre && ok_conn && counts_conn && ok_ref && counts_ref
+}
+
+/// Pumps `chunk` into nonblocking `fd` until both kernel send/receive loopback queues stop
+/// draining: on macOS `lo0` asynchronously moves bytes from `so_snd` into `so_rcv` and grows the
+/// socket buffers after the first `EAGAIN`, so a single `EAGAIN` leaves room for a later write.
+/// Polling `Writable` wakes immediately while the kernel is still draining and finishes once `fd`
+/// stays non-writable across the settle window and a final probe still fails `EAGAIN`.
+priv fn scc_saturate_send_buffer(fd: std.os.Fd, chunk: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let reg_ok: bool = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return false }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let settle_ns: u64 = 25_000_000u64
+    loop (sends: u64 = 0u64, waits: u64 = 0u64) {
+        if sends >= 2048u64 || waits >= 64u64 { break false }
+        let send_res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, chunk, 0u64)
+        match send_res {
+            .Ok(_) => continue(sends + 1u64, waits),
+            .Err(err) => {
+                if fetch_is_errno(err, std.os.EINTR) {
+                    continue(sends + 1u64, waits)
+                }
+                if !fetch_is_errno(err, std.os.EAGAIN) {
+                    break false
+                }
+                let wait_res: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poller, mut events, .Some(settle_ns))
+                match wait_res {
+                    .Ok(n_ev) => {
+                        if n_ev > 0u64 || poller.was_interrupted() {
+                            continue(sends, waits + 1u64)
+                        }
+                        let probe_eagain: Option<bool> = match (try std.sys.Net.send_from(fd, chunk, 0u64)) {
+                            .Ok(_) => .Some(false),
+                            .Err(perr) => if fetch_is_errno(perr, std.os.EAGAIN) {
+                                .Some(true)
+                            } else if fetch_is_errno(perr, std.os.EINTR) {
+                                .Some(false)
+                            } else {
+                                .None
+                            },
+                        }
+                        match probe_eagain {
+                            .Some(true) => break true,
+                            .Some(false) => continue(sends + 1u64, waits + 1u64),
+                            .None => break false,
+                        }
+                    },
+                    .Err(werr) => {
+                        if fetch_is_errno(werr, std.os.EINTR) {
+                            continue(sends, waits + 1u64)
+                        }
+                        break false
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn scc_case_cancel_during_blocked_write() -> bool
+    needs { SccSpy, SccBaseNet, SccBasePoll, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    SccSpy.reset_all()
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SCC_LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let accepted: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer accepted.close()
+    let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer done.close()
+    let shared: std.sync.Shared<std.sync.Mutex<SccSpyState>> = SccSpy.share_state()
+    defer std.sync.Shared.release_mutex<SccSpyState>(move shared)
+
+    let (filled, ok, dt): (bool, bool, u64) = scope {
+        let server = fork {
+            let p: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+            if move p is .Some(peer) {
+                accepted.notify_all()
+                let _ = done.wait_timeout(5_000_000_000u64)
+                std.sys.Net.close(move peer) ?? ()
+            }
+        }
+        defer {
+            done.notify_all()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+        }
+        let client_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SCC_LOOPBACK), port), Option.Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+        let peer_ready: bool = accepted.wait_timeout(5_000_000_000u64)
+        let nb_ok: bool = peer_ready && (try { std.sys.Net.set_nonblocking(client_fd, true)?; true } catch { std.sys.IoError { .. } => false })
+        if !nb_ok {
+            std.sys.Net.close(move client_fd) ?? ()
+            return false
+        }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+        for _i: u64 in 0u64..65_536u64 { chunk.push_byte(0x61u8) }
+        let did_fill: bool = scc_saturate_send_buffer(client_fd, chunk)
+        let body_vec: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+        for _i: u64 in 0u64..65_536u64 { body_vec.push(0x62u8) }
+        let req: ClientRequest = ClientRequest.post("http://127.0.0.1:$port/upload")
+            .with_bytes_body(move body_vec)
+            .with_timeout(scc_long_timeout())
+        let cancel_at: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let (got, elapsed): (bool, u64) = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let canceler = fork {
+                if scc_wait_for_poll(shared, 1u64, tok) {
+                    let _ = tok.wait_timeout(15_000_000u64)
+                    cancel_at.store(std.sys.Clock.now(), std.sync.Ordering.Release)
+                    tok.cancel()
+                }
+            }
+            let r: bool = provide { SccSpyNet, SccSpyPoll } {
+                try {
+                    let s: HttpStream = HttpStream.open_fd_with_cancel(move client_fd, req, StreamConfig.default(), tok)?
+                    HttpStream.close(move s)
+                    false
+                } catch {
+                    err => scc_is_cancelled(err),
+                }
+            }
+            let woke: u64 = std.sys.Clock.now()
+            let tc: u64 = cancel_at.load(std.sync.Ordering.Acquire)
+            let wdt: u64 = if tc > 0u64 && woke >= tc { woke - tc } else { 0u64 }
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+            (r, wdt)
+        }
+        (did_fill, got, elapsed)
+    }
+    let (saw_none, max_to, saw_writable): (bool, u64, bool) = SccSpy.poll_timeout_stats()
+    filled && ok && dt < SCC_WAKE_LIMIT_NS
+        && SccSpy.net_counts().1 == 1u64
+        && SccSpy.poll_counts().0 == 1u64 && SccSpy.poll_counts().1 == 1u64
+        && saw_writable && !saw_none && max_to > STREAM_CANCEL_SLICE_NS
+}
+
+test "stream client cancels before read, during header read, connect, and blocked write without leaking FDs" {
+    // Native-only: `scope_watches`/`scope_cancelled` are false under VM fibers (`std.rt` is sealed).
+    if std.perf.steps() != 0u64 { return }
+    provide { SccSpyMem, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, TlsNone, LiteralLookup } {
+        provide { SccBaseNetFwd, SccBasePollFwd } {
+            assert scc_case_pre_cancel_before_read()?
+            assert scc_case_cancel_during_header_read()?
+            assert scc_case_cancel_during_connect()?
+            assert scc_case_cancel_during_blocked_write()?
+        }
+    }
+}
+
+@derive(Copy)
+priv enum SccWaitOutcome {
+    Empty,
+    Ready,
+    Eintr,
+}
+
+@derive(Copy)
+priv struct SccDetPollState {
+    waits: u64 = 0u64,
+    last_timeout: Option<u64> = Option.None,
+    outcome: SccWaitOutcome = SccWaitOutcome.Empty,
+    advance_ns: u64 = 0u64,
+    use_gate: bool = false,
+    gate: u8 = 0u8,
+}
+
+priv fn scc_det_gate_get(state: std.sync.Shared<std.sync.Mutex<SccDetPollState>>) -> u8 {
+    std.sync.Shared.with_mutex<SccDetPollState, u8>(state, |mut st: SccDetPollState| -> u8 { st.gate })
+}
+
+priv fn scc_det_gate_set(state: std.sync.Shared<std.sync.Mutex<SccDetPollState>>, v: u8) {
+    std.sync.Shared.with_mutex<SccDetPollState, ()>(state, |mut st: SccDetPollState| -> () { st.gate = v })
+}
+
+priv shareable service SccDetPollCtrl {
+    fn share_state() -> std.sync.Shared<std.sync.Mutex<SccDetPollState>>;
+    fn configure(outcome: SccWaitOutcome, advance_ns: u64, use_gate: bool);
+    fn on_wait(timeout_ns: Option<u64>) -> (SccWaitOutcome, u64);
+    fn stats() -> (u64, Option<u64>);
+}
+
+priv layer SccDetPollCtrlMem: SccDetPollCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<SccDetPollState>> = std.sync.Shared.new_mutex<SccDetPollState>(SccDetPollState {})
+
+    fn share_state() -> std.sync.Shared<std.sync.Mutex<SccDetPollState>> {
+        std.sync.Shared.share<std.sync.Mutex<SccDetPollState>>(state)
+    }
+
+    fn configure(outcome: SccWaitOutcome, advance_ns: u64, use_gate: bool) {
+        std.sync.Shared.with_mutex<SccDetPollState, ()>(state, |mut st: SccDetPollState| -> () {
+            st.waits = 0u64
+            st.last_timeout = Option.None
+            st.outcome = outcome
+            st.advance_ns = advance_ns
+            st.use_gate = use_gate
+            st.gate = 0u8
+        })
+    }
+
+    fn on_wait(timeout_ns: Option<u64>) -> (SccWaitOutcome, u64) {
+        let (outcome, advance_ns, gated): (SccWaitOutcome, u64, bool) =
+            std.sync.Shared.with_mutex<SccDetPollState, (SccWaitOutcome, u64, bool)>(
+                state,
+                |mut st: SccDetPollState| -> (SccWaitOutcome, u64, bool) {
+                    st.waits += 1u64
+                    st.last_timeout = timeout_ns
+                    let fire: bool = st.use_gate && st.gate == 0u8
+                    if fire { st.gate = 1u8 }
+                    (st.outcome, st.advance_ns, fire)
+                },
+            )
+        if gated {
+            while scc_det_gate_get(state) == 1u8 { () }
+        }
+        (outcome, advance_ns)
+    }
+
+    fn stats() -> (u64, Option<u64>) {
+        std.sync.Shared.with_mutex<SccDetPollState, (u64, Option<u64>)>(state, |mut st: SccDetPollState| -> (u64, Option<u64>) {
+            (st.waits, st.last_timeout)
+        })
+    }
+}
+
+priv layer SccDetPoll: std.sys.Poll needs { SccBasePoll, SccDetPollCtrl, std.sys.Clock.TestControl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { SccBasePoll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { SccBasePoll.register(mut p, fd, token, interest)? }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { SccBasePoll.modify(mut p, fd, token, interest)? }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { SccBasePoll.deregister(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let _ = SccBasePoll.wait(mut p, mut out, timeout_ns)?
+        let (outcome, advance_ns): (SccWaitOutcome, u64) = SccDetPollCtrl.on_wait(timeout_ns)
+        if advance_ns > 0u64 {
+            std.sys.Clock.Test.advance(std.time.nanos(advance_ns))
+        }
+        match outcome {
+            SccWaitOutcome.Empty => 0u64,
+            SccWaitOutcome.Ready => 1u64,
+            SccWaitOutcome.Eintr => fail std.sys.io_of(std.os.EINTR, "det-eintr"),
+        }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { SccBasePoll.close(mut p)? }
+}
+
+priv fn scc_run_gated_wait_case(
+    outcome: SccWaitOutcome,
+    advance_ns: u64,
+    timeout: ClientTimeout,
+    use_token: bool,
+) -> (bool, bool, u64, Option<u64>)
+    needs { ScNetCtrl, SccDetPollCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks } {
+    ScNetCtrl.reset()
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+    ScNetCtrl.push_recv(ScNetStep.Data { text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" })
+    ScNetCtrl.push_recv(ScNetStep.Eagain)
+    ScNetCtrl.push_recv(ScNetStep.Data { text: "2\r\nno\r\n0\r\n\r\n" })
+    SccDetPollCtrl.configure(outcome, advance_ns, true)
+    let shared: std.sync.Shared<std.sync.Mutex<SccDetPollState>> = SccDetPollCtrl.share_state()
+    let req: ClientRequest = ClientRequest.get("http://api.example.test/det").with_timeout(timeout)
+    let res: (bool, bool, u64, Option<u64>) = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let canceler = fork {
+            loop (spins: u64 = 0u64) {
+                if scc_det_gate_get(shared) != 0u8 || spins >= 2_000u64 { break }
+                let _ = tok.wait_timeout(1_000_000u64)
+                continue(spins + 1u64)
+            }
+            if scc_det_gate_get(shared) == 1u8 {
+                tok.cancel()
+                scc_det_gate_set(shared, 2u8)
+            } else {
+                scc_det_gate_set(shared, 3u8)
+            }
+        }
+        let watched: bool = std.tasks.scope_watches(tok)
+        let ok_case: bool = try {
+            let stream: HttpStream = HttpStream.open_fd(std.os.from_raw(401i32), req, StreamConfig.default())?
+            defer HttpStream.close(move stream)
+            let got: bool = try {
+                if use_token {
+                    let _ = stream.next_chunk_with_cancel(tok)?
+                } else {
+                    let _ = stream.next_chunk()?
+                }
+                false
+            } catch {
+                err => scc_is_cancelled(err),
+            }
+            got && stream.is_closed() && stream.is_done() && ScNetCtrl.counts().1 == 1u64
+        } catch { ClientError.Request { .. } | ClientError.Response { .. } => false }
+        scc_det_gate_set(shared, 3u8)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+        let (waits, last_to): (u64, Option<u64>) = SccDetPollCtrl.stats()
+        (watched, ok_case, waits, last_to)
+    }
+    std.sync.Shared.release_mutex<SccDetPollState>(move shared)
+    res
+}
+
+test "stream client Poll.Test mid-wait cancel beats timeout, readiness, and EINTR" {
+    // Native-only: `scope_watches`/`scope_cancelled` are false under VM fibers (`std.rt` is sealed).
+    if std.perf.steps() != 0u64 { return }
+    provide { ScNetCtrlMem, SccDetPollCtrlMem, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Poll.Test, TlsNone } {
+        provide { SccBasePollFwd } {
+            provide { ScMockNet, SccDetPoll } {
+                // 1. Cancel during empty wait + simultaneous deadline expiry returns Cancelled (not Timeout).
+                let (w1, ok1, waits1, to1): (bool, bool, u64, Option<u64>) =
+                    scc_run_gated_wait_case(SccWaitOutcome.Empty, SCC_LONG_MS * 1_000_000u64, scc_long_timeout(), true)
+                assert w1 && ok1 && waits1 == 1u64 && to1 == Option.Some(SCC_LONG_MS * 1_000_000u64)
+
+                // 2. No deadline (idle_ms == 0, total_ms == 0): watched token passes Option.None (no 50 ms slice).
+                let (w2, ok2, waits2, to2): (bool, bool, u64, Option<u64>) =
+                    scc_run_gated_wait_case(SccWaitOutcome.Empty, 0u64, scc_no_timeout(), true)
+                assert w2 && ok2 && waits2 == 1u64 && to2 is Option.None
+
+                // 3. Cancel beats simultaneous ready > 0 wake (never delivers follow-up recv).
+                let (_, ok3, waits3, _): (bool, bool, u64, Option<u64>) =
+                    scc_run_gated_wait_case(SccWaitOutcome.Ready, 0u64, scc_long_timeout(), true)
+                assert ok3 && waits3 == 1u64
+
+                // 4. Cancel beats EINTR wake + simultaneous deadline expiry.
+                let (_, ok4, waits4, _): (bool, bool, u64, Option<u64>) =
+                    scc_run_gated_wait_case(SccWaitOutcome.Eintr, SCC_LONG_MS * 1_000_000u64, scc_long_timeout(), true)
+                assert ok4 && waits4 == 1u64
+
+                // 5. Ambient scope cancel on plain next_chunk() passes Option.None and beats ready > 0.
+                let (_, ok5, waits5, to5): (bool, bool, u64, Option<u64>) =
+                    scc_run_gated_wait_case(SccWaitOutcome.Ready, 0u64, scc_no_timeout(), false)
+                assert ok5 && waits5 == 1u64 && to5 is Option.None
+            }
+        }
+    }
+}
+
+test "stream client slice logic covers unwatched fallback, full deadlines, and VM fibers" {
+    provide { ScNetCtrlMem, SccDetPollCtrlMem, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, std.sys.Poll.Test, TlsNone } {
+        provide { SccBasePollFwd } {
+            provide { ScMockNet, SccDetPoll } {
+                std.sys.Clock.Test.reset()
+                std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+                let url: str = "http://api.example.test/slice"
+                let long_dl: Option<StreamDeadline> = Option.Some(StreamDeadline { at_ns: SCC_LONG_MS * 1_000_000u64, phase: TimeoutPhase.Idle })
+                let huge_dl: Option<StreamDeadline> = Option.Some(StreamDeadline { at_ns: std.u64.MAX, phase: TimeoutPhase.Idle })
+
+                // Direct slice_for_cancel contract (covers unwatched tokens and VM fibers even natively).
+                assert stream_wait_slice(long_dl, true, Method.Get, url)? == Option.Some(STREAM_CANCEL_SLICE_NS)
+                assert stream_wait_slice(Option.None, true, Method.Get, url)? == Option.Some(STREAM_CANCEL_SLICE_NS)
+                assert stream_wait_slice(long_dl, false, Method.Get, url)? == Option.Some(SCC_LONG_MS * 1_000_000u64)
+                assert stream_wait_slice(Option.None, false, Method.Get, url)? is Option.None
+                assert stream_wait_slice(huge_dl, false, Method.Get, url)? == Option.Some(FETCH_WAIT_SLICE_NS)
+
+                // End-to-end Poll.Test slice width under Tasks.Deterministic (native: watched -> 60 s; VM: unwatched -> 50 ms).
+                ScNetCtrl.reset()
+                ScNetCtrl.push_recv(ScNetStep.Data { text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" })
+                ScNetCtrl.push_recv(ScNetStep.Eagain)
+                SccDetPollCtrl.configure(SccWaitOutcome.Empty, SCC_LONG_MS * 1_000_000u64, false)
+                let req: ClientRequest = ClientRequest.get(url).with_timeout(scc_long_timeout())
+                let (watched, timed_out, waits, last_to, closes): (bool, bool, u64, Option<u64>, u64) = scope {
+                    let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    let w: bool = std.tasks.scope_watches(tok)
+                    let stream: HttpStream = HttpStream.open_fd_with_cancel(std.os.from_raw(402i32), req, StreamConfig.default(), tok)?
+                    let to_err: bool = try {
+                        let _ = stream.next_chunk_with_cancel(tok)?
+                        false
+                    } catch {
+                        err => err is ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Idle }, .. },
+                    }
+                    HttpStream.close(move stream)
+                    let (n, lt): (u64, Option<u64>) = SccDetPollCtrl.stats()
+                    (w, to_err, n, lt, ScNetCtrl.counts().1)
+                }
+                assert timed_out && waits == 1u64 && closes == 1u64
+                if watched {
+                    assert last_to == Option.Some(SCC_LONG_MS * 1_000_000u64)
+                } else {
+                    assert last_to == Option.Some(STREAM_CANCEL_SLICE_NS)
+                }
+            }
+        }
+    }
+}

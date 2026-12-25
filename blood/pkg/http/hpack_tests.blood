@@ -1,0 +1,416 @@
+namespace http
+
+priv fn hpack_hex(wire: str) -> std.bytes.Bytes fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = bytes.push_hex_decoded(wire)?
+    bytes
+}
+
+test "HPACK RFC 7541 C.4 Huffman requests share indices across all three blocks" {
+    let hp = Hpack {}
+    let a = hpack_hex("828684418cf1e3c2e5f23a6ba0ab90f4ff")?
+    let first = hp.decode(a.view_of())?
+    assert h2_text(first, ":authority")? == "www.example.com"
+    let b = hpack_hex("828684be5886a8eb10649cbf")?
+    let second = hp.decode(b.view_of())?
+    assert h2_text(second, "cache-control")? == "no-cache"
+    let c = hpack_hex("828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf")?
+    let third = hp.decode(c.view_of())?
+    assert h2_text(third, ":authority")? == "www.example.com"
+    assert h2_text(third, ":path")? == "/index.html"
+    assert h2_text(third, "custom-key")? == "custom-value"
+    assert hp.used == 164
+}
+
+test "HPACK rejects bad indices, forbidden size changes, overflow, EOS and noncanonical padding" {
+    for raw in ["80", "be", "3fe21f", "8220", "2120", "202020", "ff", "ffffffffffff7f",
+                "0084ffffffff00", "0081ff00", "00810000", "0082ffff", "00017805ff"] {
+        let wire = hpack_hex(raw)?
+        let hp = Hpack {}
+        assert (try hp.decode(wire.view_of())) is .Err(.Compression)
+    }
+}
+
+test "HPACK size reduction evicts the oldest entry; too many fields preserves subsequent inserts" {
+    let hp = Hpack {}
+    let small = hpack_hex("3f0340016101314001620132be")?
+    let fields = hp.decode(small.view_of())?
+    assert fields.len() == 3
+    assert fields[2].named("b")
+    assert hp.used == 34
+    let many = std.bytes.Bytes.new()
+    many.resize(129, 0x82)
+    many.push_bytes([0x40u8, 1, 'c', 1, '3'])
+    assert (try hp.decode(many.view_of())) is .Err(.ListTooLarge)
+    let last = hp.decode([0xbeu8])?
+    assert h2_text(last, "c")? == "3"
+    assert (try hp.decode([0xbfu8])) is .Err(.Compression)
+}
+
+test "HPACK preserves bounded dynamic-name inserts and limits their work across blocks" {
+    let name = std.text.repeat("x", 4063)
+    let prime = std.bytes.Bytes.new()
+    prime.push_byte(0x40)
+    hpack_put_str(mut prime, name)
+    hpack_put_str(mut prime, "a")
+    let hp = Hpack.new()
+    let first = hp.decode(prime.view_of())?
+    assert h2_text(first, name)? == "a"
+
+    let over = std.bytes.Bytes.new()
+    over.resize(129, 0x82)
+    over.push_bytes([0x7e, 1, 'b'])
+    assert (try hp.decode(over.view_of())) is .Err(.ListTooLarge)
+    let next = hp.decode([0xbe])?
+    assert h2_text(next, name)? == "b"
+
+    // A full indexed field is cheap to synchronize and does not mutate the table.
+    let indexed = std.bytes.Bytes.new()
+    indexed.resize(1024, 0xbe)
+    for _i in 0..16 {
+        assert (try hp.decode(indexed.view_of())) is .Err(.ListTooLarge)
+    }
+    let churn = std.bytes.Bytes.new()
+    for _i in 0..33 { churn.push_bytes([0x7e, 1, 'c']) }
+    assert (try hp.decode(churn.view_of())) is .Err(.ListTooLarge)
+    let invalid = hp.clone()
+    // Another reinsert exceeds the remaining credit. A synchronization-only decode refuses
+    // before allocating a copy of the indexed name.
+    let attempt: [u8; 3] = [0x7e, 1, 'd']
+    let allocs = std.perf.heap_allocs()
+    assert (try hp.decode_limits(attempt, 0, 0)) is .Err(.WorkLimit)
+    assert std.perf.heap_allocs() == allocs
+    let bad_index: [u8; 4] = [0x7f, 0, 1, 'd']
+    assert (try invalid.decode_limits(bad_index, 0, 0)) is .Err(.Compression)
+}
+
+test "HPACK zero-field limits accept leading size updates and reject late updates" {
+    let hp = Hpack.new()
+    let grpc = Hpack.new()
+    let scratch = std.bytes.Bytes.new()
+    let prime = b"\x40\x01x\x01a"
+    let _ = hp.decode(prime)?
+    let _ = grpc.decode(prime)?
+    assert hp.count == 1 && grpc.count == 1
+    let restore = b"\x20\x3f\xe1\x1f"
+    assert hp.decode_limits(restore, 0, 0)?.len() == 0
+    let (restored, _) = hpack_grpc_decode(mut grpc, restore, 0, 0, 1, false, mut scratch)?
+    assert restored.status_err_kind == H2_GRPC_ERR_H2_PROTOCOL
+    assert hp.count == 0 && hp.capacity == HPACK_LIMIT && grpc.count == 0 && grpc.capacity == HPACK_LIMIT
+
+    let _ = hp.decode(prime)?
+    let _ = grpc.decode(prime)?
+    assert hp.count == 1 && grpc.count == 1
+    assert hp.decode_limits(b"\x20", 0, 0)?.len() == 0
+    let (cleared, _) = hpack_grpc_decode(mut grpc, b"\x20", 0, 0, 3, false, mut scratch)?
+    assert cleared.status_err_kind == H2_GRPC_ERR_H2_PROTOCOL
+    assert hp.count == 0 && hp.capacity == 0 && grpc.count == 0 && grpc.capacity == 0
+    assert (try hp.decode_limits(b"\x82\x20", 0, 0)) is .Err(.Compression)
+    assert (try hpack_grpc_decode(mut grpc, b"\x82\x20", 0, 0, 5, false, mut scratch)) is .Err(.Compression)
+}
+
+test "HPACK static encoder preserves sensitive and opaque values across integer prefix boundaries" {
+    let secret = std.text.repeat("x", 255)
+    let fields: Vec<H2Field> = [
+        H2Field.new(":method", "GET"), H2Field.new("authorization", secret),
+        H2Field.new("x-bin", [0xfeu8, 0xff]),
+    ]
+    let out = std.bytes.Bytes.new()
+    hpack_encode(fields, true, mut out)
+    let hp = Hpack {}
+    let decoded = hp.decode(out.view_of())?
+    assert decoded.len() == 3
+    assert h2_text(decoded, "authorization")? == secret
+    assert decoded[1].never_index
+    assert decoded[2].value == [0xfeu8, 0xff]
+    assert hp.capacity == 0
+}
+
+/// Behavioral coverage of the zero-allocation skip path: past the field cap, unindexed literals
+/// are still validated in place (name index, Huffman padding), never decoded or cloned.
+test "HPACK validates unindexed literals past the field cap without materializing them" {
+    let hp = Hpack {}
+    let entry = hpack_hex("4001630133")?
+    let _ = hp.decode(entry.view_of())?
+    let many = std.bytes.Bytes.new()
+    many.resize(129, 0x82)
+    // Literal without indexing, dynamic name index 62 ("c"), value "v".
+    many.push_bytes([0x0fu8, 0x2fu8, 0x01u8, 'v'])
+    assert (try hp.decode(many.view_of())) is .Err(.ListTooLarge)
+
+    let bad_index = std.bytes.Bytes.new()
+    bad_index.resize(129, 0x82)
+    // Name index 64 is past the 61 static names plus the one dynamic entry.
+    bad_index.push_bytes([0x0fu8, 0x31u8, 0x01u8, 'v'])
+    let hp2 = Hpack {}
+    assert (try hp2.decode(bad_index.view_of())) is .Err(.Compression)
+
+    let bad_name = std.bytes.Bytes.new()
+    bad_name.resize(129, 0x82)
+    // Literal name is Huffman-coded with a non-zero final partial byte.
+    bad_name.push_bytes([0x00u8, 0x81u8, 0x00u8])
+    let hp3 = Hpack {}
+    assert (try hp3.decode(bad_name.view_of())) is .Err(.Compression)
+
+    let bad_value = std.bytes.Bytes.new()
+    bad_value.resize(129, 0x82)
+    // Static name ":authority", then a Huffman value with invalid padding.
+    bad_value.push_bytes([0x01u8, 0x81u8, 0x00u8])
+    let hp4 = Hpack {}
+    assert (try hp4.decode(bad_value.view_of())) is .Err(.Compression)
+}
+test "HPACK static table matches RFC 7541 and classification caches dynamic-entry facts" {
+    assert HPACK_STATIC_LEN == 61 && hpack_static_name(0) == ":authority" && hpack_static_name(60) == "www-authenticate"
+    assert hpack_static_value(1) == "GET" && hpack_static_value(2) == "POST" && hpack_static_value(15) == "gzip, deflate" && hpack_static_value(60) == ""
+    let p = hpack_classify(":path", "/svc/Method")
+    assert p.grpc_kind == H2_GK_PATH && p.path_valid && hpack_cached_path(p, "/svc/Method") == "/svc/Method"
+    let badp = hpack_classify(":path", "/foo")
+    assert badp.grpc_kind == H2_GK_PATH && !badp.path_valid && hpack_cached_path(badp, "/foo") == ""
+    let ct = hpack_classify("content-type", "application/grpc+proto")
+    assert ct.grpc_kind == H2_GK_CONTENT_TYPE_PROTO && ct.h2_valid_name && ct.h2_valid_value && !ct.h2_forbidden
+    assert hpack_classify("content-type", "application/grpc").grpc_kind == H2_GK_CONTENT_TYPE_GRPC
+    assert hpack_classify("content-type", "text/plain").grpc_kind == H2_GK_CONTENT_TYPE_BAD
+    let te = hpack_classify("te", "trailers")
+    assert te.grpc_kind == H2_GK_TE_TRAILERS && !te.h2_forbidden
+    let bad_te = hpack_classify("te", "gzip")
+    assert bad_te.grpc_kind == H2_GK_TE_BAD && bad_te.h2_forbidden
+    assert hpack_classify("connection", "keep-alive").h2_forbidden
+    let ae = hpack_classify("grpc-accept-encoding", "identity, gzip")
+    assert ae.grpc_kind == H2_GK_GRPC_ACCEPT_ENCODING && ae.accepts_gzip
+    assert !hpack_classify("grpc-accept-encoding", "identity").accepts_gzip
+    assert hpack_classify("user-agent", "ghz/0.114").grpc_kind == H2_GK_USER_AGENT
+    assert hpack_classify("content-length", "12").grpc_kind == H2_GK_CONTENT_LENGTH
+    let custom = hpack_classify("x-trace", "abc")
+    assert custom.grpc_kind == H2_GK_OTHER && !custom.is_pseudo && custom.h2_valid_name
+    let pseudo = hpack_classify(":method", "POST")
+    assert pseudo.is_pseudo && pseudo.grpc_kind == H2_GK_METHOD_POST && !pseudo.h2_valid_name
+}
+
+test "HPACK static index metadata matches full classifier for all 61 entries" {
+    for n: u64 in 1..=61 {
+        let name = hpack_static_name(n - 1)
+        let value = hpack_static_value(n - 1)
+        let a = hpack_classify(name, value)
+        let b = hpack_static_meta(n)
+        assert a.h2_valid_name == b.h2_valid_name
+        assert a.h2_valid_value == b.h2_valid_value
+        assert a.h2_forbidden == b.h2_forbidden
+        assert a.is_pseudo == b.is_pseudo
+        assert a.grpc_kind == b.grpc_kind
+        assert a.path_cacheable == b.path_cacheable
+        assert a.path_valid == b.path_valid
+        assert a.path_h2_ok == b.path_h2_ok
+        assert a.path_star == b.path_star
+        assert a.accepts_gzip == b.accepts_gzip
+        assert a.method_post == b.method_post
+        assert a.method_token_ok == b.method_token_ok
+        assert a.method_head == b.method_head
+        assert a.method_connect == b.method_connect
+        assert a.method_options == b.method_options
+        assert a.scheme_valid == b.scheme_valid
+        assert a.authority_valid == b.authority_valid
+        assert a.host_ok == b.host_ok
+        assert a.encoding_kind == b.encoding_kind
+        assert a.timeout_ns == b.timeout_ns
+        assert a.timeout_valid == b.timeout_valid
+        assert a.expect_kind == b.expect_kind
+        assert a.cl_valid == b.cl_valid
+        assert a.cl_value == b.cl_value
+    }
+}
+
+test "HPACK dynamic entry caches validation classification and cached path once" {
+    let block = std.bytes.Bytes.new()
+    hpack_put_int(mut block, 64, 63, 4)
+    hpack_put_str(mut block, "/svc/Method")
+    let hp = Hpack {}
+    let fields = hp.decode(block.view_of())?
+    assert fields.len() == 1 && hp.used == 32 + 5 + 11
+    if hp.entries[0] is .Some(entry) {
+        assert entry.meta.grpc_kind == H2_GK_PATH && entry.meta.path_valid && entry.cached_path == "/svc/Method"
+        assert entry.entry_size == 32 + 5 + 11 && entry.meta.is_pseudo
+    } else {
+        assert false
+    }
+    let ok = hp.decode_limits([0xbeu8], 4, 4096)?
+    assert ok.len() == 1 && ok[0].named(":path")
+}
+
+priv fn hp_t_push_lit_never(mut out: std.bytes.Bytes, name: [u8], val: [u8]) {
+    out.push_byte(0x10u8)
+    hpack_put_str(mut out, name)
+    hpack_put_str(mut out, val)
+}
+
+priv fn hp_t_grpc_block_with_encs(encs: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    hp_t_push_lit_never(mut b, b":method", b"POST")
+    hp_t_push_lit_never(mut b, b":scheme", b"http")
+    hp_t_push_lit_never(mut b, b":path", b"/svc/Echo")
+    hp_t_push_lit_never(mut b, b":authority", b"localhost")
+    hp_t_push_lit_never(mut b, b"content-type", b"application/grpc")
+    for e in encs {
+        let eb = std.bytes.of_str(e)
+        hp_t_push_lit_never(mut b, b"grpc-encoding", eb.view_of())
+    }
+    b
+}
+
+test "HPACK fast gRPC decode classifies duplicate valid grpc-encoding as Internal, first-invalid as Unimplemented" {
+    let hp = Hpack {}
+    let scratch = std.bytes.Bytes.new()
+
+    let b_dup_id = hp_t_grpc_block_with_encs(["identity", "identity"])
+    let (h1, _) = hpack_grpc_decode(mut hp, b_dup_id.view_of(), 64, 8192, 1, false, mut scratch)?
+    assert h1.status_err_kind == H2_GRPC_ERR_INTERNAL_DUP_ENC
+
+    let b_dup_mix = hp_t_grpc_block_with_encs(["gzip", "identity"])
+    let (h2, _) = hpack_grpc_decode(mut hp, b_dup_mix.view_of(), 64, 8192, 3, false, mut scratch)?
+    assert h2.status_err_kind == H2_GRPC_ERR_INTERNAL_DUP_ENC
+
+    let b_dup_valid_then_bad = hp_t_grpc_block_with_encs(["identity", "br"])
+    let (h3, _) = hpack_grpc_decode(mut hp, b_dup_valid_then_bad.view_of(), 64, 8192, 5, false, mut scratch)?
+    assert h3.status_err_kind == H2_GRPC_ERR_INTERNAL_DUP_ENC
+
+    let b_bad_then_valid = hp_t_grpc_block_with_encs(["br", "identity"])
+    let (h4, _) = hpack_grpc_decode(mut hp, b_bad_then_valid.view_of(), 64, 8192, 7, false, mut scratch)?
+    assert h4.status_err_kind == H2_GRPC_ERR_UNIMPL_ENC
+
+    let b_bad_one = hp_t_grpc_block_with_encs(["br"])
+    let (h5, _) = hpack_grpc_decode(mut hp, b_bad_one.view_of(), 64, 8192, 9, false, mut scratch)?
+    assert h5.status_err_kind == H2_GRPC_ERR_UNIMPL_ENC
+}
+
+test "HPACK static Vec tables match RFC 7541, isolate COW writes, and cover Huffman boundaries" {
+    // 1. All 61 static entries match and stay COW-isolated when mutated.
+    let hp = Hpack {}
+    for i in 0u64..61u64 {
+        let block: [u8; 1] = [(128u64 + i + 1u64).to_u8()]
+        let fs = hp.decode(block)?
+        assert fs.len() == 1u64
+        assert std.bytes.eq(fs[0].name.view_of(), hpack_static_name(i))
+        assert std.bytes.eq(fs[0].value.view_of(), hpack_static_value(i))
+        fs[0].name.push(33u8)
+        fs[0].value.push(33u8)
+        let fs2 = hp.decode(block)?
+        assert std.bytes.eq(fs2[0].name.view_of(), hpack_static_name(i))
+        assert std.bytes.eq(fs2[0].value.view_of(), hpack_static_value(i))
+    }
+
+    // 2. Max-expansion 5-bit code ('0' = 0b00000) across n=5 (8 out), n=40 (64 out), n=41 (65 out).
+    let z5: [u8; 5] = [0u8; 5]
+    let d5 = hpack_huffman(z5)?
+    assert d5.len() == 8u64 && d5[0] == 48u8 && d5[7] == 48u8
+    let z40: [u8; 40] = [0u8; 40]
+    let d40 = hpack_huffman(z40)?
+    assert d40.len() == 64u64 && d40[0] == 48u8 && d40[63] == 48u8
+    let zb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(41u64)
+    for _ in 0u64..40u64 { zb.push_byte(0u8) }
+    zb.push_byte(0x07u8) // 5 zero bits ('0') + 3 one-bit padding
+    let d41 = hpack_huffman(zb.view_of())?
+    assert d41.len() == 65u64 && d41[0] == 48u8 && d41[64] == 48u8
+
+    // 3. EOS (30 ones), 8-bit 0xff padding, and non-ones padding fail Compression (both small and >8).
+    let bad_eos: [u8; 4] = [0xffu8, 0xffu8, 0xffu8, 0xfcu8]
+    assert (try hpack_huffman(bad_eos)) is .Err(.Compression)
+    let bad_pad8: [u8; 1] = [0xffu8]
+    assert (try hpack_huffman(bad_pad8)) is .Err(.Compression)
+    let bad_pad_long: [u8; 9] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x05u8]
+    assert (try hpack_huffman(bad_pad_long)) is .Err(.Compression)
+    let bad_eos_long: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xfcu8, 0xffu8]
+    assert (try hpack_huffman(bad_eos_long)) is .Err(.Compression)
+}
+
+test "HPACK zeroize wipes fields, cached paths, table entries and Huffman buffers without COW" {
+    let f = H2Field.new("x-secret-name", "secret-value-bytes")
+    assert f.name.len() == 13u64 && f.value.len() == 18u64
+    hpack_zeroize_field(mut f)
+    assert f.name.len() == 0u64 && f.value.len() == 0u64
+
+    // Literal with incremental indexing using static name index 4 (:path) and value "/secret-path/item".
+    let path_hp = Hpack {}
+    let path_val = "/secret-path/item"
+    let blk = std.bytes.Bytes.new()
+    blk.push_byte(0x44u8)
+    blk.push_byte(path_val.len().to_u8())
+    blk.push_str(path_val)
+    let pfields = path_hp.decode(blk.view_of())?
+    assert pfields.len() == 1u64 && path_hp.count == 1u64
+    let allocs_before: u64 = std.perf.heap_allocs()
+    hpack_zeroize_field(mut pfields[0])
+    assert std.perf.heap_allocs() == allocs_before
+    assert pfields[0].name.len() == 0u64 && pfields[0].value.len() == 0u64
+    // Static RFC 7541 :path entry remains unmutated after wiping a field holding its static name.
+    let again = path_hp.decode([0x84u8])?
+    assert again.len() == 1u64 && std.bytes.eq(again[0].name.view_of(), b":path") && std.bytes.eq(again[0].value.view_of(), b"/")
+    let entry = HpackEntry {
+        field: H2Field.new(":path", "/long/secret/path/exceeding/inline/sso/slot"),
+        entry_size: 80u64,
+        gen: 1u64,
+        meta: HpackMeta {},
+        cached_path: std.text.repeat("s", 40),
+    }
+    assert entry.cached_path.len() == 40u64
+    hpack_zeroize_entry(mut entry)
+    assert entry.field.name.len() == 0u64 && entry.field.value.len() == 0u64 && entry.cached_path.len() == 0u64
+    hpack_zeroize(mut path_hp)
+    assert path_hp.count == 0u64 && path_hp.used == 0u64 && path_hp.head == 0u64 && path_hp.entries[0] is .None
+
+    let hp = Hpack {}
+    let small = hpack_hex("3f0340016101314001620132be")?
+    let fields = hp.decode(small.view_of())?
+    assert fields.len() == 3u64 && hp.count == 1u64 && hp.used == 34u64 && hp.head == 1u64
+    assert hp.entries[1] is .Some { .. }
+    hp.huff_name.push_bytes(b"huff-name-secret")
+    hp.huff_val.push_bytes(b"huff-val-secret")
+    hpack_zeroize(mut hp)
+    assert hp.count == 0u64 && hp.used == 0u64 && hp.head == 0u64
+    assert hp.entries[0] is .None && hp.entries[1] is .None
+    assert hp.huff_name.len() == 0u64 && hp.huff_val.len() == 0u64
+
+    let evict_hp = Hpack {}
+    let evicted = evict_hp.decode(small.view_of())?
+    assert evicted.len() == 3u64 && evict_hp.count == 1u64 && evict_hp.used == 34u64
+    let cleared = evict_hp.decode([0x20u8])?
+    assert cleared.len() == 0u64 && evict_hp.count == 0u64 && evict_hp.used == 0u64
+    assert evict_hp.entries[1] is .None
+    assert (try evict_hp.decode([0xbfu8])) is .Err(.Compression)
+}
+
+test "HPACK new constructs a fresh default decoder" {
+    let hp = Hpack.new()
+    assert hp.capacity == HPACK_LIMIT && hp.count == 0u64 && hp.used == 0u64
+    let block = hpack_hex("824001610131")?
+    let fields = hp.decode(block.view_of())?
+    assert fields.len() == 2u64
+    assert h2_text(fields, ":method")? == "GET"
+    assert h2_text(fields, "a")? == "1"
+    assert hp.count == 1u64
+    let indexed = hp.decode_limits([0xbeu8], 4u64, 128u64)?
+    assert indexed.len() == 1u64 && h2_text(indexed, "a")? == "1"
+    assert (try hp.decode_limits([0x82u8, 0x86u8], 1u64, 128u64)) is .Err(.ListTooLarge)
+}
+
+test "HPACK classification accepts unencoded brackets only in :path query strings" {
+    let ok_loc = hpack_classify(":path", "/items?location[directory]=/tmp/a")
+    assert ok_loc.grpc_kind == H2_GK_PATH && ok_loc.h2_valid_value && ok_loc.path_h2_ok
+    for good in ["/?a[0]=1", "/items?a[]=1&b[c]=%2F", "/items?a?b[0]=1"] {
+        let m = hpack_classify(":path", good)
+        assert m.h2_valid_value && m.path_h2_ok
+    }
+    for bad in ["/a[0]", "/a]b?c=1", "/items?a[0]=1#frag", "/items?a[0]=1 2", "/items?a[0]=%ZZ", "/items?a[0]=\\x", "/items?a[0]={x}"] {
+        assert !hpack_classify(":path", bad).path_h2_ok
+    }
+    assert !hpack_classify(":authority", "a[b]").authority_valid
+    assert !hpack_classify(":authority", "host?a[0]=1").authority_valid
+}
+
+test "h2_content_type_kind accepts OWS before semicolon on application/grpc" {
+    assert h2_content_type_kind(b"application/grpc ; charset=utf-8") == 1u8
+    assert h2_content_type_kind(b"application/grpc\t; charset=utf-8") == 1u8
+    assert h2_content_type_kind(b"application/grpc+proto ; charset=utf-8") == 2u8
+    assert h2_content_type_kind(b"application/grpc+ proto") == 0u8
+    assert h2_content_type_kind(b"application/grpc+\tproto ; charset=utf-8") == 0u8
+    assert h2_content_type_kind(b"application/grpc+proto\t; charset=utf-8") == 2u8
+    assert h2_content_type_kind(b"application/grpc +proto") == 0u8
+}

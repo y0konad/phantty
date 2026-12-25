@@ -1,0 +1,81 @@
+/// What every test file of the package shares: hex in, and bytes compared against hex. Vectors
+/// are quoted from their source as hex, so a test reads like the RFC it checks.
+namespace tls
+
+/// The bytes `s` spells in hex. A string that is not hex is a mistake in the test itself, and
+/// answers no bytes, which no vector expects.
+pub fn hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+pub fn hex12(s: str) -> [u8; 12] {
+    let v: Vec<u8> = hex(s)
+    array12(v.view_of())
+}
+
+pub fn hex16(s: str) -> [u8; 16] {
+    let v: Vec<u8> = hex(s)
+    array16(v.view_of())
+}
+
+pub fn hex32(s: str) -> [u8; 32] {
+    let v: Vec<u8> = hex(s)
+    array32(v.view_of())
+}
+
+/// Whether `got` is exactly the bytes `want` spells in hex.
+pub fn is_hex(got: [u8], want: str) -> bool {
+    let w: Vec<u8> = hex(want)
+    if w.len() != got.len { return false }
+    for i in 0..got.len { if got[i] != w[i] { return false } }
+    true
+}
+
+/// `is_hex` for a buffer.
+pub fn holds_hex(got: std.bytes.Bytes, want: str) -> bool {
+    is_hex(got.view_of(), want)
+}
+
+/// `is_hex` for 32 bytes held as an array.
+pub fn is_hex32(got: [u8; 32], want: str) -> bool {
+    let w: Vec<u8> = hex(want)
+    if w.len() != 32 { return false }
+    for i: u64 in 0..32 { if got[i] != w[i] { return false } }
+    true
+}
+
+/// A buffer holding the bytes `s` spells in hex.
+pub fn hex_bytes(s: str) -> std.bytes.Bytes {
+    let v: Vec<u8> = hex(s)
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0..v.len() { out.push_byte(v[i]) }
+    out
+}
+
+test "hex helpers read and compare bytes" {
+    let v: Vec<u8> = hex("00017f80ff")
+    assert v.len() == 5
+    assert v[0] == 0
+    assert v[2] == 0x7f
+    assert v[4] == 0xff
+    {
+        assert is_hex(v.view_of(), "00017f80ff")
+        assert is_hex(v.view_of(), "00017F80FF")
+        assert !is_hex(v.view_of(), "00017f80fe")
+        assert !is_hex(v.view_of(), "00017f80")
+    }
+    assert holds_hex(hex_bytes("c0ffee"), "c0ffee")
+    assert is_hex32(hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    assert hex12("000102030405060708090a0b")[11] == 0x0b
+    assert hex16("000102030405060708090a0b0c0d0e0f")[15] == 0x0f
+}
+
+priv fn array12(src: [u8]) -> [u8; 12] requires src.len == 12 {
+    let out: [u8; 12] = [0; 12]
+    for i: u64 in 0..12 { out[i] = src[i] }
+    out
+}
+
+priv fn array16(src: [u8]) -> [u8; 16] requires src.len == 16 {
+    let out: [u8; 16] = [0; 16]
+    for i: u64 in 0..16 { out[i] = src[i] }
+    out
+}

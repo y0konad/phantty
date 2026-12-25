@@ -1,0 +1,899 @@
+namespace http
+
+/// `s`'s bytes in a buffer, as a connection's read leaves them.
+priv fn raw_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    b.push_str(s)
+    b
+}
+
+/// What `next_request` makes of `s`, taking bodies up to `max_body`.
+priv fn parsed(s: str, max_body: u64) -> Parsed {
+    let raw = raw_of(s)
+    let scan: u64 = 0
+    next_request(raw.view_of(), mut scan, max_body)
+}
+
+priv fn bytes_eq_str(b: std.bytes.Bytes, want: str) -> bool {
+    if b.len() != want.len {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i < want.len {
+                if b.byte(i) == want.byte(i) {
+                    continue(i + 1)
+                } else {
+                    break false
+                }
+            } else {
+                break true
+            }
+        }
+    }
+}
+
+priv fn span_eq_str(rx: [u8], sp: std.bytes.Span, want: str) -> bool {
+    let off: u64 = sp.off.to_u64()
+    let len: u64 = sp.len.to_u64()
+    if len != want.len || off + len > rx.len {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i < len {
+                if rx[off + i] == want.byte(i) {
+                    continue(i + 1)
+                } else {
+                    break false
+                }
+            } else {
+                break true
+            }
+        }
+    }
+}
+
+/// `0` when `s` is a whole request, `1` when it needs more bytes, else the status it is refused
+/// with.
+priv fn reject_code(s: str) -> u16 {
+    match parsed(s, 1024) {
+        Parsed.Whole { req: _ } => 0,
+        Parsed.More => 1,
+        Parsed.Refused { status, at: _ } => status,
+    }
+}
+
+test "word loads and swar find byte" {
+    let raw = raw_of("0123456789abcdefXYZ!")
+    {
+        let b: [u8] = raw.view_of()
+        let le32: u32 = std.bytes.load_u32_le(b, 1)
+        let le64: u64 = std.bytes.load_u64_le(b, 2)
+        let ok_words: bool = le32 == 0x3433_3231 && le64 == 0x3938_3736_3534_3332
+        let ok_hits: bool = std.bytes.find_byte(b, 0, b.len, 48) == 0
+            && std.bytes.find_byte(b, 0, b.len, 56) == 8
+            && std.bytes.find_byte(b, 3, b.len, 97) == 10
+            && std.bytes.find_byte(b, 0, b.len, 33) == 19
+            && std.bytes.find_byte(b, 0, b.len, 63) == b.len
+            && std.bytes.find_byte(b, 7, 7, 55) == 7
+        assert ok_words
+        assert ok_hits
+    }
+}
+
+priv fn method_round_trip(method: Method, token: str, attr: str) -> bool {
+    let name = http.method_name(method)
+    let raw = raw_of(name.concat(" /"))
+    let after: u64 = 0
+    {
+        let rx: [u8] = raw.view_of()
+        try {
+            let got = http.parse_method(rx, rx.len, mut after)?
+            name == token && got == method && after == token.len + 1
+                && http.derive.method_named(attr) is Option.Some { value } && value == method
+        } catch { http.Rejected { .. } => false }
+    }
+}
+
+test "method tokens round trip on the wire and in route attributes" {
+    assert method_round_trip(Method.Get, "GET", "gEt")
+    assert method_round_trip(Method.Head, "HEAD", "heAd")
+    assert method_round_trip(Method.Post, "POST", "pOsT")
+    assert method_round_trip(Method.Put, "PUT", "puT")
+    assert method_round_trip(Method.Delete, "DELETE", "deLEte")
+    assert method_round_trip(Method.Patch, "PATCH", "PatCH")
+    assert method_round_trip(Method.Options, "OPTIONS", "OptionS")
+    assert method_round_trip(Method.Connect, "CONNECT", "CoNnEcT")
+    assert method_round_trip(Method.Trace, "TRACE", "tRaCe")
+    assert http.derive.method_named("GET ") is Option.None
+}
+
+priv fn method_rejected(text: str, end: u64, status: u16, at: u64) -> bool {
+    let raw = raw_of(text)
+    let after: u64 = 17
+    try {
+        http.parse_method(raw.view_of(), end, mut after)?
+        false
+    } catch { http.Rejected { status: got, at: pos } => got == status && pos == at && after == 17 }
+}
+
+test "method token boundaries and rejection offsets" {
+    assert method_rejected("Options ", 8, 501, 0)
+    assert method_rejected("OPTIONSX ", 9, 501, 0)
+    assert method_rejected("POST/ ", 6, 400, 4)
+    assert method_rejected("OPTIONS ", 7, 400, 0)
+    assert method_rejected("Connect ", 8, 501, 0)
+    assert method_rejected("CONNECTX ", 9, 501, 0)
+    assert method_rejected("CONNECT ", 7, 400, 0)
+    assert method_rejected("Trace ", 6, 501, 0)
+    assert method_rejected("TRACEX ", 7, 501, 0)
+    assert method_rejected("TRACE ", 5, 400, 0)
+    assert method_rejected("GET ", 3, 400, 0)
+    assert method_rejected(" /", 2, 400, 0)
+}
+
+/// Whether `rx` starts with the POST and then the HTTP/1.0 GET that "methods headers and keep
+/// alive" sends, each read as sent.
+priv fn post_then_get(rx: [u8]) -> bool {
+    let scan: u64 = 0
+    if next_request(rx, mut scan, 1024) is Parsed.Whole { req } {
+        let rest: [u8] = rx[req.body.off.to_u64() + req.body.len.to_u64()..rx.len]
+        let scan2: u64 = 0
+        if next_request(rest, mut scan2, 1024) is Parsed.Whole { req: req2 } {
+            try {
+                let h_host: std.bytes.Span = http.header(rx, req.head, "HOST")?
+                let h_tag: std.bytes.Span = http.header(rx, req.head, "x-tag")?
+                let miss: bool = try {
+                    http.header(rx, req.head, "missing")?
+                    false
+                } catch {
+                    NotFound {} => true,
+                }
+                req.head.method.eq(http.Method.Post)
+                    && http.target(rx, req.head) == "/api/todos?x=1"
+                    && http.path(rx, req.head) == "/api/todos"
+                    && http.path(rest, req2.head) == "/next"
+                    && req.head.minor == 1
+                    && req.head.header_count == 3
+                    && req.head.content_length == 11
+                    && req.head.keep_alive
+                    && span_eq_str(rx, h_host, "example.com")
+                    && span_eq_str(rx, h_tag, "alpha beta")
+                    && span_eq_str(rx, req.body, "hello world")
+                    && miss
+                    && req2.head.method.eq(http.Method.Get)
+                    && req2.head.minor == 0
+                    && req2.head.keep_alive
+            } catch {
+                NotFound {} => false,
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+test "methods headers and keep alive" {
+    let raw = raw_of("POST /api/todos?x=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 11\r\nX-Tag: \talpha beta \r\n\r\nhello worldGET /next HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    let ok1: bool = post_then_get(raw.view_of())
+    let m_ok: bool = reject_code("HEAD / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, close\r\n\r\n") == 0
+        && reject_code("PUT /a HTTP/1.1\r\nHost: x\r\n\r\n") == 0
+        && reject_code("DELETE /a HTTP/1.1\r\nHost: x\r\n\r\n") == 0
+        && reject_code("PATCH /a HTTP/1.1\r\nHost: x\r\n\r\n") == 0
+        && reject_code("OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n") == 0
+    assert ok1
+    assert m_ok
+}
+
+/// Whether `full`, a request whose head ends at `head_end`, is `More` with a scan that only
+/// moves forward at every length from 1 byte up, cutting after `step1` then `step2` more bytes
+/// in turn, and at its full length parses as `expected`.
+priv fn waits_then_parses(full: [u8], head_end: u64, step1: u64, step2: u64, max_body: u64, expected: Parsed) -> bool {
+    let scan: u64 = 0
+    loop (cut: u64 = 1, toggle: bool = false, prev_scan: u64 = 0) {
+        if cut < full.len {
+            let waiting: bool = next_request(full[0..cut], mut scan, max_body) is Parsed.More
+            let mono: bool = scan >= prev_scan && (cut < head_end || scan == head_end - 4)
+            let delta: u64 = if toggle { step2 } else { step1 }
+            let next_cut: u64 = if cut + delta < full.len { cut + delta } else { full.len }
+            if waiting && mono {
+                continue(next_cut, !toggle, scan)
+            } else {
+                break false
+            }
+        } else {
+            break next_request(full, mut scan, max_body) == expected
+        }
+    }
+}
+
+test "incremental split head and body" {
+    let raw = raw_of("POST /items HTTP/1.1\r\nHost: loc\r\nContent-Length: 6\r\n\r\nabcdef")
+    {
+        let full: [u8] = raw.view_of()
+        let whole_scan: u64 = 0
+        let expected: Parsed = next_request(full, mut whole_scan, 64)
+        assert expected is Parsed.Whole { req } && span_eq_str(full, req.body, "abcdef") && req.head.content_length == 6
+        assert waits_then_parses(full, full.len - 6, 1, 1, 64, expected)
+    }
+}
+
+test "smuggling and malformed rejections" {
+    let ok_smuggle: bool = reject_code("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n") == 501
+        && reject_code("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n1234") == 400
+        && reject_code("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n1234") == 400
+        && reject_code("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n12345") == 400
+        && reject_code("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n1234") == 0
+    let ok_malformed: bool = reject_code("PURGE / HTTP/1.1\r\n\r\n") == 501
+        && reject_code("G@T / HTTP/1.1\r\n\r\n") == 400
+        && reject_code("GET  HTTP/1.1\r\n\r\n") == 400
+        && reject_code("GET /bad path HTTP/1.1\r\n\r\n") == 400
+        && reject_code("GET / HTTP/2.0\r\n\r\n") == 505
+        && reject_code("GET / HTTP/1.1\nHost: a\r\n\r\n") == 400
+        && reject_code("GET / HTTP/1.1\r\nHost : a\r\n\r\n") == 400
+        && reject_code("GET / HTTP/1.1\r\n: a\r\n\r\n") == 400
+        && reject_code("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +3\r\n\r\nabc") == 400
+        && reject_code("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999999999999\r\n\r\n") == 400
+        && reject_code("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2048\r\n\r\n") == 413
+    let ok_limits: bool = provide { Arena } {
+        let big: [u8] = std.slice.new<u8>(8193, 65)
+        let s1: u64 = 0
+        let r_big: bool = next_request(big, mut s1, 64) == Parsed.Refused { status: 431, at: 8192 }
+        let many: str = "GET / HTTP/1.1\r\n"
+        for _i: u64 in 0..33 {
+            many = many.concat("X-H: 1\r\n")
+        }
+        many = many.concat("\r\n")
+        r_big && reject_code(many) == 431
+    }
+    assert ok_smuggle
+    assert ok_malformed
+    assert ok_limits
+}
+
+/// A chunked request head names its framing instead of a length, and the body decodes whole,
+/// waits for its final chunk, and is capped by its decoded bytes.
+/// A chunked request head names its framing instead of a length, so a server can answer for it;
+/// the length-only route framer still refuses it rather than route an encoded body.
+test "a chunked request head names its framing, and the route framer refuses it" {
+    let ok: bool = {
+        let raw = raw_of("POST /api/merge HTTP/1.1\r\nHost: loc\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+        let all: [u8] = raw.view_of()
+        let scan: u64 = 0
+        try {
+            let end = http.scan_head(all, mut scan)?
+            let head = http.parse_head(all, end)?
+            head.chunked && head.content_length == 0 && reject_code("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n") == 501
+        } catch { NotFound {} => false, http.Rejected { .. } => false }
+    }
+    assert ok
+}
+
+/// Every precomputed status line carries its own code and a phrase, so `reason` (derived from
+/// it) and the line agree.
+test "status lines match their codes" {
+    let ok: bool = true
+    for code: u64 in 100..600 {
+        let status: u16 = code.to_u16()
+        let line: str = http.status_line(status)
+        if line.len > 0 {
+            let digits_ok: bool = line.byte(9) == 48 + (code / 100).to_u8()
+                && line.byte(10) == 48 + (code / 10 % 10).to_u8()
+                && line.byte(11) == 48 + (code % 10).to_u8()
+            ok = ok && digits_ok && line.starts_with("HTTP/1.1 ") && line.byte(12) == 32
+                && http.reason(status).len + 15 == line.len
+        }
+    }
+    assert ok
+    assert http.reason(200) == "OK"
+    assert http.status_line(412) == "HTTP/1.1 412 Precondition Failed\r\n"
+    assert http.reason(412) == "Precondition Failed"
+    assert http.status_line(416) == "HTTP/1.1 416 Range Not Satisfiable\r\n"
+    assert http.reason(416) == "Range Not Satisfiable"
+    assert http.reason(505) == "HTTP Version Not Supported"
+    assert http.status_line(599) == ""
+}
+
+/// Whether the `Date` line for `ns` nanoseconds after the epoch is `want`.
+priv fn date_is(ns: i64, want: str) -> bool {
+    let date: [u8; 37] = http.date_header(std.time.Timestamp { ns })
+    want.len == 37 && (for i: u64 in 0..37 { if date[i] != want.byte(i) { break false } } else { true })
+}
+
+test "the date header is IMF-fixdate" {
+    assert date_is(0, "Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n")
+    assert date_is(1793661304000000000, "Date: Mon, 02 Nov 2026 23:15:04 GMT\r\n")
+}
+
+/// At `tx6.len = start6 + 100005`: a 6-digit body (100,005 bytes) fills the length slot exactly.
+test "responses are framed in place, by hand and from an answer alike" {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let tx6: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100200)
+    provide { Arena } {
+        let date: [u8] = std.slice.new<u8>(37, 0)
+        let nov2: [u8; 37] = http.date_header(std.time.Timestamp { ns: 1793661304000000000 })
+        for i: u64 in 0..37 {
+            date[i] = nov2[i]
+        }
+        let no_date: [u8] = std.slice.new<u8>(0, 0)
+        let r1: http.ResponseWriter = http.begin_response(mut tx, 200, date)
+        assert http.push_header(mut tx, r1, "Content-Type", "text/plain")
+        let b1: http.ResponseBody = http.begin_body(mut tx, move r1)
+        tx.push_str("hello")
+        http.end_response(mut tx, move b1)
+        write_response(mut tx, Response { status: 201, content_type: "text/plain", headers: "", body: Body.Text("pong") }, no_date, true, BodyMode.Full)
+
+        let r6: http.ResponseWriter = http.begin_response(mut tx6, 200, no_date)
+        let b6: http.ResponseBody = http.begin_body(mut tx6, move r6)
+        let start6: u64 = tx6.len()
+        tx6.resize(start6 + 100005, 0u8)
+        tx6.set(start6, 90)
+        tx6.set(start6 + 100004, 89)
+        http.end_response(mut tx6, move b6)
+    }
+    assert bytes_eq_str(tx, "HTTP/1.1 200 OK\r\nDate: Mon, 02 Nov 2026 23:15:04 GMT\r\nContent-Type: text/plain\r\nContent-Length:      5\r\n\r\nhelloHTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 4\r\n\r\npong")
+    let head6: str = "HTTP/1.1 200 OK\r\nContent-Length: 100005\r\n\r\n"
+    assert tx6.len() == head6.len + 100005 && tx6.byte(head6.len) == 90 && tx6.byte(head6.len + 100004) == 89
+    assert http.reason(404) == "Not Found" && http.reason(599) == ""
+}
+
+/// A request split into packets of alternating sizes `step1` and `step2` waits (`More`) with a
+/// monotone scan until the last byte, then parses exactly as the whole message does.
+priv fn split_matches_whole(step1: u64, step2: u64, blen: u64) -> bool {
+    let msg: str = "POST /api/todos?item=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Check: swar-fast-scan\r\nContent-Length: "
+    msg.push_u64(blen)
+    msg = msg.concat("\r\n\r\n")
+    let head_end: u64 = msg.len
+    for i in 0..blen {
+        msg = msg.concat(std.text.from_scalar(97 + (i % 26).to_u32()))
+    }
+    let raw = raw_of(msg)
+    {
+        let full: [u8] = raw.view_of()
+        let scan_whole: u64 = 0
+        let expected: Parsed = next_request(full, mut scan_whole, 128)
+        expected is Parsed.Whole { req: _ } && waits_then_parses(full, head_end, step1, step2, 128, expected)
+    }
+}
+
+test "uneven packet splits match a single pass" {
+    assert split_matches_whole(1, 19, 0)
+    assert split_matches_whole(19, 1, 32)
+    assert split_matches_whole(7, 3, 5)
+    assert split_matches_whole(13, 13, 26)
+    assert split_matches_whole(2, 11, 1)
+}
+
+/// A pipelined stream of `burst` requests (every other one a POST with a body when `mix_post`,
+/// the last saying `Connection: close`) frames one request at a time and answers each in place.
+priv fn burst_frames_and_encodes(burst: u64, mix_post: bool) -> bool {
+    let stream: str = ""
+    for idx in 0..burst {
+        let close: str = if idx + 1 == burst { "Connection: close\r\n" } else { "" }
+        if mix_post && idx % 2 == 1 {
+            stream = stream.concat("POST /submit HTTP/1.1\r\nHost: loc\r\nContent-Length: 4\r\n")
+            stream = stream.concat(close.concat("\r\ndata"))
+        } else {
+            stream = stream.concat("GET /plaintext HTTP/1.1\r\nHost: loc\r\n")
+            stream = stream.concat(close.concat("\r\n"))
+        }
+    }
+    let raw = raw_of(stream)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    let parsed: u64 = provide { Arena } {
+        let rx: [u8] = raw.view_of()
+        let empty_date: [u8] = std.slice.new<u8>(0, 0)
+        loop (off: u64 = 0, count: u64 = 0) {
+            if off == rx.len {
+                break count
+            }
+            let scan: u64 = 0
+            if next_request(rx[off..rx.len], mut scan, 64) is Parsed.Whole { req } && req.head.keep_alive == (count + 1 < burst) {
+                let r: http.ResponseWriter = http.begin_response(mut tx, 200, empty_date)
+                let _ = http.push_header(mut tx, r, "Content-Type", "text/plain")
+                let b: http.ResponseBody = http.begin_body(mut tx, move r)
+                tx.push_str("ok")
+                http.end_response(mut tx, move b)
+                continue(off + req.body.off.to_u64() + req.body.len.to_u64(), count + 1)
+            } else {
+                break 0
+            }
+        }
+    }
+    let one: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length:      2\r\n\r\nok"
+    parsed == burst && tx.len() == burst * one.len
+}
+
+test "pipelined bursts frame and encode" {
+    assert loop (burst: u64 = 2) {
+        if burst > 8 {
+            break true
+        } else if burst_frames_and_encodes(burst, false) && burst_frames_and_encodes(burst, true) {
+            continue(burst + 1)
+        } else {
+            break false
+        }
+    }
+}
+
+test "a parse names what it found: a whole request, more to come, or the status and byte at fault" {
+    assert parsed("GET / HTTP/1.1\r\nHost: x\r\n\r\n", 1024) is Parsed.Whole { req } && req.head.method == Method.Get && req.body == std.bytes.Span { off: 27, len: 0 }
+    assert parsed("", 1024) == Parsed.More
+    assert parsed("GET / HTTP/1.1\r\nHost: x\r\n", 1024) == Parsed.More
+    assert parsed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nab", 1024) == Parsed.More
+    assert parsed("PURGE / HTTP/1.1\r\n\r\n", 1024) == Parsed.Refused { status: 501, at: 0 }
+    assert parsed("GET /bad path HTTP/1.1\r\n\r\n", 1024) == Parsed.Refused { status: 400, at: 9 }
+    assert parsed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2048\r\n\r\n", 1024) == Parsed.Refused { status: 413, at: 50 }
+    assert parsed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2048\r\n", 1024) == Parsed.More
+}
+
+priv const HTTP_SAMPLE_ALPHABET: str = "GET POST /a HTTP/1.1\r\n:Content-Length: 0129Transfer-Encoding chunked\t"
+
+/// Arbitrary bytes, bare and followed by a blank line, come back as some `Parsed`, never a trap,
+/// and never ask for more once the blank line is there and no body is promised.
+priv fn never_traps(mut t: std.Tape, raw: [u8], cap: u64) -> bool {
+    provide { Arena } {
+        let ended: [u8] = std.slice.new<u8>(raw.len + 4, 0)
+        for i in 0..raw.len {
+            ended[i] = raw[i]
+        }
+        ended[raw.len] = 13
+        ended[raw.len + 1] = 10
+        ended[raw.len + 2] = 13
+        ended[raw.len + 3] = 10
+        let scan1: u64 = 0
+        let bare: Parsed = next_request(raw, mut scan1, cap)
+        let scan2: u64 = 0
+        let blank: Parsed = next_request(ended, mut scan2, cap)
+        if scan1 > raw.len {
+            t.show("stage", "scan1")
+            t.show("scan1", scan1)
+            false
+        } else if scan2 > ended.len {
+            t.show("stage", "scan2")
+            t.show("scan2", scan2)
+            false
+        } else if !(bare is Parsed.More) && blank is Parsed.More && cap == 0 {
+            t.show("stage", "blank_more")
+            false
+        } else {
+            true
+        }
+    }
+}
+
+test "arbitrary bytes never trap" {
+    let raw_proof: verify.Proof<()> = verify.check(
+        name: "http_parse_arbitrary_raw",
+        seed: 0x2545_f491_4f6c_dd1du64,
+        trials: 48u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let raw: Vec<u8> = t.bytes(40u64)
+        let cap: u64 = t.pick(256u64)
+        t.show("mode", "raw")
+        t.show("len", raw.len())
+        t.show("cap", cap)
+        never_traps(mut t, raw.view_of(), cap)
+    }
+    raw_proof.assert_ok()
+    let alphabet_proof: verify.Proof<()> = verify.check(
+        name: "http_parse_arbitrary_alphabet",
+        seed: 0x9e37_79b9_7f4a_7c15u64,
+        trials: 48u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let raw: Vec<u8> = t.vec<u8>(40u64, |mut inner: std.Tape| -> u8 {
+            HTTP_SAMPLE_ALPHABET.byte(inner.pick(HTTP_SAMPLE_ALPHABET.len))
+        })
+        let cap: u64 = t.pick(256u64)
+        t.show("mode", "alphabet")
+        t.show("len", raw.len())
+        t.show("cap", cap)
+        never_traps(mut t, raw.view_of(), cap)
+    }
+    alphabet_proof.assert_ok()
+}
+
+
+/// A request target's bytes in the reply/client direction: `http.text` keeps a UTF-8 scalar
+/// whole and refuses bytes that are not UTF-8, where the old path re-encoded each byte as a
+/// Latin-1 scalar (a different target than the peer sent).
+test "http.text keeps a UTF-8 scalar whole and refuses bytes that are not UTF-8" {
+    let ok: bool = {
+        let target: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        target.push_str("/api/café")
+        let text: str = http.text(target.view_of(), 0, target.len()) ?? ""
+        let bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+        bad.push_byte(0xed)
+        bad.push_byte(0xbc)
+        bad.push_byte(0xb9)
+        let refused: bool = try {
+            let copy: str = http.text(bad.view_of(), 0, bad.len())?
+            copy.len == 0
+        } catch {
+            std.Malformed { at } => at == 1,
+        }
+        text == "/api/café" && text.len == 10 && refused
+    }
+    assert ok
+}
+
+test "a header line cannot start another: push_header refuses CR, LF and non-token names, and a request's bare CR is 400" {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    provide { Arena } {
+        let no_date: [u8] = std.slice.new<u8>(0, 0)
+        let r: http.ResponseWriter = http.begin_response(mut tx, 200, no_date)
+        assert !http.push_header(mut tx, r, "X-A", "a\r\nSet-Cookie: s=1") && !http.push_header(mut tx, r, "X-A", "a\rb") && !http.push_header(mut tx, r, "X-A\r\nY", "b") && !http.push_header(mut tx, r, "", "b")
+        let b: http.ResponseBody = http.begin_body(mut tx, move r)
+        http.end_response(mut tx, move b)
+        write_response(mut tx, Response { status: 200, content_type: "text/html\r\nSet-Cookie: s=1", headers: "", body: Body.Text("x") }, no_date, false, BodyMode.Full)
+    }
+    assert bytes_eq_str(tx, "HTTP/1.1 200 OK\r\nContent-Length:      0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\n\r\nx")
+    assert reject_code("GET / HTTP/1.1\r\nX-A: a\rHost: b\r\n\r\n") == 400 && reject_code("GET / HTTP/1.1\rHost: b\r\n\r\n") == 400
+}
+
+
+test "duplicate HTTP Host header is rejected with 400 per RFC 9112" {
+    assert reject_code("GET / HTTP/1.1\r\nHost: a.test\r\n\r\n") == 0
+    assert reject_code("GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n") == 400
+    assert reject_code("GET / HTTP/1.1\r\nhost: a.test\r\nHOST: a.test\r\n\r\n") == 400
+}
+
+
+test "Host header rejects internal whitespace and non-ASCII, and next_head bounds scan at MAX_HEAD" {
+    // RFC 9112 §3.2: Host must name an authority, so an empty value is refused.
+    assert reject_code("GET / HTTP/1.1\r\nHost: \r\n\r\n") == 400
+    assert reject_code("GET / HTTP/1.1\r\nHost: a.test b.test\r\n\r\n") == 400
+    assert reject_code("GET / HTTP/1.1\r\nHost: a.test\tb.test\r\n\r\n") == 400
+    assert reject_code("GET / HTTP/1.1\r\nHost: café.test\r\n\r\n") == 400
+    // Exact MAX_HEAD bytes accepted; one extra field byte returns 431 at MAX_HEAD.
+    let prefix: str = "GET / HTTP/1.1\r\nHost: a\r\nX-Pad: "
+    let suffix: str = "\r\n\r\n"
+    let exact: str = "${prefix}${std.text.repeat("a", http.MAX_HEAD - prefix.len - suffix.len)}${suffix}"
+    assert exact.len == http.MAX_HEAD
+    assert parsed(exact, 1024) is Parsed.Whole { .. }
+    let over: str = "${prefix}${std.text.repeat("a", http.MAX_HEAD - prefix.len - suffix.len + 1)}${suffix}"
+    assert parsed(over, 1024) == Parsed.Refused { status: 431, at: http.MAX_HEAD }
+}
+
+test "a target still running at the head limit returns 414 in both parsers" {
+    let headless: str = "GET /${std.text.repeat("x", http.MAX_HEAD + 16384)}"
+    assert parsed(headless, 1024) == Parsed.Refused { status: 414, at: http.MAX_HEAD }
+    let raw = raw_of("${headless} HTTP/1.1\r\nHost: x\r\n\r\n")
+    let scan: u64 = 0
+    assert next_head(raw.view_range(0, MAX_HEAD - 1), mut scan) is .More
+    assert next_head(raw.view_of(), mut scan) is .Refused { status: 414, at: _ }
+    let code: u16 = try {
+        let _ = parse_head(raw.view_of(), raw.len())?
+        0
+    } catch { Rejected { status, .. } => status }
+    assert code == 414
+}
+
+
+test "is_tchar matches RFC 9110 across all bytes, Host rejects URI delimiters, and header_in rejects colon names" {
+    let punct: str = "!#$%&'*+-.^_`|~"
+    for b: u64 in 0..256 {
+        let c: u8 = b.to_u8()
+        let alnum: bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let in_p: bool = std.text.find_byte_in(punct, 0, punct.len, c) < punct.len
+        assert http.is_tchar(c) == (alnum || in_p)
+    }
+    assert reject_code("GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n") == 0
+    assert reject_code("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n") == 0
+    assert parsed("GET / HTTP/1.1\r\nHost: user@evil.test\r\n\r\n", 1024) == Parsed.Refused { status: 400, at: 26 }
+    assert parsed("GET / HTTP/1.1\r\nHost: evil.test/path\r\n\r\n", 1024) == Parsed.Refused { status: 400, at: 31 }
+    assert reject_code("GET / HTTP/1.1\r\nHost: evil.test\\path\r\n\r\n") == 400
+    assert reject_code("GET / HTTP/1.1\r\nHost: evil.test?q=1\r\n\r\n") == 400
+    assert reject_code("GET / HTTP/1.1\r\nHost: evil.test#frag\r\n\r\n") == 400
+
+    let raw = raw_of("Host: a.test\r\nX-Key: val\r\n")
+    {
+        let rx: [u8] = raw.view_of()
+        let span = std.bytes.Span { off: 0u32, len: rx.len.to_u32() }
+        let hit: bool = try { let _ = http.header_in(rx, span, "Host: a")?; true } catch { NotFound {} => false }
+        assert !hit
+        let empty_hit: bool = try { let _ = http.header_in(rx, span, "")?; true } catch { NotFound {} => false }
+        assert !empty_hit
+        let ok: std.bytes.Span = http.header_in(rx, span, "x-key")?
+        assert http.text(rx, ok.off.to_u64(), ok.off.to_u64() + ok.len.to_u64())? == "val"
+    }
+}
+
+test "Host enforces uri-host and optional port syntax, and HTTP/1.0 rejects Transfer-Encoding" {
+    assert reject_code("GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n") == 0
+    assert reject_code("GET / HTTP/1.1\r\nHost: [::ffff:127.0.0.1]:443\r\n\r\n") == 0
+    assert reject_code("GET / HTTP/1.1\r\nHost: example.com:65535\r\n\r\n") == 0
+    for bad in [
+        "[::1", "[]", "[foo]", "[127.0.0.1]", "[::1]extra", "::1", ":8080",
+        "a[b]", "a]b", "example.com:", "example.com:0", "example.com:65536",
+        "example.com:99999", "trusted.test:evil.test", "a.test:80:80",
+    ] {
+        assert reject_code("GET / HTTP/1.1\r\nHost: ${bad}\r\n\r\n") == 400
+    }
+    assert reject_code("POST / HTTP/1.0\r\nHost: loc\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+    assert reject_code("POST / HTTP/1.0\r\nHost: loc\r\nTransfer-Encoding: gzip\r\n\r\n") == 400
+}
+/// `n` bytes of `A`, with `b` at `at` when `at < n`.
+priv fn scan_probe(n: u64, at: u64, b: u8) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 1u64)
+    for i in 0..n { out.push_byte(if i == at { b } else { 65u8 }) }
+    out
+}
+
+/// `http.token_end` and `http.field_value_end` across all 256 bytes at every offset of a 130-byte
+/// range: a byte is either allowed everywhere or ends the run exactly where it sits, and the 16-
+/// and 64-byte boundaries are where a mask shift could drop or repeat one.
+test "token_end and field_value_end stop on the exact byte and offset for all 256 values" {
+    for v in 0..256u64 {
+        let b: u8 = v.to_u8()
+        for at in 0..130u64 {
+            let d: std.bytes.Bytes = scan_probe(130u64, at, b)
+            let rx: [u8] = d.view_of()
+            assert http.token_end(rx, 0u64, rx.len) == (if http.is_tchar(b) { rx.len } else { at })
+            assert http.field_value_end(rx, 0u64, rx.len) == (if http.is_field_byte(b) { rx.len } else { at })
+            if at > 0u64 {
+                assert http.token_end(rx, 0u64, at) == at
+                assert http.field_value_end(rx, 0u64, at) == at
+                assert http.token_end(rx, at - 1u64, rx.len) == (if http.is_tchar(b) { rx.len } else { at })
+            }
+        }
+    }
+    let empty: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0u64)
+    assert http.token_end(empty.view_of(), 0u64, 0u64) == 0u64
+    assert http.field_value_end(empty.view_of(), 0u64, 0u64) == 0u64
+    let abc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64)
+    abc.push_str("abc")
+    assert http.token_end(abc.view_of(), 0u64, 3u64) == 3u64
+}
+
+/// HTAB and obs-text (`0x80..=0xff`) are field value bytes; a control byte, DEL and every non-`tchar`
+/// are not, checked with the odd byte sitting right on the 64-byte boundary.
+test "field values allow HTAB and obs-text but not controls or DEL, and tokens reject them all" {
+    for v in 0..256u64 {
+        let b: u8 = v.to_u8()
+        let d: std.bytes.Bytes = scan_probe(64u64, 64u64, 65u8)
+        d.push_byte(b)
+        let rx: [u8] = d.view_of()
+        assert http.field_value_end(rx, 0u64, rx.len) == (if http.is_field_byte(b) { 65u64 } else { 64u64 })
+        assert http.token_end(rx, 0u64, rx.len) == (if http.is_tchar(b) { 65u64 } else { 64u64 })
+    }
+    let ok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    ok.push_byte(9u8)
+    ok.push_byte(200u8)
+    ok.push_byte(128u8)
+    ok.push_byte(126u8)
+    assert http.field_value_end(ok.view_of(), 0u64, 4u64) == 4u64
+    let nul: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    nul.push_str("a\u{0}b")
+    assert http.field_value_end(nul.view_of(), 0u64, 3u64) == 1u64
+    let del: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    del.push_str("a\u{7f}b")
+    assert http.field_value_end(del.view_of(), 0u64, 3u64) == 1u64
+    let tab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    tab.push_str("a\tb")
+    assert http.field_value_end(tab.view_of(), 0u64, 3u64) == 3u64
+}
+
+test "Host rejects malformed bracketed IPv6 literals and non-reg-name delimiters (RFC 9110 / RFC 3986)" {
+    let bad_hosts: Vec<str> = [
+        "[:]", "[:::]", "[::1::2]", "[1:2:3:4:5:6:7]", "[1:2:3:4:5:6:7:8:9]",
+        "[1:2:3:4:5:6:7::8]", "[::1:]", "[12345::1]", "[not-an-ip!]", "[v1.foo]",
+        "[::ffff:999.0.0.1]", "[::ffff:01.0.0.1]", "[::ffff:127.0.0.1:]",
+        "a<b.test", "a>b.test", "a\"b.test", "a{b.test", "a}b.test",
+        "a|b.test", "a^b.test", "a`b.test", "bad%zz.test", "bad%2.test",
+    ]
+    for bad in bad_hosts {
+        assert reject_code("GET / HTTP/1.1\r\nHost: ${bad}\r\n\r\n") == 400
+    }
+    let ok_hosts: Vec<str> = [
+        "[::]", "[::1]", "[2001:db8::1]:443", "[1:2:3:4:5:6:7:8]",
+        "[::ffff:127.0.0.1]", "[64:ff9b::10.0.0.1]:8443", "a%20b.test",
+    ]
+    for ok in ok_hosts {
+        assert reject_code("GET / HTTP/1.1\r\nHost: ${ok}\r\n\r\n") == 0
+    }
+}
+
+/// Two places in `pkg/http` decide whether a string is an IP literal: the header parser's
+/// `http_ipv4_ok` / `ipv6_literal_ok` (a `Host` value) and `http.parse_ip` (fetch's dialer and SSRF
+/// gate). They are separate code over separate inputs, so this pins them to one answer: the same
+/// canonical quads, `::` forms, IPv4-embedded IPv6 and malformed twins are accepted or refused by
+/// both, with anchors fixing which way "accepted" is.
+test "the Host-header IP validators and parse_ip agree on every IPv4 and IPv6 shape" {
+    let v4_ok: str = "127.0.0.1"
+    assert http_ipv4_ok(v4_ok, 0, v4_ok.len) && http.parse_ip(v4_ok) is Option.Some { value: http.Ip.V4 { .. } }
+    let int_host: str = "2130706433"
+    assert !http_ipv4_ok(int_host, 0, int_host.len) && http.parse_ip(int_host) is Option.None
+    let v6_ok: str = "::ffff:127.0.0.1"
+    assert ipv6_literal_ok(v6_ok, 0, v6_ok.len) && http.parse_ip(v6_ok) is Option.Some { value: http.Ip.V6 { .. } }
+    let zoned: str = "fe80::1%eth0"
+    assert !ipv6_literal_ok(zoned, 0, zoned.len) && http.parse_ip(zoned) is Option.None
+
+    let v4: Vec<str> = [
+        "0.0.0.0", "127.0.0.1", "255.255.255.255", "1.2.3.4", "256.0.0.1", "1.2.3", "1.2.3.4.5",
+        "127.0.0.1.", "010.0.0.1", "00.0.0.0", "2130706433", "0x7f000001", "127.1", "",
+        "1..2.3", ".1.2.3", "1.2.3.", "999.1.1.1", "1.2.3.04", "example.com", "-1.2.3.4",
+        "1.2.3.4 ", " 1.2.3.4", "1.2.3.4:80", "::ffff:127.0.0.1", "64:ff9b::10.0.0.1",
+    ]
+    for s in v4 {
+        assert http_ipv4_ok(s, 0, s.len) == (http.parse_ip(s) is Option.Some { value: http.Ip.V4 { .. } })
+    }
+    let v6: Vec<str> = [
+        "::", "::1", "1::", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7",
+        "::ffff:127.0.0.1", "::ffff:1.2.3", "fe80::1", "fe80::1%eth0", ":::", "::1::2", "1::2:",
+        "1:2:3:4:5:6:7:8:", "2001:4860:4860::8888", "64:ff9b::10.0.0.1",
+        "1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:1.2.3.4", "::ffff:0177.0.0.1", "g::1", "1::g",
+        "::ffff:", "1.2.3.4", "example.com", "", "0:0:0:0:0:0:0:0", "0:0:0:0:0:0:0:1",
+        "1:2:3:4:5:6:7:1.2.3.4", "[::1]", "::1]", "[::1", "1::2::3", "::2:3:4:5:6:7:8",
+    ]
+    for s in v6 {
+        assert ipv6_literal_ok(s, 0, s.len) == (http.parse_ip(s) is Option.Some { value: http.Ip.V6 { .. } })
+    }
+}
+
+test "out-of-range response statuses clamp to 500 and push_header_lines/begin_response drop injected lines" {
+    let bad_codes: Vec<u16> = [0u16, 99u16, 600u16, 1100u16, 1204u16, 1304u16, 65535u16]
+    for code in bad_codes {
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        write_response(mut tx, Response { status: code, content_type: "text/plain", headers: "", body: Body.Text("boom") }, [], false, BodyMode.Full)
+        let s: str = std.bytes.to_str(tx.view_of()) ?? ""
+        assert s.starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+        assert s.contains("Content-Length:") && s.ends_with("\r\n\r\nboom")
+
+        let btx: std.bytes.Bytes = std.bytes.Bytes.new()
+        write_bytes_response(mut btx, code, "application/octet-stream", "ok", [], false)
+        let bs: str = std.bytes.to_str(btx.view_of()) ?? ""
+        assert bs.starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+        assert bs.contains("Content-Length: 2\r\n") && bs.ends_with("\r\n\r\nok")
+    }
+
+    let injected_lines: Vec<str> = [
+        "X-Ok: 1\r\n\r\nHTTP/1.1 200 OK\r\n\r\nevil\r\n",
+        "X-A: 1\nX-B: 2\r\n",
+        "X-A: 1\rX-B: 2\r\n",
+        "Bad Name: 1\r\n",
+        "X-A: a\u{0}b\r\n",
+        "\r\n",
+    ]
+    for bad in injected_lines {
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let r: http.ResponseWriter = http.begin_response(mut tx, 200, [])
+        let mark: u64 = tx.len()
+        http.push_header_lines(mut tx, r, bad)
+        assert tx.len() == mark
+        http.finish_headers(mut tx, move r)
+    }
+
+    let good_tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let gr: http.ResponseWriter = http.begin_response(mut good_tx, 200, "Date: bad\r\nX-Injected: yes\r\n")
+    http.push_header_lines(mut good_tx, gr, "X-One: 1\r\nX-Two: 2\r\n")
+    http.finish_headers(mut good_tx, move gr)
+    let gs: str = std.bytes.to_str(good_tx.view_of()) ?? ""
+    assert gs == "HTTP/1.1 200 OK\r\nX-One: 1\r\nX-Two: 2\r\n\r\n"
+}
+
+/// Clean byte for the field-value matrix: HTAB alternates with visible ASCII so a scanner mistaking
+/// \t for a control byte fails everywhere.
+priv fn field_clean_byte(i: u64) -> u8 {
+    if (i & 1u64) == 0u64 { 0x41u8 } else { 0x09u8 }
+}
+
+/// Scalar-oracle matrix for the inline SIMD scanners: with decoys just outside `from..to` they
+/// return `to`; with one disallowed byte at `k` they return `k`; with a second disallowed byte at
+/// `to - 1` they still return the earlier `k`; with the `to` decoy restored and a disallowed byte
+/// at `to + 1` the upper mask still stops the scan at `to`. Lengths cover the 32-byte loop,
+/// 16-byte step, 16-byte tail shift, and 4..=15-byte masked tail in both the aligned and
+/// clamped-base shapes.
+test "scan_byte_inner, scan_field_value_inner, and scan_nibble_not_32 match the scalar oracle at every window" {
+    let lens: [u64; 9] = [0u64, 1u64, 3u64, 4u64, 15u64, 16u64, 17u64, 32u64, 33u64]
+    let field_bads: [u8; 5] = [0x00u8, 0x08u8, 0x0au8, 0x1fu8, 0x7fu8]
+    for n in lens {
+        let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+        for _ in 0..n { buf.push(0x41u8) }
+
+        for from in 0..=n {
+            for to in from..=n {
+                if from > 0u64 { buf[from - 1u64] = 0x3au8 }
+                if to < n { buf[to] = 0x3au8 }
+                assert scan_byte_inner(buf.view_of(), from, to, 0x3au8) == to
+                if to + 1u64 < n {
+                    buf[to] = 0x41u8
+                    buf[to + 1u64] = 0x3au8
+                    assert scan_byte_inner(buf.view_of(), from, to, 0x3au8) == to
+                    buf[to + 1u64] = 0x41u8
+                    buf[to] = 0x3au8
+                }
+                for k in from..to {
+                    buf[k] = 0x3au8
+                    assert scan_byte_inner(buf.view_of(), from, to, 0x3au8) == k
+                    if k + 1u64 < to {
+                        buf[to - 1u64] = 0x3au8
+                        assert scan_byte_inner(buf.view_of(), from, to, 0x3au8) == k
+                        buf[to - 1u64] = 0x41u8
+                    }
+                    buf[k] = 0x41u8
+                }
+                if from > 0u64 { buf[from - 1u64] = 0x41u8 }
+                if to < n { buf[to] = 0x41u8 }
+            }
+        }
+
+        for i in 0..n { buf[i] = field_clean_byte(i) }
+        for from in 0..=n {
+            for to in from..=n {
+                if from > 0u64 { buf[from - 1u64] = 0x7fu8 }
+                if to < n { buf[to] = 0x00u8 }
+                assert scan_field_value_inner(buf.view_of(), from, to) == to
+                if to + 1u64 < n {
+                    buf[to] = field_clean_byte(to)
+                    buf[to + 1u64] = 0x00u8
+                    assert scan_field_value_inner(buf.view_of(), from, to) == to
+                    buf[to + 1u64] = field_clean_byte(to + 1u64)
+                    buf[to] = 0x00u8
+                }
+                for k in from..to {
+                    buf[k] = field_bads[(from + to + k) % 5u64]
+                    assert scan_field_value_inner(buf.view_of(), from, to) == k
+                    if k + 1u64 < to {
+                        buf[to - 1u64] = field_bads[(from + to + k + 1u64) % 5u64]
+                        assert scan_field_value_inner(buf.view_of(), from, to) == k
+                        buf[to - 1u64] = field_clean_byte(to - 1u64)
+                    }
+                    buf[k] = field_clean_byte(k)
+                }
+                if from > 0u64 { buf[from - 1u64] = field_clean_byte(from - 1u64) }
+                if to < n { buf[to] = field_clean_byte(to) }
+            }
+        }
+
+        for i in 0..n { buf[i] = 0x41u8 }
+        for from in 0..=n {
+            for to in from..=n {
+                if from > 0u64 { buf[from - 1u64] = 0x20u8 }
+                if to < n { buf[to] = 0x3au8 }
+                assert scan_nibble_not_32(buf.view_of(), from, to, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH) == to
+                if to + 1u64 < n {
+                    buf[to] = 0x41u8
+                    buf[to + 1u64] = 0x3au8
+                    assert scan_nibble_not_32(buf.view_of(), from, to, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH) == to
+                    buf[to + 1u64] = 0x41u8
+                    buf[to] = 0x3au8
+                }
+                for k in from..to {
+                    let hit: u8 = if (k & 1u64) == 0u64 { 0x20u8 } else { 0x3au8 }
+                    let hit2: u8 = if (k & 1u64) == 0u64 { 0x3au8 } else { 0x20u8 }
+                    buf[k] = hit
+                    assert scan_nibble_not_32(buf.view_of(), from, to, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH) == k
+                    if k + 1u64 < to {
+                        buf[to - 1u64] = hit2
+                        assert scan_nibble_not_32(buf.view_of(), from, to, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH) == k
+                        buf[to - 1u64] = 0x41u8
+                    }
+                    buf[k] = 0x41u8
+                }
+                if from > 0u64 { buf[from - 1u64] = 0x41u8 }
+                if to < n { buf[to] = 0x41u8 }
+            }
+        }
+    }
+
+    let exact: Vec<u8> = Vec.with_capacity<u8>(24u64)
+    for i in 0..24u64 { exact.push(field_clean_byte(i)) }
+    for v in 0..256u64 {
+        let b: u8 = v.to_u8()
+        let bad: bool = (b < 32u8 && b != 9u8) || b == 127u8
+        exact[0] = b
+        assert scan_field_value_inner(exact.view_of(), 0u64, 24u64) == (if bad { 0u64 } else { 24u64 })
+        assert scan_field_value_inner(exact.view_of(), 0u64, 3u64) == (if bad { 0u64 } else { 3u64 })
+        exact[0] = field_clean_byte(0u64)
+        exact[12] = b
+        assert scan_field_value_inner(exact.view_of(), 12u64, 20u64) == (if bad { 12u64 } else { 20u64 })
+        exact[12] = field_clean_byte(12u64)
+        exact[16] = b
+        assert scan_field_value_inner(exact.view_of(), 0u64, 24u64) == (if bad { 16u64 } else { 24u64 })
+        exact[16] = field_clean_byte(16u64)
+    }
+}

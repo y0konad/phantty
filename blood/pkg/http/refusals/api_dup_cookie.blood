@@ -1,0 +1,9 @@
+/// @derive(http.Api) must refuse duplicate cookie parameters: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service DupCookieApi {
+    @http.get(path: "/")
+    @http.cookies(a: "sid", b: "sid")
+    fn f(a: str, b: str) -> str
+}

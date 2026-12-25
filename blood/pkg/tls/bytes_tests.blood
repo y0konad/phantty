@@ -1,0 +1,83 @@
+namespace tls
+
+test "be16 to be64 read big-endian at an offset" {
+    let d: Vec<u8> = hex("0102030405060708090a")
+    let high: Vec<u8> = hex("fffefdfcfbfaf9f8")
+    {
+        assert be16(d.view_of(), 0) == 0x0102
+        assert be16(d.view_of(), 8) == 0x090a
+        assert be24(d.view_of(), 1) == 0x020304
+        assert be24(d.view_of(), 7) == 0x08090a
+        assert be32(d.view_of(), 2) == 0x03040506
+        assert be32(d.view_of(), 6) == 0x0708090a
+        assert be64(d.view_of(), 0) == 0x0102030405060708
+        assert be64(d.view_of(), 2) == 0x030405060708090a
+        // A set top bit is a large number, never a negative one.
+        assert be16(high.view_of(), 0) == 0xfffe
+        assert be24(high.view_of(), 0) == 0xfffefd
+        assert be32(high.view_of(), 0) == 0xfffefdfc
+        assert be64(high.view_of(), 0) == 0xfffefdfcfbfaf9f8
+        assert be_uint(d.view_of(), 0, 0) == 0
+        assert be_uint(d.view_of(), 1, 3) == 0x020304
+        assert be_uint(high.view_of(), 0, 8) == 0xfffefdfcfbfaf9f8
+    }
+}
+
+test "push_be16 and push_be24 append big-endian" {
+    let out = std.bytes.Bytes.new()
+    push_be16(mut out, 0x0102)
+    push_be24(mut out, 0x030405)
+    assert holds_hex(out, "0102030405")
+    out.clear()
+    push_be16(mut out, 0xffff)
+    push_be24(mut out, 0xffffff)
+    assert holds_hex(out, "ffffffffff")
+    out.clear()
+    push_be16(mut out, 0)
+    push_be24(mut out, 0)
+    assert holds_hex(out, "0000000000")
+}
+
+test "what a push or put writes, a read reads back" {
+    let out = std.bytes.Bytes.new()
+    push_be16(mut out, 0x1301)
+    push_be24(mut out, 0x00fedc)
+    provide { Arena } {
+        assert be16(out.view_of(), 0) == 0x1301
+        assert be24(out.view_of(), 2) == 0x00fedc
+        let buf2: [u8] = std.slice.new<u8>(4, 0)
+        put_be16(mut buf2, 1, 0xabcd)
+        assert be16(buf2, 1) == 0xabcd
+    }
+}
+
+test "span_bytes is the range of the buffer a span names" {
+    let d: Vec<u8> = hex("00112233445566")
+    {
+        assert is_hex(span_bytes(d.view_of(), std.bytes.Span { off: 2, len: 3 }), "223344")
+        assert is_hex(span_bytes(d.view_of(), std.bytes.Span { off: 0, len: 7 }), "00112233445566")
+        assert is_hex(span_bytes(d.view_of(), std.bytes.Span { off: 6, len: 1 }), "66")
+        // An empty range is fine anywhere up to the end.
+        assert span_bytes(d.view_of(), std.bytes.Span { off: 0, len: 0 }).len == 0
+        assert span_bytes(d.view_of(), std.bytes.Span { off: 7, len: 0 }).len == 0
+    }
+}
+
+test "a slice becomes an array and an array reaches a slice or a buffer" {
+    let v: Vec<u8> = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    {
+        let a32: [u8; 32] = array32(v.view_of())
+        let a16: [u8; 16] = array16(v.view_of()[16..32])
+        let a12: [u8; 12] = array12(v.view_of()[4..16])
+        for i: u64 in 0..32 { assert a32[i] == i.to_u8() }
+        for i: u64 in 0..16 { assert a16[i] == (i + 16).to_u8() }
+        for i: u64 in 0..12 { assert a12[i] == (i + 4).to_u8() }
+        assert is_hex(a32, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+        let out = hex_bytes("ff")
+        out.push_bytes(a16)
+        out.push_bytes(a32)
+        assert out.len() == 49
+        assert is_hex(out.view_of()[0..17], "ff101112131415161718191a1b1c1d1e1f")
+        assert is_hex(out.view_of()[17..49], "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    }
+}

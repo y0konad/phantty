@@ -1,0 +1,9 @@
+/// @derive(http.Api) must refuse a binding attribute naming a non-existent parameter: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service UnknownBindParam {
+    @http.get(path: "/")
+    @http.headers(typo: "X-Foo")
+    fn index() -> str
+}

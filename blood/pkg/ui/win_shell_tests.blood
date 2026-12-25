@@ -1,0 +1,1607 @@
+/// Owned Windows D3D12 + DirectWrite renderer verification (`pkg/ui/win/`):
+/// - Cross-platform ABI and architecture checks verify `shaders.hlsl` matches `ui_types.h`
+///   byte-for-byte with `f16tof32()` unpacking, `shaders_dxil.inc` embeds all 11 offline DXIL
+///   blobs, and `d3d12_win.c` / `text_win.c` uphold zero-dGPU-wake adapter selection, bounded
+///   descriptor heaps, 256-byte readback pitch alignment, DirectWrite 1x1 grayscale R8 atlas,
+///   and `DXGI_ERROR_DEVICE_REMOVED` recovery.
+/// - On Windows (`std.os.target_os() == 2u8`), compiles `d3d12_win.c`, `text_win.c`, and
+///   `smoke_win.c` with `clang.exe -std=c23 -Wall -Wextra -Wshadow -Werror` against Windows
+///   SDK libs only and executes `smoke_win.exe --headless-render --both --frames 60` live.
+namespace ui.win_shell_tests
+
+priv fn run_cmd(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0u64])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn win_host_target_flag_for(cpu: std.os.CpuArch) -> str {
+    match cpu {
+        std.os.CpuArch.Aarch64 => "--target=aarch64-pc-windows-msvc",
+        std.os.CpuArch.X86_64 => "--target=x86_64-pc-windows-msvc",
+    }
+}
+
+priv fn win_host_target_flag() -> str {
+    win_host_target_flag_for(std.os.host_cpu())
+}
+
+priv fn win_c_sources() -> Vec<str> {
+    [
+        "pkg/ui/win/d3d12_win.c",
+        "pkg/ui/win/text_win.c",
+        "pkg/ui/win/shell_win.c",
+        "pkg/ui/win/uia_win.c",
+        "pkg/ui/win/smoke_win.c",
+        "pkg/ui/win/smoke_shell_win.c",
+        "pkg/ui/win/smoke_uia_win.c",
+    ]
+}
+
+priv fn cc_bin() -> str {
+    if std.os.target_os() == 0u8 { "clang-23" }
+    else if std.os.target_os() == 2u8 { "clang.exe" }
+    else { "clang" }
+}
+
+priv fn bin_name(stem: str) -> str {
+    let s: str = stem.clone()
+    if std.os.target_os() == 2u8 { s.push(".exe") } else { s.push(".bin") }
+    s
+}
+
+test "shaders.hlsl matches ui_types.h byte-for-byte with f16tof32 unpacking and shaders_dxil.inc matches its SHA-256 manifest and DXBC containers" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let hlsl: str = std.sys.Fs.read_text("pkg/ui/win/shaders.hlsl")?
+        let dxil: str = std.sys.Fs.read_text("pkg/ui/win/shaders_dxil.inc")?
+        let c: str = ui.engine.abi_c_header()
+        assert c.contains("typedef struct QuadInst {\n    blood_f32x4 rect;\n    blood_f32x4 clip;\n    uint32_t kind;\n    uint32_t flags;\n    blood_f16x4 radii;\n    blood_f16x4 border;\n    blood_f16x4 fill;\n    blood_f16x4 second_ink;\n    blood_f16x4 shadow;\n}")
+        assert hlsl.contains("struct QuadInst {\n    float4 rect;\n    float4 clip;\n    uint   kind;\n    uint   flags;\n    uint2  radii;\n    uint2  border;\n    uint2  fill;\n    uint2  second_ink;\n    uint2  shadow;\n};")
+        assert hlsl.contains("struct TriInst {\n    float2 a;\n    float2 b;\n    float2 c;\n    uint2  ink_a;\n    uint2  ink_b;\n    uint2  ink_c;\n    uint4  meta;\n};")
+        assert hlsl.contains("struct GlyphInst {\n    float2 pos;\n    uint2  color;\n    uint   size;\n    uint   uv_pos;\n    uint   uv_size;\n    uint   clip_ix;\n};")
+        assert hlsl.contains("struct StrokeInst {\n    float4 ctrl;\n    float4 end_w;\n    uint2  arc;\n    uint2  ink;\n    uint4  meta;\n};")
+        assert hlsl.contains("struct ImageInst {\n    float4 rect;\n    float4 clip;\n    float4 uv;\n    uint2  tint;\n    uint   image;\n    uint   flags;\n};")
+        assert hlsl.contains("f16tof32(")
+
+        // Verify the embedded SHA-256 manifest matches both shaders.hlsl and the DXIL body without dxc.
+        let body_ix = dxil.find("#pragma once") ?? 0u64
+        assert body_ix > 0u64
+        let hlsl_bytes = std.bytes.of_str(hlsl)
+        let body_bytes = std.bytes.of_str(dxil[body_ix..dxil.len].clone())
+        let src_hex: str = std.enc.hex_32(std.crypto.sha256(hlsl_bytes.view_of()))
+        let body_hex: str = std.enc.hex_32(std.crypto.sha256(body_bytes.view_of()))
+        let expected_hdr: str = "// Offline-compiled signed DXIL (Shader Model 6.0) bytecode for pkg/ui/win/shaders.hlsl.\n// Regenerate with sh pkg/ui/win/build-dxil.sh (dxc -T vs_6_0 / ps_6_0 -O3 -WX -Qstrip_debug -Qstrip_reflect).\n// Source SHA-256: ${src_hex}\n// Bytecode SHA-256: ${body_hex}\n// Runtime startup compiles 0 shaders and loads 0 external shader-compiler DLLs.\n"
+        assert dxil[0u64..body_ix] == expected_hdr
+
+        // Compile and inspect all 11 DXIL byte arrays directly (DXBC magic, length, non-zero signature).
+        let td = std.r#test.TempDir.with_prefix("ui_dxil_check")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("dxil_check.c")?
+        let bpath: str = td.join(bin_name("dxil_check"))?
+        let c_src: str = "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include \"pkg/ui/win/shaders_dxil.inc\"\nstatic bool check_blob(const uint8_t *b, size_t n) {\n    if (n < 28u) return false;\n    if (b[0] != 0x44u || b[1] != 0x58u || b[2] != 0x42u || b[3] != 0x43u) return false;\n    uint32_t sz = (uint32_t)b[24] | ((uint32_t)b[25] << 8) | ((uint32_t)b[26] << 16) | ((uint32_t)b[27] << 24);\n    if ((size_t)sz != n) return false;\n    uint8_t sig_or = 0u;\n    for (size_t i = 4u; i < 20u; i++) sig_or |= b[i];\n    return sig_or != 0u;\n}\nint main(void) {\n    const struct { const uint8_t *p; size_t n; } blobs[11] = {\n        { ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs) },\n        { ui_dxil_quad_fs, sizeof(ui_dxil_quad_fs) },\n        { ui_dxil_vibrancy_fs, sizeof(ui_dxil_vibrancy_fs) },\n        { ui_dxil_tri_vs, sizeof(ui_dxil_tri_vs) },\n        { ui_dxil_tri_fs, sizeof(ui_dxil_tri_fs) },\n        { ui_dxil_glyph_vs, sizeof(ui_dxil_glyph_vs) },\n        { ui_dxil_glyph_fs, sizeof(ui_dxil_glyph_fs) },\n        { ui_dxil_stroke_vs, sizeof(ui_dxil_stroke_vs) },\n        { ui_dxil_stroke_fs, sizeof(ui_dxil_stroke_fs) },\n        { ui_dxil_image_vs, sizeof(ui_dxil_image_vs) },\n        { ui_dxil_image_fs, sizeof(ui_dxil_image_fs) },\n    };\n    for (size_t i = 0u; i < 11u; i++) {\n        if (!check_blob(blobs[i].p, blobs[i].n)) return (int)(i + 1u);\n    }\n    return 0;\n}\n"
+        std.sys.write_text(cpath.clone(), c_src)?
+        let built = run_cmd([cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", cpath, "-o", bpath.clone()])?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run_cmd([bpath])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+test "d3d12_win.c and text_win.c uphold minimum-power adapter selection, bounded heaps, 256B readback pitch, DirectWrite 1x1 grayscale R8 atlas, and device-removed recovery" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
+        let txt: str = std.sys.Fs.read_text("pkg/ui/win/text_win.c")?
+        let hdr: str = std.sys.Fs.read_text("pkg/ui/win/ui_win.h")?
+        let dw: str = std.sys.Fs.read_text("pkg/ui/win/dwrite_c.h")?
+
+        // Adapter selection: minimum-power + GetDesc1 before D3D12CreateDevice + WARP fallback.
+        for row in [
+            "IDXGIFactory6_EnumAdapterByGpuPreference(",
+            "DXGI_GPU_PREFERENCE_MINIMUM_POWER",
+            "IDXGIAdapter1_GetDesc1(",
+            "IDXGIFactory6_EnumWarpAdapter(",
+            "D3D_FEATURE_LEVEL_11_0",
+            "D3D12_TEXTURE_DATA_PITCH_ALIGNMENT",
+            "DXGI_ERROR_DEVICE_REMOVED",
+            "CreateSwapChainForComposition",
+            "CreateSwapChainForHwnd",
+            ".NumStaticSamplers = 2u",
+            "#define RTV_HEAP_CAP       8u",
+            "ID3D12GraphicsCommandList_DrawInstanced(",
+            "typedef struct UiWinShared {",
+            "shared_acquire_next(",
+            "ui_text_mark_dirty_range(",
+            "RECOVER_BACKOFF_MIN_US",
+            "next_recover_us",
+            "swapchain_gen",
+            "!g->target_tex",
+            "MultiByteToWideChar",
+            "_wfopen_s",
+        ] {
+            assert gpu.contains(row)
+        }
+        assert (gpu.find("IDXGIAdapter1_GetDesc1(") ?? 999999) < (gpu.find("D3D12CreateDevice(") ?? 0)
+        assert !gpu.contains("d3dcompiler") && !gpu.contains("D3DCompile")
+
+        // DirectWrite grayscale 1x1 R8 atlas with 4 subbins, 1:1 logical pixel sizing, and custom files.
+        for row in [
+            "DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC",
+            "DWRITE_GRID_FIT_MODE_ENABLED",
+            "DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE",
+            "DWRITE_TEXTURE_ALIASED_1x1",
+            "IDWriteFontSetBuilder1",
+            "AddFontFile(",
+            "MapCharacters(",
+            "L\"Segoe UI\"",
+            "L\"Cascadia Mono\"",
+            "L\"Consolas\"",
+            "ui_text_measure(",
+            "weight < UI_FACE_SLOTS && t->slots[weight].set",
+            "GetFamilyNames(",
+            "SHAPE_CACHE_SLOTS",
+            "ensure_shape_scratch(",
+            "out_cap < 2u",
+        ] {
+            assert txt.contains(row)
+        }
+        assert !txt.contains("96.0f / 72.0f") && !txt.contains("96.0 / 72.0")
+        assert dw.contains("_Static_assert(sizeof(DWRITE_GLYPH_RUN) == 48")
+        for src in [gpu, txt, hdr, dw] {
+            assert !src.contains("Knife") && !src.contains("knife") && !src.contains("blood_mac_")
+        }
+    }
+}
+
+test "Windows D3D12 swapchain paces VSync with a frame-latency waitable handle across create, resize, present, and poll" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let hdr: str = std.sys.Fs.read_text("pkg/ui/win/ui_win.h")?
+        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
+        let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        let sw: str = std.sys.Fs.read_text("pkg/ui/win/smoke_win.c")?
+        let ssw: str = std.sys.Fs.read_text("pkg/ui/win/smoke_shell_win.c")?
+
+        assert hdr.contains("void    *ui_gpu_frame_latency_handle(const UiGpu *g);")
+        assert hdr.contains("void     ui_gpu_note_frame_latency_ready(UiGpu *g);")
+
+        for row in [
+            "DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT",
+            "IDXGISwapChain3_SetMaximumFrameLatency(g->swapchain, SWAPCHAIN_MAX_LATENCY)",
+            "IDXGISwapChain3_GetFrameLatencyWaitableObject(g->swapchain)",
+            "scd.Flags = 0u;",
+            "bool                        swapchain_waitable;",
+            "bool                        frame_latency_ready;",
+            "HANDLE                      frame_waitable;",
+            "UINT sc_flags = g->swapchain_waitable ? (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;",
+            "DXGI_FORMAT_B8G8R8A8_UNORM, sc_flags",
+            "CloseHandle(g->frame_waitable);",
+            "release_swapchain(g);",
+            "if (!use_offscreen) {\n        wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);\n    }",
+            "if (SUCCEEDED(phr)) {\n            g->frame_latency_ready = false;\n        }",
+        ] {
+            assert gpu.contains(row)
+        }
+        assert !gpu.contains("DXGI_FORMAT_B8G8R8A8_UNORM, 0u")
+
+        let poll_ix = sh.find("static uint64_t poll_internal(") ?? 0
+        let poll_end = sh.find("uint64_t blood_ui_poll(") ?? 0
+        assert poll_ix > 0 && poll_end > poll_ix
+        let poll_fn: str = sh[poll_ix..poll_end].clone()
+        for row in [
+            "ui_gpu_frame_latency_handle(s->gpu)",
+            "FRAME_LATENCY_POLL_CAP_MS",
+            "WAIT_OBJECT_0 + frame_idx",
+            "ui_gpu_note_frame_latency_ready(s->gpu)",
+            "frame_ready_woke",
+        ] {
+            assert poll_fn.contains(row)
+        }
+        let note_ix = poll_fn.find("ui_gpu_note_frame_latency_ready(s->gpu)") ?? 0
+        let wait_ix = poll_fn.find("MsgWaitForMultipleObjectsEx(") ?? 0
+        let after_wait: str = poll_fn[wait_ix..poll_fn.len].clone()
+        let pump_rel = after_wait.find("pump_win_messages();") ?? 0
+        assert wait_ix > 0 && pump_rel > 0 && note_ix > wait_ix && note_ix < wait_ix + pump_rel
+
+        assert sw.contains("ui_gpu_frame_latency_handle(g)")
+        assert sw.contains("ui_gpu_note_frame_latency_ready(g)")
+        assert ssw.contains("anim_pace_ok")
+    }
+}
+
+test "every C file in pkg/ui/win compiles cleanly under clang -std=c23 -Wall -Wextra -Wshadow -Werror on Windows" {
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        for file in win_c_sources() {
+            let argv: Vec<str> = [
+                "clang.exe", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+                "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+                win_host_target_flag(),
+                "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+                "-fsyntax-only", file.clone(),
+            ]
+            let out = run_cmd(argv)?
+            assert out.status is std.sys.Exit.Code { code: 0 }
+            assert out.stderr == ""
+        }
+    }
+}
+
+test "the headless Windows D3D12 + DirectWrite renderer passes odd-width 257x193 readback, all 6 PSOs, subpixel TextRun.shift, device-removed recovery, and zero handle leaks on WARP and HW" {
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_d3d12_smoke")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe: str = td.join("smoke_win.exe")?
+        let png: str = td.join("smoke_win.png")?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "-DUI_WIN_TEST",
+            "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/smoke_win.c",
+            "-ld3d12", "-ldxgi", "-ldwrite", "-lole32", "-ldxguid", "-luser32", "-lgdi32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let out = run_cmd([exe, "--headless-render", png, "--both", "--debug", "--frames", "60"])?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        assert out.stdout.contains("smoke_win[257x193,WARP]: dims=1 red=1 odd_edge=1 vibrancy=1 clip_q=1 overlay=1 tri=1 stroke=1 img=1 ext=1 text=1 d3d12_errs=0 -> ok")
+        assert out.stdout.contains("user_meas=1 cache=1(")
+        assert out.stdout.contains(",reshapes=0)")
+        assert out.stdout.contains("ttf_cjk=")
+        assert out.stdout.contains("shift=ok(")
+        assert out.stdout.contains("rec=1 d3d12_errs=0 -> ok")
+        assert out.stdout.contains("smoke_win[tdr_backoff]: bo1=50000 bo2=100000 bo_rec=0")
+        assert out.stdout.contains("smoke_win[2win_rec,WARP]: a=1 b=1 cd=1 d3d12_errs=0 handles_delta=0 -> ok")
+        assert out.stdout.contains("smoke_win[unicode_png,WARP]: save=1 sig=1 bad_utf8=1 d3d12_errs=0 -> ok")
+        assert out.stdout.contains("smoke_win[2win_rec,HW]: a=1 b=1 cd=1 d3d12_errs=0 handles_delta=0 -> ok")
+        assert out.stdout.contains("delta=0 -> ok")
+        assert out.stdout.contains("smoke_win: overall -> ok")
+    }
+}
+test "shell_win.c and uia_win.c wire DirectComposition, Per-Monitor V2 DPI, DWM backdrop/dark-mode, IMM32 IME, zero-polling wake, and dynamic UIA provider" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        let uia: str = std.sys.Fs.read_text("pkg/ui/win/uia_win.c")?
+        let pkg: str = std.sys.Fs.read_text("pkg/ui/package.blood")?
+
+        for row in [
+            "DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2",
+            "WS_EX_NOREDIRECTIONBITMAP",
+            "DCompositionCreateDevice(",
+            "DWMWA_USE_IMMERSIVE_DARK_MODE",
+            "DWMWA_SYSTEMBACKDROP_TYPE",
+            "ImmersiveColorSet",
+            "WM_DPICHANGED",
+            "MsgWaitForMultipleObjectsEx(",
+            "PostMessageW(",
+            "ImmSetCompositionWindow(",
+            "ImmSetCandidateWindow(",
+            "WM_IME_STARTCOMPOSITION",
+            "WM_IME_COMPOSITION",
+            "WM_IME_ENDCOMPOSITION",
+            "GCS_COMPSTR",
+            "GCS_CURSORPOS",
+            "GCS_RESULTSTR",
+            "IS_HIGH_SURROGATE(",
+            "IS_LOW_SURROGATE(",
+            "VK_RMENU",
+            "CF_UNICODETEXT",
+            "wcsnlen(",
+            "SetWindowDisplayAffinity(",
+            "RegisterHotKey(",
+            "WS_EX_LAYERED | WS_EX_TRANSPARENT",
+            "SetLayeredWindowAttributes(",
+            "SC_KEYMENU",
+            "WM_MENUCHAR",
+            "MNC_CLOSE",
+            "bound_swapchain_gen",
+            "live_frame_limit",
+            "#include \"../ui_host_table.h\"",
+            "#include \"../ui_shell_core.h\"",
+            "UiShellCore",
+            "ui_shell_core_init(",
+            "ui_shell_core_begin_close(",
+            "ui_shell_core_is_closing(",
+            "ui_shell_wake_claim(",
+            "ui_shell_wake_cancel(",
+            "ui_shell_wake_clear(",
+            "ui_shell_core_live_enter(",
+            "ui_shell_core_live_leave(",
+            "ui_shell_core_live_active(",
+            "ui_host_table_close(&g_shells, host, wake_shell_for_close, close_shell_deferred)",
+            "#include \"../ui_ime.h\"",
+        ] {
+            assert sh.contains(row)
+        }
+        assert !sh.contains("wake_pending") && !sh.contains("live_poll_depth") && !sh.contains("->closing") && !sh.contains("closing;")
+        for row in [
+            "uiautomationcore.dll",
+            "UiaReturnRawElementProvider",
+            "UiaHostProviderFromHwnd",
+            "UiaRaiseNotificationEvent",
+            "IRawElementProviderSimpleVtbl",
+            "IRawElementProviderFragmentVtbl",
+            "IRawElementProviderFragmentRootVtbl",
+            "IInvokeProviderVtbl",
+            "IValueProviderVtbl",
+            "IToggleProviderVtbl",
+            "UI_UIA_ValuePatternId",
+            "UI_UIA_TogglePatternId",
+            "UI_UIA_ValueIsReadOnlyPropertyId",
+            "UIA_E_ELEMENTNOTENABLED",
+            "a11y_rebuild_links_locked(",
+            "role_is_value_role(",
+        ] {
+            assert uia.contains(row)
+        }
+        let smoke_b: str = std.sys.Fs.read_text("pkg/ui/examples/smoke.blood")?
+        assert smoke_b.contains("namespace ui.smoke")
+        assert smoke_b.contains("sh.has_cap(ui.CAP_HAPTICS)")
+        assert smoke_b.contains("sh.has_cap(ui.CAP_DOCK_ICON)")
+        assert smoke_b.contains("sh.has_cap(ui.CAP_SCREEN_SHARE_PRIV)")
+        assert smoke_b.contains("sh.present_offscreen(")
+        assert smoke_b.contains("sh.read_pixels(mut dst)")
+        assert pkg.contains("windows: Link {")
+        assert pkg.contains("\"win/d3d12_win.c\"") && pkg.contains("\"win/text_win.c\"")
+        assert pkg.contains("\"win/shell_win.c\"") && pkg.contains("\"win/uia_win.c\"")
+        assert !sh.contains("ui_host_table_release(&g_shells")
+        for src in [sh, uia] {
+            assert !src.contains("Knife") && !src.contains("knife") && !src.contains("blood_mac_")
+        }
+        assert win_host_target_flag_for(std.os.CpuArch.X86_64) == "--target=x86_64-pc-windows-msvc"
+        assert win_host_target_flag_for(std.os.CpuArch.Aarch64) == "--target=aarch64-pc-windows-msvc"
+    }
+}
+
+test "the native Windows Win32/DirectComposition/IMM32/UIA shell passes live offscreen, key/surrogate, COM UIA, clipboard, and DComp smoke checks" {
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_shell_smoke")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe: str = td.join("smoke_shell_win.exe")?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+            "pkg/ui/win/uia_win.c", "pkg/ui/win/smoke_shell_win.c",
+            "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let out = run_cmd([exe])?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        assert out.stdout.contains("smoke_shell_win[offscreen]:") && out.stdout.contains("d3d12_errs=0 -> ok")
+        assert out.stdout.contains("scale75=1")
+        assert out.stdout.contains("smoke_shell_win[keys]: vk_map=1 surrogates=1 altgr=1 repeat=1 -> ok")
+        assert out.stdout.contains("smoke_shell_win[uia]: upd=1 qi=1 prop=1 nav=1 hit=1 focus=1 invoke=1 dis_hr=1 det_hr=1 n512=1(")
+        assert out.stdout.contains("smoke_shell_win[clipboard]: set=1 len=29 match=1 -> ok")
+        assert out.stdout.contains("smoke_shell_win[win32_dcomp]:") && out.stdout.contains("pre_dims=1") && out.stdout.contains("utf8_png=1") && out.stdout.contains("menu=1 clickthrough=1") && out.stdout.contains("off_close=1 off_adopt=1 headless_xfer=1") && out.stdout.contains("handles_delta=0 d3d12_errs=0 -> ok")
+        assert out.stdout.contains("smoke_shell_win: overall -> ok")
+    }
+}
+test "the Windows UIA provider raises structure, coalesced spilled property, and focus events" {
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_uia_smoke")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe: str = td.join("smoke_uia_win.exe")?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/smoke_uia_win.c",
+            "-lole32", "-loleaut32", "-ldwmapi", "-luser32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let out = run_cmd([exe])?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        assert out.stdout.contains("smoke_uia_win: loaded=1 insert=1 spill65=1 spill130=1 detach=1 oom=1 value=1 toggle=1 -> ok")
+    }
+}
+
+test "Windows DirectWrite ui_text_shape fails closed when clip table is full or clip is NaN" {
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_clip_exhaust")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("win_clip_exhaust.c")?
+        let exe: str = td.join("win_clip_exhaust.exe")?
+        let c_src: str = "#include <math.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"pkg/ui/ui_clips.h\"\n#include \"pkg/ui/win/ui_win.h\"\nstatic TextRun make_run(float x, float y, uint32_t len) {\n    TextRun r;\n    memset(&r, 0, sizeof(r));\n    r.rect = (blood_f32x4){ x, y, 200.0f, 30.0f };\n    r.byte_off = 0u;\n    r.byte_len = len;\n    r.size_milli = (uint16_t)(14u * 16u);\n    r.rgba[0] = 255u; r.rgba[1] = 255u; r.rgba[2] = 255u; r.rgba[3] = 255u;\n    return r;\n}\nint main(void) {\n    UiText *t = ui_text_create(1.0f);\n    if (!t) return 1;\n    const char *msg = \"ClipFailClosed\";\n    const uint8_t *bytes = (const uint8_t *)msg;\n    uint64_t blen = (uint64_t)strlen(msg);\n    TextRun runs[2] = { make_run(10.0f, 10.0f, (uint32_t)blen), make_run(10.0f, 50.0f, (uint32_t)blen) };\n    GlyphInst glyphs[128];\n    ClipRect *clips = calloc(UI_CLIP_CAP, sizeof(ClipRect));\n    if (!clips) { ui_text_destroy(t); return 2; }\n    uint32_t cn = 0u;\n    uint32_t base_n = ui_text_shape(t, &runs[0], 1u, bytes, blen, false, glyphs, 0u, 128u, clips, &cn, UI_CLIP_CAP, 0u);\n    if (base_n == 0u || cn != 1u) return 3;\n    for (uint32_t i = 0u; i < base_n; i++) { if (glyphs[i].clip_ix != 0u) return 4; }\n    cn = UI_CLIP_CAP - 1u;\n    uint32_t n1 = ui_text_shape(t, runs, 2u, bytes, blen, false, glyphs, 0u, 128u, clips, &cn, UI_CLIP_CAP, 0u);\n    if (n1 != base_n || cn != UI_CLIP_CAP) return 5;\n    for (uint32_t i = 0u; i < n1; i++) { if (glyphs[i].clip_ix != UI_CLIP_CAP - 1u || glyphs[i].clip_ix == UI_NO_CLIP) return 6; }\n    uint32_t n_full = ui_text_shape(t, runs, 2u, bytes, blen, false, glyphs, 0u, 128u, clips, &cn, UI_CLIP_CAP, 0u);\n    if (n_full != 0u || cn != UI_CLIP_CAP) return 7;\n    if (ui_text_shape(t, runs, 1u, bytes, blen, false, glyphs, 0u, 128u, NULL, &cn, UI_CLIP_CAP, 0u) != 0u) return 8;\n    if (ui_text_shape(t, runs, 1u, bytes, blen, false, glyphs, 0u, 128u, clips, NULL, UI_CLIP_CAP, 0u) != 0u) return 9;\n    cn = 0u;\n    TextRun bad = make_run(10.0f, 10.0f, (uint32_t)blen);\n    bad.clip = (blood_f32x4){ NAN, 0.0f, 100.0f, 100.0f };\n    if (ui_text_shape(t, &bad, 1u, bytes, blen, false, glyphs, 0u, 128u, clips, &cn, UI_CLIP_CAP, 0u) != 0u || cn != 0u) return 10;\n    free(clips);\n    ui_text_destroy(t);\n    return 0;\n}\n"
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/text_win.c", cpath,
+            "-ldwrite", "-lole32", "-luser32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run_cmd([exe])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "Windows font metrics contract and CS_DBLCLKS omission for multi-click EV_DOWN delivery" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let txt: str = std.sys.Fs.read_text("pkg/ui/win/text_win.c")?
+        let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        assert txt.contains("bool ui_text_font_metrics(")
+        assert sh.contains("ui_text_font_metrics(t, size_pt, (uint32_t)face, m)")
+        assert !sh.contains("DirectWrite metrics land in a later phase")
+        assert !sh.contains("CS_DBLCLKS")
+    }
+
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_font_metrics")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("win_font_metrics.c")?
+        let exe: str = td.join("win_font_metrics.exe")?
+        let c_src: str = "#include <math.h>\n#include <stdint.h>\n#include \"pkg/ui/win/ui_win.h\"\nint main(void) {\n    UiText *t = ui_text_create(1.0f);\n    if (!t) return 1;\n    float m13[4] = { 0 }, m26[4] = { 0 }, m256[4] = { 0 }, bad[4] = { 0 };\n    if (!ui_text_font_metrics(t, 13.0f, 0u, m13)) return 2;\n    if (!ui_text_font_metrics(t, 26.0f, 0u, m26)) return 3;\n    if (!ui_text_font_metrics(t, 13.0f, 256u, m256)) return 4;\n    if (m256[0] != m13[0] || m256[1] != m13[1] || m256[2] != m13[2] || m256[3] != m13[3]) return 5;\n    if (!(m13[0] > 0.0f && m13[1] >= 0.0f && m13[2] >= 0.0f && m13[3] > 0.0f)) return 6;\n    if (fabsf(m26[0] / m13[0] - 2.0f) > 0.01f) return 7;\n    if (m13[1] > 0.0f && fabsf(m26[1] / m13[1] - 2.0f) > 0.01f) return 8;\n    if (fabsf(m26[3] / m13[3] - 2.0f) > 0.01f) return 9;\n    if (ui_text_font_metrics(NULL, 13.0f, 0u, bad)) return 10;\n    if (ui_text_font_metrics(t, 13.0f, 0u, NULL)) return 11;\n    if (ui_text_font_metrics(t, 0.0f, 0u, bad)) return 12;\n    if (ui_text_font_metrics(t, -4.0f, 0u, bad)) return 13;\n    if (ui_text_font_metrics(t, NAN, 0u, bad)) return 14;\n    if (ui_text_font_metrics(t, INFINITY, 0u, bad)) return 15;\n    ui_text_destroy(t);\n    return 0;\n}\n"
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/text_win.c", cpath,
+            "-ldwrite", "-lole32", "-luser32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run_cmd([exe])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "Windows render helpers match FACE_ID_CAP, chunk >128 script runs, reverse-map clusters, share ui_win_srgb_to_lin, and drop redundant upload waits" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let hdr: str = std.sys.Fs.read_text("pkg/ui/win/ui_win.h")?
+        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
+        let txt: str = std.sys.Fs.read_text("pkg/ui/win/text_win.c")?
+        let smoke: str = std.sys.Fs.read_text("pkg/ui/win/smoke_win.c")?
+
+        assert hdr.contains("#include <math.h>")
+        assert hdr.contains("static inline float ui_win_srgb_to_lin(uint8_t c)")
+        for src in [gpu.clone(), txt.clone(), smoke] {
+            assert !src.contains("static float srgb_to_lin(")
+            assert src.contains("ui_win_srgb_to_lin(")
+        }
+
+        assert txt.contains("#define FACE_ID_CAP           UI_FACE_SLOTS")
+        assert txt.contains("_Static_assert(FACE_ID_CAP >= UI_FACE_SLOTS")
+        assert txt.contains("sk->overflow = true;")
+        assert txt.contains("uint32_t glyph_cl[SHAPE_CAP];")
+        assert !txt.contains("keep_col_ref")
+
+        let img_s = gpu.find("uint32_t ui_gpu_upload_image(") ?? 0
+        let img_e = gpu.find("void ui_gpu_release_image(") ?? 0
+        assert img_s > 0 && img_e > img_s
+        let img_body: str = gpu[img_s..img_e].clone()
+        assert !img_body.contains("wait_gpu_idle(")
+
+        let ext_s = gpu.find("bool ui_gpu_upload_external_pixels(") ?? 0
+        let ext_e = gpu.find("bool ui_gpu_clear_external_texture(") ?? 0
+        assert ext_s > 0 && ext_e > ext_s
+        let ext_body: str = gpu[ext_s..ext_e].clone()
+        assert !ext_body.contains("wait_gpu_idle(")
+    }
+
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_render_fixes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("win_render_fixes.c")?
+        let exe: str = td.join("win_render_fixes.exe")?
+        let c_src: str = "#include <math.h>\n#include <stdint.h>\n#include <string.h>\n#include \"pkg/ui/win/ui_win.h\"\nint main(void) {\n    if (ui_win_srgb_to_lin(0u) != 0.0f) return 1;\n    if (fabsf(ui_win_srgb_to_lin(255u) - 1.0f) > 1e-6f) return 2;\n    if (fabsf(ui_win_srgb_to_lin(10u) - ((10.0f / 255.0f) / 12.92f)) > 1e-7f) return 3;\n    for (uint32_t c = 1u; c <= 255u; c++) {\n        if (!(ui_win_srgb_to_lin((uint8_t)c) > ui_win_srgb_to_lin((uint8_t)(c - 1u)))) return 4;\n    }\n    UiText *t = ui_text_create(1.0f);\n    if (!t) return 5;\n    uint8_t alt[160u * 3u];\n    for (uint32_t i = 0u; i < 160u; i++) {\n        alt[i * 3u + 0u] = 0x41u;\n        alt[i * 3u + 1u] = 0xCEu;\n        alt[i * 3u + 2u] = 0x91u;\n    }\n    float w64 = ui_text_measure(t, 1.0f, alt, 64u * 3u, 14.0f, 0u, NULL, 0u);\n    float w160 = ui_text_measure(t, 1.0f, alt, 160u * 3u, 14.0f, 0u, NULL, 0u);\n    if (!(w64 > 0.0f && w160 > w64 * 2.2f)) return 6;\n    TextRun r;\n    memset(&r, 0, sizeof(r));\n    r.rect = (blood_f32x4){ 0.0f, 0.0f, 20000.0f, 30.0f };\n    r.byte_len = 64u * 3u;\n    r.size_milli = (uint16_t)(14u * 16u);\n    r.rgba[0] = 255u; r.rgba[1] = 255u; r.rgba[2] = 255u; r.rgba[3] = 255u;\n    GlyphInst glyphs[512];\n    ClipRect clips[4];\n    memset(clips, 0, sizeof(clips));\n    uint32_t cn = 0u;\n    uint32_t n64 = ui_text_shape(t, &r, 1u, alt, sizeof(alt), false, glyphs, 0u, 512u, clips, &cn, 4u, 0u);\n    r.byte_len = 160u * 3u;\n    uint32_t n160 = ui_text_shape(t, &r, 1u, alt, sizeof(alt), false, glyphs, 0u, 512u, clips, &cn, 4u, 0u);\n    if (n64 == 0u || n160 != 320u) return 7;\n    const char *wrap = \"alpha beta gamma delta\";\n    r.rect = (blood_f32x4){ 0.0f, 0.0f, 55.0f, 120.0f };\n    r.byte_len = (uint32_t)strlen(wrap);\n    uint32_t nw = ui_text_shape(t, &r, 1u, (const uint8_t *)wrap, r.byte_len, false, glyphs, 0u, 512u, clips, &cn, 4u, 0u);\n    if (nw == 0u || !(glyphs[nw - 1u].pos[1] > glyphs[0].pos[1])) return 8;\n    ui_text_destroy(t);\n    return 0;\n}\n"
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/text_win.c", cpath,
+            "-ldwrite", "-lole32", "-luser32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run_cmd([exe])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "Windows shell routes only WM_LBUTTON* to EV_DOWN/EV_UP so secondary clicks do not activate buttons" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        assert sh.contains("case WM_LBUTTONDOWN:")
+        assert sh.contains("case WM_LBUTTONUP:")
+        assert sh.contains("SetCapture(hwnd);")
+        assert sh.contains("if (GetCapture() == hwnd) ReleaseCapture();")
+        assert !sh.contains("WM_RBUTTONDOWN")
+        assert !sh.contains("WM_MBUTTONDOWN")
+        assert !sh.contains("WM_RBUTTONUP")
+        assert !sh.contains("WM_MBUTTONUP")
+    }
+}
+
+test "WinShell saturated 256-slot inbox never drops EV_UP, UI_EV_KEY_UP, UI_EV_COMMIT, or EV_QUIT" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        for row in [
+            "#include \"../ui_inbox.h\"",
+            "quit_pending",
+            "quit_pending_mods",
+            "quit_pending_ns",
+            "ui_inbox_evict_one(",
+            "ui_inbox_latch_quit(",
+            "ui_inbox_finish_drain_quit(",
+            "flush_quit_locked(",
+            "!s->quit_pending",
+        ] { assert sh.contains(row) }
+        let poll_ix = sh.find("static uint64_t poll_internal(") ?? 0
+        let poll_end = sh.find("uint64_t blood_ui_poll(uint64_t host") ?? 0
+        assert poll_ix > 0 && poll_end > poll_ix
+        let poll: str = sh[poll_ix..poll_end].clone()
+        assert std.text.count(poll, "bool empty = (s->head == s->tail) && !s->quit_pending;") >= 2u64
+    }
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_inbox_never_drop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("inbox_never_drop.c")?
+        let exe: str = td.join("inbox_never_drop.exe")?
+        let c_src: str = r##"#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "ui_host_abi.h"
+
+static uint64_t open_headless(const char *name) {
+    return blood_ui_open(128u, 96u, (const uint8_t *)name, (uint64_t)strlen(name),
+                         UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+}
+
+static bool post_mixed_fill(uint64_t h) {
+    if (blood_ui_post_event(h, 2uLL, 0uLL, 64 * 16, 64 * 16) != 1uLL) return false;
+    if (blood_ui_post_event(h, UI_EV_PREEDIT, 0uLL, 0, 0) != 1uLL) return false;
+    for (int i = 0; i < 253; i++) {
+        uint64_t kind;
+        int64_t a;
+        int64_t b;
+        if (i % 3 == 0) { kind = UI_EV_MODS; a = i; b = i; }
+        else if (i % 3 == 1) { kind = 7uLL; a = 'a' + (i % 26); b = i; }
+        else if (i % 9 == 2) { kind = 3uLL; a = i; b = i * 2; }
+        else if (i % 9 == 5) { kind = 1uLL; a = i; b = i; }
+        else { kind = 6uLL; a = i; b = i; }
+        if (blood_ui_post_event(h, kind, 0uLL, a, b) != 1uLL) return false;
+    }
+    return true;
+}
+
+static int check_mixed_drain(const HostEvent *ev, uint64_t got) {
+    if (got != 256uLL) return 1;
+    if (ev[0].kind != 2u || ev[0].a != 64 * 16 || ev[0].b != 64 * 16) return 2;
+    if (ev[1].kind != UI_EV_PREEDIT || ev[1].mods != 0u) return 3;
+    uint64_t pos = 2uLL;
+    int evicted = 0;
+    for (int i = 0; i < 253; i++) {
+        uint32_t kind;
+        int32_t a;
+        int32_t b;
+        if (i % 3 == 0) { kind = UI_EV_MODS; a = i; b = i; }
+        else if (i % 3 == 1) { kind = 7u; a = 'a' + (i % 26); b = i; }
+        else {
+            if (i % 9 == 2) { kind = 3u; a = i; b = i * 2; }
+            else if (i % 9 == 5) { kind = 1u; a = i; b = i; }
+            else { kind = 6u; a = i; b = i; }
+            if (evicted < 3) { evicted++; continue; }
+        }
+        if (pos >= 252uLL) return 4;
+        if (ev[pos].kind != kind || ev[pos].mods != 0u || ev[pos].a != a || ev[pos].b != b) return 5;
+        pos++;
+    }
+    if (pos != 252uLL) return 6;
+    if (ev[252].kind != 5u || ev[252].a != 1000 || ev[252].b != 1) return 7;
+    if (ev[253].kind != UI_EV_KEY_UP || ev[253].a != 1001 || ev[253].b != 1) return 8;
+    if (ev[254].kind != UI_EV_COMMIT || ev[254].a != 2 || ev[254].b != 65) return 9;
+    if (ev[255].kind != 10u) return 10;
+    return 0;
+}
+
+int main(void) {
+    HostEvent ev[260] = { 0 };
+    uint64_t h = open_headless("inbox mixed");
+    if (!h) return 1;
+    if (!post_mixed_fill(h)) return 2;
+    if (blood_ui_post_event(h, 7uLL, 0uLL, 'q', 0) != 0uLL) return 3;
+    if (blood_ui_post_event(h, 2uLL, 5uLL, 10, 10) != 0uLL) return 4;
+    if (blood_ui_post_event(h, 5uLL, 0uLL, 1000, 1) != 1uLL) return 5;
+    if (blood_ui_post_event(h, UI_EV_KEY_UP, 0uLL, 1001, 1) != 1uLL) return 6;
+    if (blood_ui_post_event(h, UI_EV_COMMIT, 0uLL, 2, 65) != 1uLL) return 7;
+    if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 8;
+    uint64_t got = blood_ui_poll(h, 0uLL, ev, 260uLL);
+    int rc = check_mixed_drain(ev, got);
+    if (rc != 0) {
+        fprintf(stderr, "win mixed drain failed rc=%d got=%llu\n", rc, (unsigned long long)got);
+        return 9;
+    }
+    if (blood_ui_poll(h, 0uLL, ev, 4uLL) != 0uLL) return 10;
+    blood_ui_close(h);
+
+    h = open_headless("inbox protected");
+    if (!h) return 11;
+    for (int i = 0; i < 255; i++) {
+        if (blood_ui_post_event(h, UI_EV_KEY_UP, 0uLL, 9000 + i, 1) != 1uLL) return 12;
+    }
+    if (blood_ui_post_event(h, 5uLL, 0uLL, 9500, 1) != 0uLL) return 13;
+    if (blood_ui_post_event(h, UI_EV_KEY_UP, 0uLL, 9501, 1) != 0uLL) return 14;
+    if (blood_ui_post_event(h, UI_EV_COMMIT, 0uLL, 1, 65) != 0uLL) return 15;
+    if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 16;
+    got = blood_ui_poll(h, 0uLL, ev, 260uLL);
+    if (got != 256uLL) return 17;
+    for (int i = 0; i < 255; i++) {
+        if (ev[i].kind != UI_EV_KEY_UP || ev[i].a != 9000 + i) return 18;
+    }
+    if (ev[255].kind != 10u) return 19;
+    if (blood_ui_poll(h, 0uLL, ev, 4uLL) != 0uLL) return 20;
+    blood_ui_close(h);
+
+    h = open_headless("inbox keys");
+    if (!h) return 21;
+    for (int i = 0; i < 255; i++) {
+        if (blood_ui_post_event(h, 7uLL, 0uLL, 'a', i) != 1uLL) return 22;
+    }
+    if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 23;
+    got = blood_ui_poll(h, 0uLL, ev, 260uLL);
+    if (got != 256uLL || ev[254].kind != 7u || ev[255].kind != 10u) return 24;
+    if (blood_ui_poll(h, 0uLL, ev, 4uLL) != 0uLL) return 25;
+    blood_ui_close(h);
+
+    // Partial-drain quit delivery (ev_cap = 64) + repeated-quit coalescing: 255 keys + 2 quits -> 255 keys + 1 quit.
+    h = open_headless("inbox quit partial");
+    if (!h) return 26;
+    for (int i = 0; i < 255; i++) {
+        if (blood_ui_post_event(h, 7uLL, 0uLL, 'k', i) != 1uLL) return 27;
+    }
+    if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 28;
+    if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 29;
+    uint64_t pkeys = 0uLL, pquits = 0uLL;
+    for (int pass = 0; pass < 8; pass++) {
+        uint64_t gotp = blood_ui_poll(h, 0uLL, ev, 64uLL);
+        if (gotp == 0uLL) break;
+        for (uint64_t k = 0uLL; k < gotp; k++) {
+            if (ev[k].kind == 7u) pkeys++;
+            else if (ev[k].kind == 10u) pquits++;
+        }
+    }
+    if (pkeys != 255uLL || pquits != 1uLL) return 30;
+    if (blood_ui_poll(h, 0uLL, ev, 4uLL) != 0uLL) return 31;
+    blood_ui_close(h);
+
+    printf("inbox_never_drop_win=1\n");
+    return 0;
+}
+"##
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+            "pkg/ui/win/uia_win.c", cpath,
+            "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let out = run_cmd([exe])?
+        assert out.stdout.contains("inbox_never_drop_win=1")
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+test "shell_win.c borrows live shells by HWND without GWLP_USERDATA, guards re-entrant fullscreen/close, and tracks resize depth" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let win_c: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+
+        // P0 c122: zero GWLP_USERDATA; scoped borrow keyed by HWND + thread-local creation fallback.
+        assert !win_c.contains("GWLP_USERDATA")
+        assert win_c.contains("static _Thread_local WinShell *tl_win_creating_shell = NULL;")
+        assert win_c.contains("static _Thread_local HWND      tl_win_creating_hwnd = NULL;")
+        assert win_c.contains("static bool match_shell_hwnd(void *ptr, void *ctx)")
+        assert win_c.contains("!cand->headless && cand->hwnd == (HWND)ctx")
+        assert win_c.contains("static WinShell *borrow_shell_for_hwnd(HWND hwnd, uint64_t *handle_out)")
+        assert win_c.contains("ui_host_table_borrow_matching(")
+        assert !win_c.contains("WinShellBorrow")
+        assert win_c.contains("static inline LRESULT def_window_proc_unborrowed(")
+        assert win_c.contains("UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };")
+        assert win_c.contains("WinShell *s = borrow_shell_for_hwnd(hwnd, &wb.handle);")
+        assert win_c.contains("if (!s && tl_win_creating_shell != NULL && tl_win_creating_hwnd == hwnd)")
+
+        let wnd_ix = win_c.find("static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {") ?? 0
+        let wnd_end = win_c.find("static bool fill_win_display_metrics(HMONITOR mon, HWND fallback_hwnd, UiDisplayMetrics *out) {") ?? 0
+        assert wnd_ix > 0 && wnd_end > wnd_ix
+        let wnd_body: str = win_c[wnd_ix..wnd_end].clone()
+        let wnd_awake = wnd_body.find("case WM_APP_WAKE:") ?? 0
+        assert wnd_awake > 0
+        let wnd_head: str = wnd_body[0..wnd_awake].clone()
+        assert wnd_head.contains("wb.ptr = s;")
+        assert wnd_head.contains("borrow_shell_for_hwnd(hwnd, &wb.handle)")
+        assert wnd_head.contains("tl_win_creating_shell")
+        assert wnd_head.contains("def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp)")
+        assert wnd_head.contains("if (msg == WM_CLOSE) return 0;")
+        assert !wnd_head.contains("DefWindowProcW(")
+        assert !wnd_head.contains("SetWindowLongPtrW")
+        assert !wnd_head.contains("GetWindowLongPtrW")
+        assert wnd_body.contains("def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp)")
+        assert !wnd_body.contains("return DefWindowProcW(")
+        assert !wnd_body.contains("? DefWindowProcW(")
+
+        let open_ix = win_c.find("uint64_t blood_ui_open(") ?? 0
+        let open_end = win_c.find("static void close_shell_deferred(") ?? 0
+        assert open_ix > 0 && open_end > open_ix
+        let open_fn: str = win_c[open_ix..open_end].clone()
+        assert open_fn.contains("s->owner_tid = GetCurrentThreadId();")
+        assert open_fn.contains("WinShell *prev_creating_shell = tl_win_creating_shell;")
+        assert open_fn.contains("HWND prev_creating_hwnd = tl_win_creating_hwnd;")
+        assert open_fn.contains("tl_win_creating_shell = s;")
+        assert open_fn.contains("tl_win_creating_shell = prev_creating_shell;")
+        assert open_fn.contains("tl_win_creating_hwnd = prev_creating_hwnd;")
+        assert open_fn.contains("BORROW_SHELL(pub_s, handle);")
+        assert open_fn.contains("ui_host_table_close(&g_shells, handle, wake_shell_for_close, close_shell_discard)")
+        assert open_fn.contains("if (!pub_s)")
+        assert open_fn.contains("pub_s->self_handle = handle;")
+        assert open_fn.contains("ShowWindow(show_hwnd, pub_s->no_key ? SW_SHOWNOACTIVATE : SW_SHOW);\n        if (!win_shell_alive(pub_s)) return 0uLL;\n        UpdateWindow(pub_s->hwnd);\n        if (!win_shell_alive(pub_s)) return 0uLL;")
+
+        let open_headless_ix = open_fn.find("if (s->png_path || s->headless_daemon) {") ?? 0
+        let open_else_ix = open_fn.find("} else {\n        s->headless = false;") ?? 0
+        let open_com_ix = open_fn.find("HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);") ?? 0
+        let open_windowed_ix = open_fn.find("ok = init_windowed_surface(s);") ?? 0
+        assert open_headless_ix > 0 && open_else_ix > open_headless_ix
+        assert open_com_ix > open_else_ix && open_com_ix < open_windowed_ix
+        assert open_fn.contains("s->com_init = (com_hr == S_OK || com_hr == S_FALSE);")
+        assert std.text.count(open_fn, "CoInitializeEx") == 1u64
+
+        let close_ix = win_c.find("uint64_t blood_ui_close(uint64_t host)") ?? 0
+        let close_end = win_c.find("// 3b. blood_ui_adopt") ?? 0
+        assert close_ix > 0 && close_end > close_ix
+        let close_fn: str = win_c[close_ix..close_end].clone()
+        assert close_fn.contains("BORROW_SHELL(s, host);")
+        assert close_fn.contains("wrong_thread = ui_win_wrong_owner_thread(s->headless, (uint32_t)s->owner_tid, (uint32_t)GetCurrentThreadId());")
+        assert close_fn.contains("if (wrong_thread)")
+        assert close_fn.contains("SetLastError(ERROR_ACCESS_DENIED);")
+        assert close_fn.contains("return UI_CLOSE_WRONG_THREAD;")
+        let wrong_ix = close_fn.find("wrong_thread = ui_win_wrong_owner_thread(s->headless, (uint32_t)s->owner_tid, (uint32_t)GetCurrentThreadId());") ?? 99999
+        let if_wrong_ix = close_fn.find("if (wrong_thread)") ?? 99999
+        let set_err_ix = close_fn.find("SetLastError(ERROR_ACCESS_DENIED);") ?? 0
+        let wrong_ret_ix = close_fn.find("return UI_CLOSE_WRONG_THREAD;") ?? 0
+        assert wrong_ix < if_wrong_ix && if_wrong_ix < set_err_ix && set_err_ix < wrong_ret_ix
+        assert wrong_ret_ix < (close_fn.find("ui_host_table_close(&g_shells, host, wake_shell_for_close, close_shell_deferred)") ?? 0)
+
+        // Adopt-off-owner-thread rejects before mutating hotkeys, messages, IME, cursor, a11y,
+        // or the inbox, and computes the focus flag only inside the second locked critical section.
+        let adopt_ix = win_c.find("uint64_t blood_ui_adopt(uint64_t host) {") ?? 0
+        let adopt_end = win_c.find("// 4. blood_ui_set_visible") ?? 0
+        assert adopt_ix > 0 && adopt_end > adopt_ix
+        let adopt_fn: str = win_c[adopt_ix..adopt_end].clone()
+        let adopt_guard_ix = adopt_fn.find("if (ui_win_wrong_owner_thread(s->headless, (uint32_t)s->owner_tid, (uint32_t)GetCurrentThreadId())) {") ?? 0
+        let adopt_end_borrow_ix = adopt_fn.find("UI_HOST_END_BORROW(s);") ?? 0
+        let adopt_deny_ix = adopt_fn.find("SetLastError(ERROR_ACCESS_DENIED);") ?? 0
+        let adopt_live_active_ix = adopt_fn.find("if (ui_shell_core_live_active(&s->core)) return 0uLL;") ?? 0
+        assert adopt_guard_ix > 0 && adopt_guard_ix < adopt_live_active_ix
+        assert adopt_end_borrow_ix > adopt_guard_ix && adopt_end_borrow_ix < adopt_deny_ix
+        assert adopt_deny_ix > adopt_guard_ix
+        let adopt_ret_ix = std.text.find_from(adopt_fn, "return 0uLL;", adopt_deny_ix) ?? 0
+        assert adopt_ret_ix > adopt_deny_ix && adopt_ret_ix < adopt_live_active_ix
+        for token in ["UnregisterHotKey", "PeekMessageW", "ImmNotifyIME", "SetCursor", "ui_win_a11y_create", "s->hcursor ="] {
+            let tok_ix = adopt_fn.find(token) ?? 0
+            assert tok_ix > adopt_ret_ix
+        }
+        let adopt_a11y_destroy_ix = adopt_fn.find("if (old_a11y) ui_win_a11y_destroy(old_a11y);") ?? 0
+        let adopt_focus_mu_ix = std.text.find_from(adopt_fn, "AcquireSRWLockExclusive(&s->mu);", adopt_a11y_destroy_ix) ?? 0
+        let adopt_focused_ix = adopt_fn.find("bool focused = s->headless ? true : s->focused;") ?? 0
+        let adopt_focus_push_ix = adopt_fn.find(".kind = focused ? UI_EV_FOCUS : UI_EV_BLUR,") ?? 0
+        assert adopt_a11y_destroy_ix > 0 && adopt_focus_mu_ix > adopt_a11y_destroy_ix
+        assert adopt_focused_ix > adopt_focus_mu_ix && adopt_focused_ix < adopt_focus_push_ix
+        assert std.text.count(adopt_fn, "bool focused = s->headless ? true : s->focused;") == 1u64
+
+        let alive_ix = win_c.find("static inline bool win_shell_alive(WinShell *s) {") ?? 0
+        let alive_end = win_c.find("static void win_fullscreen_toggle_cleanup(WinShell **sp) {") ?? 0
+        assert alive_ix > 0 && alive_end > alive_ix
+        let alive_fn: str = win_c[alive_ix..alive_end].clone()
+        assert alive_fn.contains("!ui_shell_core_is_closing(&s->core)")
+        assert alive_fn.contains("(s->headless || s->hwnd != NULL)")
+
+        // P1 c124: re-entrancy guard on toggle_fullscreen_shell + live-callback guard on the ABI.
+        assert win_c.contains("bool              in_fullscreen_toggle;")
+        let tf_ix = win_c.find("static uint64_t toggle_fullscreen_shell(WinShell *s)") ?? 0
+        let tf_end = win_c.find("static void resize_gpu_for_shell(WinShell *s)") ?? 0
+        assert tf_ix > 0 && tf_end > tf_ix
+        let toggle_fn: str = win_c[tf_ix..tf_end].clone()
+        assert toggle_fn.contains("s->in_fullscreen_toggle = true;")
+        assert toggle_fn.contains("in_fullscreen_toggle")
+        let bt_ix = win_c.find("uint64_t blood_ui_toggle_fullscreen(uint64_t host)") ?? 0
+        let bt_end = win_c.find("// 9. blood_ui_post_event") ?? 0
+        assert bt_ix > 0 && bt_end > bt_ix
+        let toggle_api: str = win_c[bt_ix..bt_end].clone()
+        assert toggle_api.contains("if (tl_win_in_live_cb) return 0uLL;")
+        assert toggle_api.contains("return s ? toggle_fullscreen_shell(s) : 0uLL;")
+
+        // P1 c125: nested resize depth counter + post-SetWindowPos closing guards.
+        assert win_c.contains("uint32_t          resizing_programmatic_depth;")
+        assert !win_c.contains("bool              resizing_programmatic;")
+        assert win_c.contains("if (s->resizing_programmatic_depth == 0u)")
+        assert win_c.contains("static inline bool win_shell_alive(WinShell *s)")
+
+        let dpi_ix = win_c.find("case WM_DPICHANGED:") ?? 0
+        let dpi_end = win_c.find("case WM_SIZE:") ?? 0
+        assert dpi_ix > 0 && dpi_end > dpi_ix
+        let dpi_body: str = win_c[dpi_ix..dpi_end].clone()
+        assert dpi_body.contains("s->resizing_programmatic_depth++")
+        assert dpi_body.contains("if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--")
+        assert dpi_body.contains("if (!win_shell_alive(s)) return 0;")
+
+        let ls_ix = win_c.find("void blood_ui_set_logical_size(") ?? 0
+        let ls_end = win_c.find("uint64_t blood_ui_set_min_size(") ?? 0
+        assert ls_ix > 0 && ls_end > ls_ix
+        let ls_body: str = win_c[ls_ix..ls_end].clone()
+        assert ls_body.contains("resize_hwnd_for_shell(s);")
+        assert ls_body.contains("if (!win_shell_alive(s)) return;")
+        assert ls_body.contains("resize_gpu_for_shell(s);")
+
+        let ms_ix = win_c.find("uint64_t blood_ui_set_min_size(") ?? 0
+        let ms_end = win_c.find("uint64_t blood_ui_set_cursor(") ?? 0
+        assert ms_ix > 0 && ms_end > ms_ix
+        let ms_body: str = win_c[ms_ix..ms_end].clone()
+        assert ms_body.contains("resize_hwnd_for_shell(s);")
+        assert ms_body.contains("if (!win_shell_alive(s)) return 0uLL;")
+        assert ms_body.contains("resize_gpu_for_shell(s);")
+
+        let us_ix = win_c.find("uint64_t blood_ui_set_ui_scale(") ?? 0
+        let us_end = win_c.find("float blood_ui_ui_scale(") ?? 0
+        assert us_ix > 0 && us_end > us_ix
+        let us_body: str = win_c[us_ix..us_end].clone()
+        assert us_body.contains("resize_hwnd_for_shell(s);")
+        assert us_body.contains("if (!win_shell_alive(s)) return 0uLL;")
+        assert us_body.contains("resize_gpu_for_shell(s);")
+    }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let win_c: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        let m_ix = win_c.find("static bool match_shell_hwnd(void *ptr, void *ctx) {") ?? 0
+        let m_end = win_c.find("// Acquires an active borrow on the live shell owning hwnd and outputs its generation handle.") ?? 0
+        let b_ix = m_end
+        let b_end = win_c.find("static bool win_live_enter(uint64_t host) {") ?? 0
+        let a_ix = win_c.find("static inline bool win_shell_alive(WinShell *s) {") ?? 0
+        let a_end = win_c.find("static void win_fullscreen_toggle_cleanup(WinShell **sp) {") ?? 0
+        assert m_ix > 0 && m_end > m_ix
+        assert b_ix > 0 && b_end > b_ix
+        assert a_ix > 0 && a_end > a_ix
+        let td = std.r#test.TempDir.with_prefix("ui_win_shell_borrow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("win_shell_borrow.c")?
+        let exe: str = td.join(bin_name("win_shell_borrow"))?
+        let c_src: str = r##"#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "pkg/ui/ui_host_table.h"
+#include "pkg/ui/ui_shell_core.h"
+#ifndef _WIN32
+#include <pthread.h>
+#include <sched.h>
+#include <time.h>
+typedef void *HWND;
+typedef uint32_t DWORD;
+#endif
+
+typedef struct WinShell {
+    DWORD       owner_tid;
+    HWND        hwnd;
+    UiShellCore core;
+    bool        headless;
+} WinShell;
+
+static UiHostTable g_shells = UI_HOST_TABLE_INIT;
+
+"##
+        c_src.push(win_c[m_ix..m_end])
+        c_src.push("\n")
+        c_src.push(win_c[b_ix..b_end])
+        c_src.push("\n")
+        c_src.push(win_c[a_ix..a_end])
+        c_src.push("\n")
+        c_src.push(r##"
+static atomic_int g_wakes = 0;
+static atomic_int g_closes = 0;
+
+static void fake_wake(void *ptr) {
+    (void)ptr;
+    (void)atomic_fetch_add(&g_wakes, 1);
+}
+
+static void fake_close(void *ptr) {
+    (void)ptr;
+    (void)atomic_fetch_add(&g_closes, 1);
+}
+
+#ifdef _WIN32
+static void yield_cpu(void) { SwitchToThread(); }
+static void sleep_brief(void) { Sleep(1u); }
+static uint64_t now_ms(void) { return (uint64_t)GetTickCount64(); }
+typedef HANDLE TestThread;
+static bool thread_spawn(TestThread *out, DWORD (WINAPI *fn)(LPVOID), void *arg) {
+    *out = CreateThread(NULL, 0u, fn, arg, 0u, NULL);
+    return *out != NULL;
+}
+static void thread_join(TestThread th) {
+    (void)WaitForSingleObject(th, INFINITE);
+    (void)CloseHandle(th);
+}
+#define THREAD_RET DWORD WINAPI
+#define THREAD_ARG LPVOID
+#define THREAD_OK 0u
+#else
+static void yield_cpu(void) { (void)sched_yield(); }
+static void sleep_brief(void) {
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000 };
+    (void)nanosleep(&ts, NULL);
+}
+static uint64_t now_ms(void) {
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000uLL + (uint64_t)ts.tv_nsec / 1000000uLL;
+}
+typedef pthread_t TestThread;
+static bool thread_spawn(TestThread *out, void *(*fn)(void *), void *arg) {
+    return pthread_create(out, NULL, fn, arg) == 0;
+}
+static void thread_join(TestThread th) { (void)pthread_join(th, NULL); }
+#define THREAD_RET void *
+#define THREAD_ARG void *
+#define THREAD_OK NULL
+#endif
+
+static bool wait_flag(atomic_int *flag, int want) {
+    uint64_t start = now_ms();
+    for (uint32_t spin = 0u; ; spin++) {
+        if (atomic_load(flag) >= want) return true;
+        if (now_ms() - start >= 5000uLL) return false;
+        if (spin < 256u) yield_cpu();
+        else sleep_brief();
+    }
+}
+
+typedef struct CloseCtx {
+    uint64_t   handle;
+    atomic_int started;
+    atomic_int returned;
+} CloseCtx;
+
+static THREAD_RET close_thread_proc(THREAD_ARG arg) {
+    CloseCtx *c = (CloseCtx *)arg;
+    (void)atomic_fetch_add(&c->started, 1);
+    bool did = ui_host_table_close(&g_shells, c->handle, fake_wake, fake_close);
+    atomic_store(&c->returned, did ? 1 : 0);
+    return THREAD_OK;
+}
+
+#define CHECK(cond, code) \
+    do { \
+        if (!(cond)) { \
+            fprintf(stderr, "win_shell_borrow FAILED (%d) at line %d: %s\n", (code), __LINE__, #cond); \
+            _Exit(code); \
+        } \
+    } while (0)
+
+int main(void) {
+    // 1. Concurrent cross-thread close waits for a scoped borrow; teardown runs after scope exit.
+    atomic_store(&g_wakes, 0);
+    atomic_store(&g_closes, 0);
+    WinShell sib = { 0 };
+    sib.owner_tid = 0u;
+    sib.headless = false;
+    sib.hwnd = (HWND)(uintptr_t)0x1001u;
+    ui_shell_core_init(&sib.core, false);
+    uint64_t h_sib = ui_host_table_alloc(&g_shells, &sib);
+    CHECK(h_sib != 0uLL, 1);
+    CloseCtx cctx = { .handle = h_sib, .started = 0, .returned = 0 };
+    TestThread th1;
+    uint64_t probe_h = 0uLL;
+    {
+        UiHostBorrow wb_scope __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+        WinShell *bs = borrow_shell_for_hwnd(sib.hwnd, &wb_scope.handle);
+        wb_scope.ptr = bs;
+        CHECK(bs == &sib && wb_scope.handle == h_sib, 2);
+        CHECK(borrow_shell_for_hwnd(sib.hwnd, &probe_h) == &sib && probe_h == h_sib, 3);
+        ui_host_table_end_borrow(&g_shells, probe_h);
+        CHECK(thread_spawn(&th1, close_thread_proc, &cctx), 4);
+        CHECK(wait_flag(&cctx.started, 1), 5);
+        CHECK(wait_flag(&g_wakes, 1), 6);
+        CHECK(atomic_load(&cctx.returned) == 0, 7);
+        CHECK(atomic_load(&g_closes) == 0, 8);
+        probe_h = 123uLL;
+        CHECK(borrow_shell_for_hwnd(sib.hwnd, &probe_h) == NULL && probe_h == 0uLL, 9);
+    }
+    CHECK(wait_flag(&cctx.returned, 1), 10);
+    CHECK(atomic_load(&cctx.returned) == 1, 11);
+    thread_join(th1);
+    CHECK(atomic_load(&g_closes) == 1 && atomic_load(&g_wakes) == 1, 12);
+    probe_h = 0uLL;
+    CHECK(borrow_shell_for_hwnd(sib.hwnd, &probe_h) == NULL && probe_h == 0uLL, 13);
+    CHECK(!ui_host_table_close(&g_shells, h_sib, fake_wake, fake_close), 14);
+    CHECK(atomic_load(&g_closes) == 1, 15);
+
+    // 2. Same-thread nested scoped borrows defer close until the outermost scope exits.
+    atomic_store(&g_wakes, 0);
+    atomic_store(&g_closes, 0);
+    WinShell same = { 0 };
+    same.owner_tid = 0u;
+    same.headless = false;
+    same.hwnd = (HWND)(uintptr_t)0x1002u;
+    ui_shell_core_init(&same.core, false);
+    uint64_t h_same = ui_host_table_alloc(&g_shells, &same);
+    CHECK(h_same != 0uLL && h_same != h_sib, 16);
+    {
+        uint64_t probe_inner = 0uLL;
+        UiHostBorrow wb_outer __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+        WinShell *outer_s = borrow_shell_for_hwnd(same.hwnd, &wb_outer.handle);
+        wb_outer.ptr = outer_s;
+        CHECK(outer_s == &same && wb_outer.handle == h_same, 17);
+        {
+            UiHostBorrow wb_inner __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+            WinShell *inner_s = borrow_shell_for_hwnd(same.hwnd, &wb_inner.handle);
+            wb_inner.ptr = inner_s;
+            CHECK(inner_s == &same && wb_inner.handle == h_same, 18);
+            CHECK(ui_host_table_close(&g_shells, h_same, fake_wake, fake_close), 19);
+            CHECK(atomic_load(&g_wakes) == 1 && atomic_load(&g_closes) == 0, 20);
+            probe_inner = 55uLL;
+            CHECK(borrow_shell_for_hwnd(same.hwnd, &probe_inner) == NULL && probe_inner == 0uLL, 21);
+            CHECK(!ui_host_table_close(&g_shells, h_same, fake_wake, fake_close), 22);
+            CHECK(atomic_load(&g_wakes) == 1 && atomic_load(&g_closes) == 0, 23);
+        }
+        CHECK(atomic_load(&g_closes) == 0, 24);
+        probe_inner = 0uLL;
+        CHECK(borrow_shell_for_hwnd(same.hwnd, &probe_inner) == NULL && probe_inner == 0uLL, 25);
+    }
+    CHECK(atomic_load(&g_closes) == 1, 26);
+    probe_h = 0uLL;
+    CHECK(borrow_shell_for_hwnd(same.hwnd, &probe_h) == NULL && probe_h == 0uLL, 27);
+
+    // 3. Closing with 0 borrows runs teardown immediately; later lookups miss.
+    atomic_store(&g_wakes, 0);
+    atomic_store(&g_closes, 0);
+    WinShell gone = { 0 };
+    gone.owner_tid = 0u;
+    gone.headless = false;
+    gone.hwnd = (HWND)(uintptr_t)0x1003u;
+    ui_shell_core_init(&gone.core, false);
+    uint64_t h_gone = ui_host_table_alloc(&g_shells, &gone);
+    CHECK(h_gone != 0uLL, 28);
+    CHECK(ui_host_table_close(&g_shells, h_gone, fake_wake, fake_close), 29);
+    CHECK(atomic_load(&g_closes) == 1 && atomic_load(&g_wakes) == 0, 30);
+    probe_h = 77uLL;
+    CHECK(borrow_shell_for_hwnd(gone.hwnd, &probe_h) == NULL && probe_h == 0uLL, 31);
+    CHECK(!ui_host_table_close(&g_shells, h_gone, fake_wake, fake_close), 32);
+    CHECK(atomic_load(&g_closes) == 1, 33);
+    WinShell headless = { 0 };
+    headless.owner_tid = 0u;
+    headless.headless = true;
+    headless.hwnd = (HWND)(uintptr_t)0x1004u;
+    ui_shell_core_init(&headless.core, false);
+    uint64_t h_headless = ui_host_table_alloc(&g_shells, &headless);
+    CHECK(h_headless != 0uLL, 34);
+    probe_h = 99uLL;
+    CHECK(borrow_shell_for_hwnd(headless.hwnd, &probe_h) == NULL && probe_h == 0uLL, 35);
+    CHECK(ui_host_table_release(&g_shells, h_headless, NULL) == &headless, 36);
+
+    // 4. Real extracted win_shell_alive allows live headless shells and rejects NULL/closing.
+    WinShell live = { 0 };
+    live.owner_tid = 0u;
+    live.headless = false;
+    live.hwnd = (HWND)(uintptr_t)0x2001u;
+    ui_shell_core_init(&live.core, false);
+    CHECK(!win_shell_alive(NULL), 37);
+    CHECK(win_shell_alive(&live), 38);
+    live.hwnd = NULL;
+    CHECK(!win_shell_alive(&live), 39);
+    live.hwnd = (HWND)(uintptr_t)0x2001u;
+    CHECK(ui_shell_core_begin_close(&live.core), 40);
+    CHECK(!ui_shell_core_begin_close(&live.core), 41);
+    CHECK(!win_shell_alive(&live), 42);
+    WinShell live_headless = { 0 };
+    live_headless.owner_tid = 0u;
+    live_headless.headless = true;
+    live_headless.hwnd = NULL;
+    ui_shell_core_init(&live_headless.core, false);
+    CHECK(win_shell_alive(&live_headless), 43);
+    CHECK(ui_shell_core_begin_close(&live_headless.core), 44);
+    CHECK(!win_shell_alive(&live_headless), 45);
+    printf("win_shell_borrow_test=1\n");
+    return 0;
+}"##)
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror"]
+        if std.os.target_os() == 2u8 {
+            argv.push("-DWIN32_LEAN_AND_MEAN")
+            argv.push("-DNOMINMAX")
+            argv.push("-DUNICODE")
+            argv.push("-D_UNICODE")
+            argv.push(win_host_target_flag())
+            argv.push("-I.")
+            argv.push(cpath)
+            argv.push("-lkernel32")
+        } else {
+            argv.push("-pthread")
+            argv.push("-I.")
+            argv.push(cpath)
+        }
+        argv.push("-o")
+        argv.push(exe.clone())
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run_cmd([exe])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        assert ran.stdout.contains("win_shell_borrow_test=1")
+    }
+}
+
+test "ui_win_repeat_mod classifies fresh, repeat, and KF_UP LPARAM bits" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let win_c: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        let win_h: str = std.sys.Fs.read_text("pkg/ui/win/ui_win.h")?
+        assert win_h.contains("uint32_t ui_win_repeat_mod(uint64_t lparam_bits);")
+        let rm_ix = win_c.find("uint32_t ui_win_repeat_mod(uint64_t lparam_bits) {") ?? 0
+        let rm_end = win_c.find("static inline uint32_t win_repeat_mod(LPARAM lp) {") ?? 0
+        assert rm_ix > 0 && rm_end > rm_ix
+        let rm: str = win_c[rm_ix..rm_end].clone()
+        assert rm.contains("((lparam_bits & ((1uLL << 30) | (1uLL << 31))) == (1uLL << 30)) ? UI_MOD_REPEAT : 0u")
+        assert win_c.contains("return ui_win_repeat_mod((uint64_t)(uintptr_t)lp);")
+        assert std.text.count(win_c, ".mods = mods | win_repeat_mod(lp),") == 4u64
+        let wo_ix = win_c.find("static inline bool ui_win_wrong_owner_thread(bool headless, uint32_t owner_tid, uint32_t cur_tid) {") ?? 0
+        let wo_end = win_c.find("// 3. blood_ui_close") ?? 0
+        assert wo_ix > 0 && wo_end > wo_ix
+        let wo: str = win_c[wo_ix..wo_end].clone()
+        assert wo.contains("return !headless && owner_tid != cur_tid;")
+
+        let td = std.r#test.TempDir.with_prefix("ui_win_repeat_mod")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("win_repeat_mod.c")?
+        let exe: str = td.join(bin_name("win_repeat_mod"))?
+        let c_src: str = "#include \"pkg/ui/win/ui_win.h\"\n"
+        c_src.push(rm)
+        c_src.push(wo)
+        c_src.push("\nint main(void) {\n    if (ui_win_repeat_mod(0uLL) != 0u) return 1;\n    if (ui_win_repeat_mod(1uLL) != 0u) return 2;\n    if (ui_win_repeat_mod(1uLL << 29) != 0u) return 3;\n    if (ui_win_repeat_mod(1uLL << 30) != UI_MOD_REPEAT) return 4;\n    if (ui_win_repeat_mod((1uLL << 30) | 0x001E0001uLL) != UI_MOD_REPEAT) return 5;\n    if (ui_win_repeat_mod(1uLL << 31) != 0u) return 6;\n    if (ui_win_repeat_mod((1uLL << 30) | (1uLL << 31)) != 0u) return 7;\n    if (!ui_win_wrong_owner_thread(false, 1u, 2u)) return 8;\n    if (ui_win_wrong_owner_thread(false, 1u, 1u)) return 9;\n    if (ui_win_wrong_owner_thread(true, 1u, 2u)) return 10;\n    if (ui_win_wrong_owner_thread(true, 1u, 1u)) return 11;\n    if (UI_CLOSE_WRONG_THREAD != 1uLL) return 12;\n    return 0;\n}\n")
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", cpath, "-o", exe.clone()]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run_cmd([exe])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "ui_shell_core_test.c passes under c23 and c11 with pedantic warnings as errors" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_shell_core")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe: str = td.join(bin_name("shell_core"))?
+        let flags: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Wpedantic", "-Wunused-macros", "-Werror"]
+        if std.os.target_os() != 2u8 { flags.push("-pthread") }
+        flags.push("-Ipkg/ui")
+        flags.push("pkg/ui/ui_shell_core_test.c")
+        if std.os.target_os() == 2u8 { flags.push("-lkernel32") }
+        flags.push("-o")
+        flags.push(exe.clone())
+        let built = run_cmd(flags)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run_cmd([exe])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        let c11 = run_cmd([cc_bin(), "-std=c11", "-Wall", "-Wextra", "-Wshadow", "-Wpedantic", "-Wunused-macros", "-Werror", "-Ipkg/ui", "-fsyntax-only", "pkg/ui/ui_shell_core_test.c"])?
+        assert c11.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "Windows shell_win.c lowers IconRun symbols, file icons, and emoji while failing closed on invalid inputs" {
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_icons")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("win_icons.c")?
+        let exe: str = td.join("win_icons.exe")?
+        let c_src: str = r##"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pkg/ui/ui_clips.h"
+#include "pkg/ui/win/ui_win.h"
+
+static size_t count_lit(const uint8_t *bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t bw, uint32_t bh) {
+    size_t lit = 0u;
+    for (uint32_t y = y0; y < y0 + bh && y < h; y++) {
+        for (uint32_t x = x0; x < x0 + bw && x < w; x++) {
+            const uint8_t *p = bgra + ((size_t)y * w + x) * 4u;
+            if (p[0] > 40u || p[1] > 40u || p[2] > 40u) lit++;
+        }
+    }
+    return lit;
+}
+
+static size_t count_bright_white(const uint8_t *bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t bw, uint32_t bh) {
+    size_t lit = 0u;
+    for (uint32_t y = y0; y < y0 + bh && y < h; y++) {
+        for (uint32_t x = x0; x < x0 + bw && x < w; x++) {
+            const uint8_t *p = bgra + ((size_t)y * w + x) * 4u;
+            if (p[0] > 200u && p[1] > 200u && p[2] > 200u) lit++;
+        }
+    }
+    return lit;
+}
+
+static IconRun make_ic(float x, float y, float sz, uint32_t off, uint32_t len, uint16_t sm, uint8_t kind, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    IconRun ic;
+    memset(&ic, 0, sizeof(ic));
+    ic.rect = (blood_f32x4){ x, y, sz, sz };
+    ic.byte_off = off;
+    ic.byte_len = len;
+    ic.size_milli = sm;
+    ic.kind = kind;
+    ic.rgba[0] = r; ic.rgba[1] = g; ic.rgba[2] = b; ic.rgba[3] = a;
+    return ic;
+}
+
+int main(void) {
+    const uint8_t title[] = "WinIcons";
+    const uint32_t W = 400u, H = 160u;
+    uint64_t host = blood_ui_open(W, H, title, 8uLL, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    if (!host) return 1;
+
+    const char *names[7] = { "star.fill", "folder", "\xF0\x9F\x94\xA5", "arrow.up", "unknown.sym.xyz", "flame", "M" };
+    uint32_t offs[7], lens[7];
+    uint8_t pool[256];
+    uint32_t po = 0u;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        lens[i] = (uint32_t)strlen(names[i]);
+        offs[i] = po;
+        memcpy(pool + po, names[i], lens[i]);
+        po += lens[i];
+    }
+
+    IconRun ics[16];
+    uint32_t n = 0u;
+    // Row 0: valid icons (including flame at explicit 20pt in 24x24, which must clamp instead of ellipsizing).
+    ics[n++] = make_ic(10.0f, 10.0f, 32.0f, offs[0], lens[0], 22u * 16u, UI_ICON_SYMBOL, 90u, 200u, 255u, 255u);
+    ics[n++] = make_ic(50.0f, 10.0f, 32.0f, offs[1], lens[1], 0u, UI_ICON_FILE, 0u, 0u, 0u, 255u);
+    ics[n++] = make_ic(90.0f, 10.0f, 32.0f, offs[2], lens[2], 0u, UI_ICON_EMOJI, 0u, 0u, 0u, 255u);
+    ics[n++] = make_ic(130.0f, 10.0f, 32.0f, offs[3], lens[3], 22u * 16u, (uint8_t)(UI_ICON_SYMBOL | UI_ICON_OVERLAY), 255u, 255u, 255u, 255u);
+    ics[n++] = make_ic(170.0f, 10.0f, 32.0f, offs[4], lens[4], 22u * 16u, UI_ICON_SYMBOL, 90u, 200u, 255u, 255u);
+    // Banded inline-clip icon synthesizing clip slot 0 covering the ENTIRE canvas so any aliasing OOB item in row 1 would be visible.
+    IconRun banded = make_ic(210.0f, 10.0f, 32.0f, offs[0], lens[0], 22u * 16u, (uint8_t)(UI_ICON_SYMBOL | (2u << UI_ICON_BAND_LO_SHIFT)), 255u, 220u, 80u, 255u);
+    banded.clip = (blood_f32x4){ 0.0f, 0.0f, (float)W, (float)H };
+    ics[n++] = banded;
+    ics[n++] = make_ic(250.0f, 10.0f, 24.0f, offs[5], lens[5], 20u * 16u, UI_ICON_SYMBOL, 255u, 140u, 60u, 255u);
+    // Same-band z-order: blue star.fill at (290, 10) behind white "M" TextRun at (290, 10) (RANK_ICON < RANK_GLYPH).
+    ics[n++] = make_ic(290.0f, 10.0f, 32.0f, offs[0], lens[0], 26u * 16u, UI_ICON_SYMBOL, 0u, 0u, 255u, 255u);
+
+    // Row 1: fail-closed icon cases (all must render 0 lit pixels even though synthesized clip slot 0 covers row 1).
+    ics[n++] = make_ic(10.0f, 60.0f, 32.0f, offs[0], lens[0], 22u * 16u, UI_ICON_PREWARM, 255u, 255u, 255u, 255u);
+    ics[n++] = make_ic(50.0f, 60.0f, 32.0f, offs[0], lens[0], 22u * 16u, UI_ICON_SYMBOL, 255u, 255u, 255u, 0u);
+    ics[n++] = make_ic(90.0f, 60.0f, 32.0f, 9999u, 9u, 22u * 16u, UI_ICON_SYMBOL, 255u, 255u, 255u, 255u);
+    IconRun oob_clip = make_ic(130.0f, 60.0f, 32.0f, offs[0], lens[0], 22u * 16u, (uint8_t)(UI_ICON_SYMBOL | UI_ICON_CLIP_INDEX), 255u, 255u, 255u, 255u);
+    uint32_t bad_ix = 0u; memcpy(&oob_clip.clip, &bad_ix, 4u);
+    ics[n++] = oob_clip;
+    IconRun noclip_ix = make_ic(170.0f, 60.0f, 32.0f, offs[0], lens[0], 22u * 16u, (uint8_t)(UI_ICON_SYMBOL | UI_ICON_CLIP_INDEX), 255u, 255u, 255u, 255u);
+    uint32_t none_ix = UI_NO_CLIP; memcpy(&noclip_ix.clip, &none_ix, 4u);
+    ics[n++] = noclip_ix;
+    IconRun empty_clip = make_ic(210.0f, 60.0f, 32.0f, offs[0], lens[0], 22u * 16u, (uint8_t)(UI_ICON_SYMBOL | (2u << UI_ICON_BAND_LO_SHIFT)), 255u, 255u, 255u, 255u);
+    empty_clip.clip = (blood_f32x4){ -1.0f, -1.0f, 0.0f, 0.0f };
+    ics[n++] = empty_clip;
+    IconRun noclip_band = make_ic(365.0f, 60.0f, 32.0f, offs[0], lens[0], 22u * 16u, (uint8_t)(UI_ICON_SYMBOL | UI_ICON_CLIP_INDEX | (1u << UI_ICON_BAND_LO_SHIFT)), 255u, 255u, 255u, 255u);
+    memcpy(&noclip_band.clip, &none_ix, 4u);
+    ics[n++] = noclip_band;
+
+    // Caller TextRuns: (0) valid white "M" overlapping blue star.fill at (290, 10); (1) OOB byte_off at (250, 60); (2) OOB clip_ix=0 at (290, 60).
+    TextRun runs[3];
+    memset(runs, 0, sizeof(runs));
+    runs[0].rect = (blood_f32x4){ 290.0f, 10.0f, 32.0f, 32.0f };
+    runs[0].byte_off = offs[6]; runs[0].byte_len = lens[6]; runs[0].size_milli = 22u * 16u; runs[0].align = 1u | UI_RUN_TRIM_CAP;
+    runs[0].rgba[0] = 255u; runs[0].rgba[1] = 255u; runs[0].rgba[2] = 255u; runs[0].rgba[3] = 255u;
+    runs[1].rect = (blood_f32x4){ 250.0f, 60.0f, 32.0f, 32.0f };
+    runs[1].byte_off = po; runs[1].byte_len = 3u; runs[1].size_milli = 22u * 16u; runs[1].align = 1u;
+    runs[1].rgba[0] = 255u; runs[1].rgba[1] = 255u; runs[1].rgba[2] = 255u; runs[1].rgba[3] = 255u;
+    runs[2].rect = (blood_f32x4){ 290.0f, 60.0f, 32.0f, 32.0f };
+    runs[2].byte_off = offs[6]; runs[2].byte_len = lens[6]; runs[2].size_milli = 22u * 16u; runs[2].align = 1u | UI_RUN_CLIP_INDEX;
+    memcpy(&runs[2].clip, &bad_ix, 4u);
+    runs[2].rgba[0] = 255u; runs[2].rgba[1] = 255u; runs[2].rgba[2] = 255u; runs[2].rgba[3] = 255u;
+
+    // Caller QuadInst with OOB clip index 0 at (330, 60): must NOT alias synthesized clip slot 0.
+    QuadInst q;
+    memset(&q, 0, sizeof(q));
+    q.rect = (blood_f32x4){ 330.0f, 60.0f, 32.0f, 32.0f };
+    q.flags = UI_FLAG_CLIP_INDEX; // slot 0
+    q.fill = ui_f16x4(1.0f, 0.0f, 0.0f, 1.0f);
+
+    (void)blood_ui_present_frame(host, &q, 1uLL, NULL, 0uLL, ics, n, runs, 3uLL, pool, po, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 0uLL, 0uLL);
+    size_t nbytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *bgra = (uint8_t *)calloc(1u, nbytes);
+    if (!bgra) { blood_ui_close(host); return 2; }
+    uint64_t got = blood_ui_read_pixels(host, bgra, nbytes);
+    if (got != (uint64_t)nbytes) { free(bgra); blood_ui_close(host); return 4; }
+
+    size_t l_star = count_lit(bgra, W, H, 10u, 10u, 32u, 32u);
+    size_t l_dir  = count_lit(bgra, W, H, 50u, 10u, 32u, 32u);
+    size_t l_fire = count_lit(bgra, W, H, 90u, 10u, 32u, 32u);
+    size_t l_up   = count_lit(bgra, W, H, 130u, 10u, 32u, 32u);
+    size_t l_unk  = count_lit(bgra, W, H, 170u, 10u, 32u, 32u);
+    size_t l_band = count_lit(bgra, W, H, 210u, 10u, 32u, 32u);
+    size_t l_flm  = count_lit(bgra, W, H, 250u, 10u, 24u, 24u);
+    size_t l_zord = count_bright_white(bgra, W, H, 300u, 20u, 12u, 12u);
+    size_t l_bad  = count_lit(bgra, W, H, 0u, 60u, W, 40u);
+    printf("win_icons: star=%zu dir=%zu fire=%zu up=%zu unk=%zu band=%zu flm=%zu zord=%zu bad=%zu\n",
+           l_star, l_dir, l_fire, l_up, l_unk, l_band, l_flm, l_zord, l_bad);
+    // Verify UI_FACE_ICON (7) is isolated from blood_ui_measure_text / blood_ui_font_metrics and 0-icon frames.
+    float w0 = blood_ui_measure_text(host, (const uint8_t *)"Hello", 5uLL, 14.0f, 0uLL, NULL, 0uLL);
+    float w7 = blood_ui_measure_text(host, (const uint8_t *)"Hello", 5uLL, 14.0f, (uint64_t)UI_FACE_ICON, NULL, 0uLL);
+    float fm0[4] = {0}, fm7[4] = {0};
+    uint64_t r0 = blood_ui_font_metrics(host, 14.0f, 0uLL, fm0, 4uLL);
+    uint64_t r7 = blood_ui_font_metrics(host, 14.0f, (uint64_t)UI_FACE_ICON, fm7, 4uLL);
+    int face_iso = (w0 > 0.0f && w0 == w7 && r0 == 4uLL && r7 == 4uLL
+                 && fm0[0] == fm7[0] && fm0[1] == fm7[1] && fm0[2] == fm7[2] && fm0[3] == fm7[3]);
+    uint8_t *bgra0 = (uint8_t *)calloc(1u, nbytes);
+    if (bgra0) {
+        TextRun t0, t7;
+        memset(&t0, 0, sizeof(t0));
+        t0.rect = (blood_f32x4){ 10.0f, 10.0f, 32.0f, 32.0f };
+        t0.byte_off = offs[6]; t0.byte_len = lens[6]; t0.size_milli = 22u * 16u; t0.align = 1u;
+        t0.rgba[0] = 255u; t0.rgba[1] = 255u; t0.rgba[2] = 255u; t0.rgba[3] = 255u;
+        t7 = t0; t7.face = (uint8_t)UI_FACE_ICON;
+        (void)blood_ui_present_frame(host, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, &t0, 1uLL, pool, po, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 0uLL, 0uLL);
+        uint64_t rb0 = blood_ui_read_pixels(host, bgra0, nbytes);
+        (void)blood_ui_present_frame(host, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, &t7, 1uLL, pool, po, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 0uLL, 0uLL);
+        uint64_t rb7 = blood_ui_read_pixels(host, bgra, nbytes);
+        face_iso = face_iso && rb0 == (uint64_t)nbytes && rb7 == (uint64_t)nbytes && (memcmp(bgra0, bgra, nbytes) == 0);
+        free(bgra0);
+    } else { face_iso = 0; }
+    // Near-capacity clip check: orig_cn = UI_CLIP_CAP - 1 must drop banded inline-clip icon without starving caller text.
+    ClipRect *full_clips = (ClipRect *)calloc(UI_CLIP_CAP - 1u, sizeof(ClipRect));
+    int cap_ok = 0;
+    if (full_clips) {
+        TextRun tr_ok;
+        memset(&tr_ok, 0, sizeof(tr_ok));
+        tr_ok.rect = (blood_f32x4){ 10.0f, 10.0f, 32.0f, 32.0f };
+        tr_ok.byte_off = offs[6]; tr_ok.byte_len = lens[6]; tr_ok.size_milli = 22u * 16u; tr_ok.align = 1u;
+        tr_ok.rgba[0] = 255u; tr_ok.rgba[1] = 255u; tr_ok.rgba[2] = 255u; tr_ok.rgba[3] = 255u;
+        IconRun drop_ic = make_ic(100.0f, 10.0f, 32.0f, offs[0], lens[0], 22u * 16u, (uint8_t)(UI_ICON_SYMBOL | (2u << UI_ICON_BAND_LO_SHIFT)), 255u, 255u, 255u, 255u);
+        drop_ic.clip = (blood_f32x4){ 0.0f, 0.0f, (float)W, (float)H };
+        (void)blood_ui_present_frame(host, NULL, 0uLL, NULL, 0uLL, &drop_ic, 1uLL, &tr_ok, 1uLL, pool, po, NULL, 0uLL, NULL, 0uLL, full_clips, UI_CLIP_CAP - 1u, 0uLL, 0uLL);
+        if (blood_ui_read_pixels(host, bgra, nbytes) == (uint64_t)nbytes) {
+            cap_ok = (count_lit(bgra, W, H, 10u, 10u, 32u, 32u) > 0u) && (count_lit(bgra, W, H, 100u, 10u, 32u, 32u) == 0u);
+        }
+        // Band-0 multi-icon budget: orig_cn = UI_CLIP_CAP - 2, rn = 2, 2 band-0 icons -> both icons dropped, both runs render.
+        TextRun tr2[2] = { tr_ok, tr_ok };
+        tr2[1].rect = (blood_f32x4){ 50.0f, 10.0f, 32.0f, 32.0f };
+        IconRun b0[2] = {
+            make_ic(100.0f, 10.0f, 32.0f, offs[0], lens[0], 22u * 16u, UI_ICON_SYMBOL, 255u, 255u, 255u, 255u),
+            make_ic(140.0f, 10.0f, 32.0f, offs[0], lens[0], 22u * 16u, UI_ICON_SYMBOL, 255u, 255u, 255u, 255u),
+        };
+        (void)blood_ui_present_frame(host, NULL, 0uLL, NULL, 0uLL, b0, 2uLL, tr2, 2uLL, pool, po, NULL, 0uLL, NULL, 0uLL, full_clips, UI_CLIP_CAP - 2u, 0uLL, 0uLL);
+        if (blood_ui_read_pixels(host, bgra, nbytes) == (uint64_t)nbytes) {
+            cap_ok = cap_ok && (count_lit(bgra, W, H, 10u, 10u, 32u, 32u) > 0u)
+                  && (count_lit(bgra, W, H, 50u, 10u, 32u, 32u) > 0u)
+                  && (count_lit(bgra, W, H, 100u, 10u, 80u, 32u) == 0u);
+        } else { cap_ok = 0; }
+        // Reused synthesized clip: orig_cn = UI_CLIP_CAP - 3, rn = 1, 2 icons sharing 1 clip -> 1st fits, 2nd dropped, caller renders.
+        IconRun dup[2] = { drop_ic, drop_ic };
+        dup[1].rect = (blood_f32x4){ 140.0f, 10.0f, 32.0f, 32.0f };
+        (void)blood_ui_present_frame(host, NULL, 0uLL, NULL, 0uLL, dup, 2uLL, &tr_ok, 1uLL, pool, po, NULL, 0uLL, NULL, 0uLL, full_clips, UI_CLIP_CAP - 3u, 0uLL, 0uLL);
+        if (blood_ui_read_pixels(host, bgra, nbytes) == (uint64_t)nbytes) {
+            cap_ok = cap_ok && (count_lit(bgra, W, H, 10u, 10u, 32u, 32u) > 0u)
+                  && (count_lit(bgra, W, H, 100u, 10u, 32u, 32u) > 0u)
+                  && (count_lit(bgra, W, H, 140u, 10u, 32u, 32u) == 0u);
+        } else { cap_ok = 0; }
+        free(full_clips);
+    }
+    // MAX_GLYPHS (32768) priority: 255*128 + 127 + 1 = 32768 visible caller glyphs plus 2 band-0
+    // icons must keep the final caller "M" at (10,110) and drop the 2 icons.
+    uint8_t gpool[128 + 16];
+    memset(gpool, 'A', 128u);
+    gpool[127] = 'M';
+    memcpy(gpool + 128, "star.fill", 9u);
+    TextRun *gruns = (TextRun *)calloc(257u, sizeof(TextRun));
+    int glyph_prio = 0;
+    if (gruns) {
+        for (uint32_t i = 0u; i < 256u; i++) {
+            gruns[i].rect = (blood_f32x4){ 0.0f, 0.0f, 2000.0f, 20.0f };
+            gruns[i].byte_off = 0u; gruns[i].byte_len = (i == 255u) ? 127u : 128u; gruns[i].size_milli = 10u * 16u;
+            gruns[i].rgba[0] = 255u; gruns[i].rgba[1] = 255u; gruns[i].rgba[2] = 255u; gruns[i].rgba[3] = 255u;
+        }
+        gruns[256].rect = (blood_f32x4){ 10.0f, 110.0f, 32.0f, 32.0f };
+        gruns[256].byte_off = 127u; gruns[256].byte_len = 1u; gruns[256].size_milli = 22u * 16u; gruns[256].align = 1u;
+        gruns[256].rgba[0] = 255u; gruns[256].rgba[1] = 255u; gruns[256].rgba[2] = 255u; gruns[256].rgba[3] = 255u;
+        IconRun gic[2] = {
+            make_ic(100.0f, 110.0f, 32.0f, 128u, 9u, 22u * 16u, UI_ICON_SYMBOL, 255u, 255u, 255u, 255u),
+            make_ic(140.0f, 110.0f, 32.0f, 128u, 9u, 22u * 16u, UI_ICON_SYMBOL, 255u, 255u, 255u, 255u),
+        };
+        (void)blood_ui_present_frame(host, NULL, 0uLL, NULL, 0uLL, gic, 2uLL, gruns, 257uLL, gpool, 137uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 0uLL, 0uLL);
+        if (blood_ui_read_pixels(host, bgra, nbytes) == (uint64_t)nbytes) {
+            glyph_prio = (count_lit(bgra, W, H, 10u, 110u, 32u, 32u) > 0u) && (count_lit(bgra, W, H, 100u, 110u, 80u, 32u) == 0u);
+        }
+        free(gruns);
+    }
+    printf("win_icons_r5: face_iso=%d cap_ok=%d glyph_prio=%d\n", face_iso, cap_ok, glyph_prio);
+    free(bgra);
+    blood_ui_close(host);
+    return (l_star > 0u && l_dir > 0u && l_fire > 100u && l_up > 0u && l_unk > 0u
+         && l_band > 0u && l_flm > 60u && l_zord > 10u && l_bad == 0u && face_iso && cap_ok && glyph_prio) ? 0 : 3;
+}
+"##
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+            "pkg/ui/win/uia_win.c", cpath,
+            "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let out = run_cmd([exe])?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "Windows WM_CHAR and WM_UNICHAR emit U+0020 without double-spacing physical VK_SPACE" {
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_space")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("win_space.c")?
+        let exe: str = td.join("win_space.exe")?
+        let c_src: str = r##"#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "pkg/ui/win/ui_win.h"
+
+int main(void) {
+    uint16_t hi = 0u;
+    if (ui_win_decode_wm_char(&hi, 0x20u) != 0x20u || hi != 0u) return 1;
+    if (ui_win_decode_wm_char(&hi, 0x00u) != 0u) return 2;
+    if (ui_win_decode_wm_char(&hi, 0x1Fu) != 0u) return 3;
+    if (ui_win_decode_wm_char(&hi, 0x7Fu) != 0u) return 4;
+    if (ui_win_decode_wm_char(&hi, 0xF700u) != 0u) return 5;
+    if (ui_win_decode_wm_char(&hi, 0xD83Du) != 0u || hi != 0xD83Du) return 6;
+    if (ui_win_decode_wm_char(&hi, 0x20u) != 0x20u || hi != 0u) return 7;
+
+    const uint8_t title[] = "SpaceTest";
+    uint64_t host = blood_ui_open(200uLL, 120uLL, title, 9uLL, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    if (!host) return 8;
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    if (!hwnd) { blood_ui_close(host); return 9; }
+
+    HostEvent evs[128];
+    (void)blood_ui_poll(host, 20uLL, evs, 128uLL);
+
+    // 1. Standalone WM_CHAR(0x20) + WM_UNICHAR(0x20) -> 2 EV_TEXT(32), 0 EV_KEY(32).
+    PostMessageW(hwnd, WM_CHAR, 0x20u, 0);
+    PostMessageW(hwnd, WM_UNICHAR, 0x20u, 0);
+    uint64_t n = blood_ui_poll(host, 50uLL, evs, 128uLL);
+    int keys = 0, spaces = 0;
+    for (uint64_t i = 0u; i < n; i++) {
+        if (evs[i].kind == 7u && evs[i].a == 32) keys++;
+        if (evs[i].kind == 8u && evs[i].b == 32) spaces++;
+    }
+    if (keys != 0 || spaces != 2) { printf("FAIL 1 k=%d s=%d\n", keys, spaces); blood_ui_close(host); return 10; }
+
+    // 2. Physical VK_SPACE skips TranslateMessage -> 1 EV_KEY(32), 0 EV_TEXT(32).
+    LPARAM lp_sp = (LPARAM)0x00390001uLL;
+    PostMessageW(hwnd, WM_KEYDOWN, VK_SPACE, lp_sp);
+    PostMessageW(hwnd, WM_KEYUP, VK_SPACE, (LPARAM)((1uLL << 30) | (1uLL << 31) | 0x00390001uLL));
+    n = blood_ui_poll(host, 50uLL, evs, 128uLL);
+    keys = spaces = 0;
+    for (uint64_t i = 0u; i < n; i++) {
+        if (evs[i].kind == 7u && evs[i].a == 32) keys++;
+        if (evs[i].kind == 8u && evs[i].b == 32) spaces++;
+    }
+    if (keys != 1 || spaces != 0) { printf("FAIL 2 k=%d s=%d\n", keys, spaces); blood_ui_close(host); return 11; }
+
+    // 3. Direct SendMessageW(WM_KEYDOWN, VK_SPACE) + follow-up standalone WM_CHAR(0x20).
+    SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE, lp_sp);
+    SendMessageW(hwnd, WM_KEYUP, VK_SPACE, (LPARAM)((1uLL << 30) | (1uLL << 31) | 0x00390001uLL));
+    PostMessageW(hwnd, WM_CHAR, 0x20u, 0);
+    n = blood_ui_poll(host, 50uLL, evs, 128uLL);
+    keys = spaces = 0;
+    for (uint64_t i = 0u; i < n; i++) {
+        if (evs[i].kind == 7u && evs[i].a == 32) keys++;
+        if (evs[i].kind == 8u && evs[i].b == 32) spaces++;
+    }
+    if (keys != 1 || spaces != 1) { printf("FAIL 3 k=%d s=%d\n", keys, spaces); blood_ui_close(host); return 12; }
+
+    // 4. Identical-lParam order: [WM_KEYDOWN(Space, 0), WM_CHAR(' ', 0), WM_CHAR('a', 0)] -> KEY(' '), TEXT(' '), TEXT('a').
+    PostMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0);
+    PostMessageW(hwnd, WM_CHAR, 0x20u, 0);
+    PostMessageW(hwnd, WM_CHAR, 'a', 0);
+    n = blood_ui_poll(host, 50uLL, evs, 128uLL);
+    uint32_t seq_k[8], seq_v[8];
+    int sn = 0;
+    for (uint64_t i = 0u; i < n && sn < 8; i++) {
+        if (evs[i].kind == 7u) { seq_k[sn] = 7u; seq_v[sn] = (uint32_t)evs[i].a; sn++; }
+        else if (evs[i].kind == 8u) { seq_k[sn] = 8u; seq_v[sn] = (uint32_t)evs[i].b; sn++; }
+    }
+    if (sn != 3 || seq_k[0] != 7u || seq_v[0] != 32u || seq_k[1] != 8u || seq_v[1] != 32u || seq_k[2] != 8u || seq_v[2] != 'a') {
+        printf("FAIL 4 sn=%d\n", sn);
+        blood_ui_close(host);
+        return 13;
+    }
+
+    // 5. >16 queued VK_SPACE keydowns ahead of a WM_CHAR -> 24 EV_KEY(32), 0 EV_TEXT(32), 1 EV_TEXT('x').
+    for (int i = 0; i < 24; i++) PostMessageW(hwnd, WM_KEYDOWN, VK_SPACE, lp_sp);
+    PostMessageW(hwnd, WM_CHAR, 'x', 0);
+    n = blood_ui_poll(host, 50uLL, evs, 128uLL);
+    int xs = 0;
+    keys = spaces = 0;
+    for (uint64_t i = 0u; i < n; i++) {
+        if (evs[i].kind == 7u && evs[i].a == 32) keys++;
+        if (evs[i].kind == 8u && evs[i].b == 32) spaces++;
+        if (evs[i].kind == 8u && evs[i].b == 'x') xs++;
+    }
+    if (keys != 24 || spaces != 0 || xs != 1) { printf("FAIL 5 k=%d s=%d x=%d\n", keys, spaces, xs); blood_ui_close(host); return 14; }
+
+    // 6. Orphan high surrogate before physical VK_SPACE is cleared so a following stray low surrogate yields nothing.
+    PostMessageW(hwnd, WM_CHAR, 0xD83Du, 0);
+    PostMessageW(hwnd, WM_KEYDOWN, VK_SPACE, lp_sp);
+    PostMessageW(hwnd, WM_CHAR, 0xDE80u, 0);
+    n = blood_ui_poll(host, 50uLL, evs, 128uLL);
+    int texts = 0;
+    keys = 0;
+    for (uint64_t i = 0u; i < n; i++) {
+        if (evs[i].kind == 7u && evs[i].a == 32) keys++;
+        if (evs[i].kind == 8u) texts++;
+    }
+    if (keys != 1 || texts != 0) { printf("FAIL 6 k=%d t=%d\n", keys, texts); blood_ui_close(host); return 15; }
+
+    blood_ui_close(host);
+    puts("win_wm_char_space: ok");
+    return 0;
+}
+"##
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+            "pkg/ui/win/uia_win.c", cpath,
+            "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let out = run_cmd([exe])?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}

@@ -1,0 +1,123 @@
+/// A route's name and its path: `http.derive.from_name` and `http.derive.name_of`, one rule read
+/// both ways.
+namespace http
+
+/// `name`'s route as `GET /path`, or `refused`.
+priv fn route_named(name: str) -> str {
+    try {
+        let spec = http.derive.from_name(name)?
+        "${method_name(spec.method)} ${spec.path}"
+    } catch {
+        std.meta.Refused { field: _, reason: _ } => "refused",
+    }
+}
+
+/// The name of `method` on `path`, or `""` when no name spells it.
+priv fn name_or_none(method: Method, path: str) -> str {
+    match http.derive.name_of(method, path) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+/// Whether `name` spells a route, and that route's name is `name`.
+priv fn name_round_trips(name: str) -> bool {
+    try {
+        let spec = http.derive.from_name(name)?
+        name_or_none(spec.method, spec.path) == name
+    } catch {
+        std.meta.Refused { field: _, reason: _ } => false,
+    }
+}
+
+/// Whether `method` on `path` has a name, and that name spells `method` on `path`.
+priv fn route_round_trips(method: Method, path: str) -> bool {
+    let name: str = name_or_none(method, path)
+    name.len > 0 && route_named(name) == "${method_name(method)} ${path}"
+}
+
+test "the root route and a literal by segment come back as they went in" {
+    assert route_named("get_root") == "GET /"
+    assert name_or_none(Method.Get, "/") == "get_root"
+    assert name_or_none(Method.Get, "/by/x") == ""
+    assert route_named("get_by_x") == "GET /{x}" && name_or_none(Method.Get, "/{x}") == "get_by_x"
+}
+
+test "every name a route function may have is the name of the route it spells" {
+    assert name_round_trips("get_root")
+    assert name_round_trips("get_api_todos_by_id")
+    assert name_round_trips("post_todos_by_id_done")
+    assert name_round_trips("delete_by_a_by_b")
+    assert name_round_trips("get_x_by")
+    assert name_round_trips("get_api_root")
+    assert route_named("post_todos_by_id_done") == "POST /todos/{id}/done"
+    assert route_named("get_x_by") == "GET /x/by"
+    assert route_named("get_api_root") == "GET /api/root"
+}
+
+test "every route with a name is the route its name spells" {
+    assert route_round_trips(Method.Get, "/")
+    assert route_round_trips(Method.Put, "/api/tasks/{id}")
+    assert route_round_trips(Method.Options, "/{a}/{b}/c")
+    assert route_round_trips(Method.Get, "/API/v2")
+    assert name_or_none(Method.Put, "/api/tasks/{id}") == "put_api_tasks_by_id"
+}
+
+test "a path no name spells has no name, and a name that is not a route's own is refused" {
+    assert name_or_none(Method.Get, "/root") == ""
+    assert name_or_none(Method.Get, "/by/x/y") == ""
+    assert name_or_none(Method.Get, "/a_b") == ""
+    assert name_or_none(Method.Get, "/{task_id}") == ""
+    assert name_or_none(Method.Get, "/x/") == ""
+    assert name_or_none(Method.Get, "/task-lists") == ""
+    assert name_or_none(Method.Get, "/{a}{b}") == ""
+    assert route_named("get") == "refused"
+    assert route_named("get_x_") == "refused"
+    assert route_named("get__x") == "refused"
+    assert route_named("GET_x") == "refused"
+    assert route_named("fetch_x") == "refused"
+    assert route_named("") == "refused"
+}
+
+test "a path parameter is one whole segment in braces, to the matcher and the deriver alike" {
+    assert is_placeholder("{id}") && !is_placeholder("{}") && !is_placeholder("{a}{b}") && !is_placeholder("id")
+    assert http.derive.names_segment("/a/{id}/b", "id") && !http.derive.names_segment("/a/{a}{b}", "a}{b")
+    let params: Vec<Param> = Vec.new()
+    assert http.get_route("/x/{a}{b}").accepts("/x/{a}{b}", mut params) && params.len() == 0
+    assert !http.get_route("/x/{a}{b}").accepts("/x/1", mut params)
+}
+
+test "the OpenAPI document gives an operation its route's name, and none where no name spells it" {
+    let routes: Vec<Endpoint> = [http.get_route("/"), http.get_route("/by/x"), http.post_route("/todos/{id}/done")]
+    let doc: str = openapi(routes)
+    assert doc.contains("\"/\":{\"get\":{\"operationId\":\"get_root\"")
+    assert doc.contains("\"/by/x\":{\"get\":{\"responses\"")
+    assert doc.contains("\"/todos/{id}/done\":{\"post\":{\"operationId\":\"post_todos_by_id_done\"")
+}
+
+priv fn status_spec(attrs: Vec<std.meta.AttrArg>) -> http.derive.Spec fails { std.meta.Refused } {
+    let ty = std.meta.Ty { id: 0 }
+    let sig = std.meta.FnSig {
+        name: "get_root", return_type: ty, fails: [], needs: [],
+        params: [std.meta.ParamSig { name: "state", ty, convention: std.meta.Convention.Inout, attrs: attrs.clone(), refined: Option.None }],
+    }
+    let schema = std.meta.Schema { target: std.meta.Def { id: 0 }, trait_def: std.meta.Def { id: 0 }, defs: [], types: [], implemented: [], uses: [] }
+    http.derive.spec_of(schema, "get_root", sig)?
+}
+
+test "a route status is 100 through 599 before narrowing and defaults only when absent" {
+    assert status_spec([])?.status == 200
+    let valid: Vec<i64> = [100, 200, 599]
+    for code in valid {
+        assert status_spec([std.meta.AttrArg { key: "status", value: std.meta.AttrValue.Int { value: code } }])?.status.to_i64() == code
+    }
+    let invalid: Vec<i64> = [-1, 0, 99, 600, 65536, 65736]
+    for code in invalid {
+        let rejected = try {
+            let _ = status_spec([std.meta.AttrArg { key: "status", value: std.meta.AttrValue.Int { value: code } }])?
+            false
+        } catch { std.meta.Refused { field, reason } => field == "state" && reason.contains("100..=599") }
+        assert rejected
+    }
+    assert (try status_spec([std.meta.AttrArg { key: "status", value: std.meta.AttrValue.Str { value: "200" } }])).ok() is Option.None
+}

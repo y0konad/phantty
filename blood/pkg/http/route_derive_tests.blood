@@ -1,0 +1,325 @@
+/// Tests for `@derive(http.Route)` query/header/cookie extractors, `Option<T>`/`bool`/enum
+/// parameters, enum errors, and RFC 9457 `422` `JsonBodyProblem` responses.
+namespace http
+
+@derive(Copy, Eq, Show)
+priv enum RdSort {
+    Asc,
+    Desc,
+}
+
+@derive(Eq, Show)
+priv enum RdErr {
+    Missing,
+    Denied { reason: str },
+    Quota(u64),
+}
+
+impl Status for RdErr {
+    fn status(e: Self) -> u16 {
+        match e {
+            .Missing => 404,
+            .Denied { .. } => 403,
+            .Quota(_) => 429,
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct RdCreate {
+    priv title: str,
+    priv count: u64,
+}
+
+@derive(Route)
+priv fn get_rd_items(
+    @Route(query: "done") done: Option<bool>,
+    @Route(query: "sort") sort: Option<RdSort>,
+    @Route(query: "limit") limit: Option<u64>,
+    @Route(header: "x-tenant") tenant: str,
+    @Route(cookie: "sid") sid: Option<str>,
+) -> str fails { RdErr } {
+    if tenant == "missing" { fail RdErr.Missing }
+    if tenant == "denied" { fail RdErr.Denied { reason: "nope" } }
+    if tenant == "quota" { fail RdErr.Quota(7) }
+    let d: str = match done { .Some(true) => "T", .Some(false) => "F", .None => "-" }
+    let s: str = match sort { .Some(.Asc) => "asc", .Some(.Desc) => "desc", .None => "-" }
+    let l: str = match limit { .Some(n) => "${n}", .None => "-" }
+    let c: str = match sid { .Some(v) => v.clone(), .None => "-" }
+    "${tenant}:${d}:${s}:${l}:${c}"
+}
+
+@derive(Route)
+priv fn get_rd_req(
+    @Route(query: "q") q: str,
+    @Route(query: "flag") flag: bool,
+    @Route(query: "sort") sort: RdSort,
+    @Route(cookie: "sid") sid: u64,
+) -> str {
+    let f: str = if flag { "1" } else { "0" }
+    let s: str = match sort { .Asc => "a", .Desc => "d" }
+    "${q}:${f}:${s}:${sid}"
+}
+
+@derive(Route)
+priv fn get_rd_opt_only(
+    @Route(header: "x-trace") trace: Option<str>,
+    @Route(cookie: "theme") theme: Option<str>,
+) -> str {
+    let t: str = match trace { .Some(v) => v.clone(), .None => "-" }
+    let th: str = match theme { .Some(v) => v.clone(), .None => "-" }
+    "${t}/${th}"
+}
+
+@derive(Route)
+priv fn get_rd_by_sort(sort: RdSort, @Route(header: "x-on") on: Option<bool>) -> str {
+    let s: str = match sort { .Asc => "asc", .Desc => "desc" }
+    let o: str = match on { .Some(true) => "1", .Some(false) => "0", .None => "-" }
+    "${s}:${o}"
+}
+
+@derive(Route)
+priv fn get_rd_bf_by_id(@Route(body: false) id: u64) -> str {
+    "${id}"
+}
+
+@derive(Route)
+priv fn post_rd_items(@Route(body: true, status: 201) body: RdCreate) -> str {
+    "${body.title}:${body.count}"
+}
+
+priv fn rd_bytes(raw: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(raw)
+    b
+}
+
+priv fn rd_req(raw: [u8]) -> WireRequest {
+    let scan: u64 = 0
+    match next_request(raw, mut scan, 4096) {
+        Parsed.Whole { req } => req,
+        _ => {
+            assert false
+            request_of(.Get, 0, 0)
+        },
+    }
+}
+
+test "derive_route extracts optional bool/enum/u64 query, header, and cookie parameters" {
+    let unit: () = ()
+    let wire = rd_bytes("GET /rd/items HTTP/1.1\r\nHost: x\r\nX-Tenant: acme\r\nCookie: a=1; sid=\"tok-9\"\r\n\r\n")
+    let req = rd_req(wire.view_of())
+
+    let all = Route_for_get_rd_items(mut unit, Hit { index: 0, params: [], query: "done=TRUE&sort=Desc&limit=25" }, req, wire.view_of())
+    assert all.status == 200 && all.body == Body.Text("acme:T:desc:25:tok-9")
+
+    let bare_wire = rd_bytes("GET /rd/items HTTP/1.1\r\nHost: x\r\nx-tenant: solo\r\n\r\n")
+    let bare_req = rd_req(bare_wire.view_of())
+    let omitted = Route_for_get_rd_items(mut unit, Hit { index: 0, params: [], query: "" }, bare_req, bare_wire.view_of())
+    assert omitted.status == 200 && omitted.body == Body.Text("solo:-:-:-:-")
+
+    let bad_bool = Route_for_get_rd_items(mut unit, Hit { index: 0, params: [], query: "done=maybe" }, bare_req, bare_wire.view_of())
+    assert bad_bool.status == 400
+
+    let bad_enum = Route_for_get_rd_items(mut unit, Hit { index: 0, params: [], query: "sort=Sideways" }, bare_req, bare_wire.view_of())
+    assert bad_enum.status == 400
+
+    let bad_esc = Route_for_get_rd_items(mut unit, Hit { index: 0, params: [], query: "done=%zz" }, bare_req, bare_wire.view_of())
+    assert bad_esc.status == 400
+
+    let no_hdr_wire = rd_bytes("GET /rd/items HTTP/1.1\r\nHost: x\r\n\r\n")
+    let no_hdr = Route_for_get_rd_items(mut unit, Hit { index: 0, params: [], query: "" }, rd_req(no_hdr_wire.view_of()), no_hdr_wire.view_of())
+    assert no_hdr.status == 400
+}
+
+test "derive_route enforces required query/cookie parameters and supports bool/enum values" {
+    let unit: () = ()
+    let wire = rd_bytes("GET /rd/req HTTP/1.1\r\nHost: x\r\nCookie: sid=42\r\n\r\n")
+    let req = rd_req(wire.view_of())
+
+    let ok = Route_for_get_rd_req(mut unit, Hit { index: 0, params: [], query: "q=hi&flag=0&sort=Asc" }, req, wire.view_of())
+    assert ok.status == 200 && ok.body == Body.Text("hi:0:a:42")
+
+    let ok1 = Route_for_get_rd_req(mut unit, Hit { index: 0, params: [], query: "q=&flag=1&sort=Desc" }, req, wire.view_of())
+    assert ok1.status == 200 && ok1.body == Body.Text(":1:d:42")
+
+    let missing_q = Route_for_get_rd_req(mut unit, Hit { index: 0, params: [], query: "flag=true&sort=Asc" }, req, wire.view_of())
+    assert missing_q.status == 400
+
+    let no_cookie_wire = rd_bytes("GET /rd/req HTTP/1.1\r\nHost: x\r\n\r\n")
+    let missing_cookie = Route_for_get_rd_req(mut unit, Hit { index: 0, params: [], query: "q=hi&flag=true&sort=Asc" }, rd_req(no_cookie_wire.view_of()), no_cookie_wire.view_of())
+    assert missing_cookie.status == 400
+
+    let bad_cookie_wire = rd_bytes("GET /rd/req HTTP/1.1\r\nHost: x\r\nCookie: sid=abc\r\n\r\n")
+    let bad_cookie = Route_for_get_rd_req(mut unit, Hit { index: 0, params: [], query: "q=hi&flag=true&sort=Asc" }, rd_req(bad_cookie_wire.view_of()), bad_cookie_wire.view_of())
+    assert bad_cookie.status == 400
+}
+
+test "derive_route handles infallible optional header/cookie routes, path enums, and enum errors" {
+    let unit: () = ()
+    let wire = rd_bytes("GET /rd/opt/only HTTP/1.1\r\nHost: x\r\nX-Trace: tr-1\r\nCookie: theme=dark\r\n\r\n")
+    let got = Route_for_get_rd_opt_only(mut unit, Hit { index: 0, params: [], query: "" }, rd_req(wire.view_of()), wire.view_of())
+    assert got.status == 200 && got.body == Body.Text("tr-1/dark")
+
+    let empty_wire = rd_bytes("GET /rd/opt/only HTTP/1.1\r\nHost: x\r\n\r\n")
+    let empty = Route_for_get_rd_opt_only(mut unit, Hit { index: 0, params: [], query: "" }, rd_req(empty_wire.view_of()), empty_wire.view_of())
+    assert empty.status == 200 && empty.body == Body.Text("-/-")
+
+    let p_wire = rd_bytes("GET /rd/Asc HTTP/1.1\r\nHost: x\r\nX-On: false\r\n\r\n")
+    let p_req = rd_req(p_wire.view_of())
+    let p_ok = Route_for_get_rd_by_sort(mut unit, Hit { index: 0, params: [Param { name: "sort", value: "Asc" }], query: "" }, p_req, p_wire.view_of())
+    assert p_ok.status == 200 && p_ok.body == Body.Text("asc:0")
+    let p_bad = Route_for_get_rd_by_sort(mut unit, Hit { index: 0, params: [Param { name: "sort", value: "Nope" }], query: "" }, p_req, p_wire.view_of())
+    assert p_bad.status == 404
+
+    // Explicit @Route(body: false) reads from the path segment, not the request body.
+    let bf_ok = Route_for_get_rd_bf_by_id(mut unit, Hit { index: 0, params: [Param { name: "id", value: "77" }], query: "" }, p_req, p_wire.view_of())
+    assert bf_ok.status == 200 && bf_ok.body == Body.Text("77")
+
+    // Unit, struct, and tuple enum error variants map to distinct statuses through impl Status.
+    for (tag, want_code, want_body) in [("missing", 404u16, "Not Found\n"), ("denied", 403u16, "Forbidden\n"), ("quota", 429u16, "Too Many Requests\n")] {
+        let ew = rd_bytes("GET /rd/items HTTP/1.1\r\nHost: x\r\nX-Tenant: ${tag}\r\n\r\n")
+        let er = Route_for_get_rd_items(mut unit, Hit { index: 0, params: [], query: "" }, rd_req(ew.view_of()), ew.view_of())
+        assert er.status == want_code && er.body == Body.Text(want_body.clone())
+    }
+}
+
+test "body_value reports std.json.Bad detail as RFC 9457 422 JsonBodyProblem" {
+    let unit: () = ()
+    let body = "{\"title\":\"ok\",\"count\":\"nope\"}"
+    let wire = rd_bytes("POST /rd/items HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.len()}\r\n\r\n${body}")
+    let ans = Route_for_post_rd_items(mut unit, Hit { index: 0, params: [], query: "" }, rd_req(wire.view_of()), wire.view_of())
+    assert ans.status == 422
+    assert ans.content_type == PROBLEM_MEDIA_TYPE
+    let prob: JsonBodyProblem = std.json.decode<JsonBodyProblem>(resp_body_text(ans.body))?
+    assert prob.problem.status is .Some(422)
+    assert prob.problem.title == "Unprocessable Content"
+    assert prob.field is .Some("count")
+    assert prob.expected.len() > 0 && prob.found == "string"
+    assert prob.problem.detail.contains("count") && prob.problem.detail.contains("found string")
+    assert !prob.problem.detail.contains("Token.")
+
+    // Missing required field preserves field name and human-readable missing label.
+    let miss_body = "{\"title\":\"ok\"}"
+    let miss_wire = rd_bytes("POST /rd/items HTTP/1.1\r\nHost: x\r\nContent-Length: ${miss_body.len()}\r\n\r\n${miss_body}")
+    let miss_ans = Route_for_post_rd_items(mut unit, Hit { index: 0, params: [], query: "" }, rd_req(miss_wire.view_of()), miss_wire.view_of())
+    assert miss_ans.status == 422
+    let miss_prob: JsonBodyProblem = std.json.decode<JsonBodyProblem>(resp_body_text(miss_ans.body))?
+    assert miss_prob.field is .Some("count")
+    assert miss_prob.found == "missing value"
+    assert miss_prob.problem.detail.contains("found missing value")
+
+    // Token.Other reports "unexpected token" without leaking derived Show output or raw bytes.
+    let bad_body = "{\"title\":@}"
+    let bad_wire = rd_bytes("POST /rd/items HTTP/1.1\r\nHost: x\r\nContent-Length: ${bad_body.len()}\r\n\r\n${bad_body}")
+    let bad_ans = Route_for_post_rd_items(mut unit, Hit { index: 0, params: [], query: "" }, rd_req(bad_wire.view_of()), bad_wire.view_of())
+    assert bad_ans.status == 422
+    let bad_prob: JsonBodyProblem = std.json.decode<JsonBodyProblem>(resp_body_text(bad_ans.body))?
+    assert bad_prob.found == "unexpected token"
+    assert bad_prob.problem.detail.contains("found unexpected token")
+    assert !bad_prob.problem.detail.contains("Token.") && !bad_prob.problem.detail.contains("@")
+
+    // Truncated input reports "end of input".
+    let eof_body = "{\"title\":"
+    let eof_wire = rd_bytes("POST /rd/items HTTP/1.1\r\nHost: x\r\nContent-Length: ${eof_body.len()}\r\n\r\n${eof_body}")
+    let eof_ans = Route_for_post_rd_items(mut unit, Hit { index: 0, params: [], query: "" }, rd_req(eof_wire.view_of()), eof_wire.view_of())
+    assert eof_ans.status == 422
+    let eof_prob: JsonBodyProblem = std.json.decode<JsonBodyProblem>(resp_body_text(eof_ans.body))?
+    assert eof_prob.found == "end of input"
+    assert eof_prob.problem.detail.contains("found end of input")
+
+    // Every std.json.Token variant maps to a clean label with no Token. prefix.
+    for (tok, want) in [
+        (std.json.Token.Open, "{"),
+        (std.json.Token.Close, "}"),
+        (std.json.Token.OpenList, "["),
+        (std.json.Token.CloseList, "]"),
+        (std.json.Token.Comma, ","),
+        (std.json.Token.Colon, ":"),
+        (std.json.Token.Str, "string"),
+        (std.json.Token.Number, "number"),
+        (std.json.Token.True, "true"),
+        (std.json.Token.False, "false"),
+        (std.json.Token.Null, "null"),
+        (std.json.Token.End, "end of input"),
+        (std.json.Token.Missing, "missing value"),
+        (std.json.Token.Other, "unexpected token"),
+    ] {
+        assert json_token_label(tok) == want
+    }
+}
+
+priv service RdCounter {
+    fn next(step: u64) -> u64
+}
+
+priv service RdLabel {
+    fn tag() -> str
+}
+
+priv layer RdFixedCounter(base: u64): RdCounter {
+    fn next(step: u64) -> u64 { base + step }
+}
+
+priv layer RdFixedLabel(value: str): RdLabel {
+    fn tag() -> str { value.clone() }
+}
+
+@derive(Route)
+priv fn get_rd_tick(
+    mut calls: u64,
+    @Route(query: "step") step: Option<u64>,
+) -> str needs { RdCounter, RdLabel } {
+    calls += 1
+    let n: u64 = RdCounter.next(step ?? 1)
+    let t: str = RdLabel.tag()
+    "${t}:${calls}:${n}"
+}
+
+@derive(Route)
+priv fn get_rd_pure_svc_by_id(id: u64) -> str needs { RdLabel } fails { RdErr } {
+    if id == 0 { fail RdErr.Missing }
+    "${RdLabel.tag()}:${id}"
+}
+
+priv layer RdNeedsApp: App needs { RdCounter, RdLabel } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/rd/tick", 0u32)?
+    }
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        let calls: u64 = 0
+        let query: str = std.bytes.to_str(req.query()) ?? ""
+        Route_for_get_rd_tick(mut calls, Hit { index: 0, params: [], query }, req.wire(), req.rx.view_of())
+    }
+}
+
+test "derive_route propagates declared needs onto Route_for_<name>" {
+    let wire = rd_bytes("GET /rd/tick?step=5 HTTP/1.1\r\nHost: x\r\n\r\n")
+    let req = rd_req(wire.view_of())
+    let calls: u64 = 0
+    let (r1, r2, r3, r4): (Response, Response, Response, Response) = provide { RdFixedCounter(10), RdFixedLabel("svc") } {
+        let a = Route_for_get_rd_tick(mut calls, Hit { index: 0, params: [], query: "step=5" }, req, wire.view_of())
+        let b = Route_for_get_rd_tick(mut calls, Hit { index: 0, params: [], query: "" }, req, wire.view_of())
+        let unit: () = ()
+        let c = Route_for_get_rd_pure_svc_by_id(mut unit, Hit { index: 0, params: [Param { name: "id", value: "9" }], query: "" }, req, wire.view_of())
+        let d = Route_for_get_rd_pure_svc_by_id(mut unit, Hit { index: 0, params: [Param { name: "id", value: "0" }], query: "" }, req, wire.view_of())
+        (a, b, c, d)
+    }
+    assert calls == 2
+    assert r1.status == 200 && r1.body == Body.Text("svc:1:15")
+    assert r2.status == 200 && r2.body == Body.Text("svc:2:11")
+    assert r3.status == 200 && r3.body == Body.Text("svc:9")
+    assert r4.status == 404
+
+    // Calling a needs-bearing derived handler inside an App layer works end-to-end.
+    let tx = std.bytes.Bytes.new()
+    let date = b"Sat, 19 Dec 2026 00:00:00 GMT"
+    let _ = provide { RdFixedCounter(100), RdFixedLabel("app"), RdNeedsApp } {
+        let router: Router = must_compile_app()
+        let app_req: Request = Request.from_wire(req, move wire)
+        response_service(router, mut app_req, date, mut tx)
+    }
+    let out: str = std.bytes.to_str(tx.view_of()) ?? ""
+    assert out.starts_with("HTTP/1.1 200 OK\r\n") && out.ends_with("\r\n\r\napp:1:105")
+}

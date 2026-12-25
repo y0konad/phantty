@@ -1,0 +1,4 @@
+/// External namespaces must not read the private http.FlightId.raw field via pattern destructuring: privacy_violation.
+namespace http.refusals
+
+pub fn read_flight_id(id: http.FlightId) -> u64 { let http.FlightId { raw } = id; raw }

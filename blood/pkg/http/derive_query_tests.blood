@@ -1,0 +1,353 @@
+/// End-to-end and compile-time refusal tests for `@derive(http.ParamValue)` and
+/// `@derive(http.Query)` (kept when the enum-based `@derive(http.Routes)` was removed).
+namespace http
+
+// ── Test types for `@derive(http.ParamValue)` ───────────────────────────────────────────────
+
+@derive(Copy, Eq, Show, ParamValue)
+priv enum W0dSort {
+    Asc,
+    Desc,
+    @ParamValue(rename: "created_at")
+    CreatedAt,
+}
+
+@derive(Copy, Eq, Show, ParamValue)
+priv struct W0dUserId {
+    priv value: u64,
+}
+
+@derive(Eq, Show, ParamValue)
+priv struct W0dSlug {
+    priv slug: str,
+}
+
+// ── Test types for `@derive(http.Query)` ────────────────────────────────────────────────────
+
+@derive(Eq, Show, Query)
+priv struct W0dPage {
+    priv limit: u64 = 20u64,
+    priv cursor: Option<str> = .None,
+}
+
+@derive(Eq, Show, Query)
+priv struct W0dSearchQuery {
+    @Query(rename: "q")
+    priv term: str,
+    priv page: u32 = 1u32,
+    priv sort: Option<W0dSort>,
+    priv owner: Option<W0dUserId>,
+    priv tag: Vec<str>,
+    priv debug: Option<bool>,
+    @Query(last_wins: true)
+    priv view_mode: Option<str>,
+}
+
+@derive(Copy, Eq, Show, Query)
+priv struct W0dEmptyQuery {}
+
+// ── Test helpers bridging `fails` APIs into Result for assertions ──────────────────────────
+
+priv fn w0d_param_parse<T: ParamValue>(value: str) -> Result<T, ParamError> {
+    try {
+        Result.Ok { value: ParamValue.from_param<T>(value)? }
+    } catch {
+        error => Result.Err { error },
+    }
+}
+
+priv fn w0d_decode_raw(raw: str) -> Result<str, ParamError> {
+    try {
+        Result.Ok { value: http.internal.decode_param_raw(raw)? }
+    } catch {
+        error => Result.Err { error },
+    }
+}
+
+priv fn w0d_query_parse<Q: Query>(raw: str) -> Result<Q, QueryError> {
+    try {
+        Result.Ok { value: Q.from_query(raw)? }
+    } catch {
+        error => Result.Err { error },
+    }
+}
+
+priv fn w0d_parse_query<Q: Query>(raw: str) -> Result<Q, QueryError> {
+    try {
+        Result.Ok { value: parse_query<Q>(raw)? }
+    } catch {
+        error => Result.Err { error },
+    }
+}
+
+// ── ParamValue tests ────────────────────────────────────────────────────────────────────────
+
+test "ParamValue primitives parse decoded text and format canonically" {
+    assert w0d_param_parse<str>("hello world") == Result.Ok { value: "hello world" }
+    assert w0d_param_parse<str>("a+b") == Result.Ok { value: "a+b" }
+    assert w0d_param_parse<str>("100%") == Result.Ok { value: "100%" }
+    assert w0d_param_parse<str>("café") == Result.Ok { value: "café" }
+    // `from_param` receives already-decoded text and never double-decodes `%`.
+    assert w0d_param_parse<str>("%ZZ") == Result.Ok { value: "%ZZ" }
+    assert w0d_param_parse<str>("100%25") == Result.Ok { value: "100%25" }
+    assert w0d_param_parse<u16>("65535") == Result.Ok { value: 65535u16 }
+    assert w0d_param_parse<u32>("4294967295") == Result.Ok { value: 4294967295u32 }
+    assert w0d_param_parse<u64>("42") == Result.Ok { value: 42u64 }
+    assert w0d_param_parse<i32>("-123") == Result.Ok { value: -123i32 }
+    assert w0d_param_parse<i64>("-9223372036854775808") == Result.Ok { value: std.i64.MIN }
+    assert w0d_param_parse<bool>("true") == Result.Ok { value: true }
+    assert w0d_param_parse<bool>("TRUE") == Result.Ok { value: true }
+    assert w0d_param_parse<bool>("1") == Result.Ok { value: true }
+    assert w0d_param_parse<bool>("false") == Result.Ok { value: false }
+    assert w0d_param_parse<bool>("0") == Result.Ok { value: false }
+
+    // Overflow & negative errors
+    assert w0d_param_parse<u64>("99999999999999999999999") is Result.Err { error: ParamError.Overflow { .. } }
+    assert w0d_param_parse<u16>("65536") is Result.Err { error: ParamError.Overflow { .. } }
+    assert w0d_param_parse<i32>("2147483648") is Result.Err { error: ParamError.Overflow { .. } }
+    assert w0d_param_parse<i64>("-9223372036854775809") is Result.Err { error: ParamError.Overflow { .. } }
+    assert w0d_param_parse<u64>("-1") is Result.Err { error: ParamError.InvalidValue { .. } }
+    assert w0d_param_parse<u64>("12abc") is Result.Err { error: ParamError.InvalidValue { .. } }
+    assert w0d_param_parse<i64>("") is Result.Err { error: ParamError.InvalidValue { .. } }
+    assert w0d_param_parse<bool>("yes") is Result.Err { error: ParamError.InvalidValue { .. } }
+    assert w0d_param_parse<bool>("") is Result.Err { error: ParamError.InvalidValue { .. } }
+    assert w0d_param_parse<u64>("%ZZ") is Result.Err { error: ParamError.InvalidValue { .. } }
+
+    // `decode_param_raw` performs the one percent-decode at the path-segment boundary.
+    assert w0d_decode_raw("hello%20world") == Result.Ok { value: "hello world" }
+    assert w0d_decode_raw("100%25") == Result.Ok { value: "100%" }
+    assert w0d_decode_raw("caf%C3%A9") == Result.Ok { value: "café" }
+    assert w0d_decode_raw("a+b") == Result.Ok { value: "a+b" }
+    assert w0d_decode_raw("%ZZ") is Result.Err { error: ParamError.MalformedEscape { .. } }
+    assert w0d_decode_raw("%2") is Result.Err { error: ParamError.MalformedEscape { .. } }
+    assert w0d_decode_raw("%FF") is Result.Err { error: ParamError.MalformedEscape { .. } }
+
+    assert format_param(42u64) == "42"
+    assert format_param(-7i64) == "-7"
+    assert format_param(true) == "true"
+    assert format_param(false) == "false"
+}
+
+test "derive ParamValue supports unit enums and named/tuple newtype structs" {
+    assert w0d_param_parse<W0dSort>("Asc") == Result.Ok { value: W0dSort.Asc }
+    assert w0d_param_parse<W0dSort>("asc") == Result.Ok { value: W0dSort.Asc }
+    assert w0d_param_parse<W0dSort>("Desc") == Result.Ok { value: W0dSort.Desc }
+    assert w0d_param_parse<W0dSort>("desc") == Result.Ok { value: W0dSort.Desc }
+    assert w0d_param_parse<W0dSort>("created_at") == Result.Ok { value: W0dSort.CreatedAt }
+    assert w0d_param_parse<W0dSort>("CreatedAt") is Result.Err { error: ParamError.InvalidValue { .. } }
+    assert w0d_param_parse<W0dSort>("ASC") is Result.Err { error: ParamError.InvalidValue { .. } }
+    assert w0d_param_parse<W0dSort>("%ZZ") is Result.Err { error: ParamError.InvalidValue { .. } }
+    assert format_param(W0dSort.Asc) == "asc"
+    assert format_param(W0dSort.CreatedAt) == "created_at"
+
+    assert w0d_param_parse<W0dUserId>("99") == Result.Ok { value: W0dUserId { value: 99u64 } }
+    assert w0d_param_parse<W0dUserId>("99999999999999999999999") is Result.Err { error: ParamError.Overflow { .. } }
+    assert w0d_param_parse<W0dUserId>("%ZZ") is Result.Err { error: ParamError.InvalidValue { .. } }
+    assert format_param(W0dUserId { value: 99u64 }) == "99"
+
+    assert w0d_param_parse<W0dSlug>("hello world") == Result.Ok { value: W0dSlug { slug: "hello world" } }
+    assert w0d_param_parse<W0dSlug>("%ZZ") == Result.Ok { value: W0dSlug { slug: "%ZZ" } }
+    assert format_param(W0dSlug { slug: "my-post" }) == "my-post"
+}
+
+// ── Query tests ─────────────────────────────────────────────────────────────────────────────
+
+test "derive Query decodes defaults, options, repeated Vec, escaping, and round-trips" {
+    let p_def: Result<W0dPage, QueryError> = w0d_query_parse<W0dPage>("")
+    assert p_def == Result.Ok { value: W0dPage { limit: 20u64, cursor: .None } }
+
+    let p_set: Result<W0dPage, QueryError> = w0d_query_parse<W0dPage>("limit=50&cursor=abc%2B1%2520&ignored=xyz")
+    assert p_set == Result.Ok { value: W0dPage { limit: 50u64, cursor: .Some("abc+1%20") } }
+
+    let s: Result<W0dSearchQuery, QueryError> = w0d_query_parse<W0dSearchQuery>(
+        "q=hello+world%21&tag=rust&tag=blood&sort=created_at&owner=7&debug=1&view_mode=a&view_mode=b&&extra=ok"
+    )
+    assert s == Result.Ok {
+        value: W0dSearchQuery {
+            term: "hello world!",
+            page: 1u32,
+            sort: .Some(W0dSort.CreatedAt),
+            owner: .Some(W0dUserId { value: 7u64 }),
+            tag: ["rust", "blood"],
+            debug: .Some(true),
+            view_mode: .Some("b"),
+        },
+    }
+
+    // Percent literal and slash in query value are not double-decoded or blocked.
+    let s2: Result<W0dSearchQuery, QueryError> = w0d_query_parse<W0dSearchQuery>("q=100%25+a%2Fb&page=3")
+    assert s2 == Result.Ok {
+        value: W0dSearchQuery {
+            term: "100% a/b",
+            page: 3u32,
+            sort: .None,
+            owner: .None,
+            tag: [],
+            debug: .None,
+            view_mode: .None,
+        },
+    }
+
+    // Bare key for `str` produces empty string.
+    let s_bare: Result<W0dSearchQuery, QueryError> = w0d_query_parse<W0dSearchQuery>("q")
+    assert s_bare == Result.Ok {
+        value: W0dSearchQuery {
+            term: "",
+            page: 1u32,
+            sort: .None,
+            owner: .None,
+            tag: [],
+            debug: .None,
+            view_mode: .None,
+        },
+    }
+
+    // Empty query struct
+    assert w0d_query_parse<W0dEmptyQuery>("a=1") == Result.Ok { value: W0dEmptyQuery {} }
+    assert format_query(W0dEmptyQuery {}) == ""
+    assert w0d_parse_query<W0dEmptyQuery>(format_query(W0dEmptyQuery {})) == Result.Ok { value: W0dEmptyQuery {} }
+
+    // Single-field formatting (no `?`, no `&`)
+    assert format_query(W0dPage { limit: 7u64, cursor: .None }) == "limit=7"
+
+    // Round-trip formatting (bare query string, no leading `?`)
+    let formatted: str = format_query(W0dPage { limit: 15u64, cursor: .Some("a/b?c=1&d=2 100%") })
+    assert formatted == "limit=15&cursor=a%2Fb%3Fc%3D1%26d%3D2%20100%25"
+    assert w0d_parse_query<W0dPage>(formatted) == Result.Ok {
+        value: W0dPage { limit: 15u64, cursor: .Some("a/b?c=1&d=2 100%") },
+    }
+}
+
+test "derive Query rejects missing, duplicate, bare bool, overflow, and malformed escapes" {
+    assert w0d_query_parse<W0dSearchQuery>("page=2") == Result.Err { error: QueryError.MissingField { name: "q" } }
+    assert w0d_query_parse<W0dSearchQuery>("q=a&q=b") == Result.Err { error: QueryError.DuplicateField { name: "q" } }
+    assert w0d_query_parse<W0dSearchQuery>("q=a&sort=asc&sort=desc") == Result.Err { error: QueryError.DuplicateField { name: "sort" } }
+    // Bare flag without `=` is consistently rejected for `bool`.
+    assert w0d_query_parse<W0dSearchQuery>("q=a&debug") is Result.Err { error: QueryError.InvalidField { name: "debug", .. } }
+    assert w0d_query_parse<W0dSearchQuery>("q=a&debug=") is Result.Err { error: QueryError.InvalidField { name: "debug", .. } }
+    assert w0d_query_parse<W0dSearchQuery>("q=a&debug=maybe") is Result.Err { error: QueryError.InvalidField { name: "debug", .. } }
+    assert w0d_query_parse<W0dSearchQuery>("q=a&page=99999999999999999999999") is Result.Err { error: QueryError.InvalidField { name: "page", .. } }
+    assert w0d_query_parse<W0dSearchQuery>("q=a&page=12abc") is Result.Err { error: QueryError.InvalidField { name: "page", .. } }
+    assert w0d_query_parse<W0dSearchQuery>("q=%ZZ") is Result.Err { error: QueryError.InvalidField { name: "q", .. } }
+    assert w0d_query_parse<W0dSearchQuery>("q=%FF") is Result.Err { error: QueryError.InvalidField { name: "q", .. } }
+    assert w0d_query_parse<W0dSearchQuery>("q=%2") is Result.Err { error: QueryError.InvalidField { name: "q", .. } }
+    assert w0d_query_parse<W0dSearchQuery>("%ZZ=1") is Result.Err { error: QueryError.MalformedQuery { .. } }
+    assert w0d_query_parse<W0dSearchQuery>("q=ok&unknown=%ZZ") is Result.Err { error: QueryError.InvalidField { name: "unknown", .. } }
+}
+
+// ── Compile-time DerivePlan.Refuse tests ────────────────────────────────────────────────────
+
+priv fn w0d_astr(key: str, value: str) -> std.meta.AttrArg {
+    std.meta.AttrArg { key: key.clone(), value: std.meta.AttrValue.Str { value: value.clone() } }
+}
+
+priv fn w0d_field(name: str, ty_id: u64, attrs: Vec<std.meta.AttrArg>) -> std.meta.Field {
+    std.meta.Field {
+        name: name.clone(),
+        ty: std.meta.Ty { id: ty_id },
+        born: name.clone(),
+        attrs: attrs.clone(),
+        refined: .None,
+        default: std.meta.Default.Required,
+        doc: "",
+    }
+}
+
+priv fn w0d_is_refused(plan: std.meta.DerivePlan, needle: str) -> bool {
+    match plan {
+        std.meta.DerivePlan.Refuse { reason, .. } => reason.contains(needle),
+        _ => false,
+    }
+}
+
+priv fn w0d_param_schema(shape: std.meta.DefShape) -> std.meta.Schema {
+    let names: [str; 3] = [
+        "http.ParamError", "http.internal.param_write_val", "http.internal.param_write_lit",
+    ]
+    let defs: Vec<std.meta.DefInfo> = [
+        std.meta.DefInfo { name: "T", path: "http.T", has_origin: true, shape: shape.clone(), generic_path: "", type_args: [], doc: "" },
+        std.meta.DefInfo { name: "ParamValue", path: "http.ParamValue", has_origin: true, shape: std.meta.DefShape.Other, generic_path: "", type_args: [], doc: "" },
+    ]
+    let uses: Vec<std.meta.Def> = []
+    for i in 0u64..3u64 {
+        defs.push(std.meta.DefInfo { name: names[i].clone(), path: names[i].clone(), has_origin: false, shape: std.meta.DefShape.Other, generic_path: "", type_args: [], doc: "" })
+        uses.push(std.meta.Def { id: 2u64 + i })
+    }
+    std.meta.Schema {
+        target: std.meta.Def { id: 0u64 },
+        trait_def: std.meta.Def { id: 1u64 },
+        defs,
+        types: [std.meta.TyNode.Str, std.meta.TyNode.Scalar { kind: .U64 }],
+        implemented: [],
+        uses,
+        layouts: [],
+        def_attrs: [],
+    }
+}
+
+priv fn w0d_query_schema(shape: std.meta.DefShape) -> std.meta.Schema {
+    let names: [str; 9] = [
+        "http.QueryError", "http.parse_query_pairs", "http.internal.query_has_key",
+        "http.internal.query_decode_req", "http.internal.query_decode_opt", "http.internal.query_decode_vec",
+        "http.internal.query_write_req", "http.internal.query_write_opt", "http.internal.query_write_vec",
+    ]
+    let defs: Vec<std.meta.DefInfo> = [
+        std.meta.DefInfo { name: "Q", path: "http.Q", has_origin: true, shape: shape.clone(), generic_path: "", type_args: [], doc: "" },
+        std.meta.DefInfo { name: "Query", path: "http.Query", has_origin: true, shape: std.meta.DefShape.Other, generic_path: "", type_args: [], doc: "" },
+    ]
+    let uses: Vec<std.meta.Def> = []
+    for i in 0u64..9u64 {
+        defs.push(std.meta.DefInfo { name: names[i].clone(), path: names[i].clone(), has_origin: false, shape: std.meta.DefShape.Other, generic_path: "", type_args: [], doc: "" })
+        uses.push(std.meta.Def { id: 2u64 + i })
+    }
+    std.meta.Schema {
+        target: std.meta.Def { id: 0u64 },
+        trait_def: std.meta.Def { id: 1u64 },
+        defs,
+        types: [std.meta.TyNode.Str, std.meta.TyNode.Scalar { kind: .U64 }],
+        implemented: [],
+        uses,
+        layouts: [],
+        def_attrs: [],
+    }
+}
+
+test "derive_param_value and derive_query refuse invalid definitions at compile time" {
+    assert w0d_is_refused(derive_param_value(w0d_param_schema(std.meta.DefShape.Struct { linear: false, fields: [] })), "exactly one field")
+    assert w0d_is_refused(derive_param_value(w0d_param_schema(std.meta.DefShape.Struct {
+        linear: false,
+        fields: [w0d_field("a", 0u64, []), w0d_field("b", 1u64, [])],
+    })), "exactly one field")
+    assert w0d_is_refused(derive_param_value(w0d_param_schema(std.meta.DefShape.Enum { linear: false, variants: [] })), "at least one")
+    assert w0d_is_refused(derive_param_value(w0d_param_schema(std.meta.DefShape.Enum {
+        linear: false,
+        variants: [std.meta.Variant { name: "Pay", fields: [w0d_field("x", 0u64, [])], attrs: [] }],
+    })), "unit enum")
+    assert w0d_is_refused(derive_param_value(w0d_param_schema(std.meta.DefShape.Enum {
+        linear: false,
+        variants: [
+            std.meta.Variant { name: "Foo", fields: [], attrs: [] },
+            std.meta.Variant { name: "Bar", fields: [], attrs: [w0d_astr("rename", "foo")] },
+        ],
+    })), "duplicate")
+    assert w0d_is_refused(derive_param_value(w0d_param_schema(std.meta.DefShape.Enum {
+        linear: false,
+        variants: [std.meta.Variant { name: "Foo", fields: [], attrs: [w0d_astr("rename", "")] }],
+    })), "must not be empty")
+    assert w0d_is_refused(derive_param_value(w0d_param_schema(std.meta.DefShape.Struct { linear: true, fields: [] })), "linear")
+
+    assert w0d_is_refused(derive_query(w0d_query_schema(std.meta.DefShape.Enum { linear: false, variants: [] })), "non-linear struct")
+    assert w0d_is_refused(derive_query(w0d_query_schema(std.meta.DefShape.Struct { linear: true, fields: [] })), "linear")
+    assert w0d_is_refused(derive_query(w0d_query_schema(std.meta.DefShape.Struct {
+        linear: false,
+        fields: [w0d_field("0", 0u64, [])],
+    })), "named fields")
+    assert w0d_is_refused(derive_query(w0d_query_schema(std.meta.DefShape.Struct {
+        linear: false,
+        fields: [w0d_field("a", 0u64, [w0d_astr("rename", "")])],
+    })), "must not be empty")
+    assert w0d_is_refused(derive_query(w0d_query_schema(std.meta.DefShape.Struct {
+        linear: false,
+        fields: [w0d_field("a", 0u64, []), w0d_field("b", 0u64, [w0d_astr("rename", "a")])],
+    })), "duplicate")
+}

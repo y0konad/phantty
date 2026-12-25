@@ -1,0 +1,1625 @@
+/// Tests for `http.Router` and `http.RouterBuilder`: layout compactness, static fast paths,
+/// inline affixes, terminal catch-alls, 4-stage precedence and backtracking, canonical deduplicated
+/// `405 Allow` and per-leaf `HEAD` -> `GET`, compile-time conflict and backtrack-budget checks,
+/// prefix mounting, `route_pattern` lookup, raw-segment percent rules, zero-alloc matching budgets,
+/// and differential parity with `http.resolve`.
+namespace http
+
+priv fn must_compile(routes: [Endpoint]) -> Router {
+    try {
+        Router.compile(routes)?
+    } catch {
+        RouteConflict.Duplicate { .. } => {
+            assert false
+            empty_router()
+        },
+        RouteConflict.AmbiguousParam { .. } => {
+            assert false
+            empty_router()
+        },
+        RouteConflict.AmbiguousAffix { .. } => {
+            assert false
+            empty_router()
+        },
+        RouteConflict.DuplicateRouteId { .. } => {
+            assert false
+            empty_router()
+        },
+        RouteConflict.InvalidPattern { .. } => {
+            assert false
+            empty_router()
+        },
+        RouteConflict.BacktrackLimitExceeded { .. } => {
+            assert false
+            empty_router()
+        },
+    }
+}
+
+priv fn expect_conflict(routes: [Endpoint]) -> Option<RouteConflict> {
+    try {
+        let _ = Router.compile(routes)?
+        .None
+    } catch {
+        c => .Some(c),
+    }
+}
+
+priv fn must_build(move b: RouterBuilder) -> Router {
+    try {
+        b.compile()?
+    } catch {
+        RouteConflict.Duplicate { .. } => { assert false; empty_router() },
+        RouteConflict.AmbiguousParam { .. } => { assert false; empty_router() },
+        RouteConflict.AmbiguousAffix { .. } => { assert false; empty_router() },
+        RouteConflict.DuplicateRouteId { .. } => { assert false; empty_router() },
+        RouteConflict.InvalidPattern { .. } => { assert false; empty_router() },
+        RouteConflict.BacktrackLimitExceeded { .. } => { assert false; empty_router() },
+    }
+}
+
+priv fn expect_build_conflict(move b: RouterBuilder) -> Option<RouteConflict> {
+    try {
+        let _ = b.compile()?
+        .None
+    } catch {
+        c => .Some(c),
+    }
+}
+
+priv fn empty_hit() -> Hit {
+    Hit { index: 0, params: Vec.new(), query: "" }
+}
+
+priv fn empty_spans() -> [ParamSpan; 16] {
+    [ParamSpan { off: 0, len: 0 }; 16]
+}
+
+priv fn span_eq(path: [u8], sp: ParamSpan, want: [u8]) -> bool {
+    let off: u64 = sp.off.to_u64()
+    std.bytes.eq(path[off..off + sp.len.to_u64()], want)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_match_no_alloc(
+    r: Router,
+    method: Method,
+    path: [u8],
+    mut spans: [ParamSpan; 16],
+) -> MatchResult from { r } {
+    r.match_bytes(method, path, mut spans)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_pattern_no_alloc(r: Router, id: u32) -> Option<view str> from { r } {
+    r.route_pattern(id)
+}
+
+test "router: empty router returns NotFound and TrieNode fits compactly" {
+    assert Method.count() == METHOD_COUNT
+    assert std.mem.size_of<TrieNode>() == 36
+    assert std.mem.size_of<Leaf>() == 64
+    let r: Router = must_compile([])
+    assert r.len() == 0
+    assert r.route_pattern(0) is .None
+    let spans: [ParamSpan; 16] = empty_spans()
+    assert r.match_bytes(Method.Get, b"/", mut spans) is MatchResult.NotFound
+    assert r.match_bytes(Method.Head, b"/", mut spans) is MatchResult.NotFound
+    assert r.match_bytes(Method.Post, b"", mut spans) is MatchResult.NotFound
+    let hit: Hit = Hit { index: 99, params: Vec.new(), query: "keep" }
+    assert r.resolve(Method.Get, "/x", "q=1", mut hit) == Found.None
+    assert hit.index == 99 && hit.query == "keep"
+}
+
+test "router: static routes, root, trailing slashes, empty segments, case, and radix splits" {
+    let routes: Vec<Endpoint> = [
+        get_route("/"),
+        get_route("/health"),
+        get_route("/users"),
+        get_route("/users/"),
+        get_route("/Users"),
+        get_route("/api/v1/users"),
+        get_route("/api/v1/items"),
+        get_route("/api/v2/users"),
+        get_route("/ap"),
+        get_route("/a//b"),
+        get_route("/a/b"),
+    ]
+    let r: Router = must_compile(routes)
+    assert r.len() == 11
+    let hit: Hit = empty_hit()
+    assert r.resolve(Method.Get, "/", "", mut hit) == Found.Some { index: 0 }
+    assert r.resolve(Method.Get, "/health", "", mut hit) == Found.Some { index: 1 }
+    assert r.resolve(Method.Get, "/users", "", mut hit) == Found.Some { index: 2 }
+    assert r.resolve(Method.Get, "/users/", "", mut hit) == Found.Some { index: 3 }
+    assert r.resolve(Method.Get, "/Users", "", mut hit) == Found.Some { index: 4 }
+    assert r.resolve(Method.Get, "/api/v1/users", "", mut hit) == Found.Some { index: 5 }
+    assert r.resolve(Method.Get, "/api/v1/items", "", mut hit) == Found.Some { index: 6 }
+    assert r.resolve(Method.Get, "/api/v2/users", "", mut hit) == Found.Some { index: 7 }
+    assert r.resolve(Method.Get, "/ap", "", mut hit) == Found.Some { index: 8 }
+    assert r.resolve(Method.Get, "/a//b", "", mut hit) == Found.Some { index: 9 }
+    assert r.resolve(Method.Get, "/a/b", "", mut hit) == Found.Some { index: 10 }
+    assert hit.params.len() == 0
+    // Partial prefixes, wrong case, trailing slashes, and uncollapsed slashes stay distinct.
+    assert r.resolve(Method.Get, "/USERS", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/Health", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/api", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/api/v1", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/api/v1/u", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/a", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/a///b", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/health/", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "//", "", mut hit) == Found.None
+}
+
+test "router: single and multi-param extraction and param_name bounds" {
+    let routes: Vec<Endpoint> = [
+        get_route("/users/{id}"),
+        get_route("/orgs/{org}/repos/{repo}/issues/{num}"),
+    ]
+    let r: Router = must_compile(routes)
+    assert r.param_name(0, 0) == "id"
+    assert r.param_name(0, 1) == ""
+    assert r.param_name(1, 0) == "org"
+    assert r.param_name(1, 1) == "repo"
+    assert r.param_name(1, 2) == "num"
+    assert r.param_name(99, 0) == ""
+
+    let hit: Hit = empty_hit()
+    assert r.resolve(Method.Get, "/users/42", "tab=bio", mut hit) == Found.Some { index: 0 }
+    assert hit.index == 0 && hit.query == "tab=bio" && hit.params.len() == 1
+    assert hit.params[0].name == "id" && hit.params[0].value == "42"
+
+    assert r.resolve(Method.Get, "/orgs/acme/repos/core/issues/7", "", mut hit) == Found.Some { index: 1 }
+    assert hit.params.len() == 3
+    assert hit.params[0].name == "org" && hit.params[0].value == "acme"
+    assert hit.params[1].name == "repo" && hit.params[1].value == "core"
+    assert hit.params[2].name == "num" && hit.params[2].value == "7"
+}
+
+test "router: inline affixes match prefix, suffix, and both while rejecting empty or bad middles" {
+    let r: Router = must_compile([
+        get_route("/files/{name}.json"),
+        post_route("/files/{name}.json"),
+        get_route("/files/{name}.xml"),
+        get_route("/files/{name}.json/meta"),
+        get_route("/avatar/{id}.png"),
+        get_route("/items/pre-{id}"),
+        get_route("/items/v1-{id}.json"),
+        get_route("/items/v2-{id}.json"),
+        get_route("/items/v1-{id}.xml"),
+        get_route("/overlap/ab{x}bc"),
+        get_route("/pct/{name}0.json"),
+    ])
+    let hit: Hit = empty_hit()
+
+    assert r.resolve(Method.Get, "/files/report.json", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params.len() == 1 && hit.params[0].name == "name" && hit.params[0].value == "report"
+
+    // Suffix anchored at segment end: `/files/a.b.json` binds `name = "a.b"`.
+    assert r.resolve(Method.Get, "/files/a.b.json", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params.len() == 1 && hit.params[0].value == "a.b"
+
+    // Shared affix node with second method and child subtree.
+    assert r.resolve(Method.Post, "/files/data.json", "", mut hit) == Found.Some { index: 1 }
+    assert hit.params[0].value == "data"
+    assert r.resolve(Method.Get, "/files/data.xml", "", mut hit) == Found.Some { index: 2 }
+    assert hit.params[0].value == "data"
+    assert r.resolve(Method.Get, "/files/data.json/meta", "", mut hit) == Found.Some { index: 3 }
+    assert hit.params[0].value == "data"
+
+    assert r.resolve(Method.Get, "/avatar/99.png", "", mut hit) == Found.Some { index: 4 }
+    assert hit.params[0].name == "id" && hit.params[0].value == "99"
+    assert r.resolve(Method.Get, "/items/pre-abc", "", mut hit) == Found.Some { index: 5 }
+    assert hit.params[0].value == "abc"
+    assert r.resolve(Method.Get, "/items/v1-7.json", "", mut hit) == Found.Some { index: 6 }
+    assert hit.params[0].value == "7"
+    assert r.resolve(Method.Get, "/items/v2-8.json", "", mut hit) == Found.Some { index: 7 }
+    assert hit.params[0].value == "8"
+    assert r.resolve(Method.Get, "/items/v1-9.xml", "", mut hit) == Found.Some { index: 8 }
+    assert hit.params[0].value == "9"
+
+    // Case-sensitive suffix and empty / overlapping / invalid middles rejected.
+    assert r.resolve(Method.Get, "/files/a.JSON", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/files/.json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/files/..json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/files/...json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/files/a..json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/files/a%20.json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/files/a%2fb.json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/files/a%00b.json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/files/%2e%2e.json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/files/a%zz.json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/items/pre-", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/items/v1-.json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/overlap/abc", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/overlap/abbc", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/overlap/abxbc", "", mut hit) == Found.Some { index: 9 }
+    assert hit.params[0].value == "x"
+    // Suffix must not slice inside a `%20` escape leaving `a%2`.
+    assert r.resolve(Method.Get, "/pct/a%20.json", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/pct/ok0.json", "", mut hit) == Found.Some { index: 10 }
+    assert hit.params[0].value == "ok"
+
+    // Prefix must not slice inside a `%20` escape leaving `20`.
+    let r_pct_pfx: Router = must_compile([get_route("/pctp/%{name}")])
+    assert r_pct_pfx.resolve(Method.Get, "/pctp/%20", "", mut hit) == Found.None
+
+    // Affix order is deterministic (sorted by prefix, suffix) regardless of registration order.
+    let r_ord_a: Router = must_compile([get_route("/d/{n}.xml"), get_route("/d/{n}.json"), get_route("/d/{n}.txt")])
+    let r_ord_b: Router = must_compile([get_route("/d/{n}.txt"), get_route("/d/{n}.json"), get_route("/d/{n}.xml")])
+    assert r_ord_a.affixes.len() == 3 && r_ord_b.affixes.len() == 3
+    for i in 0..3 {
+        let aa: AffixChild = r_ord_a.affixes[i]
+        let ab: AffixChild = r_ord_b.affixes[i]
+        assert std.bytes.eq(
+            r_ord_a.prefixes.view_range(aa.prefix_off.to_u64(), aa.prefix_off.to_u64() + aa.prefix_len.to_u64()),
+            r_ord_b.prefixes.view_range(ab.prefix_off.to_u64(), ab.prefix_off.to_u64() + ab.prefix_len.to_u64()),
+        )
+        assert std.bytes.eq(
+            r_ord_a.prefixes.view_range(aa.suffix_off.to_u64(), aa.suffix_off.to_u64() + aa.suffix_len.to_u64()),
+            r_ord_b.prefixes.view_range(ab.suffix_off.to_u64(), ab.suffix_off.to_u64() + ab.suffix_len.to_u64()),
+        )
+    }
+}
+
+test "router: terminal catch-all captures zero or more bytes and rejects invalid segments" {
+    let r: Router = must_compile([
+        get_route("/assets/*path"),
+        post_route("/assets/*path"),
+        get_route("/{org}/files/*rest"),
+    ])
+    let hit: Hit = empty_hit()
+    assert r.resolve(Method.Get, "/assets/js/app.js", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params.len() == 1 && hit.params[0].name == "path" && hit.params[0].value == "js/app.js"
+    assert r.resolve(Method.Post, "/assets/style.css", "", mut hit) == Found.Some { index: 1 }
+    assert hit.params[0].value == "style.css"
+    // Zero trailing bytes after `/assets/` captures `""`; `/assets` without slash stays distinct.
+    assert r.resolve(Method.Get, "/assets/", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params.len() == 1 && hit.params[0].value == ""
+    assert r.resolve(Method.Get, "/assets", "", mut hit) == Found.None
+    // Trailing slash and empty interior segments stay uncollapsed.
+    assert r.resolve(Method.Get, "/assets/dir/", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params[0].value == "dir/"
+    assert r.resolve(Method.Get, "/assets/a//b", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params[0].value == "a//b"
+    assert r.resolve(Method.Get, "/assets//foo", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params[0].value == "/foo"
+    assert r.resolve(Method.Get, "/acme/files/a/b", "", mut hit) == Found.Some { index: 2 }
+    assert hit.params.len() == 2 && hit.params[0].value == "acme" && hit.params[1].value == "a/b"
+
+    for bad in [".", "..", "a/../b", "a/%2e%2e/b", "a%2fb", "a%5cb", "a%00b", "a%zzb", "foo.", "foo%20"] {
+        assert r.resolve(Method.Get, "/assets/$bad", "", mut hit) == Found.None
+    }
+
+    let r_root: Router = must_compile([get_route("/*rest_1")])
+    assert r_root.param_name(0, 0) == "rest_1"
+    assert r_root.resolve(Method.Get, "/", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params[0].value == ""
+    assert r_root.resolve(Method.Get, "/x/y", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params[0].value == "x/y"
+}
+
+test "router: precedence is static > inline-affix > param > catch-all in any order" {
+    let r_rev: Router = must_compile([
+        get_route("/files/*rest"),
+        get_route("/files/{id}"),
+        get_route("/files/{name}.json"),
+        get_route("/files/config.json"),
+        get_route("/files/"),
+    ])
+    let r_fwd: Router = must_compile([
+        get_route("/files/"),
+        get_route("/files/config.json"),
+        get_route("/files/{name}.json"),
+        get_route("/files/{id}"),
+        get_route("/files/*rest"),
+    ])
+    let hit: Hit = empty_hit()
+    assert r_rev.resolve(Method.Get, "/files/config.json", "", mut hit) == Found.Some { index: 3 }
+    assert r_rev.resolve(Method.Get, "/files/other.json", "", mut hit) == Found.Some { index: 2 }
+    assert hit.params[0].value == "other"
+    assert r_rev.resolve(Method.Get, "/files/readme", "", mut hit) == Found.Some { index: 1 }
+    assert hit.params[0].value == "readme"
+    assert r_rev.resolve(Method.Get, "/files/sub/file.txt", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params[0].value == "sub/file.txt"
+    assert r_rev.resolve(Method.Get, "/files/", "", mut hit) == Found.Some { index: 4 }
+
+    assert r_fwd.resolve(Method.Get, "/files/config.json", "", mut hit) == Found.Some { index: 1 }
+    assert r_fwd.resolve(Method.Get, "/files/other.json", "", mut hit) == Found.Some { index: 2 }
+    assert r_fwd.resolve(Method.Get, "/files/readme", "", mut hit) == Found.Some { index: 3 }
+    assert r_fwd.resolve(Method.Get, "/files/sub/file.txt", "", mut hit) == Found.Some { index: 4 }
+    assert r_fwd.resolve(Method.Get, "/files/", "", mut hit) == Found.Some { index: 0 }
+}
+
+test "router: 4-stage backtracking and radix unwind restore position and param_count" {
+    let r: Router = must_compile([
+        get_route("/users/me"),
+        get_route("/users/member/profile"),
+        get_route("/users/{id}/settings"),
+        get_route("/users/{id}"),
+        get_route("/a/b/c"),
+        get_route("/a/{y}/d"),
+        get_route("/{x}/b/e"),
+        get_route("/split/alpha/one"),
+        get_route("/split/alpha/two"),
+        get_route("/split/{name}"),
+        get_route("/stage/pre-a.json/static"),
+        get_route("/stage/pre-{name}.json/affix"),
+        get_route("/stage/{id}/param"),
+        get_route("/stage/*rest"),
+    ])
+    let hit: Hit = empty_hit()
+    assert r.resolve(Method.Get, "/users/me/settings", "", mut hit) == Found.Some { index: 2 }
+    assert hit.params.len() == 1 && hit.params[0].name == "id" && hit.params[0].value == "me"
+    assert r.resolve(Method.Get, "/users/member", "", mut hit) == Found.Some { index: 3 }
+    assert hit.params.len() == 1 && hit.params[0].value == "member"
+    assert r.resolve(Method.Get, "/users/member/settings", "", mut hit) == Found.Some { index: 2 }
+    assert hit.params.len() == 1 && hit.params[0].value == "member"
+    assert r.resolve(Method.Get, "/users/m", "", mut hit) == Found.Some { index: 3 }
+    assert hit.params.len() == 1 && hit.params[0].value == "m"
+    assert r.resolve(Method.Get, "/a/b/d", "", mut hit) == Found.Some { index: 5 }
+    assert hit.params.len() == 1 && hit.params[0].name == "y" && hit.params[0].value == "b"
+    assert r.resolve(Method.Get, "/a/b/e", "", mut hit) == Found.Some { index: 6 }
+    assert hit.params.len() == 1 && hit.params[0].name == "x" && hit.params[0].value == "a"
+    assert r.resolve(Method.Get, "/split/alpha", "", mut hit) == Found.Some { index: 9 }
+    assert hit.params.len() == 1 && hit.params[0].value == "alpha"
+
+    // Static -> affix unwind (must restore segment start before `pre-`).
+    assert r.resolve(Method.Get, "/stage/pre-a.json/static", "", mut hit) == Found.Some { index: 10 }
+    assert hit.params.len() == 0
+    assert r.resolve(Method.Get, "/stage/pre-a.json/affix", "", mut hit) == Found.Some { index: 11 }
+    assert hit.params.len() == 1 && hit.params[0].name == "name" && hit.params[0].value == "a"
+    // Affix -> param unwind (must restore `pos` to before `pre-`, yielding `pre-a.json`).
+    assert r.resolve(Method.Get, "/stage/pre-a.json/param", "", mut hit) == Found.Some { index: 12 }
+    assert hit.params.len() == 1 && hit.params[0].name == "id" && hit.params[0].value == "pre-a.json"
+    // Param -> wildcard unwind (must capture full `pre-a.json/wild`).
+    assert r.resolve(Method.Get, "/stage/pre-a.json/wild", "", mut hit) == Found.Some { index: 13 }
+    assert hit.params.len() == 1 && hit.params[0].name == "rest" && hit.params[0].value == "pre-a.json/wild"
+
+    assert r.resolve(Method.Get, "/a/b/z", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/users/me/unknown", "", mut hit) == Found.None
+}
+
+test "router: deep backtracking with 24 static segments and sibling params" {
+    let routes: Vec<Endpoint> = Vec.new()
+    let prefix: str = ""
+    for _ in 0..24 {
+        prefix.push("/s")
+        let p: str = prefix.clone()
+        p.push("/{p}/tail")
+        routes.push(get_route(p))
+    }
+    prefix.push("/s/leaf")
+    routes.push(get_route(prefix))
+    let r: Router = must_compile(routes)
+    assert r.worst_visits < MAX_BACKTRACK_VISITS
+    let hit: Hit = empty_hit()
+    let target: str = ""
+    for _ in 0..24 { target.push("/s") }
+    target.push("/s/tail")
+    assert r.resolve(Method.Get, target, "", mut hit) == Found.Some { index: 23 }
+    assert hit.params.len() == 1 && hit.params[0].value == "s"
+}
+
+test "router: canonical Allow order, implicit HEAD vs stream leaf, path-first 405, and dedup" {
+    let r: Router = must_compile([
+        get_route("/only-get"),
+        post_route("/items/{id}"),
+        delete_route("/items/{id}"),
+        get_route("/items/{id}"),
+        get_route("/explicit-head"),
+        route(Method.Head, "/explicit-head"),
+        post_route("/post-only"),
+        route(Method.Options, "/reverse"),
+        patch_route("/reverse"),
+        put_route("/reverse"),
+    ])
+    let hit: Hit = empty_hit()
+    assert r.resolve(Method.Head, "/only-get", "", mut hit) == Found.Some { index: 0 }
+    assert r.resolve(Method.Head, "/items/7", "", mut hit) == Found.Some { index: 3 }
+    assert hit.params.len() == 1 && hit.params[0].value == "7"
+    assert r.resolve(Method.Head, "/explicit-head", "", mut hit) == Found.Some { index: 5 }
+    assert r.resolve(Method.Head, "/post-only", "", mut hit) == Found.WrongMethod { allow: "POST" }
+
+    // Canonical method order with implicit HEAD for GET; `hit` untouched on 405.
+    hit.index = 77
+    assert r.resolve(Method.Put, "/items/7", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD, POST, DELETE" }
+    assert hit.index == 77
+    assert r.resolve(Method.Delete, "/only-get", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD" }
+    assert r.resolve(Method.Get, "/reverse", "", mut hit) == Found.WrongMethod { allow: "PUT, PATCH, OPTIONS" }
+
+    // CONNECT and TRACE route directly and appear at the tail of canonical 9-method Allow.
+    let r9: Router = must_compile([
+        route(Method.Trace, "/all"),
+        route(Method.Connect, "/all"),
+        route(Method.Options, "/all"),
+        patch_route("/all"),
+        delete_route("/all"),
+        put_route("/all"),
+        post_route("/all"),
+        route(Method.Head, "/all"),
+        route(Method.Trace, "/no-trace-check"),
+        route(Method.Connect, "/no-trace-check"),
+        get_route("/no-trace-check"),
+        post_route("/no-trace-check"),
+        put_route("/no-trace-check"),
+        delete_route("/no-trace-check"),
+        patch_route("/no-trace-check"),
+        route(Method.Options, "/no-trace-check"),
+    ])
+    assert r9.resolve(Method.Trace, "/all", "", mut hit) == Found.Some { index: 0 }
+    assert r9.resolve(Method.Connect, "/all", "", mut hit) == Found.Some { index: 1 }
+    assert r9.resolve(Method.Get, "/all", "", mut hit) == Found.WrongMethod { allow: "HEAD, POST, PUT, DELETE, PATCH, OPTIONS, CONNECT, TRACE" }
+    assert r9.resolve(Method.Get, "/no-trace-check", "", mut hit) == Found.Some { index: 10 }
+    assert r9.resolve(Method.Head, "/no-trace-check", "", mut hit) == Found.Some { index: 10 }
+    let r_no_trace: Router = must_compile([
+        route(Method.Connect, "/eight"),
+        route(Method.Options, "/eight"),
+        patch_route("/eight"),
+        delete_route("/eight"),
+        put_route("/eight"),
+        post_route("/eight"),
+        get_route("/eight"),
+    ])
+    assert r_no_trace.resolve(Method.Trace, "/eight", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, CONNECT" }
+    let r_no_conn: Router = must_compile([
+        route(Method.Trace, "/eight-t"),
+        route(Method.Options, "/eight-t"),
+        patch_route("/eight-t"),
+        delete_route("/eight-t"),
+        put_route("/eight-t"),
+        post_route("/eight-t"),
+        get_route("/eight-t"),
+    ])
+    assert r_no_conn.resolve(Method.Connect, "/eight-t", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE" }
+    let amap: Map<u16, std.bytes.Span> = Map.new()
+    let abuf: str = ""
+    let all9: std.bytes.Span = intern_allow_mask(0x01ffu16, mut amap, mut abuf)
+    assert abuf[all9.off.to_u64()..all9.off.to_u64() + all9.len.to_u64()] == "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, CONNECT, TRACE"
+
+    // Stream leaves (`add_stream`) omit implicit HEAD regardless of registration order.
+    let b: RouterBuilder = RouterBuilder.new()
+    try {
+        b.add_stream(Method.Get, "/events", 10)?
+        b.add_stream(Method.Get, "/events-post", 11)?
+        b.add(Method.Post, "/events-post", 12)?
+        b.add(Method.Post, "/post-events", 13)?
+        b.add_stream(Method.Get, "/post-events", 14)?
+        b.add_stream(Method.Get, "/events-explicit-head", 15)?
+        b.add(Method.Head, "/events-explicit-head", 16)?
+    } catch {
+        _ => assert false,
+    }
+    let rs: Router = must_build(move b)
+    assert rs.resolve(Method.Head, "/events", "", mut hit) == Found.WrongMethod { allow: "GET" }
+    assert rs.resolve(Method.Post, "/events", "", mut hit) == Found.WrongMethod { allow: "GET" }
+    assert rs.resolve(Method.Head, "/events-post", "", mut hit) == Found.WrongMethod { allow: "GET, POST" }
+    assert rs.resolve(Method.Head, "/post-events", "", mut hit) == Found.WrongMethod { allow: "GET, POST" }
+    assert rs.resolve(Method.Head, "/events-explicit-head", "", mut hit) == Found.Some { index: 16 }
+    assert rs.resolve(Method.Delete, "/events-explicit-head", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD" }
+
+    // Path-first 405 precedence: static over param, affix over param.
+    let r_prec: Router = must_compile([
+        get_route("/users/me"),
+        post_route("/users/{id}"),
+        get_route("/files/{name}.json"),
+        post_route("/files/{id}"),
+    ])
+    assert r_prec.resolve(Method.Post, "/users/me", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD" }
+    assert r_prec.resolve(Method.Post, "/users/bob", "", mut hit) == Found.Some { index: 1 }
+    assert r_prec.resolve(Method.Post, "/files/a.json", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD" }
+    assert r_prec.resolve(Method.Post, "/files/a.txt", "", mut hit) == Found.Some { index: 3 }
+
+    // Identical `allow_mask` strings are deduplicated into one `allow_buf` slice.
+    let many_get: Vec<Endpoint> = Vec.new()
+    for i in 0..50 {
+        many_get.push(get_route("/r-$i"))
+    }
+    let r_dedup: Router = must_compile(many_get)
+    assert r_dedup.allow_buf.len() == 9
+    assert r_dedup.allow_buf == "GET, HEAD"
+}
+
+test "router: rejects bad segments, encoded traversal, and malformed percent escapes" {
+    let r: Router = must_compile([
+        get_route("/users/{id}/posts"),
+        get_route("/todos"),
+        get_route("/todos/"),
+        get_route("/ok%20space"),
+        get_route("/lit%zz"),
+    ])
+    let hit: Hit = empty_hit()
+    assert r.resolve(Method.Get, "/users//posts", "", mut hit) == Found.None
+    for bad in [".", "..", "%2e", "%2e%2e", "a%2fb", "a%2Fb", "a%5cb", "a%00b", "foo.", "foo%20", "a%0db", "a%7fb"] {
+        assert r.resolve(Method.Get, "/users/$bad/posts", "", mut hit) == Found.None
+    }
+    for malformed in ["%", "%2", "%zz", "%2g", "%g2", "a%2", "a%zzb", "%25%2"] {
+        assert r.resolve(Method.Get, "/users/$malformed/posts", "", mut hit) == Found.None
+        assert r.resolve(Method.Get, "/todos$malformed", "", mut hit) == Found.None
+    }
+    assert r.resolve(Method.Get, "/users/a.b/posts", "", mut hit) == Found.Some { index: 0 }
+    assert r.resolve(Method.Get, "/users/%252F/posts", "", mut hit) == Found.Some { index: 0 }
+    assert r.resolve(Method.Get, "/ok%20space", "", mut hit) == Found.Some { index: 3 }
+    // Even a matching literal route containing a malformed `%` escape is rejected before static lookup.
+    assert r.resolve(Method.Get, "/lit%zz", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/todos", "", mut hit) == Found.Some { index: 1 }
+    assert r.resolve(Method.Get, "/todos/", "", mut hit) == Found.Some { index: 2 }
+    assert r.resolve(Method.Get, "/users/", "", mut hit) == Found.None
+}
+
+test "router: compile rejects duplicates, ambiguous params/affixes, invalid patterns, and blowup" {
+    assert expect_conflict([get_route("/x"), get_route("/x")])
+        is .Some(RouteConflict.Duplicate { method: Method.Get, first: 0, second: 1, path: _ })
+    assert expect_conflict([get_route("/users/{id}"), get_route("/users/{id}")])
+        is .Some(RouteConflict.Duplicate { method: Method.Get, first: 0, second: 1, path: _ })
+    assert expect_conflict([get_route("/users/{a}"), get_route("/users/{b}")])
+        is .Some(RouteConflict.Duplicate { method: Method.Get, first: 0, second: 1, path: _ })
+    assert expect_conflict([get_route("/files/{x}.json"), get_route("/files/{y}.json")])
+        is .Some(RouteConflict.Duplicate { method: Method.Get, first: 0, second: 1, path: _ })
+    assert expect_conflict([get_route("/assets/*a"), get_route("/assets/*b")])
+        is .Some(RouteConflict.Duplicate { method: Method.Get, first: 0, second: 1, path: _ })
+
+    assert expect_conflict([get_route("/users/{a}/posts"), get_route("/users/{b}/comments")])
+        is .Some(RouteConflict.AmbiguousParam { first: 0, second: 1, first_path: _, second_path: _ })
+    assert expect_conflict([get_route("/users/{a}"), post_route("/users/{b}")])
+        is .Some(RouteConflict.AmbiguousParam { first: 0, second: 1, first_path: _, second_path: _ })
+    assert expect_conflict([get_route("/files/{x}.json"), post_route("/files/{y}.json")])
+        is .Some(RouteConflict.AmbiguousParam { first: 0, second: 1, first_path: _, second_path: _ })
+    assert expect_conflict([get_route("/assets/*a"), post_route("/assets/*b")])
+        is .Some(RouteConflict.AmbiguousParam { first: 0, second: 1, first_path: _, second_path: _ })
+
+    // Overlapping inline affixes rejected regardless of method or order.
+    assert expect_conflict([get_route("/{a}.json"), get_route("/foo{b}")])
+        is .Some(RouteConflict.AmbiguousAffix { first: 0, second: 1, first_path: _, second_path: _ })
+    assert expect_conflict([get_route("/foo{b}"), post_route("/{a}.json")])
+        is .Some(RouteConflict.AmbiguousAffix { first: 0, second: 1, first_path: _, second_path: _ })
+    assert expect_conflict([get_route("/files/{a}.tar.gz"), get_route("/files/{b}.gz")])
+        is .Some(RouteConflict.AmbiguousAffix { first: 0, second: 1, first_path: _, second_path: _ })
+    assert expect_conflict([get_route("/files/pre{a}"), get_route("/files/prefix{b}")])
+        is .Some(RouteConflict.AmbiguousAffix { first: 0, second: 1, first_path: _, second_path: _ })
+    // Syntactic string-level overlap intentionally rejects `/{x}b` vs `/{y}.b`.
+    assert expect_conflict([get_route("/{x}b"), get_route("/{y}.b")])
+        is .Some(RouteConflict.AmbiguousAffix { first: 0, second: 1, first_path: _, second_path: _ })
+
+    for bad in [
+        "",
+        "users",
+        "/..",
+        "/api/../admin",
+        "/users/{}",
+        "/files/{}.json",
+        "/files/pre-{}",
+        "/files/{a}.{b}",
+        "/raw/{a}{b}",
+        "/users/{id",
+        "/users/id}",
+        "/users/{{id}}",
+        "/users/{id}/{id}",
+        "/users/{id}/{id}.json",
+        "/users/{id}/*id",
+        "/assets/*",
+        "/assets/*path/more",
+        "/assets/*path/",
+        "/assets/*path.json",
+        "/assets/*path-x",
+        "/assets/*123",
+        "/assets/*-",
+        "/assets/*path*",
+        "/assets/*{p}",
+        "/assets/**p",
+        "/assets/pre*path",
+        "/files/pre-*path",
+        "/files/pre*{x}",
+        "/files/{x}*",
+        "/files/{a*b}",
+    ] {
+        assert expect_conflict([get_route(bad)])
+            is .Some(RouteConflict.InvalidPattern { index: 0, path: _, reason: _ })
+    }
+
+    let too_many: str = "/{p0}/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}/{p10}/{p11}/{p12}/{p13}/{p14}/{p15}/{p16}"
+    assert expect_conflict([get_route(too_many)])
+        is .Some(RouteConflict.InvalidPattern { index: 0, path: _, reason: _ })
+    let too_many_mix: str = "/{p0}/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}/{p10}/{p11}/{p12}/{p13}/{p14}/{p15}.json/*rest"
+    assert expect_conflict([get_route(too_many_mix)])
+        is .Some(RouteConflict.InvalidPattern { index: 0, path: _, reason: _ })
+
+    let exact_16_mix: str = "/{p0}/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}/{p10}/{p11}/{p12}/{p13}/{p14}.json/*rest"
+    let r16: Router = must_compile([get_route(exact_16_mix)])
+    assert r16.len() == 1 && r16.param_name(0, 14) == "p14" && r16.param_name(0, 15) == "rest"
+
+    // 9-level full binary static/param tree (512 routes) exceeds MAX_BACKTRACK_VISITS (1024).
+    let blowup: Vec<Endpoint> = Vec.new()
+    for mask in 0u64..512u64 {
+        let p: str = ""
+        for bit in 0u64..9u64 {
+            if ((mask >> bit) & 1u64) == 0 {
+                p.push("/a")
+            } else {
+                p.push("/{p$bit}")
+            }
+        }
+        blowup.push(get_route(p))
+    }
+    assert expect_conflict(blowup) is .Some(RouteConflict.BacktrackLimitExceeded { .. })
+
+    // Realistic overlapping web-server table (static + param + affix + wildcard) stays tiny.
+    let realistic: Vec<Endpoint> = Vec.new()
+    for i in 0..100 {
+        realistic.push(get_route("/api/v1/resource-$i"))
+        realistic.push(get_route("/api/v1/resource-$i/{id}"))
+    }
+    realistic.push(get_route("/files/{name}.json"))
+    realistic.push(get_route("/files/{name}.png"))
+    realistic.push(get_route("/files/{id}"))
+    realistic.push(get_route("/assets/*path"))
+    realistic.push(get_route("/*fallback"))
+    let rr: Router = must_compile(realistic)
+    assert rr.worst_visits < 64
+}
+
+test "router: static linear scan (<=12), bounded hash table (>12), and linear vs binary edge search" {
+    // 12 distinct static paths -> linear scan, no hash table.
+    let s12: Vec<Endpoint> = Vec.new()
+    for i in 0..12 {
+        s12.push(get_route("/s$i"))
+    }
+    let r12: Router = must_compile(s12)
+    assert r12.static_linear.len() == 12 && r12.static_slots.len() == 0
+    assert r12.min_static_len == 3 && r12.max_static_len == 4
+    let spans: [ParamSpan; 16] = empty_spans()
+    for i in 0..12 {
+        let p: str = "/s$i"
+        match check_match_no_alloc(r12, Method.Get, p, mut spans) {
+            MatchResult.Found { index, param_count } => assert index == i && param_count == 0,
+            _ => assert false,
+        }
+    }
+    assert check_match_no_alloc(r12, Method.Get, b"/", mut spans) is MatchResult.NotFound
+    assert check_match_no_alloc(r12, Method.Get, b"/s99", mut spans) is MatchResult.NotFound
+    assert check_match_no_alloc(r12, Method.Get, b"/s12345", mut spans) is MatchResult.NotFound
+
+    // 30 distinct static paths -> bounded open-addressed hash table with min/max len & probe cap.
+    let s30: Vec<Endpoint> = Vec.new()
+    s30.push(get_route("/a"))
+    for i in 1..29 {
+        s30.push(get_route("/api/v1/item-$i"))
+    }
+    s30.push(get_route("/api/v1/the-longest-static-route-in-the-table"))
+    let r30: Router = must_compile(s30)
+    assert r30.static_linear.len() == 0 && r30.static_slots.len() == 64
+    assert r30.min_static_len == 2 && r30.max_static_len == 45 && r30.max_probe_len >= 1
+    assert check_match_no_alloc(r30, Method.Get, b"/", mut spans) is MatchResult.NotFound
+    assert check_match_no_alloc(r30, Method.Get, b"/a", mut spans) is MatchResult.Found { index: 0, param_count: 0 }
+    for i in 1..29 {
+        let p: str = "/api/v1/item-$i"
+        match check_match_no_alloc(r30, Method.Get, p, mut spans) {
+            MatchResult.Found { index, param_count } => assert index == i && param_count == 0,
+            _ => assert false,
+        }
+    }
+    assert check_match_no_alloc(r30, Method.Get, b"/api/v1/the-longest-static-route-in-the-table", mut spans)
+        is MatchResult.Found { index: 29, param_count: 0 }
+    assert check_match_no_alloc(r30, Method.Get, b"/api/v1/the-longest-static-route-in-the-table-extra", mut spans)
+        is MatchResult.NotFound
+    assert check_match_no_alloc(r30, Method.Get, b"/api/v1/item-99", mut spans) is MatchResult.NotFound
+
+    // Wide fan-out node (12 edges > EDGE_LINEAR_MAX = 8) on a dynamic subtree tests binary search.
+    let wide: Vec<Endpoint> = Vec.new()
+    let letters: [str; 12] = ["b", "d", "f", "h", "j", "l", "n", "p", "r", "t", "v", "x"]
+    for i in 0..12 {
+        wide.push(get_route("/w/{k}/${letters[i]}"))
+    }
+    let rw: Router = must_compile(wide)
+    for i in 0..12 {
+        let p: str = "/w/ok/${letters[i]}"
+        match check_match_no_alloc(rw, Method.Get, p, mut spans) {
+            MatchResult.Found { index, param_count } => assert index == i && param_count == 1,
+            _ => assert false,
+        }
+    }
+    for miss in ["a", "c", "m", "y", "z"] {
+        let p: str = "/w/ok/$miss"
+        assert check_match_no_alloc(rw, Method.Get, p, mut spans) is MatchResult.NotFound
+    }
+}
+
+test "router: RouterBuilder prefix normalization, sparse IDs, and route_pattern" {
+    let b: RouterBuilder = RouterBuilder.new()
+    assert !b.pop_prefix()
+    try {
+        b.push_prefix("/")?
+        b.add(Method.Get, "/health", 10)?
+        b.add(Method.Get, "/", 11)?
+        assert b.pop_prefix()
+
+        b.push_prefix("/api")?
+        b.push_prefix("/v1/")?
+        b.add(Method.Get, "/", 200)?
+        b.add(Method.Get, "/todos/{id}", 42)?
+        b.add(Method.Post, "/todos/{id}", 43)?
+        b.add(Method.Get, "/users/", 44)?
+        b.add_stream(Method.Get, "/stream", 45)?
+        assert b.pop_prefix()
+        b.add_prefixed("/v2", Method.Get, "/status", 300)?
+        b.add_prefixed_stream("/v2/", Method.Get, "/ws", 301)?
+        assert b.pop_prefix()
+        assert !b.pop_prefix()
+    } catch {
+        _ => assert false,
+    }
+    assert b.len() == 9
+
+    // Reject invalid prefixes/paths/IDs without corrupting builder state.
+    let bad_prefix: Option<RouteConflict> = try { b.push_prefix("no-slash")?; .None } catch { c => .Some(c) }
+    assert bad_prefix is .Some(RouteConflict.InvalidPattern { .. })
+    let bad_dotdot: Option<RouteConflict> = try { b.push_prefix("/api/../secret")?; .None } catch { c => .Some(c) }
+    assert bad_dotdot is .Some(RouteConflict.InvalidPattern { .. })
+    let bad_empty: Option<RouteConflict> = try { b.push_prefix("")?; .None } catch { c => .Some(c) }
+    assert bad_empty is .Some(RouteConflict.InvalidPattern { .. })
+    let bad_path: Option<RouteConflict> = try { b.add(Method.Get, "health", 500)?; .None } catch { c => .Some(c) }
+    assert bad_path is .Some(RouteConflict.InvalidPattern { .. })
+    let bad_id: Option<RouteConflict> = try { b.add(Method.Get, "/max", std.u32.MAX)?; .None } catch { c => .Some(c) }
+    assert bad_id is .Some(RouteConflict.InvalidPattern { .. })
+    assert !b.pop_prefix()
+
+    let r: Router = must_build(move b)
+    assert !r.dense_ids
+    let hit: Hit = empty_hit()
+    assert r.resolve(Method.Get, "/health", "", mut hit) == Found.Some { index: 10 }
+    assert r.resolve(Method.Get, "/", "", mut hit) == Found.Some { index: 11 }
+    assert r.resolve(Method.Get, "/api/v1", "", mut hit) == Found.Some { index: 200 }
+    assert r.resolve(Method.Get, "/api/v1/", "", mut hit) == Found.None
+    assert r.resolve(Method.Get, "/api/v1/todos/9", "", mut hit) == Found.Some { index: 42 }
+    assert hit.params.len() == 1 && hit.params[0].name == "id" && hit.params[0].value == "9"
+    assert r.resolve(Method.Post, "/api/v1/todos/9", "", mut hit) == Found.Some { index: 43 }
+    assert r.resolve(Method.Get, "/api/v1/users/", "", mut hit) == Found.Some { index: 44 }
+    assert r.resolve(Method.Get, "/api/v1/users", "", mut hit) == Found.None
+    assert r.resolve(Method.Head, "/api/v1/stream", "", mut hit) == Found.WrongMethod { allow: "GET" }
+    assert r.resolve(Method.Get, "/api/v2/status", "", mut hit) == Found.Some { index: 300 }
+    assert r.resolve(Method.Head, "/api/v2/ws", "", mut hit) == Found.WrongMethod { allow: "GET" }
+
+    match check_pattern_no_alloc(r, 10) { .Some(p) => assert p == "/health", .None => assert false }
+    match check_pattern_no_alloc(r, 11) { .Some(p) => assert p == "/", .None => assert false }
+    match check_pattern_no_alloc(r, 200) { .Some(p) => assert p == "/api/v1", .None => assert false }
+    match check_pattern_no_alloc(r, 42) { .Some(p) => assert p == "/api/v1/todos/{id}", .None => assert false }
+    match check_pattern_no_alloc(r, 43) { .Some(p) => assert p == "/api/v1/todos/{id}", .None => assert false }
+    match check_pattern_no_alloc(r, 300) { .Some(p) => assert p == "/api/v2/status", .None => assert false }
+    assert check_pattern_no_alloc(r, 999) is .None
+
+    // Duplicate route_id rejected across different paths, same path different methods, and id 0.
+    let dup_diff: RouterBuilder = RouterBuilder.new()
+    try {
+        dup_diff.add(Method.Get, "/a", 7)?
+        dup_diff.add(Method.Get, "/b/{id}", 7)?
+    } catch {
+        _ => assert false,
+    }
+    assert expect_build_conflict(move dup_diff) is .Some(RouteConflict.DuplicateRouteId { id: 7 })
+
+    let dup_same: RouterBuilder = RouterBuilder.new()
+    try {
+        dup_same.add(Method.Get, "/a", 7)?
+        dup_same.add(Method.Post, "/a", 7)?
+    } catch {
+        _ => assert false,
+    }
+    assert expect_build_conflict(move dup_same) is .Some(RouteConflict.DuplicateRouteId { id: 7 })
+
+    let dup_zero: RouterBuilder = RouterBuilder.new()
+    try {
+        dup_zero.add(Method.Get, "/a", 0)?
+        dup_zero.add(Method.Get, "/b", 0)?
+    } catch {
+        _ => assert false,
+    }
+    assert expect_build_conflict(move dup_zero) is .Some(RouteConflict.DuplicateRouteId { id: 0 })
+
+    // Sparse unsorted unique IDs (10, 42, 7) compile and resolve route_pattern / param_name accurately.
+    let sparse: RouterBuilder = RouterBuilder.new()
+    try {
+        sparse.add(Method.Get, "/ten", 10)?
+        sparse.add(Method.Get, "/forty-two/{slug}", 42)?
+        sparse.add(Method.Post, "/seven/{k}/{v}", 7)?
+    } catch {
+        _ => assert false,
+    }
+    let rs_u: Router = must_build(move sparse)
+    assert rs_u.param_name(42, 0) == "slug"
+    assert rs_u.param_name(7, 0) == "k" && rs_u.param_name(7, 1) == "v"
+    match rs_u.route_pattern(7) { .Some(p) => assert p == "/seven/{k}/{v}", .None => assert false }
+    match rs_u.route_pattern(10) { .Some(p) => assert p == "/ten", .None => assert false }
+    match rs_u.route_pattern(42) { .Some(p) => assert p == "/forty-two/{slug}", .None => assert false }
+    assert rs_u.route_pattern(1) is .None
+}
+
+test "router: slash-edge backtrack bound includes dynamic resume and long literals split cleanly" {
+    let r_small: Router = must_compile([
+        get_route("/{a}"),
+        get_route("//b"),
+        get_route("//c"),
+    ])
+    // root (1) + '/' (1 + '//' subtree 2 + resume to STAGE_AFFIX 1) = 5 iterations on "//bx".
+    assert r_small.worst_visits == 5
+    let hit: Hit = empty_hit()
+    assert r_small.resolve(Method.Get, "//bx", "", mut hit) == Found.None
+    assert r_small.resolve(Method.Get, "//b", "", mut hit) == Found.Some { index: 1 }
+
+    // Boundary: `/{x}` plus a 1020-deep split chain under `//` reaches 1024; 1021 reaches 1025.
+    let ok_routes: Vec<Endpoint> = Vec.with_capacity(1022)
+    ok_routes.push(get_route("/{x}"))
+    let chain: str = std.text.with_capacity(1025)
+    chain.push("//")
+    for _ in 0..1020 {
+        let leaf: str = std.text.with_capacity(chain.len() + 1)
+        leaf.push(chain)
+        leaf.push("b")
+        ok_routes.push(get_route(leaf))
+        chain.push("a")
+    }
+    ok_routes.push(get_route(chain))
+    let r_ok: Router = must_compile(ok_routes)
+    assert r_ok.worst_visits == MAX_BACKTRACK_VISITS
+    let miss_chain: str = std.text.with_capacity(chain.len() + 1)
+    miss_chain.push(chain)
+    miss_chain.push("z")
+    assert r_ok.resolve(Method.Get, miss_chain, "", mut hit) == Found.None
+
+    let over_routes: Vec<Endpoint> = Vec.with_capacity(1023)
+    over_routes.push(get_route("/{x}"))
+    let chain2: str = std.text.with_capacity(1026)
+    chain2.push("//")
+    for _ in 0..1021 {
+        let leaf: str = std.text.with_capacity(chain2.len() + 1)
+        leaf.push(chain2)
+        leaf.push("b")
+        over_routes.push(get_route(leaf))
+        chain2.push("a")
+    }
+    over_routes.push(get_route(chain2))
+    assert expect_conflict(over_routes) is .Some(RouteConflict.BacktrackLimitExceeded { .. })
+
+    // Literal segment exceeding u16.MAX (65,535 bytes) splits cleanly across linked literal nodes.
+    let seg: str = std.text.with_capacity(70001)
+    seg.push("/")
+    for _ in 0..70000 { seg.push("a") }
+    let long_dyn: str = std.text.with_capacity(70006)
+    long_dyn.push(seg)
+    long_dyn.push("/{id}")
+    let long_static: str = std.text.with_capacity(70006)
+    long_static.push(seg)
+    long_static.push("/tail")
+    let r_long: Router = must_compile([get_route(long_static), get_route(long_dyn)])
+    let probe_dyn: str = std.text.with_capacity(70003)
+    probe_dyn.push(seg)
+    probe_dyn.push("/7")
+    assert r_long.resolve(Method.Get, long_static, "", mut hit) == Found.Some { index: 0 }
+    assert r_long.resolve(Method.Get, probe_dyn, "", mut hit) == Found.Some { index: 1 }
+    assert hit.params.len() == 1 && hit.params[0].value == "7"
+}
+
+test "router: match_bytes and route_pattern execute with zero heap allocations" {
+    let routes: Vec<Endpoint> = Vec.new()
+    for i in 0..16 {
+        routes.push(get_route("/static/v1/path-number-$i-exceeding-inline-string"))
+    }
+    let idx_16: u64 = routes.len()
+    routes.push(get_route("/p/{p0}/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}/{p10}/{p11}/{p12}/{p13}/{p14}/{p15}"))
+    let idx_affix: u64 = routes.len()
+    routes.push(get_route("/files/{name}.json"))
+    let idx_wild: u64 = routes.len()
+    routes.push(get_route("/assets/*path"))
+    let idx_bt: u64 = routes.len()
+    routes.push(get_route("/users/{id}/settings"))
+    routes.push(get_route("/users/me"))
+    routes.push(get_route("/many"))
+    routes.push(post_route("/many"))
+    routes.push(put_route("/many"))
+    routes.push(delete_route("/many"))
+    routes.push(patch_route("/many"))
+    routes.push(get_route("/dyn-many/{id}"))
+    routes.push(post_route("/dyn-many/{id}"))
+    routes.push(put_route("/dyn-many/{id}"))
+    routes.push(delete_route("/dyn-many/{id}"))
+    routes.push(patch_route("/dyn-many/{id}"))
+    let r: Router = must_compile(routes)
+    assert r.static_slots.len() > 0 && r.dense_ids
+    let spans: [ParamSpan; 16] = empty_spans()
+
+    // Static hit (hash table path, n > 12).
+    let s1: [u8] = b"/static/v1/path-number-7-exceeding-inline-string"
+    assert check_match_no_alloc(r, Method.Get, s1, mut spans) is MatchResult.Found { index: 7, param_count: 0 }
+
+    // 16-param dynamic hit.
+    let d16: [u8] = b"/p/0/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15"
+    match check_match_no_alloc(r, Method.Get, d16, mut spans) {
+        MatchResult.Found { index, param_count } => assert index == idx_16 && param_count == 16,
+        _ => assert false,
+    }
+    assert span_eq(d16, spans[15], b"15")
+
+    // Inline affix hit.
+    let af: [u8] = b"/files/a.b.json"
+    match check_match_no_alloc(r, Method.Get, af, mut spans) {
+        MatchResult.Found { index, param_count } => assert index == idx_affix && param_count == 1,
+        _ => assert false,
+    }
+    assert span_eq(af, spans[0], b"a.b")
+
+    // Wildcard hit.
+    let wc: [u8] = b"/assets/js/bundle.min.js"
+    match check_match_no_alloc(r, Method.Get, wc, mut spans) {
+        MatchResult.Found { index, param_count } => assert index == idx_wild && param_count == 1,
+        _ => assert false,
+    }
+    assert span_eq(wc, spans[0], b"js/bundle.min.js")
+
+    // Backtracking hit.
+    let bt: [u8] = b"/users/me/settings"
+    match check_match_no_alloc(r, Method.Get, bt, mut spans) {
+        MatchResult.Found { index, param_count } => assert index == idx_bt && param_count == 1,
+        _ => assert false,
+    }
+    assert span_eq(bt, spans[0], b"me")
+
+    // 405 on static and dynamic nodes with long canonical Allow (>23 bytes).
+    match check_match_no_alloc(r, Method.Options, b"/many", mut spans) {
+        MatchResult.WrongMethod { allow } => assert allow == "GET, HEAD, POST, PUT, DELETE, PATCH",
+        _ => assert false,
+    }
+    match check_match_no_alloc(r, Method.Options, b"/dyn-many/42", mut spans) {
+        MatchResult.WrongMethod { allow } => assert allow == "GET, HEAD, POST, PUT, DELETE, PATCH",
+        _ => assert false,
+    }
+
+    // 404 miss and malformed percent miss.
+    assert check_match_no_alloc(r, Method.Get, b"/users/me/does-not-exist", mut spans) is MatchResult.NotFound
+    assert check_match_no_alloc(r, Method.Get, b"/users/bad%zz/settings", mut spans) is MatchResult.NotFound
+
+    // Dense `route_pattern` zero-alloc hit & miss.
+    match check_pattern_no_alloc(r, idx_affix.to_u32()) {
+        .Some(p) => assert p == "/files/{name}.json",
+        .None => assert false,
+    }
+    assert check_pattern_no_alloc(r, 9999) is .None
+}
+
+test "router: static-only router skips trie and matches 200 static routes" {
+    let routes: Vec<Endpoint> = Vec.new()
+    for i in 0..200 {
+        routes.push(get_route("/api/v1/resource-$i/status"))
+    }
+    let r: Router = must_compile(routes)
+    assert r.len() == 200 && !r.has_dynamic
+    let spans: [ParamSpan; 16] = empty_spans()
+    for i in 0..200 {
+        let p: str = "/api/v1/resource-$i/status"
+        let res: MatchResult = check_match_no_alloc(r, Method.Get, p, mut spans)
+        match res {
+            MatchResult.Found { index, param_count } => assert index == i && param_count == 0,
+            _ => assert false,
+        }
+    }
+    assert check_match_no_alloc(r, Method.Get, b"/api/v1/resource-999/status", mut spans) is MatchResult.NotFound
+    assert check_match_no_alloc(r, Method.Post, b"/api/v1/resource-42/status", mut spans) is MatchResult.WrongMethod { .. }
+}
+
+test "router: 100-route differential parity with http.resolve on static-before-param table" {
+    let routes: Vec<Endpoint> = Vec.new()
+    for i in 0..25 {
+        routes.push(get_route("/svc/v1/item-$i"))
+        routes.push(post_route("/svc/v1/item-$i"))
+    }
+    for i in 0..25 {
+        routes.push(get_route("/svc/v1/group-$i/{id}/info"))
+        routes.push(delete_route("/svc/v1/group-$i/{id}/info"))
+    }
+    assert routes.len() == 100
+    let r: Router = must_compile(routes)
+    let methods: [Method; 4] = [Method.Get, Method.Post, Method.Delete, Method.Head]
+    let paths: Vec<str> = Vec.new()
+    for i in 0..10 {
+        paths.push("/svc/v1/item-$i")
+        paths.push("/svc/v1/group-$i/val-$i/info")
+    }
+    paths.push("/svc/v1/item-24")
+    paths.push("/svc/v1/item-25")
+    paths.push("/svc/v1/item-0/")
+    paths.push("/svc/v1/group-24/abc/info")
+    paths.push("/svc/v1/group-25/abc/info")
+    paths.push("/svc/v1/group-3//info")
+    paths.push("/svc/v1/group-3/../info")
+    paths.push("/svc/v1/group-3/a%2fb/info")
+    paths.push("/svc/v1/group-3/ok.val/info")
+    paths.push("/svc/v1/group-3/bad./info")
+    paths.push("/")
+    paths.push("/svc")
+    paths.push("/unknown/path")
+    let h_router: Hit = empty_hit()
+    let h_linear: Hit = empty_hit()
+    for pi in 0..paths.len() {
+        for mi in 0..4 {
+            let m: Method = methods[mi]
+            let p: str = paths[pi]
+            let got: Found = r.resolve(m, p, "k=v", mut h_router)
+            let want: Found = resolve(routes, m, p, "k=v", mut h_linear)
+            match want {
+                Found.Some { index } => {
+                    assert got == Found.Some { index }
+                    assert h_router.index == h_linear.index
+                    assert h_router.query == h_linear.query
+                    assert h_router.params.len() == h_linear.params.len()
+                    for k in 0..h_router.params.len() {
+                        assert h_router.params[k].name == h_linear.params[k].name
+                        assert h_router.params[k].value == h_linear.params[k].value
+                    }
+                },
+                Found.WrongMethod { allow } => {
+                    // `Router` emits canonical `Allow` including implicit `HEAD` for `GET`.
+                    let expected: str = if allow == "GET, POST" { "GET, HEAD, POST" } else { "GET, HEAD, DELETE" }
+                    assert got == Found.WrongMethod { allow: expected }
+                },
+                Found.None => assert got == Found.None,
+            }
+        }
+    }
+}
+
+test "router: path-first 405 across mixed static, affix, param, wildcard, and dynamic prefixes" {
+    // `GET /users/{id}` + `POST /users/me`: static `/users/me` owns the resource (RFC 9110 §15.5.6),
+    // so wrong-method requests on `/users/me` advertise only `POST` rather than falling through.
+    let r: Router = must_compile([
+        get_route("/users/{id}"),
+        post_route("/users/me"),
+    ])
+    let hit: Hit = empty_hit()
+    assert r.resolve(Method.Post, "/users/42", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD" }
+    assert r.resolve(Method.Delete, "/users/42", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD" }
+    assert r.resolve(Method.Post, "/users/me", "", mut hit) == Found.Some { index: 1 }
+    assert r.resolve(Method.Get, "/users/me", "", mut hit) == Found.WrongMethod { allow: "POST" }
+    assert r.resolve(Method.Head, "/users/me", "", mut hit) == Found.WrongMethod { allow: "POST" }
+    assert r.resolve(Method.Delete, "/users/me", "", mut hit) == Found.WrongMethod { allow: "POST" }
+    assert r.resolve(Method.Get, "/users/42", "", mut hit) == Found.Some { index: 0 }
+    assert r.resolve(Method.Head, "/users/42", "", mut hit) == Found.Some { index: 0 }
+    assert r.resolve(Method.Get, "/missing", "", mut hit) == Found.None
+    assert r.resolve(Method.Post, "/nope", "", mut hit) == Found.None
+
+    // Combined canonical `Allow` when multiple methods share the winning static leaf.
+    let r_multi: Router = must_compile([
+        post_route("/users/me"),
+        get_route("/users/me"),
+        delete_route("/users/{id}"),
+    ])
+    assert r_multi.resolve(Method.Delete, "/users/me", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD, POST" }
+    assert r_multi.resolve(Method.Patch, "/users/42", "", mut hit) == Found.WrongMethod { allow: "DELETE" }
+
+    // Same path-first precedence inside the dynamic trie (bypassing `static_lookup`).
+    let r_dyn: Router = must_compile([
+        get_route("/orgs/{org}/config.json"),
+        post_route("/orgs/{org}/{name}.json"),
+        put_route("/orgs/{org}/{id}"),
+        delete_route("/orgs/{org}/*rest"),
+    ])
+    assert r_dyn.resolve(Method.Delete, "/orgs/acme/config.json", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD" }
+    assert r_dyn.resolve(Method.Delete, "/orgs/acme/other.json", "", mut hit) == Found.WrongMethod { allow: "POST" }
+    assert r_dyn.resolve(Method.Delete, "/orgs/acme/other", "", mut hit) == Found.WrongMethod { allow: "PUT" }
+    assert r_dyn.resolve(Method.Get, "/orgs/acme/dir/file", "", mut hit) == Found.WrongMethod { allow: "DELETE" }
+    assert r_dyn.resolve(Method.Get, "/orgs/acme/", "", mut hit) == Found.WrongMethod { allow: "DELETE" }
+    assert r_dyn.resolve(Method.Get, "/orgs/acme", "", mut hit) == Found.None
+
+    // Backtracking from a literal dead end still reports `405` on the matching param route.
+    let r_bt: Router = must_compile([
+        get_route("/a/b/c"),
+        post_route("/a/{x}/d"),
+    ])
+    assert r_bt.resolve(Method.Get, "/a/b/d", "", mut hit) == Found.WrongMethod { allow: "POST" }
+}
+
+test "router: rejects raw %2F and %2f across static, literal, affix, param, and catch-all segments" {
+    let r: Router = must_compile([
+        get_route("/a%2Fb"),
+        get_route("/a%2fb"),
+        get_route("/%2F"),
+        get_route("/%2f"),
+        get_route("/a%2Fb/{id}"),
+        get_route("/users/{id}/a%2fb"),
+        get_route("/files-pfx/pre%2F{name}.json"),
+        get_route("/files-sfx/{name}%2f.json"),
+        get_route("/files/{name}.txt"),
+        get_route("/users/{id}"),
+        get_route("/assets/*path"),
+        get_route("/ok%20space"),
+        get_route("/ok%2Ddash"),
+        get_route("/ok%2ddash"),
+    ])
+    let hit: Hit = empty_hit()
+    for bad in [
+        "/a%2Fb",
+        "/a%2fb",
+        "/%2F",
+        "/%2f",
+        "/a%2Fb/42",
+        "/users/42/a%2fb",
+        "/files-pfx/pre%2Fx.json",
+        "/files-sfx/x%2f.json",
+        "/files/a%2Fb.txt",
+        "/files/a%2fb.txt",
+        "/users/a%2Fb",
+        "/users/a%2fb",
+        "/users/%20%2F",
+        "/users/%25%2F",
+        "/users/%25%2f",
+        "/assets/dir/a%2Fb",
+        "/assets/dir/a%2fb",
+    ] {
+        assert r.resolve(Method.Get, bad, "", mut hit) == Found.None
+        assert r.resolve(Method.Post, bad, "", mut hit) == Found.None
+    }
+
+    // Safe percent-escapes and double-encoded `%252F` continue to match.
+    assert r.resolve(Method.Get, "/ok%20space", "", mut hit) == Found.Some { index: 11 }
+    assert r.resolve(Method.Get, "/ok%2Ddash", "", mut hit) == Found.Some { index: 12 }
+    assert r.resolve(Method.Get, "/ok%2ddash", "", mut hit) == Found.Some { index: 13 }
+    assert r.resolve(Method.Get, "/users/a%20b", "", mut hit) == Found.Some { index: 9 }
+    assert hit.params[0].value == "a%20b"
+    assert r.resolve(Method.Get, "/users/a%2Db", "", mut hit) == Found.Some { index: 9 }
+    assert hit.params[0].value == "a%2Db"
+    assert r.resolve(Method.Get, "/users/a%2db", "", mut hit) == Found.Some { index: 9 }
+    assert r.resolve(Method.Get, "/users/%252F", "", mut hit) == Found.Some { index: 9 }
+
+    let spans: [ParamSpan; 16] = empty_spans()
+    assert check_match_no_alloc(r, Method.Get, b"/a%2Fb", mut spans) is MatchResult.NotFound
+    assert check_match_no_alloc(r, Method.Get, b"/a%2fb", mut spans) is MatchResult.NotFound
+    assert check_match_no_alloc(r, Method.Get, b"/users/a%2Fb", mut spans) is MatchResult.NotFound
+}
+
+priv fn nested_catchall_routes(depth: u64) -> Vec<Endpoint> {
+    let routes: Vec<Endpoint> = Vec.with_capacity(depth)
+    let prefix: str = std.text.with_capacity(depth * 2 + 1)
+    prefix.push("/")
+    for _ in 0..depth {
+        prefix.push("a/")
+        let pat: str = std.text.with_capacity(prefix.len() + 2)
+        pat.push(prefix)
+        pat.push("*r")
+        routes.push(get_route(pat))
+    }
+    routes
+}
+
+test "router: nested catch-all routes count inline wildcard visits without double-counting" {
+    let single: Router = must_compile([get_route("/*r")])
+    assert single.worst_visits == 2
+
+    let with_static: Router = must_compile([get_route("/a/b"), get_route("/a/d"), get_route("/*r")])
+    assert with_static.worst_visits == 5
+
+    let on_slash: Router = must_compile([get_route("//b"), get_route("//c"), get_route("/*r")])
+    assert on_slash.worst_visits == 5
+
+    // Each nested catch-all level adds 2 iterations (enter + resume to wildcard), not 3.
+    let mid: Router = must_compile(nested_catchall_routes(400))
+    assert mid.worst_visits == 800
+    let hit: Hit = empty_hit()
+    assert mid.resolve(Method.Get, "/a/a/tail", "", mut hit) == Found.Some { index: 1 }
+    assert hit.params[0].value == "tail"
+
+    let exact: Router = must_compile(nested_catchall_routes(512))
+    assert exact.worst_visits == MAX_BACKTRACK_VISITS
+
+    assert expect_conflict(nested_catchall_routes(513)) is .Some(RouteConflict.BacktrackLimitExceeded { .. })
+}
+
+test "router: fast path static HEAD fallback, WrongMethod, and malformed percent targets" {
+    let r: Router = must_compile([
+        get_route("/static/path"),
+        post_route("/static/path"),
+        get_route("/static/head"),
+    ])
+    let spans: [ParamSpan; 16] = empty_spans()
+    assert r.match_bytes(Method.Get, b"/static/path", mut spans) is MatchResult.Found { index: 0, param_count: 0 }
+    assert r.match_bytes(Method.Head, b"/static/path", mut spans) is MatchResult.Found { index: 0, param_count: 0 }
+    assert r.match_bytes(Method.Post, b"/static/path", mut spans) is MatchResult.Found { index: 1, param_count: 0 }
+    match r.match_bytes(Method.Delete, b"/static/path", mut spans) {
+        MatchResult.WrongMethod { allow } => assert allow == "GET, HEAD, POST",
+        _ => assert false,
+    }
+    assert r.match_bytes(Method.Head, b"/static/head", mut spans) is MatchResult.Found { index: 2, param_count: 0 }
+
+    assert r.match_target_bytes(Method.Get, b"/static/path", mut spans) is TargetMatch.Found { index: 0, param_count: 0, .. }
+    assert r.match_target_bytes(Method.Head, b"/static/path", mut spans) is TargetMatch.Found { index: 0, param_count: 0, .. }
+    match r.match_target_bytes(Method.Delete, b"/static/path", mut spans) {
+        TargetMatch.WrongMethod { allow } => assert allow == "GET, HEAD, POST",
+        _ => assert false,
+    }
+    match r.match_target_bytes(Method.Post, b"/static/head", mut spans) {
+        TargetMatch.WrongMethod { allow } => assert allow == "GET, HEAD",
+        _ => assert false,
+    }
+
+    for miss in ["/static/miss%zz", "/static/miss%2F", "/static/miss%2f"] {
+        assert r.match_bytes(Method.Get, miss, mut spans) is MatchResult.NotFound
+        assert r.match_target_bytes(Method.Get, miss, mut spans) is TargetMatch.BadTarget
+    }
+
+    let empty: Router = must_compile([])
+    assert empty.match_bytes(Method.Get, b"/x%zz", mut spans) is MatchResult.NotFound
+    assert empty.match_bytes(Method.Get, b"/x%2F", mut spans) is MatchResult.NotFound
+    assert empty.match_bytes(Method.Get, b"/x", mut spans) is MatchResult.NotFound
+    assert empty.match_target_bytes(Method.Get, b"/x%zz", mut spans) is TargetMatch.BadTarget
+    assert empty.match_target_bytes(Method.Get, b"/x%2F", mut spans) is TargetMatch.BadTarget
+    assert empty.match_target_bytes(Method.Get, b"/x", mut spans) is TargetMatch.NotFound
+}
+
+test "router: fast path dynamic params, escapes, and segment rejection" {
+    let r: Router = must_compile([get_route("/users/{id}/posts/{pid}")])
+    let spans: [ParamSpan; 16] = empty_spans()
+    let clean: [u8] = b"/users/42/posts/7"
+    match r.match_bytes(Method.Get, clean, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 0 && param_count == 2
+            assert span_eq(clean, spans[0], b"42") && span_eq(clean, spans[1], b"7")
+        },
+        _ => assert false,
+    }
+    assert r.match_target_bytes(Method.Get, clean, mut spans) is TargetMatch.Found { index: 0, param_count: 2, .. }
+
+    let escaped: [u8] = b"/users/a%20b/posts/x%20y"
+    match r.match_bytes(Method.Get, escaped, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 0 && param_count == 2
+            assert span_eq(escaped, spans[0], b"a%20b") && span_eq(escaped, spans[1], b"x%20y")
+        },
+        _ => assert false,
+    }
+
+    for slash in ["/users/a%2Fb/posts/7", "/users/a%2fb/posts/7"] {
+        assert r.match_bytes(Method.Get, slash, mut spans) is MatchResult.NotFound
+        assert r.match_target_bytes(Method.Get, slash, mut spans) is TargetMatch.BadTarget
+    }
+    for malformed in ["/users/a%zzb/posts/7", "/users/a%2/posts/7", "/users/a%", "/users/a%/posts/7"] {
+        assert r.match_bytes(Method.Get, malformed, mut spans) is MatchResult.NotFound
+        assert r.match_target_bytes(Method.Get, malformed, mut spans) is TargetMatch.BadTarget
+    }
+    let raw_control: [u8] = b"/users/a\x01b/posts/7"
+    assert r.match_bytes(Method.Get, raw_control, mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, raw_control, mut spans) is TargetMatch.NotFound
+    let raw_del: [u8] = b"/users/a\x7fb/posts/7"
+    assert r.match_bytes(Method.Get, raw_del, mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, raw_del, mut spans) is TargetMatch.NotFound
+    let raw_backslash: [u8] = b"/users/a\x5cb/posts/7"
+    assert r.match_bytes(Method.Get, raw_backslash, mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, raw_backslash, mut spans) is TargetMatch.NotFound
+    for bad in ["/users/a./posts/7", "/users/a /posts/7", "/users//posts/7", "/users/42/posts/"] {
+        assert r.match_bytes(Method.Get, bad, mut spans) is MatchResult.NotFound
+        assert r.match_target_bytes(Method.Get, bad, mut spans) is TargetMatch.NotFound
+    }
+}
+
+test "router: ParamEncoding.Encoded bails through percent slow path and still rejects literal %2F" {
+    let enc: RoutePolicy = RoutePolicy { encoding: ParamEncoding.Encoded }
+    let b: RouterBuilder = RouterBuilder.new()
+    try {
+        b.add(Method.Get, "/encoded/pre/{pid}", 0, enc)?
+        b.add(Method.Get, "/encoded/{id}", 1, enc)?
+    } catch {
+        _ => assert false,
+    }
+    let r: Router = must_build(move b)
+    let spans: [ParamSpan; 16] = empty_spans()
+
+    let p1: [u8] = b"/encoded/a%2Fb"
+    match r.match_bytes(Method.Get, p1, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(p1, spans[0], b"a%2Fb")
+        },
+        _ => assert false,
+    }
+    assert r.match_target_bytes(Method.Get, p1, mut spans) is TargetMatch.Found { index: 1, param_count: 1, .. }
+
+    let p2: [u8] = b"/encoded/a%2fb"
+    match r.match_bytes(Method.Get, p2, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(p2, spans[0], b"a%2fb")
+        },
+        _ => assert false,
+    }
+    assert r.match_bytes(Method.Get, b"/encoded/a%zz", mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, b"/encoded/a%zz", mut spans) is TargetMatch.BadTarget
+
+    assert r.match_bytes(Method.Get, b"/encoded/pre%2Ffix/42", mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, b"/encoded/pre%2Ffix/42", mut spans) is TargetMatch.BadTarget
+
+    // A literal static-prefix %2F stays rejected even on an Encoded route.
+    let lb: RouterBuilder = RouterBuilder.new()
+    try {
+        lb.add(Method.Get, "/lit%2Fpre/{id}", 2, enc)?
+    } catch {
+        _ => assert false,
+    }
+    let r_lit: Router = must_build(move lb)
+    assert r_lit.match_bytes(Method.Get, b"/lit%2Fpre/42", mut spans) is MatchResult.NotFound
+    assert r_lit.match_target_bytes(Method.Get, b"/lit%2Fpre/42", mut spans) is TargetMatch.BadTarget
+}
+
+test "router: literal percent routes and static-param backtracking siblings" {
+    let r_lit: Router = must_compile([
+        get_route("/a%20b"),
+        get_route("/a%20b/{id}"),
+    ])
+    let spans: [ParamSpan; 16] = empty_spans()
+    assert r_lit.match_bytes(Method.Get, b"/a%20b", mut spans) is MatchResult.Found { index: 0, param_count: 0 }
+    assert r_lit.match_bytes(Method.Head, b"/a%20b", mut spans) is MatchResult.Found { index: 0, param_count: 0 }
+    assert r_lit.match_target_bytes(Method.Get, b"/a%20b", mut spans) is TargetMatch.Found { index: 0, param_count: 0, .. }
+    let lit_p: [u8] = b"/a%20b/42"
+    match r_lit.match_bytes(Method.Get, lit_p, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(lit_p, spans[0], b"42")
+        },
+        _ => assert false,
+    }
+    assert r_lit.match_bytes(Method.Get, b"/a%20b/4%2F2", mut spans) is MatchResult.NotFound
+    assert r_lit.match_target_bytes(Method.Get, b"/a%20b/4%2F2", mut spans) is TargetMatch.BadTarget
+    assert r_lit.match_bytes(Method.Get, b"/a%20b/%zz", mut spans) is MatchResult.NotFound
+    assert r_lit.match_target_bytes(Method.Get, b"/a%20b/%zz", mut spans) is TargetMatch.BadTarget
+
+    let r_bt: Router = must_compile([
+        get_route("/users/me/x"),
+        get_route("/users/{id}/y"),
+    ])
+    assert r_bt.match_bytes(Method.Get, b"/users/me/x", mut spans) is MatchResult.Found { index: 0, param_count: 0 }
+    let me_y: [u8] = b"/users/me/y"
+    match r_bt.match_bytes(Method.Get, me_y, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(me_y, spans[0], b"me")
+        },
+        _ => assert false,
+    }
+    let other_y: [u8] = b"/users/other/y"
+    match r_bt.match_bytes(Method.Get, other_y, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(other_y, spans[0], b"other")
+        },
+        _ => assert false,
+    }
+    assert r_bt.match_bytes(Method.Get, b"/users/me/x/z", mut spans) is MatchResult.NotFound
+    assert r_bt.match_target_bytes(Method.Get, b"/users/me/x/z", mut spans) is TargetMatch.NotFound
+    assert r_bt.match_bytes(Method.Get, b"/users/me/x%2F", mut spans) is MatchResult.NotFound
+    assert r_bt.match_target_bytes(Method.Get, b"/users/me/x%2F", mut spans) is TargetMatch.BadTarget
+}
+
+test "router: hashed static table fast path with 15 routes handles hit, miss, method, and percent" {
+    let routes: Vec<Endpoint> = Vec.new()
+    for i in 0..15 {
+        routes.push(get_route("/s${i}"))
+    }
+    let r: Router = must_compile(routes)
+    assert r.static_slots.len() > 0
+    let spans: [ParamSpan; 16] = empty_spans()
+    for i in 0..15 {
+        let p: str = "/s${i}"
+        match r.match_bytes(Method.Get, p, mut spans) {
+            MatchResult.Found { index, param_count } => assert index == i && param_count == 0,
+            _ => assert false,
+        }
+    }
+    assert r.match_bytes(Method.Get, b"/s15", mut spans) is MatchResult.NotFound
+    assert r.match_bytes(Method.Get, b"/s99", mut spans) is MatchResult.NotFound
+    match r.match_bytes(Method.Post, b"/s3", mut spans) {
+        MatchResult.WrongMethod { allow } => assert allow == "GET, HEAD",
+        _ => assert false,
+    }
+    match r.match_target_bytes(Method.Post, b"/s3", mut spans) {
+        TargetMatch.WrongMethod { allow } => assert allow == "GET, HEAD",
+        _ => assert false,
+    }
+    assert r.match_bytes(Method.Get, b"/s3%zz", mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, b"/s3%zz", mut spans) is TargetMatch.BadTarget
+    assert r.match_bytes(Method.Get, b"/s3%2F", mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, b"/s3%2F", mut spans) is TargetMatch.BadTarget
+}
+
+test "router: static target hit preserves query and reports WrongMethod with query" {
+    let r: Router = must_compile([get_route("/plaintext")])
+    let spans: [ParamSpan; 16] = empty_spans()
+    let t: [u8] = b"/plaintext?a=1"
+    match r.match_target_bytes(Method.Get, t, mut spans) {
+        TargetMatch.Found { index, param_count, query, has_query, .. } => {
+            assert index == 0 && param_count == 0 && has_query
+            let qoff: u64 = query.off.to_u64()
+            assert std.bytes.eq(t[qoff..qoff + query.len.to_u64()], b"a=1")
+        },
+        _ => assert false,
+    }
+    assert r.match_target_bytes(Method.Head, t, mut spans) is TargetMatch.Found { index: 0, param_count: 0, has_query: true, .. }
+    match r.match_target_bytes(Method.Post, t, mut spans) {
+        TargetMatch.WrongMethod { allow } => assert allow == "GET, HEAD",
+        _ => assert false,
+    }
+}
+
+test "router: wildcard captures allow zero-length and non-empty segments" {
+    let r: Router = must_compile([
+        get_route("/assets/*path"),
+        get_route("/{org}/files/*rest"),
+    ])
+    let spans: [ParamSpan; 16] = empty_spans()
+    let empty_wc: [u8] = b"/assets/"
+    match r.match_bytes(Method.Get, empty_wc, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 0 && param_count == 1
+            assert span_eq(empty_wc, spans[0], b"")
+        },
+        _ => assert false,
+    }
+    assert r.match_bytes(Method.Get, b"/assets", mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, b"/assets", mut spans) is TargetMatch.NotFound
+    let js_wc: [u8] = b"/assets/js/app.js"
+    match r.match_bytes(Method.Get, js_wc, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 0 && param_count == 1
+            assert span_eq(js_wc, spans[0], b"js/app.js")
+        },
+        _ => assert false,
+    }
+    assert r.match_bytes(Method.Get, b"/assets/a%zz", mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, b"/assets/a%zz", mut spans) is TargetMatch.BadTarget
+    let trail_wc: [u8] = b"/acme/files/"
+    match r.match_bytes(Method.Get, trail_wc, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 2
+            assert span_eq(trail_wc, spans[0], b"acme") && span_eq(trail_wc, spans[1], b"")
+        },
+        _ => assert false,
+    }
+    let enc_wc: [u8] = b"/acme/files/a%20b"
+    match r.match_bytes(Method.Get, enc_wc, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 2
+            assert span_eq(enc_wc, spans[0], b"acme") && span_eq(enc_wc, spans[1], b"a%20b")
+        },
+        _ => assert false,
+    }
+}
+
+test "router: affix-free slow path handles static, param, and wildcard siblings" {
+    let r: Router = must_compile([
+        get_route("/sib/static"),
+        get_route("/sib/{id}"),
+        get_route("/sib/*rest"),
+    ])
+    assert r.affixes.len() == 0
+    let spans: [ParamSpan; 16] = empty_spans()
+    assert r.match_bytes(Method.Get, b"/sib/static", mut spans) is MatchResult.Found { index: 0, param_count: 0 }
+    let p42: [u8] = b"/sib/42"
+    match r.match_bytes(Method.Get, p42, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(p42, spans[0], b"42")
+        },
+        _ => assert false,
+    }
+    let pab: [u8] = b"/sib/a/b"
+    match r.match_bytes(Method.Get, pab, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 2 && param_count == 1 && span_eq(pab, spans[0], b"a/b")
+        },
+        _ => assert false,
+    }
+    let pempty: [u8] = b"/sib/"
+    match r.match_bytes(Method.Get, pempty, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 2 && param_count == 1 && span_eq(pempty, spans[0], b"")
+        },
+        _ => assert false,
+    }
+    let pct: [u8] = b"/sib/a%20b"
+    match r.match_bytes(Method.Get, pct, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(pct, spans[0], b"a%20b")
+        },
+        _ => assert false,
+    }
+    assert r.match_bytes(Method.Get, b"/sib/a%zz", mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, b"/sib/a%zz", mut spans) is TargetMatch.BadTarget
+
+    let enc: RoutePolicy = RoutePolicy { encoding: ParamEncoding.Encoded }
+    let b: RouterBuilder = RouterBuilder.new()
+    try {
+        b.add(Method.Get, "/enc/pre", 0, enc)?
+        b.add(Method.Get, "/enc/pre/x", 1, enc)?
+        b.add(Method.Get, "/enc/{id}/y", 2, enc)?
+    } catch {
+        _ => assert false,
+    }
+    let re: Router = must_build(move b)
+    assert re.affixes.len() == 0
+    assert re.match_bytes(Method.Get, b"/enc/pre", mut spans) is MatchResult.Found { index: 0, param_count: 0 }
+    assert re.match_bytes(Method.Get, b"/enc/pre/x", mut spans) is MatchResult.Found { index: 1, param_count: 0 }
+    let pre_y: [u8] = b"/enc/pre/y"
+    match re.match_bytes(Method.Get, pre_y, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 2 && param_count == 1 && span_eq(pre_y, spans[0], b"pre")
+        },
+        _ => assert false,
+    }
+    let enc_y: [u8] = b"/enc/a%2Fb/y"
+    match re.match_bytes(Method.Get, enc_y, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 2 && param_count == 1 && span_eq(enc_y, spans[0], b"a%2Fb")
+        },
+        _ => assert false,
+    }
+    assert re.match_bytes(Method.Get, b"/enc/pre/a%2Fb", mut spans) is MatchResult.NotFound
+    assert re.match_target_bytes(Method.Get, b"/enc/pre/a%2Fb", mut spans) is TargetMatch.BadTarget
+}
+
+test "router: affix-free wildcard-only sibling bails out to catch-all" {
+    let r: Router = must_compile([
+        get_route("/sib/static"),
+        get_route("/sib/*rest"),
+    ])
+    assert r.affixes.len() == 0
+    let spans: [ParamSpan; 16] = empty_spans()
+    assert r.match_bytes(Method.Get, b"/sib/static", mut spans) is MatchResult.Found { index: 0, param_count: 0 }
+    let more: [u8] = b"/sib/static/more"
+    match r.match_bytes(Method.Get, more, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(more, spans[0], b"static/more")
+        },
+        _ => assert false,
+    }
+    let trail: [u8] = b"/sib/static/"
+    match r.match_bytes(Method.Get, trail, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(trail, spans[0], b"static/")
+        },
+        _ => assert false,
+    }
+    let ext: [u8] = b"/sib/staticx"
+    match r.match_bytes(Method.Get, ext, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(ext, spans[0], b"staticx")
+        },
+        _ => assert false,
+    }
+    let enc_deep: [u8] = b"/sib/static/a%20b"
+    match r.match_bytes(Method.Get, enc_deep, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(enc_deep, spans[0], b"static/a%20b")
+        },
+        _ => assert false,
+    }
+    let enc_handoff: [u8] = b"/sib/static%20x"
+    match r.match_bytes(Method.Get, enc_handoff, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(enc_handoff, spans[0], b"static%20x")
+        },
+        _ => assert false,
+    }
+    assert r.match_bytes(Method.Get, b"/sib/static/a%zz", mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, b"/sib/static/a%zz", mut spans) is TargetMatch.BadTarget
+    assert r.match_bytes(Method.Get, b"/sib/static%zz", mut spans) is MatchResult.NotFound
+    assert r.match_target_bytes(Method.Get, b"/sib/static%zz", mut spans) is TargetMatch.BadTarget
+    let shorter: [u8] = b"/sib/stat"
+    match r.match_bytes(Method.Get, shorter, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(shorter, spans[0], b"stat")
+        },
+        _ => assert false,
+    }
+    let other: [u8] = b"/sib/other"
+    match r.match_bytes(Method.Get, other, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(other, spans[0], b"other")
+        },
+        _ => assert false,
+    }
+    let empty: [u8] = b"/sib/"
+    match r.match_bytes(Method.Get, empty, mut spans) {
+        MatchResult.Found { index, param_count } => {
+            assert index == 1 && param_count == 1 && span_eq(empty, spans[0], b"")
+        },
+        _ => assert false,
+    }
+}

@@ -1,0 +1,574 @@
+/// Regression tests for O(1) leader-handoff wakeup tracking in `pkg/http/h1/egress_reactor.blood`.
+namespace http
+
+priv fn ew_install_core(hub: std.sync.Mutex<ReactorHub>) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let core: ClientReactorCore = ClientReactorCore.open(ClientReactorConfig.default())?
+    let extra: Option<ClientReactorCore> = std.sync.Mutex.with<ReactorHub, Option<ClientReactorCore>>(hub, |mut h: ReactorHub| -> Option<ClientReactorCore> {
+        core.inner.issuer = h.issuer
+        std.mem.replace<Option<ClientReactorCore>>(mut h.core, Option.Some(move core))
+    })
+    if move extra is .Some(old) {
+        old.shutdown()
+    }
+}
+
+priv fn ew_flag_is_set(f: std.sync.Shared<std.sync.WaitFlag>) -> bool {
+    std.sync.Shared.with<std.sync.WaitFlag, bool>(f, |wf: std.sync.WaitFlag| -> bool {
+        wf.is_set()
+    })
+}
+
+priv fn ew_flag_at_is_set(flags: Vec<std.sync.Shared<std.sync.WaitFlag>>, idx: u64) -> bool {
+    let view_f: [std.sync.Shared<std.sync.WaitFlag>] = flags.view_linear()
+    ew_flag_is_set(view_f[idx])
+}
+
+priv fn ew_park_existing(
+    mut h: ReactorHub,
+    wid: WaitId,
+    mut drops: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    mut flags: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+) -> u64 {
+    let flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let stored: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.share<std.sync.WaitFlag>(flag)
+    reactor_set_waiter_flag(mut h, wid, move stored, mut drops)
+    let pos: u64 = flags.len_linear()
+    flags.push_linear(move flag)
+    pos
+}
+
+priv fn ew_alloc_and_park(
+    mut h: ReactorHub,
+    kind: WaitKind,
+    mut drops: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    mut flags: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+) -> WaitId {
+    let wid: WaitId = reactor_alloc_waiter(mut h, kind, Method.Get, "")
+    let _ = ew_park_existing(mut h, wid, mut drops, mut flags)
+    wid
+}
+
+priv fn ew_free_waiter(
+    mut h: ReactorHub,
+    wid: WaitId,
+    mut drops: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+) {
+    let out: WaitOutcome = reactor_take_and_free_waiter(mut h, wid, mut drops)
+    reactor_drop_outcome(h.issuer, move out)
+}
+
+priv fn ew_wake_once(hub: std.sync.Mutex<ReactorHub>) -> u64 {
+    let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+    let count: u64 = std.sync.Mutex.with<ReactorHub, u64>(hub, |mut h: ReactorHub| -> u64 {
+        reactor_maybe_wake_leader(mut h, mut wakes)
+        wakes.len_linear()
+    })
+    reactor_notify_wakes(move wakes)
+    count
+}
+
+priv fn ew_take_unique_woken(
+    flags: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    mut seen: Vec<bool>,
+) -> Option<u64> {
+    let n: u64 = flags.len_linear()
+    let found: Option<u64> = Option.None
+    for i in 0u64..n {
+        if !seen[i] && ew_flag_at_is_set(flags, i) {
+            let first: bool = found is .None
+            assert first
+            found = Option.Some(i)
+            seen[i] = true
+        }
+    }
+    found
+}
+
+priv fn ew_make_opened(issuer: BodyMintCap, slot: u32, gen: u32) -> WaitOutcome {
+    let body: BodyHandle = BodyHandle.mint(issuer, slot, gen)
+    let resp: OpenedResponse = OpenedResponse.new(200u16, ClientHeaders.new(), move body)
+    WaitOutcome.Opened { response: move resp }
+}
+
+test "egress wake fast path handles empty slab, missing core, active leader, and closed hub" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+        let drops: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move drops)
+        let flags: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move flags)
+
+        assert ew_wake_once(hub) == 0u64
+
+        let w0: WaitId = std.sync.Mutex.with<ReactorHub, WaitId>(hub, |mut h: ReactorHub| -> WaitId {
+            ew_alloc_and_park(mut h, WaitKind.Open, mut drops, mut flags)
+        })
+        assert ew_wake_once(hub) == 0u64
+        assert !ew_flag_at_is_set(flags, 0u64)
+
+        ew_install_core(hub)?
+
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            h.has_leader = true
+        })
+        assert ew_wake_once(hub) == 0u64
+        assert !ew_flag_at_is_set(flags, 0u64)
+
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            h.has_leader = false
+            h.closed = true
+        })
+        assert ew_wake_once(hub) == 0u64
+        assert !ew_flag_at_is_set(flags, 0u64)
+
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            h.closed = false
+        })
+        assert ew_wake_once(hub) == 1u64
+        assert ew_flag_at_is_set(flags, 0u64)
+        let cleared: bool = std.sync.Mutex.with<ReactorHub, bool>(hub, |mut h: ReactorHub| -> bool {
+            h.waiters[w0.idx.to_u64()].flag is .None
+        })
+        assert cleared
+
+        assert ew_wake_once(hub) == 0u64
+
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            ew_free_waiter(mut h, w0, mut drops)
+        })
+        assert ew_wake_once(hub) == 0u64
+    }
+}
+
+test "egress wake preserves FIFO order and suppresses wakes while a pending waiter is awake" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+        ew_install_core(hub)?
+        let drops: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move drops)
+        let flags: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move flags)
+        let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move wakes)
+
+        let total: u64 = 64u64
+        let ids: Vec<WaitId> = []
+        let seen: Vec<bool> = []
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            for _ in 0u64..total {
+                ids.push(ew_alloc_and_park(mut h, WaitKind.Open, mut drops, mut flags))
+                seen.push(false)
+            }
+        })
+
+        for step in 0u64..total {
+            assert ew_wake_once(hub) == 1u64
+            let woken: Option<u64> = ew_take_unique_woken(flags, mut seen)
+            assert woken == Option.Some(step)
+
+            // Waiter `step` is now awake and still pending; do not wake `step + 1`.
+            assert ew_wake_once(hub) == 0u64
+
+            std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+                if step % 2u64 == 0u64 {
+                    ew_free_waiter(mut h, ids[step], mut drops)
+                } else {
+                    reactor_resolve_waiter(mut h, ids[step], WaitOutcome.Closed, mut wakes)
+                }
+            })
+            reactor_drain_notify_wakes(mut wakes)
+        }
+
+        assert ew_wake_once(hub) == 0u64
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            for step in 0u64..total {
+                if step % 2u64 == 1u64 {
+                    ew_free_waiter(mut h, ids[step], mut drops)
+                }
+            }
+        })
+        reactor_drain_release_flags(mut drops)
+        assert ew_wake_once(hub) == 0u64
+    }
+}
+
+test "egress wake skips removed head, middle, and tail holes and handles clear or flag replace" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+        ew_install_core(hub)?
+        let drops: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move drops)
+        let flags: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move flags)
+        let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move wakes)
+
+        let total: u64 = 128u64
+        let ids: Vec<WaitId> = []
+        let removed: Vec<bool> = []
+        let seen: Vec<bool> = []
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            for _ in 0u64..total {
+                ids.push(ew_alloc_and_park(mut h, WaitKind.Read, mut drops, mut flags))
+                removed.push(false)
+                seen.push(false)
+            }
+            // Remove head, adjacent prefix, tail, and interior holes via resolve and free.
+            reactor_resolve_waiter(mut h, ids[0u64], WaitOutcome.Closed, mut wakes)
+            removed[0u64] = true
+            ew_free_waiter(mut h, ids[1u64], mut drops)
+            removed[1u64] = true
+            ew_free_waiter(mut h, ids[2u64], mut drops)
+            removed[2u64] = true
+            ew_free_waiter(mut h, ids[127u64], mut drops)
+            removed[127u64] = true
+            reactor_resolve_waiter(mut h, ids[126u64], WaitOutcome.Closed, mut wakes)
+            removed[126u64] = true
+            for k in 3u64..126u64 {
+                if k % 3u64 == 0u64 {
+                    ew_free_waiter(mut h, ids[k], mut drops)
+                    removed[k] = true
+                } else if k % 5u64 == 0u64 {
+                    reactor_resolve_waiter(mut h, ids[k], WaitOutcome.Closed, mut wakes)
+                    removed[k] = true
+                }
+            }
+            // Clear slot 7's flag: it becomes awake and pending, suppressing leader wakes.
+            reactor_clear_waiter_flag(mut h, ids[7u64], mut drops)
+        })
+        reactor_drain_notify_wakes(mut wakes)
+        for k in 0u64..total {
+            if removed[k] {
+                seen[k] = true
+            }
+        }
+        assert ew_wake_once(hub) == 0u64
+
+        // Re-park slot 7 (moves to tail) and replace slot 11's flag in place (keeps FIFO slot).
+        let (flag7_new, flag11_new): (u64, u64) = std.sync.Mutex.with<ReactorHub, (u64, u64)>(hub, |mut h: ReactorHub| -> (u64, u64) {
+            let p7: u64 = ew_park_existing(mut h, ids[7u64], mut drops, mut flags)
+            let p11: u64 = ew_park_existing(mut h, ids[11u64], mut drops, mut flags)
+            (p7, p11)
+        })
+        seen.push(false)
+        seen.push(false)
+
+        let expected: Vec<(WaitId, u64)> = []
+        for k in 0u64..total {
+            if !removed[k] && k != 7u64 {
+                let flag_pos: u64 = if k == 11u64 { flag11_new } else { k }
+                expected.push((ids[k], flag_pos))
+            }
+        }
+        expected.push((ids[7u64], flag7_new))
+
+        for j in 0u64..expected.len() {
+            let (wid, want_flag): (WaitId, u64) = expected[j]
+            assert ew_wake_once(hub) == 1u64
+            let woken: Option<u64> = ew_take_unique_woken(flags, mut seen)
+            assert woken == Option.Some(want_flag)
+            std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+                ew_free_waiter(mut h, wid, mut drops)
+            })
+        }
+
+        // Old replaced flag for slot 11 was dropped, never notified.
+        assert !ew_flag_at_is_set(flags, 11u64)
+        assert ew_wake_once(hub) == 0u64
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            for k in 0u64..total {
+                if removed[k] {
+                    ew_free_waiter(mut h, ids[k], mut drops)
+                }
+            }
+        })
+        reactor_drain_release_flags(mut drops)
+    }
+}
+
+test "egress wake handles sparse tail after large slab, slot reuse, stale ids, and steady-state resolves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+        ew_install_core(hub)?
+        let drops: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move drops)
+        let flags: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move flags)
+        let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move wakes)
+
+        // Grow slab to 2048 slots, then free 0..2047 leaving only slot 2047 parked.
+        let n_hi: u64 = 2048u64
+        let tail_id: WaitId = WaitId { idx: 0u32, gen: 0u32 }
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            let tmp: Vec<WaitId> = []
+            for _ in 0u64..n_hi {
+                tmp.push(ew_alloc_and_park(mut h, WaitKind.Open, mut drops, mut flags))
+            }
+            for k in 0u64..(n_hi - 1u64) {
+                ew_free_waiter(mut h, tmp[k], mut drops)
+            }
+            tail_id = tmp[n_hi - 1u64]
+        })
+        reactor_drain_release_flags(mut drops)
+        assert ew_wake_once(hub) == 1u64
+        assert ew_flag_at_is_set(flags, n_hi - 1u64)
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            ew_free_waiter(mut h, tail_id, mut drops)
+        })
+        assert ew_wake_once(hub) == 0u64
+
+        // Recycled slots wake in FIFO park order even though free_waiters yields LIFO indices.
+        let rflags: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move rflags)
+        let rids: Vec<WaitId> = []
+        let rseen: Vec<bool> = []
+        let n_rec: u64 = 16u64
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            for _ in 0u64..n_rec {
+                let wid: WaitId = ew_alloc_and_park(mut h, WaitKind.Open, mut drops, mut rflags)
+                assert wid.gen == 2u32
+                rids.push(wid)
+                rseen.push(false)
+            }
+            // Stale generation operations against recycled slot 0 must be ignored.
+            let stale: WaitId = WaitId { idx: rids[0u64].idx, gen: 1u32 }
+            reactor_clear_waiter_flag(mut h, stale, mut drops)
+            reactor_resolve_waiter(mut h, stale, WaitOutcome.Closed, mut wakes)
+            ew_free_waiter(mut h, stale, mut drops)
+        })
+        assert wakes.len_linear() == 0u64
+
+        for step in 0u64..n_rec {
+            assert ew_wake_once(hub) == 1u64
+            let woken: Option<u64> = ew_take_unique_woken(rflags, mut rseen)
+            assert woken == Option.Some(step)
+            std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+                ew_free_waiter(mut h, rids[step], mut drops)
+            })
+        }
+        assert ew_wake_once(hub) == 0u64
+
+        // Repeated park-and-resolve while a leader is active without calling reactor_maybe_wake_leader.
+        let sflags: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move sflags)
+        let last_id: WaitId = std.sync.Mutex.with<ReactorHub, WaitId>(hub, |mut h: ReactorHub| -> WaitId {
+            h.has_leader = true
+            for _ in 0u64..256u64 {
+                let wid: WaitId = ew_alloc_and_park(mut h, WaitKind.Close, mut drops, mut sflags)
+                reactor_resolve_waiter(mut h, wid, WaitOutcome.Closed, mut wakes)
+                ew_free_waiter(mut h, wid, mut drops)
+            }
+            h.has_leader = false
+            ew_alloc_and_park(mut h, WaitKind.Ctrl, mut drops, mut sflags)
+        })
+        reactor_drain_notify_wakes(mut wakes)
+        assert ew_wake_once(hub) == 1u64
+        assert ew_flag_at_is_set(sflags, 256u64)
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            ew_free_waiter(mut h, last_id, mut drops)
+        })
+        reactor_drain_release_flags(mut drops)
+        assert ew_wake_once(hub) == 0u64
+    }
+}
+
+test "egress wake tracks cancel_requested on Opened and ReadDone, cancel_all, and shutdown without drift" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+        ew_install_core(hub)?
+        let drops: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move drops)
+        let flags: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move flags)
+        let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move wakes)
+
+        // (a) Opened -> Inactive, cancel_requested -> Awake (suppresses wake), Closed -> Inactive.
+        let (w_open, w_park): (WaitId, WaitId) = std.sync.Mutex.with<ReactorHub, (WaitId, WaitId)>(hub, |mut h: ReactorHub| -> (WaitId, WaitId) {
+            let wo: WaitId = reactor_alloc_waiter(mut h, WaitKind.Open, Method.Get, "")
+            let wp: WaitId = ew_alloc_and_park(mut h, WaitKind.Open, mut drops, mut flags)
+            (wo, wp)
+        })
+        assert ew_wake_once(hub) == 0u64
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            let opened: WaitOutcome = ew_make_opened(h.issuer, 0u32, 1u32)
+            reactor_resolve_waiter(mut h, w_open, move opened, mut wakes)
+            reactor_mark_cancel_requested(mut h, w_open.idx.to_u64())
+        })
+        assert ew_wake_once(hub) == 0u64
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            reactor_resolve_waiter(mut h, w_open, WaitOutcome.Closed, mut wakes)
+        })
+        assert ew_wake_once(hub) == 1u64
+        assert ew_flag_at_is_set(flags, 0u64)
+
+        // (b) ReadDone -> Inactive, cancel_requested -> Awake -> re-parked behind w_park.
+        let (w_read, fp_park2, fp_read): (WaitId, u64, u64) = std.sync.Mutex.with<ReactorHub, (WaitId, u64, u64)>(hub, |mut h: ReactorHub| -> (WaitId, u64, u64) {
+            ew_free_waiter(mut h, w_open, mut drops)
+            let p2: u64 = ew_park_existing(mut h, w_park, mut drops, mut flags)
+            let wr: WaitId = reactor_alloc_waiter(mut h, WaitKind.Read, Method.Get, "")
+            let done_chunk: ClientBodyChunk = ClientBodyChunk { data: [], done: false }
+            reactor_resolve_waiter(mut h, wr, WaitOutcome.ReadDone { chunk: done_chunk }, mut wakes)
+            reactor_mark_cancel_requested(mut h, wr.idx.to_u64())
+            let pr: u64 = ew_park_existing(mut h, wr, mut drops, mut flags)
+            (wr, p2, pr)
+        })
+        assert ew_wake_once(hub) == 1u64
+        assert ew_flag_at_is_set(flags, fp_park2)
+        assert !ew_flag_at_is_set(flags, fp_read)
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            ew_free_waiter(mut h, w_park, mut drops)
+        })
+        assert ew_wake_once(hub) == 1u64
+        assert ew_flag_at_is_set(flags, fp_read)
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            ew_free_waiter(mut h, w_read, mut drops)
+        })
+
+        // (c) reactor_apply_cancel_all and reactor_apply_cancel_waiter on Opened waiters do not drift.
+        let (w_o2, w_o3, w_p2, fp_p2): (WaitId, WaitId, WaitId, u64) = std.sync.Mutex.with<ReactorHub, (WaitId, WaitId, WaitId, u64)>(hub, |mut h: ReactorHub| -> (WaitId, WaitId, WaitId, u64) {
+            let wo2: WaitId = reactor_alloc_waiter(mut h, WaitKind.Open, Method.Get, "")
+            let o2: WaitOutcome = ew_make_opened(h.issuer, 0u32, 1u32)
+            reactor_resolve_waiter(mut h, wo2, move o2, mut wakes)
+            let wo3: WaitId = reactor_alloc_waiter(mut h, WaitKind.Open, Method.Get, "")
+            let o3: WaitOutcome = ew_make_opened(h.issuer, 1u32, 1u32)
+            reactor_resolve_waiter(mut h, wo3, move o3, mut wakes)
+            h.waiters[wo3.idx.to_u64()].ticket = Option.Some(ReactorTicket { slot: 1u32, gen: 1u32 })
+            let wp2: WaitId = reactor_alloc_waiter(mut h, WaitKind.Open, Method.Get, "")
+            let pp2: u64 = ew_park_existing(mut h, wp2, mut drops, mut flags)
+            (wo2, wo3, wp2, pp2)
+        })
+        let core_opt: Option<ClientReactorCore> = std.sync.Mutex.with<ReactorHub, Option<ClientReactorCore>>(hub, |mut h: ReactorHub| -> Option<ClientReactorCore> {
+            std.mem.replace<Option<ClientReactorCore>>(mut h.core, Option.None)
+        })
+        if move core_opt is .Some(core) {
+            std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+                reactor_apply_cancel_waiter(mut h, mut core, w_o3, 0u64, mut wakes)
+                reactor_apply_cancel_all(mut h, mut core, 0u64, mut wakes)
+                let old_c: Option<ClientReactorCore> = std.mem.replace<Option<ClientReactorCore>>(mut h.core, Option.Some(move core))
+                if move old_c is .Some(oc) {
+                    oc.shutdown()
+                }
+            })
+        } else {
+            assert false
+        }
+        reactor_drain_notify_wakes(mut wakes)
+        assert ew_wake_once(hub) == 1u64
+        assert ew_flag_at_is_set(flags, fp_p2)
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            ew_free_waiter(mut h, w_o2, mut drops)
+            ew_free_waiter(mut h, w_o3, mut drops)
+            ew_free_waiter(mut h, w_p2, mut drops)
+        })
+
+        // (d) reactor_fail_all_for_shutdown empties both parked flags and awake_pending.
+        let sids: Vec<WaitId> = []
+        let s_base: u64 = flags.len_linear()
+        let shut_wakes: u64 = std.sync.Mutex.with<ReactorHub, u64>(hub, |mut h: ReactorHub| -> u64 {
+            for _ in 0u64..3u64 {
+                sids.push(ew_alloc_and_park(mut h, WaitKind.Open, mut drops, mut flags))
+            }
+            sids.push(reactor_alloc_waiter(mut h, WaitKind.Open, Method.Get, ""))
+            reactor_fail_all_for_shutdown(mut h, mut wakes)
+            wakes.len_linear()
+        })
+        assert shut_wakes == 3u64
+        reactor_drain_notify_wakes(mut wakes)
+        for k in 0u64..3u64 {
+            assert ew_flag_at_is_set(flags, s_base + k)
+        }
+        let (fresh_id, fresh_fp): (WaitId, u64) = std.sync.Mutex.with<ReactorHub, (WaitId, u64)>(hub, |mut h: ReactorHub| -> (WaitId, u64) {
+            for k in 0u64..sids.len() {
+                ew_free_waiter(mut h, sids[k], mut drops)
+            }
+            let fid: WaitId = reactor_alloc_waiter(mut h, WaitKind.Open, Method.Get, "")
+            let fp: u64 = ew_park_existing(mut h, fid, mut drops, mut flags)
+            (fid, fp)
+        })
+        assert ew_wake_once(hub) == 1u64
+        assert ew_flag_at_is_set(flags, fresh_fp)
+        std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+            ew_free_waiter(mut h, fresh_id, mut drops)
+        })
+        reactor_drain_release_flags(mut drops)
+        assert ew_wake_once(hub) == 0u64
+    }
+}
+
+test "egress wake repeated interleaved leader handoffs produce zero lost wakeups" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+        ew_install_core(hub)?
+        let drops: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move drops)
+        let flags: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move flags)
+        let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        defer reactor_release_flags(move wakes)
+
+        let ids: Vec<WaitId> = []
+        let seen: Vec<bool> = []
+        let leader: WaitId = std.sync.Mutex.with<ReactorHub, WaitId>(hub, |mut h: ReactorHub| -> WaitId {
+            h.has_leader = true
+            let l0: WaitId = reactor_alloc_waiter(mut h, WaitKind.Open, Method.Get, "")
+            for _ in 0u64..8u64 {
+                ids.push(ew_alloc_and_park(mut h, WaitKind.Open, mut drops, mut flags))
+                seen.push(false)
+            }
+            l0
+        })
+
+        let next_arrival_rounds: u64 = 32u64
+        let served: u64 = 0u64
+        let expected_next: u64 = 0u64
+        loop {
+            let woken_count: u64 = std.sync.Mutex.with<ReactorHub, u64>(hub, |mut h: ReactorHub| -> u64 {
+                ew_free_waiter(mut h, leader, mut drops)
+                h.has_leader = false
+                reactor_maybe_wake_leader(mut h, mut wakes)
+                wakes.len_linear()
+            })
+            reactor_drain_notify_wakes(mut wakes)
+            if expected_next == ids.len() {
+                assert woken_count == 0u64
+                break
+            }
+            assert woken_count == 1u64
+            let picked: Option<u64> = ew_take_unique_woken(flags, mut seen)
+            assert picked == Option.Some(expected_next)
+            leader = ids[expected_next]
+            expected_next += 1u64
+            served += 1u64
+
+            std.sync.Mutex.with<ReactorHub, ()>(hub, |mut h: ReactorHub| {
+                h.has_leader = true
+                if next_arrival_rounds > 0u64 {
+                    next_arrival_rounds -= 1u64
+                    ids.push(ew_alloc_and_park(mut h, WaitKind.Open, mut drops, mut flags))
+                    seen.push(false)
+                    // Also occasionally re-park an extra waiter in the same leadership turn.
+                    if next_arrival_rounds % 4u64 == 0u64 {
+                        ids.push(ew_alloc_and_park(mut h, WaitKind.Read, mut drops, mut flags))
+                        seen.push(false)
+                    }
+                }
+            })
+        }
+
+        assert served == ids.len()
+        assert served == 48u64
+        for i in 0u64..seen.len() {
+            assert seen[i]
+        }
+        reactor_drain_release_flags(mut drops)
+        assert ew_wake_once(hub) == 0u64
+    }
+}

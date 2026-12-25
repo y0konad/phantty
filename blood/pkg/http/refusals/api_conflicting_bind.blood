@@ -1,0 +1,10 @@
+/// @derive(http.Api) must refuse two binding attributes targeting the same parameter: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service ConflictingBind {
+    @http.get(path: "/")
+    @http.headers(x: "X-A")
+    @http.cookies(x: "a")
+    fn index(x: str) -> str
+}

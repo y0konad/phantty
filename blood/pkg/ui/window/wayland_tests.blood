@@ -1,0 +1,57 @@
+namespace ui
+
+test "Wayland panels and HUDs default to separate layers and respect non-key modes" {
+    let panel = layer_request(.FloatingPanel {}, WaylandOptions {})
+    assert panel.layer == 2 && panel.keyboard == 2 && panel.output == std.u32.MAX
+    assert panel.anchors == 0 && panel.zone == 0
+    let opts = WaylandOptions { keyboard: .Exclusive }
+    let hud = layer_request(.OverlayHud {}, opts)
+    assert hud.layer == 3 && hud.keyboard == 0
+    assert layer_request(.FloatingPanel { focus: .NoKey }, opts).keyboard == 0
+    assert layer_request(.FloatingPanel {}, opts).keyboard == 1
+}
+
+test "Wayland anchors distinguish an absent edge from a zero margin" {
+    let bar = layer_request(.FloatingPanel {}, WaylandOptions {
+        layer: .Some(.Bottom), top: .Some(0), left: .Some(-2), right: .Some(4)
+        exclusive_zone: 32, keyboard: .None, output: .Some(0)
+    })
+    assert bar.layer == 1 && bar.anchors == 13 && bar.keyboard == 0
+    assert bar.top == 0 && bar.left == -2 && bar.right == 4
+    assert bar.zone == 32 && bar.output == 0
+    let lower = layer_request(.OverlayHud {}, WaylandOptions { bottom: .Some(8), exclusive_zone: -2 })
+    assert lower.anchors == 2 && lower.bottom == 8 && lower.zone == -1
+}
+
+test "Wayland options leave headless windows alone" {
+    provide { ui.WaylandHost } {
+        let sh = ui.Window.headless(.Dark)
+        assert !sh.uses_layer_shell()
+    }
+}
+
+
+// Opt in only on an isolated compositor with a known protocol set.
+test "Wayland uses the advertised role for panels and HUDs and keeps standard windows on xdg" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.SystemEnv, ui.WindowHost, ui.WaylandHost } {
+        let role = std.sys.Env.var("BLOOD_UI_TEST_WAYLAND_ROLE") ?? ""
+        if role == "" { return }
+        assert role == "layer" || role == "xdg"
+        assert (std.sys.Env.var("WAYLAND_DISPLAY") ?? "") != ""
+        assert (std.sys.Env.var("DISPLAY") ?? "") == ""
+        let bar = ui.Window.open_layer(240.0, 32.0, "Bar", .Dark, .FloatingPanel {}, WaylandOptions {
+            top: .Some(0), left: .Some(4), right: .Some(4)
+            exclusive_zone: 32, output: .Some(0)
+        })
+        assert bar.is_open() && bar.uses_layer_shell() == (role == "layer")
+        bar.close()
+        assert !bar.uses_layer_shell()
+        let hud = ui.Window.open(160.0, 40.0, "HUD", .Dark, .OverlayHud {})
+        assert hud.is_open() && hud.uses_layer_shell() == (role == "layer")
+        hud.close()
+        let normal = ui.Window.open(320.0, 240.0, "Window", .Dark, .Standard {})
+        assert normal.is_open() && !normal.uses_layer_shell()
+        normal.close()
+    }
+}

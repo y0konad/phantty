@@ -1,0 +1,541 @@
+namespace tls
+
+/// Whether `alg` hashes the bytes `msg` spells in hex to `want`.
+pub fn sha_is(alg: HashAlg, msg: str, want: str) -> bool {
+    let m: Vec<u8> = hex(msg)
+    provide { Arena } {
+        let out: [u8] = std.slice.new<u8>(alg.len(), 0)
+        hash_into(alg, m.view_of(), mut out)
+        is_hex(out, want)
+    }
+}
+
+/// `n` bytes that are neither zeros nor a pattern padding could pass for: byte i is 7i + 3.
+pub fn sha_ramp(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0..n { v.push(((i * 7 + 3) % 256).to_u8()) }
+    v
+}
+
+/// Whether `alg` hashes `sha_ramp(n)` to `want`, both in one call and through a running state
+/// fed `step` bytes at a time.
+pub fn sha_ramp_is(alg: HashAlg, n: u64, step: u64, want: str) -> bool {
+    let m: Vec<u8> = sha_ramp(n)
+    provide { Arena } {
+        let d: [u8] = m.view_of()
+        let whole: [u8] = std.slice.new<u8>(alg.len(), 0)
+        hash_into(alg, d, mut whole)
+        let pieces: [u8] = std.slice.new<u8>(alg.len(), 0)
+        let h = Sha2.new(alg)
+        let at: u64 = 0
+        while at < n {
+            let end: u64 = if at + step < n { at + step } else { n }
+            h.update(d[at..end])
+            at = end
+        }
+        h.finish_into(mut pieces)
+        h.wipe()
+        is_hex(whole, want) && is_hex(pieces, want)
+    }
+}
+
+/// Whether HMAC-`alg` of `msg` under `key` (both hex) is `want`, both in one call and through a
+/// running state fed the message in two halves.
+pub fn sha_hmac_is(alg: HashAlg, key: str, msg: str, want: str) -> bool {
+    let k: Vec<u8> = hex(key)
+    let m: Vec<u8> = hex(msg)
+    provide { Arena } {
+        let d: [u8] = m.view_of()
+        let whole: [u8] = std.slice.new<u8>(alg.len(), 0)
+        hmac_into(alg, k.view_of(), d, mut whole)
+        let halves: [u8] = std.slice.new<u8>(alg.len(), 0)
+        let mac = Hmac.new(alg, k.view_of())
+        mac.update(d[0..d.len / 2])
+        mac.update(d[d.len / 2..d.len])
+        mac.finish_into(mut halves)
+        mac.zeroize()
+        tls.internal.disarm_hmac(move mac)
+        is_hex(whole, want) && is_hex(halves, want)
+    }
+}
+
+test "SHA-256 of the FIPS 180-4 example messages" {
+    assert sha_is(HashAlg.Sha256, "616263", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert sha_is(HashAlg.Sha256, "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert sha_is(HashAlg.Sha256, "6162636462636465636465666465666765666768666768696768696a68696a6b696a6b6c6a6b6c6d6b6c6d6e6c6d6e6f6d6e6f706e6f7071", "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    assert sha_is(HashAlg.Sha256, "61626364656667686263646566676869636465666768696a6465666768696a6b65666768696a6b6c666768696a6b6c6d6768696a6b6c6d6e68696a6b6c6d6e6f696a6b6c6d6e6f706a6b6c6d6e6f70716b6c6d6e6f7071726c6d6e6f707172736d6e6f70717273746e6f707172737475", "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1")
+}
+
+test "SHA-384 of the FIPS 180-4 example messages" {
+    assert sha_is(HashAlg.Sha384, "616263", "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+    assert sha_is(HashAlg.Sha384, "", "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+    assert sha_is(HashAlg.Sha384, "6162636462636465636465666465666765666768666768696768696a68696a6b696a6b6c6a6b6c6d6b6c6d6e6c6d6e6f6d6e6f706e6f7071", "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6b0455a8520bc4e6f5fe95b1fe3c8452b")
+    assert sha_is(HashAlg.Sha384, "61626364656667686263646566676869636465666768696a6465666768696a6b65666768696a6b6c666768696a6b6c6d6768696a6b6c6d6e68696a6b6c6d6e6f696a6b6c6d6e6f706a6b6c6d6e6f70716b6c6d6e6f7071726c6d6e6f707172736d6e6f70717273746e6f707172737475", "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039")
+}
+
+test "SHA-512 of the FIPS 180-4 example messages" {
+    assert sha_is(HashAlg.Sha512, "616263", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+    assert sha_is(HashAlg.Sha512, "", "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
+    assert sha_is(HashAlg.Sha512, "6162636462636465636465666465666765666768666768696768696a68696a6b696a6b6c6a6b6c6d6b6c6d6e6c6d6e6f6d6e6f706e6f7071", "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c33596fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445")
+    assert sha_is(HashAlg.Sha512, "61626364656667686263646566676869636465666768696a6465666768696a6b65666768696a6b6c666768696a6b6c6d6768696a6b6c6d6e68696a6b6c6d6e6f696a6b6c6d6e6f706a6b6c6d6e6f70716b6c6d6e6f7071726c6d6e6f707172736d6e6f70717273746e6f707172737475", "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909")
+}
+
+test "SHA-256 pads right at every block edge, whole or in pieces" {
+    // The length field needs 8 bytes after the 0x80 (16 for the 64-bit hashes), so the message
+    // lengths either side of a block less that much are where padding spills into a second block.
+    assert sha_ramp_is(HashAlg.Sha256, 1, 1, "084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c5")
+    assert sha_ramp_is(HashAlg.Sha256, 54, 3, "160bbf14b458c877b7049e7cb5771dd653930f97d20bdd8ee795c16062906233")
+    assert sha_ramp_is(HashAlg.Sha256, 55, 7, "e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b")
+    assert sha_ramp_is(HashAlg.Sha256, 56, 64, "4324d65f3c103567f5589c710bc08f8523f929a9272e3af36fc968e52abc6c27")
+    assert sha_ramp_is(HashAlg.Sha256, 57, 100, "35df609437dcfea3279283ab79fd554e2bf78f8f7ae2de532d8ee300b09e8f73")
+    assert sha_ramp_is(HashAlg.Sha256, 63, 1, "81c80242132f230c3bd41b3e63bbcff16107339549214a99614ff26664625055")
+    assert sha_ramp_is(HashAlg.Sha256, 64, 3, "39e3d7b6b5d075d37d053ad89b24b41bef4f3c29760c84447cab3f3be1882241")
+    assert sha_ramp_is(HashAlg.Sha256, 65, 7, "aacca6ff74fdbb296d165a45cecfa04e5127bc008770fbbdd48006f2d2fae95e")
+    assert sha_ramp_is(HashAlg.Sha256, 119, 64, "9ce7368e4daf32341631b492e80359dc9f594b48453cd0dd5bf0b19279cc177e")
+    assert sha_ramp_is(HashAlg.Sha256, 120, 100, "7836b787757e95e58b3ca5aec90b1b004e8deba1e50e9675af9cabf1a13a04b5")
+    assert sha_ramp_is(HashAlg.Sha256, 121, 1, "1189a98a00c71bc1848ea8bdc9700b442bee0be7c3f45172303f1ab0b6f1617e")
+    assert sha_ramp_is(HashAlg.Sha256, 127, 3, "a8d23e75d936f303d248888d9b165ee543f4cbafcad3c9dd2a79bd84faa11d07")
+    assert sha_ramp_is(HashAlg.Sha256, 128, 7, "d2742f1f4ac6bb7ca2b239ee18402ba8b3f9f8e652d2a72973c2b9ba11c08cf6")
+    assert sha_ramp_is(HashAlg.Sha256, 129, 64, "307f8fc2c1622b92762e818d39a185d4d667ad49a4b07ceae1f4afa008a93ec4")
+    assert sha_ramp_is(HashAlg.Sha256, 1000, 100, "1e9bc38cbf860b9ec31918b065f9b52476c549a782e0e7990bed8ce3868d2371")
+}
+
+test "SHA-384 pads right at every block edge, whole or in pieces" {
+    // The length field needs 8 bytes after the 0x80 (16 for the 64-bit hashes), so the message
+    // lengths either side of a block less that much are where padding spills into a second block.
+    assert sha_ramp_is(HashAlg.Sha384, 1, 1, "8a6c69af6fb6247635f837958446fb8f10e39bd5fbc244f7e635176339a3be614f6394247f01dbe1126c178c7bd48cb5")
+    assert sha_ramp_is(HashAlg.Sha384, 110, 3, "632778628f59b233252fd41d30012eebc7b7eb367e431971d9353d8242340b55b8c7daa9c0cf6d2daa4a186d05f95851")
+    assert sha_ramp_is(HashAlg.Sha384, 111, 7, "341388a9dc2275074e90cf394323761919761c805fd9e370977c9966a0e8c81a52135f02577670b0071638a4a26dbc31")
+    assert sha_ramp_is(HashAlg.Sha384, 112, 64, "619cc5d06138526d70659eccf602d197e63e1050e22039a7feb40a30a5b2b08fb03729e291df12f8c576e6f1cd8af22a")
+    assert sha_ramp_is(HashAlg.Sha384, 113, 100, "484a92d02b61b620ccae687fce4cd073eb995294a777d5deb5356bc8c1e2ce984f63f16420058ac5da666fda410a4feb")
+    assert sha_ramp_is(HashAlg.Sha384, 127, 1, "f8234ab81f5f9641c656680825a9bbb3c2616bcc80b65d5e479a4d96742e1b8742330c9e8256ef5f03caa932487044ca")
+    assert sha_ramp_is(HashAlg.Sha384, 128, 3, "e8480e9c4dd90f88104a79cbaccec48edbd798a142b4f241d726dc252f1502350e824c7d18dadd59d7d716919fb8f9bf")
+    assert sha_ramp_is(HashAlg.Sha384, 129, 7, "430173387764874661acba1e914e50f6d0fbac534809e859b1da4396fad3d5f24c25c6a2d02486d8fbda3994713d981a")
+    assert sha_ramp_is(HashAlg.Sha384, 239, 64, "fc75ded15c6080ff96ac03391fc1302ca180128e4b6a4a2f17782f2ec016fc3f79b48b5fed3305fb7fdff9fd29434525")
+    assert sha_ramp_is(HashAlg.Sha384, 240, 100, "4c4bc5dae174dd68cb5a62e066e01e339e4980e4a35531b732dcf88e9c579e66f7c0d044779e2eda8a597684ca7cffd6")
+    assert sha_ramp_is(HashAlg.Sha384, 241, 1, "011613cbf097010685028f1c71bb41001a85fa1fef15834ec7a871f0f2a5176442d9b937cef9356c4261ea366dbadcb8")
+    assert sha_ramp_is(HashAlg.Sha384, 255, 3, "15f3347894a150a64eb82a7044bb5ec8b1d33488716fce4932ba73beb97eabd1ad796bc0a569129ba98120ae1ed7edce")
+    assert sha_ramp_is(HashAlg.Sha384, 256, 7, "23f0634552ba15289fa02c8a37e3a391e79e230dca05db03a7696630c5ba3a3352d1624f52832e4d6183c0eb70198e9a")
+    assert sha_ramp_is(HashAlg.Sha384, 257, 64, "233012efa9647f875d85d37154bffb19077acae572625ebfdc80d3a538447cb754aca3a3a5bdd41df8bf8870e1f0f2bd")
+    assert sha_ramp_is(HashAlg.Sha384, 1000, 100, "94c38db521ca733b8904c2d14b6e82d33dcfcc26e1318c579dbee1fc2f472019034e792263b9d46e90e700de2f6e7e91")
+}
+
+test "SHA-512 pads right at every block edge, whole or in pieces" {
+    // The length field needs 8 bytes after the 0x80 (16 for the 64-bit hashes), so the message
+    // lengths either side of a block less that much are where padding spills into a second block.
+    assert sha_ramp_is(HashAlg.Sha512, 1, 1, "e45bf5817ddf94aa2f7a407071f0eedc6beb98f768b4cd33d1176d44d1563a45a5d7212290eb7670c6786b13591aedac86478993895e8b24e612014abaa6ba04")
+    assert sha_ramp_is(HashAlg.Sha512, 110, 3, "a915c6b13dc3bcb70211a6b7913896b606740d7e2341257db7db9b4a5aa3f0e650116aa3f56ad7e97c218da1a9c74043331631d747036d88cdcdb5c21fffcdb5")
+    assert sha_ramp_is(HashAlg.Sha512, 111, 7, "68cffa6d0d76f309c9ce0d35280939f8e25990c43b7b086ccdf709be35b07d4ddba599541ff2b1c19d34ea49aeafb9659adb7ac3c0b078bb30a22d57fc6687ef")
+    assert sha_ramp_is(HashAlg.Sha512, 112, 64, "d0865c524d1dddf7c23b799c413f5adcd7caefd3f66a9b49750ec81066012c25a8bcf94ddea6dc525691673097ca40e0101e897fc97218cfdb0704084e2bef4b")
+    assert sha_ramp_is(HashAlg.Sha512, 113, 100, "606314353bd419f9f7720e8297f2af8a9ed5f0bb0bed29b716bf18e34577623ae7effa46f496bd4282134e7e895284a4760a910d2ad8ec11e9dd75863058cd9c")
+    assert sha_ramp_is(HashAlg.Sha512, 127, 1, "e0b6a20f1c0c88970a9340152cd5a1c1ecf3d3b8de55102741879438079473540133b812706e5dbec322c8c9523b6fc8c6d16ee626e87ad5fe3d2916afedc369")
+    assert sha_ramp_is(HashAlg.Sha512, 128, 3, "99b16f17aa0b969a5b8f08f367719d516e330ccd2660b6f0688ec031dbc783de50a1cd185a2568dba75070a2403d17d4741d163578515dfd2ff756ddfe4d47b1")
+    assert sha_ramp_is(HashAlg.Sha512, 129, 7, "a1556e29185778aa5991e34b8884c840d589f0fbb4b8ed590e51e9ac4eb03a008125000db2671f8fe7f485b59a77b518670078ecb41a54b4cd02a7f1d2ca4c6d")
+    assert sha_ramp_is(HashAlg.Sha512, 239, 64, "18ee83f30261c3c645d52aee6a209105b25bba39d33845ef48984cc238e4f21661fb7bd7dd4336f71c40fe87d95e5115d6c7be52e0d3e7e7877d24500b5b58df")
+    assert sha_ramp_is(HashAlg.Sha512, 240, 100, "9d60ee60d29ec4fa0b9690c04c1c29413bbe3ed345639182d9d53dcc05926b77b04f4fec1562fb85182954c96b7cbb5d5e4410251ff4f352d09a2da90419fb13")
+    assert sha_ramp_is(HashAlg.Sha512, 241, 1, "4aa5b7994e3c6e0b8d72a6392d63edf07d60485a692445dac2d7fc91ea6ee98cabbd640bf3d1befd0d795af06489af3bd4d616d82d39585b82118115d8b7f970")
+    assert sha_ramp_is(HashAlg.Sha512, 255, 3, "c2e3bb67012f9eb526202efa59997933f7d3e75e7ded738818bc27d94977f4573afddb1b2793745701e62affa3b7a1c8262c992a321f488a6b1942a4795bab98")
+    assert sha_ramp_is(HashAlg.Sha512, 256, 7, "e49c208e41556e859d1a52d14784a061c2d5ae2c8690a5360e9f9344f60861c1362a9ec05a9f08a4167b3da41bdd122a387413dd06976470e4beff5053f2ac71")
+    assert sha_ramp_is(HashAlg.Sha512, 257, 64, "a8f13f5f1f09e5c21370bd3e0f3a60ce9987663b95068a2cc9a2bc5cbfdc4c34611325699468e00350bd2e06a62c6cad8710001d407971f5e4e3d1dc6b484fdd")
+    assert sha_ramp_is(HashAlg.Sha512, 1000, 100, "00e36fccf193e59697a92b5ab24666ce6326d7fa16bf10832d0991ddc591112e9dfa6a636950ed9c4d67344a760654c2ff7785e1d60094d651038735b5dccabd")
+}
+
+test "SHA-2 of one million a (FIPS 180-4 example)" {
+    let m: Vec<u8> = Vec.filled(1000000, 0x61u8)
+    provide { Arena } {
+        let out: [u8] = std.slice.new<u8>(32, 0)
+        hash_into(HashAlg.Sha256, m.view_of(), mut out)
+        assert is_hex(out, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+        let wide: [u8] = std.slice.new<u8>(48, 0)
+        hash_into(HashAlg.Sha384, m.view_of(), mut wide)
+        assert is_hex(wide, "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985")
+        // SHA-512 pads to a 128-byte block with a 16-byte length field.
+        let widest: [u8] = std.slice.new<u8>(64, 0)
+        hash_into(HashAlg.Sha512, m.view_of(), mut widest)
+        assert is_hex(widest, "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b")
+    }
+}
+
+test "a running SHA-2 can be read and then fed more" {
+    // A transcript hash is read after ServerHello and again after each later message (RFC 8446 §4.4.1).
+    provide { Arena } {
+        let out: [u8] = std.slice.new<u8>(48, 0)
+        let h = Sha2.new(HashAlg.Sha384)
+        assert h.alg() == HashAlg.Sha384
+        h.update("ClientHello")
+        h.finish_into(mut out)
+        assert is_hex(out, "f6a5a2f90fd13e621a6c726d7b7f63ec350f7a4033283dd23bf4dc4ec724d30e5e567c3eeb21ed3bb251a516f110dae0")
+        h.finish_into(mut out)
+        assert is_hex(out, "f6a5a2f90fd13e621a6c726d7b7f63ec350f7a4033283dd23bf4dc4ec724d30e5e567c3eeb21ed3bb251a516f110dae0")
+        h.update("ServerHello")
+        h.finish_into(mut out)
+        h.wipe()
+        assert is_hex(out, "57b14b5acba7cce6c39e106a40d82b48828670a2a616fa6f821f5c5810365bc9b341c36f617d84ff10018adbbe18436c")
+    }
+}
+
+test "a copied SHA-2 state goes its own way" {
+    provide { Arena } {
+        let a = Sha2.new(HashAlg.Sha256)
+        a.update("abc")
+        let b = a.fork()
+        b.update("d")
+        let out: [u8] = std.slice.new<u8>(32, 0)
+        a.finish_into(mut out)
+        a.wipe()
+        assert is_hex(out, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        b.finish_into(mut out)
+        b.wipe()
+        assert is_hex(out, "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589")
+    }
+}
+
+test "HMAC-SHA-256 of RFC 4231 test cases 1 to 7" {
+    assert sha_hmac_is(HashAlg.Sha256, "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "4869205468657265", "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+    assert sha_hmac_is(HashAlg.Sha256, "4a656665", "7768617420646f2079612077616e7420666f72206e6f7468696e673f", "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert sha_hmac_is(HashAlg.Sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+    assert sha_hmac_is(HashAlg.Sha256, "0102030405060708090a0b0c0d0e0f10111213141516171819", "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b")
+    // Case 5: the RFC prints only the first 128 bits, a3b6167473100ee06e0c796c2955552b.
+    assert sha_hmac_is(HashAlg.Sha256, "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c", "546573742057697468205472756e636174696f6e", "a3b6167473100ee06e0c796c2955552bfa6f7c0a6a8aef8b93f860aab0cd20c5")
+    assert sha_hmac_is(HashAlg.Sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374", "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+    assert sha_hmac_is(HashAlg.Sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e", "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")
+}
+
+test "HMAC-SHA-384 of RFC 4231 test cases 1 to 7" {
+    assert sha_hmac_is(HashAlg.Sha384, "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "4869205468657265", "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6")
+    assert sha_hmac_is(HashAlg.Sha384, "4a656665", "7768617420646f2079612077616e7420666f72206e6f7468696e673f", "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649")
+    assert sha_hmac_is(HashAlg.Sha384, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "88062608d3e6ad8a0aa2ace014c8a86f0aa635d947ac9febe83ef4e55966144b2a5ab39dc13814b94e3ab6e101a34f27")
+    assert sha_hmac_is(HashAlg.Sha384, "0102030405060708090a0b0c0d0e0f10111213141516171819", "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "3e8a69b7783c25851933ab6290af6ca77a9981480850009cc5577c6e1f573b4e6801dd23c4a7d679ccf8a386c674cffb")
+    // Case 5: the RFC prints only the first 128 bits, 3abf34c3503b2a23a46efc619baef897.
+    assert sha_hmac_is(HashAlg.Sha384, "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c", "546573742057697468205472756e636174696f6e", "3abf34c3503b2a23a46efc619baef897f4c8e42c934ce55ccbae9740fcbc1af4ca62269e2a37cd88ba926341efe4aeea")
+    assert sha_hmac_is(HashAlg.Sha384, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374", "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952")
+    assert sha_hmac_is(HashAlg.Sha384, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e", "6617178e941f020d351e2f254e8fd32c602420feb0b8fb9adccebb82461e99c5a678cc31e799176d3860e6110c46523e")
+}
+
+test "HMAC-SHA-512 of RFC 4231 test cases 1 to 7" {
+    assert sha_hmac_is(HashAlg.Sha512, "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "4869205468657265", "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854")
+    assert sha_hmac_is(HashAlg.Sha512, "4a656665", "7768617420646f2079612077616e7420666f72206e6f7468696e673f", "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737")
+    assert sha_hmac_is(HashAlg.Sha512, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb")
+    assert sha_hmac_is(HashAlg.Sha512, "0102030405060708090a0b0c0d0e0f10111213141516171819", "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd")
+    // Case 5: the RFC prints only the first 128 bits, 415fad6271580a531d4179bc891d87a6.
+    assert sha_hmac_is(HashAlg.Sha512, "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c", "546573742057697468205472756e636174696f6e", "415fad6271580a531d4179bc891d87a650188707922a4fbb36663a1eb16da008711c5b50ddd0fc235084eb9d3364a1454fb2ef67cd1d29fe6773068ea266e96b")
+    assert sha_hmac_is(HashAlg.Sha512, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374", "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598")
+    assert sha_hmac_is(HashAlg.Sha512, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e", "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58")
+}
+
+test "HMAC keys shorter than, equal to and longer than a block" {
+    // A key of exactly one block is used as it is; one byte more and it is hashed first (RFC 2104 §2).
+    assert sha_hmac_is(HashAlg.Sha256, "", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "069b4b7115ee88a455422ea6253eae6d49e7c3561c57b6add06eb25ac9aae98a")
+    assert sha_hmac_is(HashAlg.Sha256, "03", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "180233c3315b85466b07fe5cab64621f91be48fecb26bb3e7b15317752bcaec0")
+    assert sha_hmac_is(HashAlg.Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "b7848c304c509b2ded71aa53b625bc49a7b44e94714a4b371174958a4eeee394")
+    assert sha_hmac_is(HashAlg.Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "f100e45fc2e9ed602417ce7c37c4169af5d3f46f98df5c99189b8e5d7046e552")
+    assert sha_hmac_is(HashAlg.Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "87c64758ca4e480fc01d74f54dce0d289f2d2252011deb105b3ae37f8295276c")
+    assert sha_hmac_is(HashAlg.Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "f0e2fcb563ccb85e492802129235dec46fae2b7b63a12fdc8cc6a95d700824f8")
+    assert sha_hmac_is(HashAlg.Sha384, "", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "97f5f824bb49db29ab1288a2608f31e13cc89054da2ffceab39b67191e6cbe1fc015fd93a21eb8de391f728640fb013b")
+    assert sha_hmac_is(HashAlg.Sha384, "03", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "a982002c6c67fa6d244c44938dbfa52462a3d5be58ac92361e09b579f31df1247ce5909a08b1e6104e240ca3cac4cc8e")
+    assert sha_hmac_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e75", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "ac7780a664a4e05edf8b99135472dfefa464a0d09b8084d341c858cdbb866f1e543512065f77833fad0494747a0f2d5e")
+    assert sha_hmac_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "08860df431f1b6d2b7f61ac4ffc4ba834e0f0abe5d466f1d2b82bfb9fcb5854bf4196971d3dffefaff9177320e989312")
+    assert sha_hmac_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c83", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "7623a8233896a6aba96665ddedada5daff2cd833b8e2df2e9a97db1bb1d7d646fe3cfea642fccc83f8cf05f18c4f416b")
+    assert sha_hmac_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "5b7a1db92f20ef6aae719bbd174718a0006d43a3050c2775948d120ceecdf0a0d794c859af7a07fd46dc48f40792068c")
+    assert sha_hmac_is(HashAlg.Sha512, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "b7e4e230ddb46f7f03bbc678edd653092a78f7249fe94e77523211f73e469962fe9a0b073588c50b6daf25b7141864a90db54ab2320258d85a82db57c47af277")
+    assert sha_hmac_is(HashAlg.Sha512, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c83", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017", "b6f61e8fc58bd70d7c8462d873c3fe8c6368ef5e62129b22df0be01a7d5e940f75dd5bc2d202fc1310a686e9cbb3c695cedf132f7ea8fe58654405150356e537")
+}
+
+test "a running HMAC can be read and then fed more" {
+    let key: Vec<u8> = hex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc")
+    provide { Arena } {
+        let out: [u8] = std.slice.new<u8>(32, 0)
+        let mac = Hmac.new(HashAlg.Sha256, key.view_of())
+        assert mac.alg() == HashAlg.Sha256
+        mac.update("finished")
+        mac.finish_into(mut out)
+        assert is_hex(out, "e00c2db1cc8c0d57b57a1d55147a0637130f1a5a5d95afc165d9bdfd6be08081")
+        mac.update(" again")
+        mac.finish_into(mut out)
+        mac.wipe()
+        assert is_hex(out, "3115732b4ebb809ea3bca5c514a959f9515a310ec1365d89c5792d6220d3230a")
+    }
+}
+
+test "SHA-2 direct multi-block path matches one-shot across empty, head, and unaligned splits" {
+    let raw: Vec<u8> = sha_ramp(1007)
+    let algs: [HashAlg; 3] = [HashAlg.Sha256, HashAlg.Sha384, HashAlg.Sha512]
+    provide { Arena } {
+        for off: u64 in 0..4 {
+            let d: [u8] = raw.view_of()[off..off + 1000]
+            for ai: u64 in 0..3 {
+                let alg: HashAlg = algs[ai]
+                let bl: u64 = alg.block_len()
+                let whole: [u8] = std.slice.new<u8>(alg.len(), 0)
+                hash_into(alg, d, mut whole)
+                let h = Sha2.new(alg)
+                h.update(d[0..0])
+                // Partial head -> completes block + multiple direct full blocks + non-empty tail.
+                let s1: u64 = 13
+                let s2: u64 = bl * 3 + 29
+                // Exact multi-block span after finishing the previous tail.
+                let s3: u64 = bl * 6
+                h.update(d[0..s1])
+                h.update(d[s1..s1])
+                h.update(d[s1..s2])
+                h.update(d[s2..s3])
+                h.update(d[s3..d.len])
+                h.update(d[d.len..d.len])
+                let split: [u8] = std.slice.new<u8>(alg.len(), 0)
+                h.finish_into(mut split)
+                h.wipe()
+                assert std.slice.eq(whole, split)
+            }
+        }
+    }
+}
+
+test "SHA-2 and HMAC in-place one-shot match streaming across block boundaries and unaligned offsets" {
+    let raw: Vec<u8> = sha_ramp(600)
+    let algs: [HashAlg; 3] = [HashAlg.Sha256, HashAlg.Sha384, HashAlg.Sha512]
+    let lens: [u64; 10] = [0, 55, 56, 64, 111, 112, 128, 192, 256, 513]
+    let key_lens: [u64; 4] = [0, 32, 64, 140]
+    provide { Arena } {
+        for ai: u64 in 0..3 {
+            let alg: HashAlg = algs[ai]
+            let n: u64 = alg.len()
+            let one: [u8] = std.slice.new<u8>(n, 0)
+            let stream: [u8] = std.slice.new<u8>(n, 0)
+            let again: [u8] = std.slice.new<u8>(n, 0)
+            for off: u64 in 0..8 {
+                for li: u64 in 0..10 {
+                    let len: u64 = lens[li]
+                    let d: [u8] = raw.view_of()[off..off + len]
+                    hash_into(alg, d, mut one)
+                    let h: Sha2 = Sha2.new(alg)
+                    let step: u64 = 17
+                    let at: u64 = 0
+                    while at < len {
+                        let end: u64 = if at + step < len { at + step } else { len }
+                        h.update(d[at..end])
+                        at = end
+                    }
+                    h.finish_into(mut stream)
+                    h.finish_into(mut again)
+                    h.wipe()
+                    assert std.slice.eq(one, stream)
+                    assert std.slice.eq(one, again)
+                }
+            }
+            for ki: u64 in 0..4 {
+                let key: [u8] = raw.view_of()[3..3 + key_lens[ki]]
+                let msg: [u8] = raw.view_of()[5..5 + 400]
+                hmac_into(alg, key, msg, mut one)
+                let mac: Hmac = Hmac.new(alg, key)
+                mac.update(msg[0..65])
+                mac.update(msg[65..321])
+                mac.update(msg[321..400])
+                mac.finish_into(mut stream)
+                mac.finish_into(mut again)
+                mac.wipe()
+                assert std.slice.eq(one, stream)
+                assert std.slice.eq(one, again)
+            }
+        }
+    }
+}
+
+/// Feeds `d` into a fresh streaming SHA-256 state in tape-drawn `1..=200`-byte chunks and
+/// returns whether the finished digest matches `want`.
+priv fn sha256_stream_matches(mut t: std.Tape, d: [u8], want: [u8], mut st_out: [u8]) -> bool requires st_out.len == 32u64 {
+    let h: Sha2 = Sha2.new(HashAlg.Sha256)
+    let at: u64 = 0
+    while at < d.len {
+        let step: u64 = t.uint_span(1u64, 200u64)
+        let end: u64 = if at + step < d.len { at + step } else { d.len }
+        h.update(d[at..end])
+        at = end
+    }
+    h.finish_into(mut st_out)
+    h.wipe()
+    std.slice.eq(want, st_out)
+}
+
+test "SHA-256 hardware dispatch is byte-identical to pure-Blood SW path across sizes and random splits" {
+    let sizes: [u64; 13] = [0, 1, 55, 56, 63, 64, 65, 127, 128, 129, 1024, 4096, 65536]
+    let raw: Vec<u8> = sha_ramp(65544)
+    provide { Arena } {
+        let hw: [u8] = std.slice.new<u8>(32, 0)
+        let sw: [u8] = std.slice.new<u8>(32, 0)
+        let st_out: [u8] = std.slice.new<u8>(32, 0)
+        for si: u64 in 0..13 {
+            let n: u64 = sizes[si]
+            // Unaligned slice offset (0..8) exercises unaligned loads on every size.
+            let off: u64 = si & 7u64
+            let d: [u8] = raw.view_of()[off..off + n]
+            hash_into(HashAlg.Sha256, d, mut hw)
+            sha256_hash_into_sw(d, mut sw)
+            assert std.slice.eq(hw, sw)
+
+            // Random streaming chunk splits in 1..=200 bytes.
+            verify.property(
+                name: "sha256_boundary_split",
+                seed: 0x9e37_79b9_7f4a_7c15u64 ^ si,
+                trials: 1u64,
+                shrink_replays: 64u64,
+            ) { mut t =>
+                t.show("len", n)
+                t.show("off", off)
+                sha256_stream_matches(mut t, d, hw, mut st_out)
+            }
+        }
+
+        // Additional multi-trial random chunking over a 4096-byte buffer.
+        let msg: [u8] = raw.view_of()[3..4099]
+        hash_into(HashAlg.Sha256, msg, mut hw)
+        sha256_hash_into_sw(msg, mut sw)
+        assert std.slice.eq(hw, sw)
+        verify.property(
+            name: "sha256_stream_splits",
+            seed: 0x9e37_79b9_7f4a_7c15u64 ^ 0x100u64,
+            trials: 16u64,
+            shrink_replays: 128u64,
+        ) { mut t =>
+            sha256_stream_matches(mut t, msg, hw, mut st_out)
+        }
+    }
+}
+
+test "SHA-256 hardware dispatch matches pure-Blood SW path on 16 MiB buffer" {
+    let n: u64 = 16_777_216
+    let big: Vec<u8> = Vec.with_capacity_u8(n)
+    // Fill with non-trivial pattern matching (i * 7 + 3) mod 256.
+    for i in 0..n { big.push(((i * 7u64 + 3u64) & 0xffu64).to_u8()) }
+    provide { Arena } {
+        let d: [u8] = big.view_of()
+        let hw: [u8] = std.slice.new<u8>(32, 0)
+        let sw: [u8] = std.slice.new<u8>(32, 0)
+        hash_into(HashAlg.Sha256, d, mut hw)
+        sha256_hash_into_sw(d, mut sw)
+        assert std.slice.eq(hw, sw)
+    }
+}
+
+/// Round constants for the compact pure-Blood SHA-256 scalar reference (FIPS 180-4 §4.2.2).
+priv const SHA256_K_SW: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+@overflow(wrap)
+priv fn sha256_compress_sw(mut st: [u32; 8], blocks: [u8]) {
+    let w: [u32; 64] = [0u32; 64]
+    let at: u64 = 0
+    while blocks.len - at >= 64 {
+        let win: [u8] = blocks[at..at + 64]
+        for i: u64 in 0..16 { w[i] = std.bytes.load_u32_le(win, i * 4).swap_bytes() }
+        for i: u64 in 16..64 {
+            let x15: u32 = w[i - 15]
+            let x2: u32 = w[i - 2]
+            let s0: u32 = x15.rotate_right(7) ^ x15.rotate_right(18) ^ (x15 >> 3)
+            let s1: u32 = x2.rotate_right(17) ^ x2.rotate_right(19) ^ (x2 >> 10)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        }
+        let a: u32 = st[0]; let b: u32 = st[1]; let c: u32 = st[2]; let d: u32 = st[3]
+        let e: u32 = st[4]; let f: u32 = st[5]; let g: u32 = st[6]; let h: u32 = st[7]
+        for i: u64 in 0..64 {
+            let big1: u32 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
+            let t1: u32 = h + big1 + ((e & f) ^ (~e & g)) + SHA256_K_SW[i] + w[i]
+            let big0: u32 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
+            let t2: u32 = big0 + ((a & b) ^ (a & c) ^ (b & c))
+            h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2
+        }
+        st[0] = st[0] + a; st[1] = st[1] + b; st[2] = st[2] + c; st[3] = st[3] + d
+        st[4] = st[4] + e; st[5] = st[5] + f; st[6] = st[6] + g; st[7] = st[7] + h
+        at = at + 64
+    }
+}
+
+@overflow(wrap)
+priv fn sha256_sw_len_ok(fits: bool) requires fits { () }
+
+priv fn sha256_hash_into_sw(data: [u8], mut out: [u8]) requires out.len == 32 {
+    sha256_sw_len_ok(data.len < (1u64 << 61))
+    let st: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+    let full: u64 = data.len & ~63u64
+    if full > 0 { sha256_compress_sw(mut st, data[0..full]) }
+    let blk: [u8; 128] = [0u8; 128]
+    let tail: u64 = data.len - full
+    for i in 0..tail { blk[i] = data[full + i] }
+    blk[tail] = 0x80u8
+    let pad_len: u64 = if tail + 1 > 56 { 128 } else { 64 }
+    let bits: u64 = data.len.wrapping_mul(8)
+    for k: u64 in 0..8 { blk[pad_len - 8 + k] = (bits >> (56 - k * 8)).to_u8() }
+    sha256_compress_sw(mut st, blk[0..pad_len])
+    for i: u64 in 0..8 {
+        let v: u32 = st[i]
+        let at: u64 = i * 4
+        out[at] = (v >> 24).to_u8()
+        out[at + 1] = (v >> 16).to_u8()
+        out[at + 2] = (v >> 8).to_u8()
+        out[at + 3] = v.to_u8()
+    }
+}
+
+test "Sha2.zeroize, Sha2.finish_into_wipe, and Hmac.zeroize overwrite caller storage in place" {
+    let algs: [HashAlg; 3] = [HashAlg.Sha256, HashAlg.Sha384, HashAlg.Sha512]
+    let msg: [u8; 16] = [0x61u8; 16]
+    let key: [u8; 32] = [0x42u8; 32]
+    provide { Arena } {
+        for ai: u64 in 0..3 {
+            let alg: HashAlg = algs[ai]
+            let n: u64 = alg.len()
+            let empty_iv: [u8] = std.slice.new<u8>(n, 0)
+            hash_into(alg, b"", mut empty_iv)
+            let msg_dig: [u8] = std.slice.new<u8>(n, 0)
+            hash_into(alg, msg, mut msg_dig)
+
+            // zeroize must mark caller's slot wiped in place (post-wipe finish_into is refused by contract).
+            let zref: Sha2 = Sha2.new(alg)
+            assert !zref.is_wiped()
+            zref.zeroize()
+            assert zref.is_wiped()
+            tls.internal.disarm_sha2(move zref)
+
+            // finish_into_wipe must produce msg_dig AND leave caller's slot h1 wiped in place.
+            let h1: Sha2 = Sha2.new(alg)
+            h1.update(msg)
+            let got1: [u8] = std.slice.new<u8>(n, 0)
+            h1.finish_into_wipe(mut got1)
+            assert std.slice.eq(got1, msg_dig)
+            assert h1.is_wiped()
+            tls.internal.disarm_sha2(move h1)
+
+            // Hmac.zeroize must overwrite both inner and outer key-derived states in place.
+            let m: Hmac = Hmac.new(alg, key)
+            m.update(msg)
+            assert !m.is_wiped()
+            let before_mac: [u8] = std.slice.new<u8>(n, 0)
+            m.finish_into(mut before_mac)
+            assert !std.slice.eq(before_mac, empty_iv)
+            m.zeroize()
+            assert m.is_wiped()
+            tls.internal.disarm_hmac(move m)
+
+            let keyed = Hmac.new(alg, key)
+            keyed.update(msg)
+            let expected = std.slice.new<u8>(n, 0)
+            keyed.finish_into(mut expected)
+            let final_mac: [u8; 64] = [0xa5; 64]
+            keyed.finish_into_wipe(mut final_mac)
+            assert std.bytes.eq(final_mac[0..n], expected)
+            for i in n..64 { assert final_mac[i] == 0xa5 }
+            assert keyed.is_wiped()
+            tls.internal.disarm_hmac(move keyed)
+        }
+    }
+}

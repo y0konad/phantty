@@ -1,0 +1,8 @@
+/// @derive(http.Api) must refuse an unbound {id} path capture: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service UnboundPath {
+    @http.get(path: "/items/{id}")
+    fn show() -> str
+}

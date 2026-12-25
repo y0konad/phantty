@@ -1,0 +1,1523 @@
+/// Deterministic tests for `Reactor` live SSE streaming and `101 Switching Protocols` upgrade
+/// detach over `std.sys.Poll.Test` plus a loopback socket test over `Poll.Live` / `Net.Live`.
+namespace http
+
+priv fn rs_count_detached(move xs: Vec<DetachedConn>) -> u64 {
+    let n: u64 = 0u64
+    for d in move xs {
+        let _ = DetachedConn.into_raw(move d)
+        n += 1u64
+    }
+    n
+}
+
+priv const RS_LISTENER: i32 = 3
+
+priv struct RsPeer {
+    inbox: std.bytes.Bytes,
+    got: std.bytes.Bytes,
+    room: u64,
+    reads: u64 = 0,
+    writes: u64 = 0,
+    gone: bool = false,
+    reset: bool = false,
+    shut: bool = false,
+    closed: bool = false,
+    closes: u64 = 0,
+}
+
+priv struct RsNet {
+    backlog: Vec<i32> = Vec.new(),
+    peers: Vec<RsPeer> = Vec.new(),
+    writes: u64 = 0,
+}
+
+impl Transport for RsNet {
+    fn accept(mut t: Self) -> Accepted {
+        if t.backlog.len() == 0 { Accepted.Empty } else { Accepted.Conn { fd: t.backlog.remove(0) ?? -1 } }
+    }
+    fn read(mut t: Self, fd: i32, mut rx: std.bytes.Bytes) -> Flow {
+        let i: u64 = (fd - 100).to_u64()
+        t.peers[i].reads = t.peers[i].reads + 1
+        let n: u64 = t.peers[i].inbox.len()
+        if n > 0 {
+            rx.push_bytes(t.peers[i].inbox.view_of())
+            t.peers[i].inbox.clear()
+            Flow.Moved { n }
+        } else if t.peers[i].gone {
+            Flow.Ended
+        } else if t.peers[i].reset {
+            Flow.Failed
+        } else {
+            Flow.Blocked
+        }
+    }
+    fn write(mut t: Self, fd: i32, tx: std.bytes.Bytes, from: u64) -> Flow {
+        let i: u64 = (fd - 100).to_u64()
+        t.writes = t.writes + 1
+        t.peers[i].writes = t.peers[i].writes + 1
+        if t.peers[i].reset {
+            Flow.Failed
+        } else if from >= tx.len() {
+            Flow.Ended
+        } else {
+            let n: u64 = std.num.min<u64>(t.peers[i].room, tx.len() - from)
+            if n == 0 {
+                Flow.Blocked
+            } else {
+                t.peers[i].got.push_bytes(tx.view_range(from, from + n))
+                t.peers[i].room = t.peers[i].room - n
+                Flow.Moved { n }
+            }
+        }
+    }
+    fn shutdown_write(mut t: Self, fd: i32) {
+        t.peers[(fd - 100).to_u64()].shut = true
+    }
+    fn close(mut t: Self, fd: i32) {
+        let i: u64 = (fd - 100).to_u64()
+        t.peers[i].closed = true
+        t.peers[i].closes = t.peers[i].closes + 1
+    }
+}
+
+priv fn rs_net(n: u64, room: u64) -> RsNet {
+    let t = RsNet {}
+    for i in 0..n {
+        t.backlog.push(100 + i.to_i32())
+        t.peers.push(RsPeer { inbox: std.bytes.Bytes.new(), got: std.bytes.Bytes.new(), room })
+    }
+    t
+}
+
+priv fn rs_now(ms: u64) -> Now {
+    Now { ms, date: date_header(std.time.Timestamp { ns: 1793661304000000000 + ms.to_i64() * 1000000 }) }
+}
+
+priv fn rs_text(b: std.bytes.Bytes) -> str {
+    std.bytes.to_str(b.view_of()) ?? ""
+}
+
+priv fn rs_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+priv struct RsHandler {
+    sse_cfg: SseConfig = SseConfig {},
+    http_hits: u64 = 0,
+    subs: Vec<ConnId> = Vec.new(),
+    closed: Vec<ClosedStream> = Vec.new(),
+    detached: Vec<DetachedSlot> = Vec.new(),
+    upgrade_bad_status: bool = false,
+    upgrade_raw_reply: str = "",
+}
+
+impl StreamHandler for RsHandler {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, id: ConnId, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> StreamAction {
+        let p: str = http.path(rx, req.head)
+        if p == "/events" {
+            h.subs.push(id)
+            return StreamAction.StartSse { config: h.sse_cfg }
+        }
+        if p == "/events-custom" {
+            h.subs.push(id)
+            let r: http.ResponseWriter = http.begin_response(mut tx, 200, date)
+            http.push_header_lines(mut tx, r, "Content-Type: text/event-stream\r\n")
+            http.push_header_lines(mut tx, r, "X-Stream: custom\r\n")
+            http.push_header_lines(mut tx, r, "Connection: close\r\n")
+            http.finish_headers(mut tx, move r)
+            http.sse_event(mut tx, "hello", "0", "welcome")
+            return StreamAction.StartSse { config: h.sse_cfg }
+        }
+        if p == "/ws" {
+            if h.upgrade_raw_reply.len > 0 {
+                tx.push_str(h.upgrade_raw_reply)
+                return StreamAction.UpgradeDetach
+            }
+            if h.upgrade_bad_status {
+                write_bytes_response(mut tx, 400, "text/plain", b"nope", date, true)
+                return StreamAction.UpgradeDetach
+            }
+            let _ = http.write_websocket_upgrade(mut tx, "dGhlIHNhbXBsZSBub25jZQ==", "X-Ws: 1\r\n", date)
+            return StreamAction.UpgradeDetach
+        }
+        if p == "/raw-upgrade" {
+            let _ = http.write_upgrade_response(mut tx, "raw/1", "", date)
+            return StreamAction.UpgradeDetach
+        }
+        h.http_hits = h.http_hits + 1
+        write_bytes_response(mut tx, 200, "text/plain", b"ok", date, close)
+        StreamAction.Respond
+    }
+    fn on_stream_close(mut h: Self, id: ConnId, reason: StreamCloseReason) {
+        h.closed.push(ClosedStream { id, reason })
+    }
+    fn on_upgrade_detach(mut h: Self, move detached: DetachedConn) {
+        let (did, dfd, dbuf): (ConnId, i32, std.bytes.Bytes) = DetachedConn.into_raw(move detached)
+        h.detached.push(DetachedSlot { id: did, fd: dfd, buffered: move dbuf })
+    }
+}
+
+priv fn rs_turn(mut r: Reactor, mut t: RsNet, mut h: RsHandler, fds: Vec<i32>, bits: std.sys.ReadySet, ms: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    for fd in fds {
+        std.sys.test_poll_ready(mut r.poll, fd, bits)?
+    }
+    r.wait(ms)?
+    r.dispatch_stream(mut t, mut h, rs_now(ms))?
+}
+
+test "Conn and ConnSlot sizes stay within reactor layout budgets and next_gen wraps at 31 bits" {
+    assert std.mem.size_of<Conn>() == 128u64
+    let per_conn: u64 = std.mem.size_of<ConnSlot>() + 16u64
+    assert per_conn * 10000u64 <= 1572864u64
+    assert next_gen(0u32) == 1u32
+    assert next_gen(0x7fff_fffeu32) == 0x7fff_ffffu32
+    assert next_gen(0x7fff_ffffu32) == 1u32
+    let tok: std.sys.Token = slot_token(42u64, 0x7fff_ffffu32)
+    assert tok.raw != LISTENER && tok.raw != SIGNAL_TOKEN && tok.raw != std.sys.WAKE_TOKEN.raw
+    assert slot_of_token(tok.raw) == 42u64 && gen_of_token(tok.raw) == 0x7fff_ffffu32
+}
+
+test "concurrent SSE subscribers receive incremental framed events beside ordinary keep-alive HTTP" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(3, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 16)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\nGET /ignored HTTP/1.1\r\nHost: x\r\n\r\n")
+        t.peers[1].inbox.push_str("GET /events-custom HTTP/1.1\r\nHost: x\r\n\r\n")
+        t.peers[2].inbox.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100, 101, 102], std.sys.ReadySet.of(.Readable), 10)?
+        assert h.http_hits == 1u64
+        assert h.subs.len() == 2u64
+        assert r.stream_count() == 2u64 && r.open == 3u64
+        let id0: ConnId = h.subs[0]
+        let id1: ConnId = h.subs[1]
+        assert r.is_stream_alive(id0) && r.is_stream_alive(id1)
+        assert r.stream_queued(id0) == Option.Some(0u64)
+        // Idle SSE streams watch Readable only (never Writable, avoiding busy-spin).
+        assert std.sys.test_poll_interest(r.poll, 100) == Option.Some(std.sys.Interest.of(.Readable))
+        assert std.sys.test_poll_interest(r.poll, 101) == Option.Some(std.sys.Interest.of(.Readable))
+        let g0: str = rs_text(t.peers[0].got)
+        assert g0.starts_with("HTTP/1.1 200 OK\r\n")
+        assert g0.contains("Content-Type: text/event-stream\r\n")
+        assert g0.contains("Cache-Control: no-cache\r\n")
+        assert g0.contains("X-Accel-Buffering: no\r\n")
+        assert g0.contains("Connection: close\r\n")
+        assert !g0.contains("Content-Length")
+        assert g0.ends_with("\r\n\r\n")
+        let g1: str = rs_text(t.peers[1].got)
+        assert g1.contains("X-Stream: custom\r\n") && g1.ends_with("event: hello\nid: 0\ndata: welcome\n\n")
+        t.peers[0].got.clear()
+        t.peers[1].got.clear()
+
+        // Push via push_sse (including multi-line data and CR/LF sanitization in event/id).
+        assert r.push_sse(mut t, id0, "a\nb", "1\r2", "line1\nline2", 20) == SsePush.Sent
+        assert rs_text(t.peers[0].got) == "event: a b\nid: 1 2\ndata: line1\ndata: line2\n\n"
+
+        // Pre-formatted fan-out via push_sse_raw.
+        let frame = std.bytes.Bytes.new()
+        http.sse_event(mut frame, "tick", "2", "hi")
+        assert r.push_sse_raw(mut t, id0, frame.view_of(), 30) == SsePush.Sent
+        assert r.push_sse_raw(mut t, id1, frame.view_of(), 30) == SsePush.Sent
+        assert rs_text(t.peers[0].got).ends_with("event: tick\nid: 2\ndata: hi\n\n")
+        assert rs_text(t.peers[1].got) == "event: tick\nid: 2\ndata: hi\n\n"
+
+        // Ordinary keep-alive HTTP client stays independent and ignores SSE push to its slot.
+        let http_id = ConnId { slot: 2u32, gen: 1u32 }
+        assert !r.is_stream_alive(http_id)
+        assert r.push_sse(mut t, http_id, "x", "", "y", 35) == SsePush.Stale
+        t.peers[2].inbox.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [102], std.sys.ReadySet.of(.Readable), 40)?
+        assert h.http_hits == 2u64
+        r.close(mut t)
+    }
+}
+
+test "SSE partial writes arm Writable only while queued bytes remain and compact across rounds" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(1, 16)
+        let h = RsHandler { sse_cfg: SseConfig { max_queue_bytes: 512, heartbeat_ms: 0 } }
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 1)?
+        let id: ConnId = h.subs[0]
+        assert t.peers[0].got.len() == 16u64
+        assert r.is_stream_alive(id)
+        assert std.sys.test_poll_interest(r.poll, 100) == Option.Some(std.sys.Interest.of(.Readable).with(.Writable))
+
+        // Drain initial SSE head.
+        t.peers[0].room = 1024
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Writable), 2)?
+        assert r.stream_queued(id) == Option.Some(0u64)
+        assert rs_text(t.peers[0].got).ends_with("\r\n\r\n")
+        assert std.sys.test_poll_interest(r.poll, 100) == Option.Some(std.sys.Interest.of(.Readable))
+        t.peers[0].got.clear()
+
+        // Partial push: "data: alpha\n\n" is 13 bytes; allow 5.
+        t.peers[0].room = 5
+        assert r.push_sse(mut t, id, "", "", "alpha", 3) == SsePush.Queued
+        assert rs_text(t.peers[0].got) == "data:"
+        assert r.stream_queued(id) == Option.Some(8u64)
+        assert std.sys.test_poll_interest(r.poll, 100) == Option.Some(std.sys.Interest.of(.Readable).with(.Writable))
+
+        // A second push while already blocked queues without spinning another Transport.write.
+        let writes_before: u64 = t.peers[0].writes
+        assert r.push_sse(mut t, id, "", "", "beta", 4) == SsePush.Queued
+        assert t.peers[0].writes == writes_before
+        assert r.stream_queued(id) == Option.Some(20u64)
+
+        // Partial Writable drain leaves Writable armed.
+        t.peers[0].room = 10
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Writable), 5)?
+        assert r.stream_queued(id) == Option.Some(10u64)
+        assert std.sys.test_poll_interest(r.poll, 100) == Option.Some(std.sys.Interest.of(.Readable).with(.Writable))
+
+        // Repeated partial-write + push rounds keep tx.len() bounded via compaction.
+        for k: u64 in 0..40 {
+            assert r.push_sse(mut t, id, "", "", "0123456789", 6 + k) == SsePush.Queued
+            assert r.slots[0].conn.tx.len() <= 512u64
+            t.peers[0].room = 18
+            rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Writable), 6 + k)?
+            assert r.slots[0].conn.tx.len() <= 512u64
+        }
+
+        // Final drain clears Writable back to Readable only.
+        t.peers[0].room = 4096
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Writable), 100)?
+        assert r.stream_queued(id) == Option.Some(0u64)
+        assert std.sys.test_poll_interest(r.poll, 100) == Option.Some(std.sys.Interest.of(.Readable))
+        assert rs_text(t.peers[0].got).starts_with("data: alpha\n\ndata: beta\n\n")
+        r.close(mut t)
+    }
+}
+
+test "SSE queue overflow disconnects only the slow client and rejects stale generational handles after slot reuse" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(2, 1 << 20)
+        let h = RsHandler { sse_cfg: SseConfig { max_queue_bytes: 32, heartbeat_ms: 0 } }
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        t.peers[1].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100, 101], std.sys.ReadySet.of(.Readable), 1)?
+        let slow: ConnId = h.subs[0]
+        let fast: ConnId = h.subs[1]
+        t.peers[0].got.clear()
+        t.peers[1].got.clear()
+
+        // Stall peer 0; keep peer 1 healthy.
+        t.peers[0].room = 0
+        // "data: 1234567890\n\n" is 18 bytes: first fits (18 <= 32), second overflows (36 > 32).
+        assert r.push_sse(mut t, slow, "", "", "1234567890", 2) == SsePush.Queued
+        assert r.push_sse(mut t, fast, "", "", "1234567890", 2) == SsePush.Sent
+        assert r.push_sse(mut t, slow, "", "", "1234567890", 3) == SsePush.Overflow
+        assert r.push_sse(mut t, fast, "", "", "1234567890", 3) == SsePush.Sent
+
+        assert t.peers[0].closed && !t.peers[1].closed
+        assert !std.sys.test_poll_registered(r.poll, 100)
+        assert std.sys.test_poll_registered(r.poll, 101)
+        assert !r.is_stream_alive(slow) && r.is_stream_alive(fast)
+        assert r.stream_count() == 1u64 && r.open == 1u64
+        assert r.push_sse(mut t, slow, "", "", "after", 4) == SsePush.Stale
+
+        // Overflow close notification arrives once on dispatch_stream.
+        rs_turn(mut r, mut t, mut h, [], std.sys.ReadySet.empty(), 5)?
+        assert h.closed.len() == 1u64
+        assert h.closed[0] == ClosedStream { id: slow, reason: StreamCloseReason.Overflow }
+        rs_turn(mut r, mut t, mut h, [], std.sys.ReadySet.empty(), 6)?
+        assert h.closed.len() == 1u64
+
+        // Accept peer 2 into the exact same slot (slot 0) with a bumped generation.
+        t.peers.push(RsPeer { inbox: rs_bytes("GET /events HTTP/1.1\r\nHost: x\r\n\r\n"), got: std.bytes.Bytes.new(), room: 1 << 20 })
+        t.backlog.push(102)
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 7)?
+        rs_turn(mut r, mut t, mut h, [102], std.sys.ReadySet.of(.Readable), 8)?
+        let reused: ConnId = h.subs[2]
+        assert reused.slot == slow.slot && reused.gen != slow.gen && reused.raw() != slow.raw()
+        t.peers[2].got.clear()
+
+        // Stale handle cannot push to or close the reused slot.
+        assert r.push_sse(mut t, slow, "", "", "stolen", 9) == SsePush.Stale
+        assert r.push_sse_raw(mut t, slow, b"data: stolen\n\n", 9) == SsePush.Stale
+        assert !r.close_stream(mut t, slow)
+        assert r.is_stream_alive(reused) && t.peers[2].got.len() == 0u64
+
+        // A stale PollEvent carrying `slow`'s old token (even with error=true) is ignored.
+        r.ready.clear()
+        r.ready.push(std.sys.PollEvent { token: std.sys.Token { raw: slow.raw() }, readable: true, writable: false, hangup: true, error: true })
+        r.dispatch_stream(mut t, mut h, rs_now(10))?
+        assert r.is_stream_alive(reused) && !t.peers[2].closed && r.open == 2u64
+
+        // Reused handle itself receives events normally; fast client has all its events.
+        assert r.push_sse(mut t, reused, "", "", "fresh", 11) == SsePush.Sent
+        assert rs_text(t.peers[2].got) == "data: fresh\n\n"
+        assert rs_text(t.peers[1].got) == "data: 1234567890\n\ndata: 1234567890\n\n"
+
+        // Oversized single event fails closed without writing a partial frame.
+        let big: str = std.text.with_capacity(2048)
+        for _i: u64 in 0..2048 { big.push("x") }
+        assert r.push_sse(mut t, reused, "", "", big, 12) == SsePush.Overflow
+        assert t.peers[2].closed && rs_text(t.peers[2].got) == "data: fresh\n\n"
+        r.close(mut t)
+    }
+}
+
+test "SSE heartbeat uses Reactor TimerHeap, resets on traffic, and stalled writes time out" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(1, 1 << 20)
+        let h = RsHandler { sse_cfg: SseConfig { max_queue_bytes: 256, heartbeat_ms: 100, write_timeout_ms: 500 } }
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 0)?
+        let id: ConnId = h.subs[0]
+        t.peers[0].got.clear()
+
+        // Reactor.wait reports exact 100 ms sleep until the first heartbeat.
+        r.wait(0)?
+        assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(100_000_000u64)
+        r.dispatch_stream(mut t, mut h, rs_now(99))?
+        assert t.peers[0].got.len() == 0u64
+
+        // At t=100, heartbeat fires and schedules the next one at t=200.
+        r.dispatch_stream(mut t, mut h, rs_now(100))?
+        assert rs_text(t.peers[0].got) == ": keepalive\n\n"
+        r.wait(100)?
+        assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(100_000_000u64)
+
+        // Sending an event at t=150 pushes the next heartbeat out to t=250.
+        t.peers[0].got.clear()
+        assert r.push_sse(mut t, id, "", "", "ping", 150) == SsePush.Sent
+        assert rs_text(t.peers[0].got) == "data: ping\n\n"
+        r.dispatch_stream(mut t, mut h, rs_now(200))?
+        assert rs_text(t.peers[0].got) == "data: ping\n\n"
+        r.dispatch_stream(mut t, mut h, rs_now(250))?
+        assert rs_text(t.peers[0].got) == "data: ping\n\n: keepalive\n\n"
+
+        // Stalled write suppresses idle heartbeats and closes at write_timeout_ms (300 + 500 = 800).
+        t.peers[0].room = 0
+        assert r.push_sse(mut t, id, "", "", "stall", 300) == SsePush.Queued
+        let queued_before: Option<u64> = r.stream_queued(id)
+        r.wait(300)?
+        assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(500_000_000u64)
+        r.dispatch_stream(mut t, mut h, rs_now(600))?
+        assert r.is_stream_alive(id) && r.stream_queued(id) == queued_before
+        r.dispatch_stream(mut t, mut h, rs_now(800))?
+        assert !r.is_stream_alive(id) && t.peers[0].closed && r.open == 0u64
+        assert h.closed.len() == 1u64
+        assert h.closed[0] == ClosedStream { id, reason: StreamCloseReason.WriteTimeout }
+        r.close(mut t)
+    }
+}
+
+test "SSE disconnect detection, junk input drop, explicit close_stream, and HEAD rejection" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(5, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 16)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        for i: u64 in 0..4 {
+            t.peers[i].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        }
+        t.peers[4].inbox.push_str("HEAD /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100, 101, 102, 103, 104], std.sys.ReadySet.of(.Readable), 1)?
+        assert r.stream_count() == 4u64
+        // HEAD got headers only, no body, and its stream id was closed (no subscriber leak).
+        assert rs_text(t.peers[4].got).contains("Content-Type: text/event-stream\r\n")
+        assert h.closed.len() == 1u64 && h.closed[0] == ClosedStream { id: h.subs[4], reason: StreamCloseReason.Closed }
+        h.closed.clear()
+
+        // Unexpected client bytes on an active SSE stream are discarded cleanly.
+        t.peers[0].inbox.push_str("unexpected junk bytes")
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 2)?
+        assert r.is_stream_alive(h.subs[0]) && r.slots[0].conn.rx.len() == 0u64
+
+        // Peer 0 clean EOF, peer 1 Ready.Hangup, peer 2 Ready.Failed, peer 3 explicit close_stream.
+        t.peers[0].gone = true
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        std.sys.test_poll_ready(mut r.poll, 101, std.sys.ReadySet.of(.Hangup))?
+        std.sys.test_poll_ready(mut r.poll, 102, std.sys.ReadySet.of(.Failed))?
+        r.wait(3)?
+        r.dispatch_stream(mut t, mut h, rs_now(3))?
+        assert t.peers[0].closed && t.peers[1].closed && t.peers[2].closed
+        assert r.failed == 1u64
+        assert r.stream_count() == 1u64
+        assert h.closed.len() == 3u64
+        assert h.closed[0] == ClosedStream { id: h.subs[0], reason: StreamCloseReason.PeerClosed }
+        assert h.closed[1] == ClosedStream { id: h.subs[1], reason: StreamCloseReason.PeerClosed }
+        assert h.closed[2] == ClosedStream { id: h.subs[2], reason: StreamCloseReason.IoError }
+
+        assert r.close_stream(mut t, h.subs[3])
+        assert !r.close_stream(mut t, h.subs[3])
+        assert t.peers[3].closed && r.stream_count() == 0u64
+        let taken: Vec<ClosedStream> = r.take_closed_streams()
+        assert taken.len() == 1u64 && taken[0] == ClosedStream { id: h.subs[3], reason: StreamCloseReason.Closed }
+        r.close(mut t)
+    }
+}
+
+test "101 upgrade detach delivers headers, preserves binary trailing bytes, and never closes detached fd" {
+    provide { std.sys.Poll.Test } {
+        // RFC 6455 masked text frame "Hello" plus raw non-UTF-8 trailing bytes.
+        let early: Vec<u8> = [0x81u8, 0x85u8, 0x37u8, 0xfau8, 0x21u8, 0x3du8, 0x7fu8, 0x9fu8, 0x4du8, 0x51u8, 0x58u8, 0x00u8, 0xffu8, 0xfeu8]
+        let t = rs_net(4, 1 << 20)
+        // Peer 1 gets a small initial write window so 101 flushes across multiple turns.
+        t.peers[1].room = 24
+        // Peer 2 stalls forever on 101 write and must time out without detaching.
+        t.peers[2].room = 10
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config { write_ms: 200 }, RS_LISTENER, 16)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+
+        // Peer 0: immediate flush with early binary WebSocket bytes.
+        t.peers[0].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        t.peers[0].inbox.push_bytes(early.view_of())
+        // Peer 1: partial 101 flush with early binary bytes.
+        t.peers[1].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        t.peers[1].inbox.push_bytes(early.view_of())
+        // Peer 2: stalled 101 flush.
+        t.peers[2].inbox.push_str("GET /raw-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\nTAIL")
+        // Peer 3: upgrade pipelined behind an ordinary GET / with early bytes after upgrade.
+        t.peers[3].inbox.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /raw-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\n")
+        t.peers[3].inbox.push_bytes(early.view_of())
+
+        rs_turn(mut r, mut t, mut h, [100, 101, 102, 103], std.sys.ReadySet.of(.Readable), 10)?
+        // Peers 0 and 3 detached immediately; peers 1 and 2 are still flushing 101.
+        assert h.http_hits == 1u64
+        assert h.detached.len() == 2u64
+        assert h.detached[0].fd == 100 && h.detached[0].buffered.view_of().eq(early.view_of())
+        assert h.detached[1].fd == 103 && h.detached[1].buffered.view_of().eq(early.view_of())
+        let decoded: WsDecoded = http.ws_decode_frame(h.detached[0].buffered.view_of(), 1024)
+        match decoded {
+            WsDecoded.Frame { frame, consumed } => {
+                assert consumed == 11u64 && frame.opcode == WS_OPCODE_TEXT && frame.payload.view_of().eq(b"Hello")
+            }
+            _ => assert false,
+        }
+        let g0: str = rs_text(t.peers[0].got)
+        assert g0.starts_with("HTTP/1.1 101 ") && g0.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") && g0.ends_with("\r\n\r\n")
+        let g3: str = rs_text(t.peers[3].got)
+        assert g3.starts_with("HTTP/1.1 200 OK\r\n") && g3.contains("HTTP/1.1 101 ")
+        assert !t.peers[0].closed && !t.peers[3].closed
+        assert !std.sys.test_poll_registered(r.poll, 100) && !std.sys.test_poll_registered(r.poll, 103)
+
+        // Peer 1 is waiting Writable and must not read additional peer bytes while flushing 101.
+        assert std.sys.test_poll_interest(r.poll, 101) == Option.Some(std.sys.Interest.of(.Writable))
+        let reads_p1: u64 = t.peers[1].reads
+        t.peers[1].inbox.push_bytes(b"LATER")
+        rs_turn(mut r, mut t, mut h, [101], std.sys.ReadySet.of(.Readable), 20)?
+        assert t.peers[1].reads == reads_p1 && h.detached.len() == 2u64
+
+        // Finish flushing peer 1's 101 response.
+        t.peers[1].room = 1024
+        rs_turn(mut r, mut t, mut h, [101], std.sys.ReadySet.of(.Writable), 30)?
+        assert h.detached.len() == 3u64
+        assert h.detached[2].fd == 101 && h.detached[2].buffered.view_of().eq(early.view_of())
+        assert !t.peers[1].closed && !std.sys.test_poll_registered(r.poll, 101)
+        // "LATER" remains untouched in peer 1's inbox for the new owner to read.
+        assert t.peers[1].inbox.view_of().eq(b"LATER")
+
+        // Peer 2 stalls past write_ms (10 + 200 = 210) -> closed, never detached.
+        rs_turn(mut r, mut t, mut h, [], std.sys.ReadySet.empty(), 210)?
+        assert t.peers[2].closed && h.detached.len() == 3u64 && r.open == 0u64 && r.timers.next() is Option.None
+
+        // Closing the reactor must never close already-detached descriptors.
+        r.close(mut t)
+        assert !t.peers[0].closed && !t.peers[1].closed && !t.peers[3].closed
+    }
+}
+
+test "UpgradeDetach fails closed on non-upgrade request or non-101 response" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(8, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 16)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        // Peer 0 lacks Upgrade header: unsolicited 101 must be dropped, never transmitted.
+        t.peers[0].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 1)?
+        assert h.detached.len() == 0u64 && t.peers[0].got.len() == 0u64 && t.peers[0].closed && t.peers[0].closes == 1u64
+        // Peer 1 sends valid Upgrade header, handler writes 400 and returns UpgradeDetach: 400 is sent.
+        h.upgrade_bad_status = true
+        t.peers[1].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [101], std.sys.ReadySet.of(.Readable), 2)?
+        assert h.detached.len() == 0u64 && rs_text(t.peers[1].got).starts_with("HTTP/1.1 400 ")
+        h.upgrade_bad_status = false
+        // Peer 2 sends HTTP/1.0 upgrade request: 101 is dropped, closed cleanly.
+        t.peers[2].inbox.push_str("GET /ws HTTP/1.0\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [102], std.sys.ReadySet.of(.Readable), 3)?
+        assert h.detached.len() == 0u64 && t.peers[2].got.len() == 0u64 && t.peers[2].closed && t.peers[2].closes == 1u64
+        // Peer 3 gets a malformed 101 (invalid header line): dropped, never sent.
+        h.upgrade_raw_reply = "HTTP/1.1 101 Switching Protocols\r\nBadHeader\r\n\r\n"
+        t.peers[3].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [103], std.sys.ReadySet.of(.Readable), 4)?
+        assert h.detached.len() == 0u64 && t.peers[3].got.len() == 0u64 && t.peers[3].closed
+        // Peer 4 gets an incomplete/truncated 101 head: dropped, never sent.
+        h.upgrade_raw_reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+        t.peers[4].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [104], std.sys.ReadySet.of(.Readable), 5)?
+        assert h.detached.len() == 0u64 && t.peers[4].got.len() == 0u64 && t.peers[4].closed
+        // Peer 5 gets a 101 with Content-Length framing: dropped, never sent.
+        h.upgrade_raw_reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\n"
+        t.peers[5].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [105], std.sys.ReadySet.of(.Readable), 6)?
+        assert h.detached.len() == 0u64 && t.peers[5].got.len() == 0u64 && t.peers[5].closed
+        // Peer 6 gets an explicit 426 Upgrade Required with Connection: Upgrade: preserved and sent.
+        h.upgrade_raw_reply = "HTTP/1.1 426 Upgrade Required\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 4\r\n\r\nneed"
+        t.peers[6].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [106], std.sys.ReadySet.of(.Readable), 7)?
+        let g6: str = rs_text(t.peers[6].got)
+        assert h.detached.len() == 0u64 && g6.starts_with("HTTP/1.1 426 ") && g6.ends_with("\r\n\r\nneed")
+        // Peer 7 pipelines GET / before an unsolicited /ws 101: 200 stays intact, 101 is dropped.
+        h.upgrade_raw_reply = ""
+        t.peers[7].inbox.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /ws HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [107], std.sys.ReadySet.of(.Readable), 8)?
+        let g7: str = rs_text(t.peers[7].got)
+        assert h.detached.len() == 0u64 && g7.starts_with("HTTP/1.1 200 OK\r\n") && g7.ends_with("\r\n\r\nok") && !g7.contains("101 ")
+        r.close(mut t)
+    }
+}
+
+priv fn assert_upgrade_rejection(req: str, reply: str, expect_wire: str) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let t = rs_net(1, 1 << 20)
+    let h = RsHandler { upgrade_raw_reply: reply.clone() }
+    let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 4)?
+    rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+    t.peers[0].inbox.push_str(req)
+    rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 1)?
+    assert h.detached.len() == 0u64 && rs_count_detached(r.take_detached()) == 0u64
+    assert t.peers[0].got.len() == expect_wire.len && rs_text(t.peers[0].got) == expect_wire
+    if expect_wire.len == 0 {
+        assert t.peers[0].closed && t.peers[0].closes == 1u64 && r.open == 0u64
+    } else {
+        assert t.peers[0].shut && r.slots[0].conn.phase() is Phase.Closing { .. }
+    }
+    r.close(mut t)
+    assert t.peers[0].closed && t.peers[0].closes == 1u64
+}
+
+test "UpgradeDetach rejection requires a single well-framed final response" {
+    provide { std.sys.Poll.Test } {
+        let get_upg: str = "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        let get_plain: str = "GET /ws HTTP/1.1\r\nHost: x\r\n\r\n"
+        let head_upg: str = "HEAD /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        let smuggled_101: str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+
+        // Trailing bytes past Content-Length (including a smuggled 101) and short bodies are truncated.
+        assert_upgrade_rejection(get_upg, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n${smuggled_101}", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 400 Bad Request\r\nContent-Length: 4\r\n\r\nnope${smuggled_101}", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 400 Bad Request\r\nContent-Length: 5\r\n\r\nhi", "")?
+        assert_upgrade_rejection(get_upg, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n${smuggled_101}", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 100 Continue\r\n\r\n", "")?
+
+        // Malformed, conflicting, duplicate, or unsupported Content-Length / Transfer-Encoding are truncated.
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 400 Bad Request\r\nContent-Length: abc\r\n\r\n", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: gzip\r\n\r\n", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.0 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "")?
+        assert_upgrade_rejection(get_upg, "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n${smuggled_101}", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nnope\r\n", "")?
+
+        // Bodyless statuses (204, 304), 205, and HEAD with trailing bytes or forbidden framing are truncated.
+        assert_upgrade_rejection(get_upg, "HTTP/1.1 204 No Content\r\n\r\n${smuggled_101}", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 304 Not Modified\r\n\r\nextra", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 205 Reset Content\r\n\r\nextra", "")?
+        assert_upgrade_rejection(get_plain, "HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n", "")?
+        assert_upgrade_rejection(head_upg, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n${smuggled_101}", "")?
+        assert_upgrade_rejection(head_upg, "HTTP/1.1 400 Bad Request\r\nContent-Length: 4\r\n\r\nnope", "")?
+        assert_upgrade_rejection(head_upg, "HTTP/1.1 400 Bad Request\r\n\r\nextra", "")?
+        assert_upgrade_rejection(head_upg, "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "")?
+
+        // Valid framed, chunked, bodyless, close-delimited, and 426 Connection: Upgrade rejections stay intact.
+        let r_close_11: str = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nnope"
+        let r_close_10: str = "HTTP/1.0 400 Bad Request\r\n\r\nold"
+        let r_426_close: str = "HTTP/1.1 426 Upgrade Required\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nneed"
+        let r_chunked: str = "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nnope\r\n0\r\n\r\n"
+        let r_204: str = "HTTP/1.1 204 No Content\r\n\r\n"
+        let r_205_close: str = "HTTP/1.1 205 Reset Content\r\n\r\n"
+        let r_205_chunked: str = "HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        let r_head_ok: str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 4\r\n\r\n"
+        let r_interim_ok: str = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\nno"
+        assert_upgrade_rejection(get_plain, r_close_11, r_close_11)?
+        assert_upgrade_rejection(get_plain, r_close_10, r_close_10)?
+        assert_upgrade_rejection(get_plain, r_426_close, r_426_close)?
+        assert_upgrade_rejection(get_plain, r_chunked, r_chunked)?
+        assert_upgrade_rejection(get_plain, r_204, r_204)?
+        assert_upgrade_rejection(get_plain, r_205_close, r_205_close)?
+        assert_upgrade_rejection(get_plain, r_205_chunked, r_205_chunked)?
+        assert_upgrade_rejection(head_upg, r_head_ok, r_head_ok)?
+        assert_upgrade_rejection(get_plain, r_interim_ok, r_interim_ok)?
+
+        // Pipelined GET / ahead of a 400 + trailing 101 keeps only the earlier 200 OK response.
+        let t = rs_net(1, 1 << 20)
+        let h = RsHandler { upgrade_raw_reply: "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n${smuggled_101}" }
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 4)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n${get_upg}")
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 1)?
+        let got: str = rs_text(t.peers[0].got)
+        assert h.detached.len() == 0u64 && t.peers[0].shut && r.slots[0].conn.phase() is Phase.Closing { .. }
+        assert got.starts_with("HTTP/1.1 200 OK\r\n") && got.ends_with("\r\n\r\nok")
+        assert !got.contains("400 ") && !got.contains("101 ")
+        r.close(mut t)
+        assert t.peers[0].closed && t.peers[0].closes == 1u64
+    }
+}
+
+test "UpgradeDetach validates HTTP/1.1 101, matching Upgrade protocol, and Connection close" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(10, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 16)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        // Peer 0: HTTP/1.0 101 response is rejected and dropped.
+        h.upgrade_raw_reply = "HTTP/1.0 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        t.peers[0].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 1)?
+        assert h.detached.len() == 0u64 && t.peers[0].got.len() == 0u64 && t.peers[0].closed
+        // Peer 1: 101 with Connection: Upgrade but missing Upgrade header is rejected and dropped.
+        h.upgrade_raw_reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n"
+        t.peers[1].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [101], std.sys.ReadySet.of(.Readable), 2)?
+        assert h.detached.len() == 0u64 && t.peers[1].got.len() == 0u64 && t.peers[1].closed
+        // Peer 2: 101 with empty Upgrade header is rejected and dropped.
+        h.upgrade_raw_reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade:   \r\n\r\n"
+        t.peers[2].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [102], std.sys.ReadySet.of(.Readable), 3)?
+        assert h.detached.len() == 0u64 && t.peers[2].got.len() == 0u64 && t.peers[2].closed
+        // Peer 3: 101 selecting an unoffered protocol is rejected and dropped.
+        h.upgrade_raw_reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other/2\r\n\r\n"
+        t.peers[3].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket, raw/1\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [103], std.sys.ReadySet.of(.Readable), 4)?
+        assert h.detached.len() == 0u64 && t.peers[3].got.len() == 0u64 && t.peers[3].closed
+        // Peer 4: 101 selecting offered + unoffered protocol is rejected and dropped.
+        h.upgrade_raw_reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket, other/2\r\n\r\n"
+        t.peers[4].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [104], std.sys.ReadySet.of(.Readable), 5)?
+        assert h.detached.len() == 0u64 && t.peers[4].got.len() == 0u64 && t.peers[4].closed
+        // Peer 5: interim 100 carrying Upgrade does not satisfy a 101 lacking Upgrade.
+        h.upgrade_raw_reply = "HTTP/1.1 100 Continue\r\nUpgrade: websocket\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n"
+        t.peers[5].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [105], std.sys.ReadySet.of(.Readable), 6)?
+        assert h.detached.len() == 0u64 && t.peers[5].got.len() == 0u64 && t.peers[5].closed
+        // Peer 6: request with Connection: close, Upgrade honors close and rejects UpgradeDetach.
+        h.upgrade_raw_reply = ""
+        let close_req: str = "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: close, Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        assert !http.parse_head(close_req, close_req.len)?.is_upgrade()
+        t.peers[6].inbox.push_str(close_req)
+        rs_turn(mut r, mut t, mut h, [106], std.sys.ReadySet.of(.Readable), 7)?
+        assert h.detached.len() == 0u64 && t.peers[6].got.len() == 0u64 && t.peers[6].closed
+        // Peer 7: separate Connection: Upgrade and Connection: close lines also reject UpgradeDetach.
+        t.peers[7].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nConnection: close\r\nUpgrade: websocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [107], std.sys.ReadySet.of(.Readable), 8)?
+        assert h.detached.len() == 0u64 && t.peers[7].got.len() == 0u64 && t.peers[7].closed
+        // Peer 8: case-insensitive match against later token in comma-separated request Upgrade succeeds.
+        h.upgrade_raw_reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: WEBSOCKET\r\n\r\n"
+        t.peers[8].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: h2c, WebSocket\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [108], std.sys.ReadySet.of(.Readable), 9)?
+        assert h.detached.len() == 1u64 && h.detached[0].fd == 108 && !t.peers[8].closed
+        // Peer 9: multi-line request Upgrade headers and multi-token 101 selection succeed when all are offered.
+        h.upgrade_raw_reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tls/1.2, RAW/1\r\n\r\n"
+        t.peers[9].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\nUpgrade: TLS/1.2\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [109], std.sys.ReadySet.of(.Readable), 10)?
+        assert h.detached.len() == 2u64 && h.detached[1].fd == 109 && !t.peers[9].closed
+        r.close(mut t)
+    }
+}
+
+priv layer FailDeregisterPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sys.test_poller()
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        if fd >= 100 { fail std.sys.io_of(std.os.EIO, "deregister") }
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+test "detach_slot retains ownership and closes fd once when Poll.deregister fails" {
+    provide { FailDeregisterPoll } {
+        let t = rs_net(2, 1 << 20)
+        t.peers[1].room = 16
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config { write_ms: 200 }, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        // Peer 0 flushes 101 immediately; Poll.deregister fails -> never detached, closed once.
+        t.peers[0].inbox.push_str("GET /raw-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\n")
+        // Peer 1 flushes 101 across a Writable turn; Poll.deregister fails on completion.
+        t.peers[1].inbox.push_str("GET /raw-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100, 101], std.sys.ReadySet.of(.Readable), 10)?
+        assert h.detached.len() == 0u64 && rs_count_detached(r.take_detached()) == 0u64
+        assert t.peers[0].closed && t.peers[0].closes == 1u64
+        assert !t.peers[1].closed && r.open == 1u64
+
+        t.peers[1].room = 1024
+        rs_turn(mut r, mut t, mut h, [101], std.sys.ReadySet.of(.Writable), 20)?
+        assert h.detached.len() == 0u64 && rs_count_detached(r.take_detached()) == 0u64
+        assert t.peers[1].closed && t.peers[1].closes == 1u64
+        assert r.open == 0u64 && r.timers.next() is Option.None
+
+        // Closing the reactor must not double-close either descriptor.
+        r.close(mut t)
+        assert t.peers[0].closes == 1u64 && t.peers[1].closes == 1u64
+    }
+}
+
+test "Readable+Hangup on HTTP-to-detach transition closes instead of detaching for immediate and blocked writes" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(3, 1 << 20)
+        t.peers[1].room = 10
+        t.peers[2].room = 0
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config { write_ms: 200 }, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        for i: u64 in 0..3 {
+            t.peers[i].inbox.push_str("GET /raw-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\n")
+        }
+        rs_turn(mut r, mut t, mut h, [100, 101, 102], std.sys.ReadySet.of(.Readable).with(.Hangup), 10)?
+        assert h.detached.len() == 0u64 && rs_count_detached(r.take_detached()) == 0u64
+        for i: u64 in 0..3 {
+            assert t.peers[i].closed && t.peers[i].closes == 1u64
+            assert t.peers[i].got.len() == 0u64
+            assert !std.sys.test_poll_registered(r.poll, 100 + i.to_i32())
+        }
+        assert r.open == 0u64 && r.failed == 0u64 && r.timers.next() is Option.None
+        r.close(mut t)
+    }
+}
+
+test "expired deadlines run before Writable readiness for blocked 101 detach and stalled SSE writes" {
+    provide { std.sys.Poll.Test } {
+        // Case 1: blocked 101 write_ms expiry and stalled SSE write_timeout_ms expiry vs Writable.
+        let t = rs_net(2, 1 << 20)
+        t.peers[0].room = 10
+        let h = RsHandler { sse_cfg: SseConfig { max_queue_bytes: 256, heartbeat_ms: 0, write_timeout_ms: 100 } }
+        let r: Reactor = Reactor.open(Config { write_ms: 200 }, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox.push_str("GET /raw-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\n")
+        t.peers[1].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100, 101], std.sys.ReadySet.of(.Readable), 10)?
+        let sse_id: ConnId = h.subs[0]
+        assert t.peers[0].got.len() == 10u64 && !t.peers[0].closed
+        t.peers[1].got.clear()
+        t.peers[1].room = 0
+        assert r.push_sse(mut t, sse_id, "", "", "stall", 50) == SsePush.Queued
+        assert t.peers[1].got.len() == 0u64
+
+        // At t=150 (SSE write_deadline = 50 + 100), Writable arrives with ample room: must time out, not write.
+        t.peers[1].room = 1024
+        rs_turn(mut r, mut t, mut h, [101], std.sys.ReadySet.of(.Writable), 150)?
+        assert !r.is_stream_alive(sse_id) && t.peers[1].closed && t.peers[1].closes == 1u64
+        assert t.peers[1].got.len() == 0u64
+        assert h.closed.len() == 1u64 && h.closed[0] == ClosedStream { id: sse_id, reason: StreamCloseReason.WriteTimeout }
+
+        // At t=210 (101 write_ms = 10 + 200), Writable arrives with ample room: must close, not detach or write.
+        t.peers[0].room = 1024
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Writable), 210)?
+        assert h.detached.len() == 0u64 && rs_count_detached(r.take_detached()) == 0u64
+        assert t.peers[0].closed && t.peers[0].closes == 1u64 && t.peers[0].got.len() == 10u64
+        assert r.open == 0u64 && r.timers.next() is Option.None
+        r.close(mut t)
+
+        // Case 2: drain deadline expiry vs Writable for blocked 101 detach and stalled SSE writes.
+        let t2 = rs_net(2, 1 << 20)
+        t2.peers[0].room = 10
+        let h2 = RsHandler { sse_cfg: SseConfig { max_queue_bytes: 256, heartbeat_ms: 0, write_timeout_ms: 500 } }
+        let r2: Reactor = Reactor.open(Config { write_ms: 500 }, RS_LISTENER, 8)?
+        rs_turn(mut r2, mut t2, mut h2, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t2.peers[0].inbox.push_str("GET /raw-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\n")
+        t2.peers[1].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r2, mut t2, mut h2, [100, 101], std.sys.ReadySet.of(.Readable), 10)?
+        let sse_id2: ConnId = h2.subs[0]
+        t2.peers[1].got.clear()
+        t2.peers[1].room = 0
+        assert r2.push_sse(mut t2, sse_id2, "", "", "stall", 10) == SsePush.Queued
+        r2.begin_drain(mut t2, 20, 50)
+        // Drain expires at t=70 (well before write_ms/write_timeout_ms = 510).
+        t2.peers[0].room = 1024
+        t2.peers[1].room = 1024
+        rs_turn(mut r2, mut t2, mut h2, [100, 101], std.sys.ReadySet.of(.Writable), 70)?
+        assert h2.detached.len() == 0u64 && rs_count_detached(r2.take_detached()) == 0u64
+        assert t2.peers[0].closed && t2.peers[0].closes == 1u64 && t2.peers[0].got.len() == 10u64
+        assert t2.peers[1].closed && t2.peers[1].closes == 1u64 && t2.peers[1].got.len() == 0u64
+        assert h2.closed.len() == 1u64 && h2.closed[0] == ClosedStream { id: sse_id2, reason: StreamCloseReason.Shutdown }
+        assert r2.open == 0u64 && r2.timers.next() is Option.None
+        r2.close(mut t2)
+    }
+}
+
+test "begin_drain and Reactor.close shut down all active SSE streams cleanly without leaks" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(4, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 16)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        for i: u64 in 0..3 {
+            t.peers[i].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        }
+        // Peer 3 is an unflushed 101 upgrade.
+        t.peers[3].room = 10
+        t.peers[3].inbox.push_str("GET /raw-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100, 101, 102, 103], std.sys.ReadySet.of(.Readable), 1)?
+        assert r.stream_count() == 3u64
+
+        // Peer 1 and 2 have queued pending bytes when drain begins; peer 0 is idle.
+        t.peers[1].room = 0
+        t.peers[2].room = 0
+        assert r.push_sse(mut t, h.subs[1], "", "", "bye1", 2) == SsePush.Queued
+        assert r.push_sse(mut t, h.subs[2], "", "", "bye2", 2) == SsePush.Queued
+
+        r.begin_drain(mut t, 10, 100)
+        // Idle SSE peer 0 closes immediately; pending peers 1, 2 and pending upgrade 3 stay open.
+        assert t.peers[0].closed && !t.peers[1].closed && !t.peers[2].closed && !t.peers[3].closed
+        assert r.stream_count() == 2u64
+
+        // Peer 1 drains its queued event -> closes with Shutdown right away.
+        t.peers[1].room = 1024
+        rs_turn(mut r, mut t, mut h, [101], std.sys.ReadySet.of(.Writable), 20)?
+        assert t.peers[1].closed && rs_text(t.peers[1].got).ends_with("data: bye1\n\n")
+        assert r.stream_count() == 1u64
+
+        // Reactor.close tears down remaining SSE peer 2 (recording Shutdown) and unflushed 101 peer 3 (no detach).
+        r.close(mut t)
+        assert t.peers[2].closed && t.peers[3].closed
+        assert r.open == 0u64 && r.stream_count() == 0u64 && r.timers.next() is Option.None
+        assert h.detached.len() == 0u64 && rs_count_detached(r.take_detached()) == 0u64
+        let rest: Vec<ClosedStream> = r.take_closed_streams()
+        assert h.closed.len() + rest.len() == 3u64
+        assert rest.len() == 1u64 && rest[0] == ClosedStream { id: h.subs[2], reason: StreamCloseReason.Shutdown }
+    }
+}
+
+test "101 upgrade detach transfers a live loopback socket fd intact across Reactor.close" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let l: std.os.Fd = listen(0)?
+        defer { std.sys.Net.close(move l) ?? () }
+        let port: u16 = std.sys.Net.local_port(l)?
+        std.sys.Net.set_nonblocking(l, true)?
+        let lraw: i32 = l.borrow().raw_fd()
+        let r: Reactor = Reactor.open(Config {}, lraw, 8)?
+        let t = SocketTransport { listener: lraw }
+        let h = RsHandler {}
+
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+        defer { std.sys.Net.close(move client) ?? () }
+        let req = std.bytes.Bytes.new()
+        req.push_str("GET /raw-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\n")
+        req.push_bytes([0x01u8, 0x00u8, 0xffu8, 0x42u8])
+        let _ = std.sys.Net.send_from(client, req, 0)?
+
+        let now_ms: u64 = 1
+        while h.detached.len() == 0 && now_ms < 50 {
+            r.wait_capped(now_ms, 50)?
+            r.dispatch_stream_sockets(t, mut h, rs_now(now_ms))?
+            now_ms = now_ms + 1
+        }
+        assert h.detached.len() == 1u64
+        let Option.Some(ds) = (try h.detached.pop()).ok() else { assert false; return }
+        let DetachedSlot { id: d_id, fd: d_fd, buffered: d_buf } = move ds
+        let d: DetachedConn = DetachedConn { id: d_id, fd: d_fd, buffered: move d_buf }
+        let (srv_fd, buffered) = d.into_fd()
+        defer { std.sys.Net.close(move srv_fd) ?? () }
+        assert buffered.view_of().eq([0x01u8, 0x00u8, 0xffu8, 0x42u8])
+
+        // Closing the reactor must leave the detached OS socket live.
+        r.close_sockets(t)
+        std.sys.Net.set_nonblocking(srv_fd, false)?
+        let pong = rs_bytes("PONG")
+        let _ = std.sys.Net.send_from(srv_fd, pong, 0)?
+        std.sys.Net.shutdown_write(srv_fd) ?? ()
+
+        let got = std.bytes.Bytes.new()
+        loop {
+            let n: u64 = std.sys.Net.recv_upto(client, mut got, 256)?
+            if n == 0 { break }
+        }
+        let s: str = rs_text(got)
+        assert s.starts_with("HTTP/1.1 101 ") && s.ends_with("\r\n\r\nPONG")
+    }
+}
+
+priv fn rs_ready(mut r: Reactor, fds: Vec<i32>, bits: std.sys.ReadySet, ms: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    for fd in fds {
+        std.sys.test_poll_ready(mut r.poll, fd, bits)?
+    }
+    r.wait(ms)?
+}
+
+@derive(Copy)
+priv struct RsOrdinaryUpgradeHandler {}
+
+impl Handler for RsOrdinaryUpgradeHandler {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        if http.path(rx, req.head) == "/ws" {
+            let _ = http.write_websocket_upgrade(mut tx, "dGhlIHNhbXBsZSBub25jZQ==", "", date)
+        } else {
+            write_bytes_response(mut tx, 200, "text/plain", b"ok", date, close)
+        }
+    }
+}
+
+priv layer RsUpgradeSvc: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/", 0u32)?
+        b.add(Method.Get, "/ws", 1u32)?
+    }
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        if req.route_id() == 1u32 {
+            Response { status: 101, content_type: "text/plain", headers: "Connection: Upgrade\r\nUpgrade: websocket\r\n", body: Body.Empty }
+        } else {
+            Response.text(200, "ok")
+        }
+    }
+}
+
+priv struct RsImplicitStreamHandler {
+    closed: Vec<ClosedStream> = [],
+    detached: Vec<DetachedSlot> = [],
+}
+
+impl StreamHandler for RsImplicitStreamHandler {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, id: ConnId, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> StreamAction {
+        let p: str = http.path(rx, req.head)
+        if p == "/ws-respond" {
+            let _ = http.write_websocket_upgrade(mut tx, "dGhlIHNhbXBsZSBub25jZQ==", "", date)
+            return StreamAction.Respond
+        }
+        if p == "/ws-sse" {
+            let _ = http.write_websocket_upgrade(mut tx, "dGhlIHNhbXBsZSBub25jZQ==", "", date)
+            return StreamAction.StartSse { config: SseConfig {} }
+        }
+        write_bytes_response(mut tx, 200, "text/plain", b"ok", date, close)
+        StreamAction.Respond
+    }
+    fn on_stream_close(mut h: Self, id: ConnId, reason: StreamCloseReason) {
+        h.closed.push(ClosedStream { id, reason })
+    }
+    fn on_upgrade_detach(mut h: Self, move detached: DetachedConn) {
+        let (did, dfd, dbuf): (ConnId, i32, std.bytes.Bytes) = DetachedConn.into_raw(move detached)
+        h.detached.push(DetachedSlot { id: did, fd: dfd, buffered: move dbuf })
+    }
+}
+
+test "ordinary dispatch_with rejects 101 upgrades under immediate, partial-write, and trailing-input paths" {
+    provide { std.sys.Poll.Test } {
+        let upg: str = "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nRAW_TAIL"
+        let pipe_upg: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n${upg}"
+        let t = rs_net(4, 1 << 20)
+        t.peers[1].room = 10
+        t.peers[2].room = 10
+        t.peers[3].room = 10
+        let h = RsOrdinaryUpgradeHandler {}
+        let r: Reactor = Reactor.open(Config { write_ms: 200, linger_ms: 50 }, RS_LISTENER, 8)?
+        rs_ready(mut r, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        r.dispatch_with(mut t, mut h, rs_now(0))?
+
+        t.peers[0].inbox.push_str(upg)
+        t.peers[1].inbox.push_str(upg)
+        t.peers[2].inbox.push_str(pipe_upg)
+        t.peers[3].inbox.push_str(pipe_upg)
+        rs_ready(mut r, [100, 101, 102, 103], std.sys.ReadySet.of(.Readable), 10)?
+        r.dispatch_with(mut t, mut h, rs_now(10))?
+
+        // Peers 0 and 1: 101 is dropped (never even partially written), trailing bytes dropped, closed immediately.
+        assert t.peers[0].closed && t.peers[0].closes == 1 && t.peers[0].got.len() == 0
+        assert t.peers[1].closed && t.peers[1].closes == 1 && t.peers[1].got.len() == 0
+        assert !std.sys.test_poll_registered(r.poll, 100) && !std.sys.test_poll_registered(r.poll, 101)
+        assert rs_count_detached(r.take_detached()) == 0u64
+
+        // Peers 2 and 3: prior 200 OK stays queued with a bounded write_ms deadline; 101 is dropped.
+        assert !t.peers[2].closed && t.peers[2].got.len() == 10
+        assert std.sys.test_poll_interest(r.poll, 102) == .Some(std.sys.Interest.of(.Writable))
+        assert r.timers.due_of(2) == .Some(210)
+        assert !t.peers[3].closed && t.peers[3].got.len() == 10
+        assert r.timers.due_of(3) == .Some(210)
+
+        // Peer 2 drains 200 OK across Writable, shuts write side, drops further trailing bytes, and closes at linger.
+        t.peers[2].room = 1024
+        rs_ready(mut r, [102], std.sys.ReadySet.of(.Writable), 20)?
+        r.dispatch_with(mut t, mut h, rs_now(20))?
+        let g2: str = rs_text(t.peers[2].got)
+        assert g2.starts_with("HTTP/1.1 200 OK\r\n") && g2.ends_with("\r\n\r\nok") && !g2.contains("101 ")
+        assert t.peers[2].shut && !t.peers[2].closed && r.timers.due_of(2) == .Some(70)
+        t.peers[2].inbox.push_str("MORE")
+        rs_ready(mut r, [102], std.sys.ReadySet.of(.Readable), 30)?
+        r.dispatch_with(mut t, mut h, rs_now(30))?
+        rs_ready(mut r, [], std.sys.ReadySet.empty(), 70)?
+        r.dispatch_with(mut t, mut h, rs_now(70))?
+        assert t.peers[2].closed && t.peers[2].closes == 1 && !std.sys.test_poll_registered(r.poll, 102)
+
+        // Peer 3 stays stalled on the partial 200 OK and closes when write_ms expires.
+        rs_ready(mut r, [], std.sys.ReadySet.empty(), 210)?
+        r.dispatch_with(mut t, mut h, rs_now(210))?
+        assert t.peers[3].closed && t.peers[3].closes == 1 && !std.sys.test_poll_registered(r.poll, 103)
+        assert r.open == 0 && r.timers.next() is .None && rs_count_detached(r.take_detached()) == 0u64
+        r.close(mut t)
+        for i in 0..4 { assert t.peers[i].closes == 1 }
+    }
+}
+
+test "dispatch_service rejects 101 Response responses and preserves prior pipelined replies" {
+    provide { std.sys.Poll.Test } {
+        let upg: str = "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nRAW"
+        let pipe_upg: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n${upg}"
+        // Reactor.dispatch_service (App)
+        provide { RsUpgradeSvc } {
+            let router: Router = must_compile_app()
+            let t2 = rs_net(2, 10)
+            let r2: Reactor = Reactor.open(Config { write_ms: 200, linger_ms: 50 }, RS_LISTENER, 8)?
+            rs_ready(mut r2, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+            r2.dispatch_service(mut t2, router, rs_now(0))?
+            t2.peers[0].inbox.push_str(upg)
+            t2.peers[1].inbox.push_str(pipe_upg)
+            rs_ready(mut r2, [100, 101], std.sys.ReadySet.of(.Readable), 10)?
+            r2.dispatch_service(mut t2, router, rs_now(10))?
+            assert t2.peers[0].closed && t2.peers[0].got.len() == 0
+            t2.peers[1].room = 1024
+            rs_ready(mut r2, [101], std.sys.ReadySet.of(.Writable), 20)?
+            r2.dispatch_service(mut t2, router, rs_now(20))?
+            let g2: str = rs_text(t2.peers[1].got)
+            assert g2.starts_with("HTTP/1.1 200 OK\r\n") && g2.ends_with("\r\n\r\nok") && !g2.contains("101 ") && t2.peers[1].shut
+            rs_ready(mut r2, [], std.sys.ReadySet.empty(), 70)?
+            r2.dispatch_service(mut t2, router, rs_now(70))?
+            assert t2.peers[1].closed && r2.open == 0 && r2.timers.next() is .None
+            r2.close(mut t2)
+        }
+    }
+}
+
+test "dispatch_stream requires explicit UpgradeDetach and rejects 101 under Respond or StartSse" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(4, 10)
+        let h = RsImplicitStreamHandler {}
+        let r: Reactor = Reactor.open(Config { write_ms: 200, linger_ms: 50 }, RS_LISTENER, 8)?
+        rs_ready(mut r, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        r.dispatch_stream(mut t, mut h, rs_now(0))?
+
+        let resp_upg: str = "GET /ws-respond HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nRAW"
+        t.peers[0].inbox.push_str(resp_upg)
+        t.peers[1].inbox.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n${resp_upg}")
+        t.peers[2].inbox.push_str("GET /ws-sse HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nRAW")
+        t.peers[3].inbox.push_str("HEAD /ws-sse HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        rs_ready(mut r, [100, 101, 102, 103], std.sys.ReadySet.of(.Readable), 10)?
+        r.dispatch_stream(mut t, mut h, rs_now(10))?
+
+        assert t.peers[0].closed && t.peers[0].got.len() == 0
+        assert t.peers[2].closed && t.peers[2].got.len() == 0
+        assert t.peers[3].closed && t.peers[3].got.len() == 0
+        assert h.detached.len() == 0 && rs_count_detached(r.take_detached()) == 0u64 && r.stream_count() == 0
+        assert h.closed.len() == 2 && h.closed[0].reason == StreamCloseReason.Closed && h.closed[1].reason == StreamCloseReason.Closed
+
+        // Peer 1: pipelined 200 OK completes across Writable without transmitting 101, then closes on linger.
+        assert !t.peers[1].closed && t.peers[1].got.len() == 10 && r.timers.due_of(1) == .Some(210)
+        t.peers[1].room = 1024
+        rs_ready(mut r, [101], std.sys.ReadySet.of(.Writable), 20)?
+        r.dispatch_stream(mut t, mut h, rs_now(20))?
+        let g1: str = rs_text(t.peers[1].got)
+        assert g1.starts_with("HTTP/1.1 200 OK\r\n") && g1.ends_with("\r\n\r\nok") && !g1.contains("101 ") && t.peers[1].shut
+        rs_ready(mut r, [], std.sys.ReadySet.empty(), 70)?
+        r.dispatch_stream(mut t, mut h, rs_now(70))?
+        assert t.peers[1].closed && h.detached.len() == 0 && r.open == 0 && r.timers.next() is .None
+        r.close(mut t)
+
+        // Contrast: explicit UpgradeDetach pipelined behind GET / with partial writes and trailing binary bytes detaches cleanly.
+        let tail: [u8; 4] = [0x01, 0x00, 0xff, 0x7a]
+        let ts = rs_net(1, 16)
+        let hs = RsHandler {}
+        let rs: Reactor = Reactor.open(Config { write_ms: 200 }, RS_LISTENER, 8)?
+        rs_turn(mut rs, mut ts, mut hs, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        ts.peers[0].inbox.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /raw-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\n")
+        ts.peers[0].inbox.push_bytes(tail)
+        rs_turn(mut rs, mut ts, mut hs, [100], std.sys.ReadySet.of(.Readable), 10)?
+        assert hs.detached.len() == 0 && !ts.peers[0].closed && ts.peers[0].got.len() == 16
+        assert rs.timers.due_of(0) == .Some(210)
+        ts.peers[0].room = 1024
+        rs_turn(mut rs, mut ts, mut hs, [100], std.sys.ReadySet.of(.Writable), 20)?
+        assert hs.detached.len() == 1 && hs.detached[0].fd == 100 && hs.detached[0].buffered.view_of().eq(tail)
+        let gs: str = rs_text(ts.peers[0].got)
+        assert gs.starts_with("HTTP/1.1 200 OK\r\n") && gs.contains("HTTP/1.1 101 ") && gs.ends_with("\r\n\r\n")
+        assert !ts.peers[0].closed && !std.sys.test_poll_registered(rs.poll, 100) && rs.open == 0
+        rs.close(mut ts)
+        assert !ts.peers[0].closed
+    }
+}
+
+test "reactor closes an unowned Phase.Upgraded HTTP slot on dispatch and drain without reading or flushing" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(3, 1 << 20)
+        let h = RsOrdinaryUpgradeHandler {}
+        let r: Reactor = Reactor.open(Config { write_ms: 200 }, RS_LISTENER, 8)?
+        rs_ready(mut r, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        r.dispatch_with(mut t, mut h, rs_now(0))?
+
+        for i in 0..3 {
+            r.slots[i].conn.tx.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\n")
+            r.slots[i].conn.enter_upgraded()
+            t.peers[i].inbox.push_str("RAW")
+        }
+        rs_ready(mut r, [100], std.sys.ReadySet.of(.Readable), 10)?
+        r.dispatch_with(mut t, mut h, rs_now(10))?
+        assert t.peers[0].closed && t.peers[0].closes == 1 && t.peers[0].reads == 0 && t.peers[0].got.len() == 0
+        assert !std.sys.test_poll_registered(r.poll, 100)
+
+        rs_ready(mut r, [101], std.sys.ReadySet.of(.Writable), 15)?
+        r.dispatch_with(mut t, mut h, rs_now(15))?
+        assert t.peers[1].closed && t.peers[1].closes == 1 && t.peers[1].reads == 0 && t.peers[1].got.len() == 0
+        assert !std.sys.test_poll_registered(r.poll, 101)
+
+        r.begin_drain(mut t, 20, 5000)
+        assert t.peers[2].closed && t.peers[2].closes == 1 && t.peers[2].got.len() == 0 && r.is_drained()
+        assert !std.sys.test_poll_registered(r.poll, 102) && r.timers.next() is .None
+        r.close(mut t)
+    }
+}
+
+test "Reactor.close closes undrained pending detached descriptors" {
+    provide { std.sys.Poll.Test } {
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 4u64)?
+        r.detached.push(DetachedSlot { id: ConnId { slot: 0u32, gen: 1u32 }, fd: 100i32, buffered: std.bytes.Bytes.new() })
+        let t: RsNet = rs_net(1u64, 64u64)
+        r.close(mut t)
+        assert t.peers[0].closed && t.peers[0].closes == 1u64
+        assert rs_count_detached(r.take_detached()) == 0u64
+        // Repeating close must not double-close already-closed detached descriptors.
+        r.close(mut t)
+        assert t.peers[0].closes == 1u64
+
+        let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+        tail.push_str("abc")
+        let cid: ConnId = ConnId { slot: 2u32, gen: 7u32 }
+        let d: DetachedConn = DetachedConn { id: cid, fd: 42i32, buffered: move tail }
+        assert d.id() == cid && d.fd() == 42i32 && d.buffered_view() == b"abc"
+        let _ = DetachedConn.into_raw(move d)
+    }
+}
+
+priv layer RstFailRegisterPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sys.test_poller()
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if fd >= 100 { fail std.sys.io_of(std.os.EIO, "poll") }
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if fd >= 100 { fail std.sys.io_of(std.os.EIO, "poll") }
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+test "reactor_update_stream_config drains the closed slot when Poll.register fails for a paused stream" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(1, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        defer r.close(mut t)
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 1)?
+        let id: ConnId = h.subs[0]
+        let .Some(s) = get_sse_slot(r, 0u64) else {
+            fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot")
+        }
+        s.pause_reads = true
+        r.sse.insert(0u64, s)
+        // Drop the watch so reconfiguring the paused stream must call Poll.register, not Poll.modify.
+        std.sys.Poll.deregister(mut r.poll, 100)?
+        r.watched[0] = std.sys.Interest.empty()
+        provide { NoSocketTransport } {
+            provide { RstFailRegisterPoll } {
+                assert !reactor_update_stream_config(mut r, mut t, id, SseConfig {}, false, 20u64)
+            }
+        }
+        assert !r.is_stream_alive(id)
+        assert r.closed.len() == 0u64
+        assert r.open == 0u64 && r.free.len() == 1u64
+    }
+}
+
+test "paused SSE stream reconfig and discard retain STATE_WIPE_RX and clear rx" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(1, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 1)?
+        let id: ConnId = h.subs[0]
+        assert r.slot_kind[0] == KIND_SSE
+        let .Some(s0) = get_sse_slot(r, 0u64) else { fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot") }
+        s0.pause_reads = true
+        r.sse.insert(0u64, s0)
+        r.slots[0].conn.rx.push_str("pipelined-after-pause")
+        provide { NoSocketTransport } {
+            assert reactor_update_stream_config(mut r, mut t, id, SseConfig {}, false, 20u64)
+        }
+        assert wants_wipe_rx(r.slots[0].conn)
+        assert r.slots[0].conn.rx.len() == 0u64 && r.slots[0].conn.at == 0u64
+        let .Some(s1) = get_sse_slot(r, 0u64) else { fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot") }
+        assert !s1.pause_reads
+        t.peers[0].inbox.push_str("late-junk-bytes")
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 30)?
+        assert r.is_stream_alive(id) && wants_wipe_rx(r.slots[0].conn)
+        assert r.slots[0].conn.rx.len() == 0u64 && r.slots[0].conn.at == 0u64
+        r.slots[0].conn.rx.push_str("drained")
+        r.slots[0].conn.at = r.slots[0].conn.rx.len()
+        reactor_zeroize_drained_rx(mut r, 0u64)
+        assert r.slots[0].conn.rx.len() == 0u64 && wants_wipe_rx(r.slots[0].conn)
+        r.close(mut t)
+    }
+}
+
+test "sse_arm_close_after_flush marks and wipes a paused slot rx" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(1, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100], std.sys.ReadySet.of(.Readable), 1)?
+        let .Some(s0) = get_sse_slot(r, 0u64) else { fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot") }
+        s0.pause_reads = true
+        r.sse.insert(0u64, s0)
+        r.slots[0].conn.rx.push_str("pipelined-secret")
+        let .Some(s1) = get_sse_slot(r, 0u64) else { fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot") }
+        sse_arm_close_after_flush(mut r, 0u64, mut s1)
+        assert wants_wipe_rx(r.slots[0].conn)
+        assert r.slots[0].conn.rx.len() == 0u64 && r.slots[0].conn.at == 0u64
+        let .Some(s2) = get_sse_slot(r, 0u64) else { fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot") }
+        assert s2.close_after_flush && s2.pause_reads
+        r.close(mut t)
+    }
+}
+
+test "reactor_zeroize_drained_rx wipes drained HTTP rx and retains wipe while owed" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(1, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert r.slot_kind[0] == KIND_HTTP
+        r.slots[0].conn.rx.push_str("drained-secret")
+        r.slots[0].conn.at = r.slots[0].conn.rx.len()
+        mark_wipe_rx(mut r.slots[0].conn)
+        reactor_zeroize_drained_rx(mut r, 0u64)
+        assert r.slots[0].conn.rx.len() == 0u64 && r.slots[0].conn.at == 0u64
+        assert !wants_wipe_rx(r.slots[0].conn)
+        r.slots[0].conn.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        r.slots[0].conn.at = 0u64
+        mark_wipe_rx(mut r.slots[0].conn)
+        let expected = std.bytes.Bytes.new()
+        expected.push_bytes(r.slots[0].conn.rx.view_of())
+        reactor_zeroize_drained_rx(mut r, 0u64)
+        assert r.slots[0].conn.rx.len() == expected.len()
+        assert r.slots[0].conn.rx.view_of().eq(expected.view_of())
+        assert wants_wipe_rx(r.slots[0].conn)
+        r.slots[0].conn.at = r.slots[0].conn.rx.len()
+        reactor_zeroize_drained_rx(mut r, 0u64)
+        assert r.slots[0].conn.rx.len() == 0u64 && !wants_wipe_rx(r.slots[0].conn)
+        r.close(mut t)
+    }
+}
+
+test "finish_worker_keepalive_core clears wipe when drained and preserves owed pipelined bytes" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(2, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        t.peers[1].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r, mut t, mut h, [100, 101], std.sys.ReadySet.of(.Readable), 1)?
+        let id0: ConnId = h.subs[0]
+        let id1: ConnId = h.subs[1]
+        let .Some(sa) = get_sse_slot(r, 0u64) else { fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot") }
+        sa.pause_reads = true
+        r.sse.insert(0u64, sa)
+        let .Some(sb) = get_sse_slot(r, 1u64) else { fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot") }
+        sb.pause_reads = true
+        r.sse.insert(1u64, sb)
+        r.slots[1].conn.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        r.slots[1].conn.at = 0u64
+        let expected = std.bytes.Bytes.new()
+        expected.push_bytes(r.slots[1].conn.rx.view_of())
+        let reply: std.bytes.Bytes = rs_bytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        provide { NoSocketTransport } {
+            let _ = finish_worker_keepalive_core(mut r, mut t, id0, reply.view_of(), 10u64)
+        }
+        assert r.slot_kind[0] == KIND_HTTP
+        assert r.slots[0].conn.rx.len() == 0u64 && !wants_wipe_rx(r.slots[0].conn)
+        provide { NoSocketTransport } {
+            let _ = finish_worker_keepalive_core(mut r, mut t, id1, reply.view_of(), 11u64)
+        }
+        assert r.slot_kind[1] == KIND_HTTP
+        assert wants_wipe_rx(r.slots[1].conn)
+        assert r.slots[1].conn.rx.len() == expected.len()
+        assert r.slots[1].conn.rx.view_of().eq(expected.view_of())
+        r.slots[1].conn.at = r.slots[1].conn.rx.len()
+        reactor_zeroize_drained_rx(mut r, 1u64)
+        assert r.slots[1].conn.rx.len() == 0u64 && !wants_wipe_rx(r.slots[1].conn)
+        r.close(mut t)
+    }
+}
+
+test "release_with_reason and detach_slot wipe rx before pooling and reset slot wipe state" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(2, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        r.slots[0].conn.rx.reserve(SERVE_READ)
+        r.slots[0].conn.rx.push_str("release-secret")
+        mark_wipe_rx(mut r.slots[0].conn)
+        r.slots[1].conn.rx.reserve(SERVE_READ)
+        r.slots[1].conn.rx.push_str("headdetach-secret")
+        r.slots[1].conn.at = 4u64
+        r.slots[1].conn.enter_upgraded()
+        mark_wipe_rx(mut r.slots[1].conn)
+        let expected = rs_bytes("detach-secret")
+        provide { NoSocketTransport } {
+            release_with_reason(mut r, mut t, 0u64, StreamCloseReason.Shutdown)
+            detach_slot(mut r, mut t, 1u64)
+        }
+        assert t.peers[0].closed && r.slots[0].state is SlotState.Free
+        assert r.slots[0].conn.rx.len() == 0u64 && !wants_wipe_rx(r.slots[0].conn)
+        assert r.slots[1].state is SlotState.Free
+        assert r.slots[1].conn.rx.len() == 0u64 && !wants_wipe_rx(r.slots[1].conn)
+        assert r.rx_pool.len() == 2u64
+        for i in 0..2 { assert r.rx_pool[i].len() == 0u64 }
+        assert r.detached.len() == 1u64 && r.detached[0].buffered.len() == expected.len()
+        assert r.detached[0].buffered.view_of().eq(expected.view_of())
+        r.close(mut t)
+    }
+}
+
+test "ready_before wipe-aware non-live read bounds flagged rx growth and sse discards without growth" {
+    provide { std.sys.Poll.Test } {
+        let t = rs_net(1, 1 << 20)
+        let h = RsHandler {}
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_turn(mut r, mut t, mut h, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert r.slot_kind[0] == KIND_HTTP
+        r.slots[0].conn.rx.reserve(64u64)
+        r.slots[0].conn.rx.push_str("partial")
+        mark_wipe_rx(mut r.slots[0].conn)
+        let chunk: str = std.text.repeat("x", 5000)
+        t.peers[0].inbox.push_str(chunk)
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("partial")
+        expected.push_str(chunk)
+        provide { NoSocketTransport } {
+            let _ = ready_before(mut r, mut t, 0u64, false, rs_now(10))
+        }
+        assert wants_wipe_rx(r.slots[0].conn)
+        assert r.slots[0].conn.rx.cap() == 5007u64
+        assert r.slots[0].conn.rx.len() == expected.len()
+        assert r.slots[0].conn.rx.view_of().eq(expected.view_of())
+        r.close(mut t)
+
+        let t2 = rs_net(1, 1 << 20)
+        let h2 = RsHandler {}
+        let r2: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_turn(mut r2, mut t2, mut h2, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t2.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r2, mut t2, mut h2, [100], std.sys.ReadySet.of(.Readable), 1)?
+        assert r2.slot_kind[0] == KIND_SSE
+        let .Some(s0) = get_sse_slot(r2, 0u64) else { fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot") }
+        s0.pause_reads = true
+        s0.close_after_flush = true
+        r2.sse.insert(0u64, s0)
+        r2.slots[0].conn.rx = std.bytes.Bytes.new()
+        r2.slots[0].conn.rx.reserve(64u64)
+        r2.slots[0].conn.at = 0u64
+        assert r2.slots[0].conn.rx.cap() == 64u64 && r2.slots[0].conn.rx.len() == 0u64
+        mark_wipe_rx(mut r2.slots[0].conn)
+        r2.slots[0].conn.tx.push_str("pending")
+        t2.peers[0].inbox.push_str(std.text.repeat("y", 5000))
+        let reads_before: u64 = t2.peers[0].reads
+        rs_turn(mut r2, mut t2, mut h2, [100], std.sys.ReadySet.of(.Readable), 10)?
+        assert t2.peers[0].reads > reads_before
+        assert t2.peers[0].inbox.len() == 0u64
+        assert r2.slot_kind[0] == KIND_SSE
+        assert wants_wipe_rx(r2.slots[0].conn)
+        assert r2.slots[0].conn.rx.len() == 0u64
+        assert r2.slots[0].conn.rx.cap() == 64u64
+        r2.close(mut t2)
+    }
+}
+
+priv layer RsOffloadOps: ServiceDispatchOps {
+    fn is_stream() -> bool { true }
+    fn gate_active() -> bool { false }
+    fn check_head(_id: ConnId, _req: Request, _date: [u8], _head_only: bool, _now_ms: u64, _body_plan: BodyPlan, mut _tx: std.bytes.Bytes) -> Option<bool> {
+        Option.Some(true)
+    }
+    fn answer_app(_router: Router, mut _req: Request, _date: [u8], mut _tx: std.bytes.Bytes) -> bool { false }
+    fn answer_stream(_id: ConnId, _router: Router, mut _req: Request, date: [u8], close: bool, _now_ms: u64, _body_plan: BodyPlan, mut tx: std.bytes.Bytes) -> StreamAction {
+        write_bytes_response(mut tx, 200u16, "text/plain", b"ok", date, close)
+        StreamAction.Respond
+    }
+    fn deliver(mut _r: Reactor) -> Vec<DetachedConn> { Vec.new_linear<DetachedConn>() }
+    fn offloads(_body_plan: BodyPlan) -> bool { true }
+}
+
+test "pipelined offload copy on Respond does not leak into the kept connection" {
+    provide { std.sys.Poll.Test, RsUpgradeSvc } {
+        let router: Router = must_compile_app()
+        let t = rs_net(1, 1 << 20)
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 8)?
+        rs_ready(mut r, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        provide { NoSocketTransport, RsOffloadOps } {
+            dispatch_service_core(mut r, mut t, router, rs_now(0))?
+        }
+        t.peers[0].inbox.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_ready(mut r, [100], std.sys.ReadySet.of(.Readable), 10)?
+        provide { NoSocketTransport, RsOffloadOps } {
+            dispatch_service_core(mut r, mut t, router, rs_now(10))?
+        }
+        let got: str = rs_text(t.peers[0].got)
+        assert got.split("HTTP/1.1 200 OK\r\n").len() == 3u64
+        assert got.split("\r\n\r\nok").len() == 3u64
+        assert !t.peers[0].closed && r.open == 1u64
+        assert !wants_wipe_rx(r.slots[0].conn) && r.slots[0].conn.rx.len() == 0u64
+        t.peers[0].inbox.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_ready(mut r, [100], std.sys.ReadySet.of(.Readable), 20)?
+        provide { NoSocketTransport, RsOffloadOps } {
+            dispatch_service_core(mut r, mut t, router, rs_now(20))?
+        }
+        assert rs_text(t.peers[0].got).split("HTTP/1.1 200 OK\r\n").len() == 4u64
+        r.close(mut t)
+    }
+}
+

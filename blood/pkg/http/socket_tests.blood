@@ -1,0 +1,1154 @@
+/// Unit and loopback (plain + TLS 1.3) tests for `http.Socket`.
+namespace http
+
+priv enum MockRecvStep {
+    Data { bytes: Vec<u8>, advance_ns: u64 },
+    WouldBlock { advance_ns: u64 },
+    RawEagain { advance_ns: u64 },
+    Eintr { advance_ns: u64 },
+    Eof,
+    Reset,
+}
+
+@derive(Copy)
+priv enum MockSendStep {
+    Wrote { n: u64, advance_ns: u64 },
+    WouldBlock { advance_ns: u64 },
+    Eintr { advance_ns: u64 },
+    BrokenPipe,
+}
+
+@derive(Copy)
+priv enum MockPollStep {
+    Ready { n: u64, advance_ns: u64 },
+    Eintr { advance_ns: u64 },
+    FailInvalid,
+}
+
+priv struct MockSockState {
+    now_ns: u64 = 1_000,
+    recv_steps: Vec<MockRecvStep> = [],
+    recv_at: u64 = 0,
+    recv_calls: u64 = 0,
+    send_steps: Vec<MockSendStep> = [],
+    send_at: u64 = 0,
+    send_calls: u64 = 0,
+    sent: Vec<u8> = [],
+    poll_steps: Vec<MockPollStep> = [],
+    poll_at: u64 = 0,
+    poll_wait_calls: u64 = 0,
+    poll_modify_calls: u64 = 0,
+    poll_open_calls: u64 = 0,
+    poll_close_calls: u64 = 0,
+    fd_close_calls: u64 = 0,
+    nonblocking_calls: u64 = 0,
+    fail_nonblocking: bool = false,
+    fail_poll_open: bool = false,
+    fail_poll_register: bool = false,
+    last_timeout: Option<Option<u64>> = .None,
+}
+
+priv shareable service MockSockCtl {
+    fn reset(now_ns: u64);
+    fn set_now(now_ns: u64);
+    fn push_recv(move step: MockRecvStep);
+    fn push_send(step: MockSendStep);
+    fn push_poll(step: MockPollStep);
+    fn set_setup_failures(nb: bool, open: bool, reg: bool);
+    fn now() -> u64;
+    fn on_nonblocking() fails { std.sys.IoError };
+    fn on_fd_close();
+    fn on_poll_open() fails { std.sys.IoError };
+    fn on_poll_register() fails { std.sys.IoError };
+    fn on_poll_modify();
+    fn on_poll_wait(timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError };
+    fn on_poll_close();
+    fn on_recv(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+    fn on_send(tx: [u8]) -> u64 fails { std.sys.IoError };
+    fn recv_calls() -> u64;
+    fn send_calls() -> u64;
+    fn poll_wait_calls() -> u64;
+    fn poll_modify_calls() -> u64;
+    fn poll_close_calls() -> u64;
+    fn fd_close_calls() -> u64;
+    fn nonblocking_calls() -> u64;
+    fn sent_bytes() -> Vec<u8>;
+    fn last_timeout() -> Option<Option<u64>>;
+    fn clear_counts();
+}
+
+priv fn mock_sock_release(move s: std.sync.Shared<std.sync.Mutex<MockSockState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn mock_sock_push_str_recv(s: str, advance_ns: u64) needs { MockSockCtl } {
+    MockSockCtl.push_recv(move MockRecvStep.Data { bytes: std.slice.to_vec(s), advance_ns })
+}
+
+priv layer MockSockCtlMem: MockSockCtl {
+    let state: std.sync.Shared<std.sync.Mutex<MockSockState>> = std.sync.Shared.new_mutex<MockSockState>(MockSockState {})
+    defer mock_sock_release(state)
+
+    fn reset(now_ns: u64) {
+        std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+            st.now_ns = now_ns
+            st.recv_steps.clear()
+            st.recv_at = 0
+            st.recv_calls = 0
+            st.send_steps.clear()
+            st.send_at = 0
+            st.send_calls = 0
+            st.sent.clear()
+            st.poll_steps.clear()
+            st.poll_at = 0
+            st.poll_wait_calls = 0
+            st.poll_modify_calls = 0
+            st.poll_open_calls = 0
+            st.poll_close_calls = 0
+            st.fd_close_calls = 0
+            st.nonblocking_calls = 0
+            st.fail_nonblocking = false
+            st.fail_poll_open = false
+            st.fail_poll_register = false
+            st.last_timeout = .None
+        })
+    }
+    fn set_now(now_ns: u64) {
+        std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| { st.now_ns = now_ns })
+    }
+    fn push_recv(move step: MockRecvStep) {
+        std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| { st.recv_steps.push(move step) })
+    }
+    fn push_send(step: MockSendStep) {
+        std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| { st.send_steps.push(step) })
+    }
+    fn push_poll(step: MockPollStep) {
+        std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| { st.poll_steps.push(step) })
+    }
+    fn set_setup_failures(nb: bool, open: bool, reg: bool) {
+        std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+            st.fail_nonblocking = nb
+            st.fail_poll_open = open
+            st.fail_poll_register = reg
+        })
+    }
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex<MockSockState, u64>(state, |mut st: MockSockState| { st.now_ns })
+    }
+    fn on_nonblocking() fails { std.sys.IoError } {
+        let bad: bool = std.sync.Shared.with_mutex<MockSockState, bool>(state, |mut st: MockSockState| {
+            st.nonblocking_calls += 1
+            st.fail_nonblocking
+        })
+        if bad { fail std.sys.io(std.sys.IoKind.Invalid, "mock nonblocking") }
+    }
+    fn on_fd_close() {
+        std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| { st.fd_close_calls += 1 })
+    }
+    fn on_poll_open() fails { std.sys.IoError } {
+        let bad: bool = std.sync.Shared.with_mutex<MockSockState, bool>(state, |mut st: MockSockState| {
+            st.poll_open_calls += 1
+            st.fail_poll_open
+        })
+        if bad { fail std.sys.io(std.sys.IoKind.Invalid, "mock poll open") }
+    }
+    fn on_poll_register() fails { std.sys.IoError } {
+        let bad: bool = std.sync.Shared.with_mutex<MockSockState, bool>(state, |mut st: MockSockState| {
+            st.fail_poll_register
+        })
+        if bad { fail std.sys.io(std.sys.IoKind.Denied, "mock poll register") }
+    }
+    fn on_poll_modify() {
+        std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| { st.poll_modify_calls += 1 })
+    }
+    fn on_poll_wait(timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let step: MockPollStep = std.sync.Shared.with_mutex<MockSockState, MockPollStep>(state, |mut st: MockSockState| {
+            st.poll_wait_calls += 1
+            st.last_timeout = .Some(timeout_ns)
+            if st.poll_at < st.poll_steps.len() {
+                let s = st.poll_steps[st.poll_at]
+                st.poll_at += 1
+                s
+            } else {
+                MockPollStep.Ready { n: 1, advance_ns: 0 }
+            }
+        })
+        match step {
+            .Ready { n, advance_ns } => {
+                if advance_ns > 0 {
+                    std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                n
+            },
+            .Eintr { advance_ns } => {
+                if advance_ns > 0 {
+                    std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                fail std.sys.io_of(std.os.EINTR, "mock poll eintr")
+            },
+            .FailInvalid => fail std.sys.io(std.sys.IoKind.Invalid, "mock poll fail"),
+        }
+    }
+    fn on_poll_close() {
+        std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| { st.poll_close_calls += 1 })
+    }
+    fn on_recv(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let step: MockRecvStep = std.sync.Shared.with_mutex<MockSockState, MockRecvStep>(state, |mut st: MockSockState| {
+            st.recv_calls += 1
+            if st.recv_at < st.recv_steps.len() {
+                let idx = st.recv_at
+                st.recv_at += 1
+                std.mem.replace(mut st.recv_steps[idx], MockRecvStep.Eof)
+            } else {
+                MockRecvStep.Eof
+            }
+        })
+        match move step {
+            .Data { bytes, advance_ns } => {
+                if advance_ns > 0 {
+                    std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                into.push_bytes(bytes.view_of())
+                bytes.len()
+            },
+            .WouldBlock { advance_ns } => {
+                if advance_ns > 0 {
+                    std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                fail std.sys.io(std.sys.IoKind.WouldBlock, "mock wouldblock")
+            },
+            .RawEagain { advance_ns } => {
+                if advance_ns > 0 {
+                    std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                fail std.sys.io(std.sys.IoKind.Other { code: std.os.EAGAIN }, "mock raw eagain")
+            },
+            .Eintr { advance_ns } => {
+                if advance_ns > 0 {
+                    std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                fail std.sys.io_of(std.os.EINTR, "mock recv eintr")
+            },
+            .Eof => 0,
+            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
+        }
+    }
+    fn on_send(tx: [u8]) -> u64 fails { std.sys.IoError } {
+        let step: MockSendStep = std.sync.Shared.with_mutex<MockSockState, MockSendStep>(state, |mut st: MockSockState| {
+            st.send_calls += 1
+            if st.send_at < st.send_steps.len() {
+                let s = st.send_steps[st.send_at]
+                st.send_at += 1
+                s
+            } else {
+                MockSendStep.Wrote { n: tx.len(), advance_ns: 0 }
+            }
+        })
+        match step {
+            .Wrote { n, advance_ns } => {
+                let take = std.num.min<u64>(n, tx.len())
+                std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+                    if take > 0 { st.sent.push_bytes(tx[0..take]) }
+                    if advance_ns > 0 { st.now_ns = sat_add_u64(st.now_ns, advance_ns) }
+                })
+                take
+            },
+            .WouldBlock { advance_ns } => {
+                if advance_ns > 0 {
+                    std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                fail std.sys.io(std.sys.IoKind.WouldBlock, "mock send wouldblock")
+            },
+            .Eintr { advance_ns } => {
+                if advance_ns > 0 {
+                    std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                fail std.sys.io_of(std.os.EINTR, "mock send eintr")
+            },
+            .BrokenPipe => fail std.sys.io(std.sys.IoKind.BrokenPipe, "mock epipe"),
+        }
+    }
+    fn recv_calls() -> u64 { std.sync.Shared.with_mutex<MockSockState, u64>(state, |mut st: MockSockState| { st.recv_calls }) }
+    fn send_calls() -> u64 { std.sync.Shared.with_mutex<MockSockState, u64>(state, |mut st: MockSockState| { st.send_calls }) }
+    fn poll_wait_calls() -> u64 { std.sync.Shared.with_mutex<MockSockState, u64>(state, |mut st: MockSockState| { st.poll_wait_calls }) }
+    fn poll_modify_calls() -> u64 { std.sync.Shared.with_mutex<MockSockState, u64>(state, |mut st: MockSockState| { st.poll_modify_calls }) }
+    fn poll_close_calls() -> u64 { std.sync.Shared.with_mutex<MockSockState, u64>(state, |mut st: MockSockState| { st.poll_close_calls }) }
+    fn fd_close_calls() -> u64 { std.sync.Shared.with_mutex<MockSockState, u64>(state, |mut st: MockSockState| { st.fd_close_calls }) }
+    fn nonblocking_calls() -> u64 { std.sync.Shared.with_mutex<MockSockState, u64>(state, |mut st: MockSockState| { st.nonblocking_calls }) }
+    fn sent_bytes() -> Vec<u8> { std.sync.Shared.with_mutex<MockSockState, Vec<u8>>(state, |mut st: MockSockState| { st.sent.clone() }) }
+    fn last_timeout() -> Option<Option<u64>> { std.sync.Shared.with_mutex<MockSockState, Option<Option<u64>>>(state, |mut st: MockSockState| { st.last_timeout }) }
+    fn clear_counts() {
+        std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| {
+            st.recv_calls = 0
+            st.send_calls = 0
+            st.poll_wait_calls = 0
+            st.poll_modify_calls = 0
+        })
+    }
+}
+
+priv layer MockSockClock: std.sys.Clock needs { MockSockCtl } {
+    fn now() -> u64 { MockSockCtl.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer MockSockPoll: std.sys.Poll needs { MockSockCtl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        MockSockCtl.on_poll_open()?
+        std.sys.test_poller()
+    }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {
+        MockSockCtl.on_poll_register()?
+    }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {
+        MockSockCtl.on_poll_modify()
+    }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } { () }
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        MockSockCtl.on_poll_wait(timeout_ns)?
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {
+        MockSockCtl.on_poll_close()
+    }
+}
+
+priv layer MockSockNet: std.sys.Net needs { MockSockCtl } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(42) }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { MockSockCtl.on_nonblocking()? }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { () }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        MockSockCtl.on_send(tx.view_range(from, tx.len()))?
+    }
+    fn send_vectored2(_fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { a.len + b.len }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, _spare: u64) -> u64 fails { std.sys.IoError } {
+        MockSockCtl.on_recv(mut into)?
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        MockSockCtl.on_fd_close()
+    }
+}
+
+priv fn open_mock_socket() -> http.Socket needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    http.Socket.from_fd(std.os.from_raw(42))?
+}
+
+test "socket read handles partial chunks, WouldBlock, raw EAGAIN, EINTR, and EOF" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            MockSockCtl.push_poll(MockPollStep.Eintr { advance_ns: 10 })
+            MockSockCtl.push_poll(MockPollStep.Ready { n: 0, advance_ns: 10 })
+            MockSockCtl.push_recv(move MockRecvStep.WouldBlock { advance_ns: 10 })
+            MockSockCtl.push_recv(move MockRecvStep.RawEagain { advance_ns: 10 })
+            MockSockCtl.push_recv(move MockRecvStep.Eintr { advance_ns: 10 })
+            mock_sock_push_str_recv("hel", 10)
+            MockSockCtl.push_recv(move MockRecvStep.WouldBlock { advance_ns: 10 })
+            mock_sock_push_str_recv("lo", 10)
+            MockSockCtl.push_recv(move MockRecvStep.Eof)
+
+            let s = open_mock_socket()?
+            defer s.close()
+            assert !s.is_tls()
+            assert s.alpn() is .None
+            assert MockSockCtl.nonblocking_calls() == 1
+
+            let dst = std.bytes.Bytes.new()
+            assert s.read(mut dst, 16, 10_000)? == 3
+            assert std.bytes.eq(dst.view_of(), b"hel")
+            assert s.read(mut dst, 16, 10_000)? == 2
+            assert std.bytes.eq(dst.view_of(), b"hello")
+            assert s.read(mut dst, 16, 10_000)? == 0
+
+            // Once EOF is observed, later reads return 0 without calling Net.recv again.
+            MockSockCtl.clear_counts()
+            assert s.read(mut dst, 16, 10_000)? == 0
+            assert MockSockCtl.recv_calls() == 0
+            assert MockSockCtl.poll_wait_calls() == 0
+        }
+    }
+}
+
+test "socket preserves leftover buffered bytes across interleaved read and read_line" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            mock_sock_push_str_recv("alpha\r\nbeta\ngamma-tail", 0)
+            MockSockCtl.push_recv(move MockRecvStep.Eof)
+
+            let s = open_mock_socket()?
+            defer s.close()
+            let dst = std.bytes.Bytes.new()
+            assert s.read(mut dst, 2, 10_000)? == 2
+            assert std.bytes.eq(dst.view_of(), b"al")
+            assert s.buffered() == 20
+
+            // Complete buffered lines and reads satisfy even when now >= deadline without I/O.
+            MockSockCtl.clear_counts()
+            assert s.read_line(16, 0)? == .Some(std.slice.to_vec("pha"))
+            assert s.read_line_str(16, 500)? == .Some("beta")
+            dst.clear()
+            assert s.read(mut dst, 5, 1_000)? == 5
+            assert std.bytes.eq(dst.view_of(), b"gamma")
+            assert s.buffered() == 5
+            assert MockSockCtl.recv_calls() == 0
+            assert MockSockCtl.poll_wait_calls() == 0
+
+            assert s.read_line_str(16, 10_000)? == .Some("-tail")
+            assert s.buffered() == 0
+            assert s.read_line(16, 10_000)? is .None
+            assert s.read(mut dst, 8, 10_000)? == 0
+        }
+    }
+}
+
+test "socket read_line handles LF, CRLF, split CRLF, lone CR, empty lines, and EOF partial line" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            mock_sock_push_str_recv("on", 0)
+            mock_sock_push_str_recv("e\ntwo\r", 0)
+            mock_sock_push_str_recv("\nthree\rfour\r\n\n\r", 0)
+            mock_sock_push_str_recv("\nlast\r", 0)
+            MockSockCtl.push_recv(move MockRecvStep.Eof)
+
+            let s = open_mock_socket()?
+            defer s.close()
+            assert s.read_line_str(64, 10_000)? == .Some("one")
+            assert s.read_line_str(64, 10_000)? == .Some("two")
+            assert s.read_line_str(64, 10_000)? == .Some("three\rfour")
+            assert s.read_line_str(64, 10_000)? == .Some("")
+            assert s.read_line_str(64, 10_000)? == .Some("")
+            assert s.read_line_str(64, 10_000)? == .Some("last")
+            assert s.read_line_str(64, 10_000)? is .None
+        }
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            mock_sock_push_str_recv("tail", 0)
+            MockSockCtl.push_recv(move MockRecvStep.Eof)
+            let s = open_mock_socket()?
+            defer s.close()
+            assert s.read_line_str(64, 10_000)? == .Some("tail")
+            assert s.read_line_str(64, 10_000)? is .None
+        }
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            MockSockCtl.push_recv(move MockRecvStep.Eof)
+            let s = open_mock_socket()?
+            defer s.close()
+            assert s.read_line(64, 10_000)? is .None
+        }
+    }
+}
+
+test "socket read_line enforces max_bytes without dropping buffered bytes or overflowing" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            mock_sock_push_str_recv("abcd\nabcd\r\nabcd\r", 0)
+            mock_sock_push_str_recv("\n\n\r\nabcde\nrest", 0)
+            MockSockCtl.push_recv(move MockRecvStep.Eof)
+
+            let s = open_mock_socket()?
+            defer s.close()
+            assert s.read_line_str(4, 10_000)? == .Some("abcd")
+            assert s.read_line_str(4, 10_000)? == .Some("abcd")
+            assert s.read_line_str(4, 10_000)? == .Some("abcd")
+            assert s.read_line_str(0, 10_000)? == .Some("")
+            assert s.read_line_str(0, 10_000)? == .Some("")
+
+            let too_long: bool = try {
+                let _ = s.read_line(4, 10_000)?
+                false
+            } catch {
+                std.io.TooLong { max } => max == 4,
+                _ => ?,
+            }
+            assert too_long
+            // Buffered bytes stay intact: retry with larger cap succeeds and preserves trailing bytes.
+            assert s.read_line_str(5, 10_000)? == .Some("abcde")
+            let eof_long: bool = try {
+                let _ = s.read_line(3, 10_000)?
+                false
+            } catch {
+                std.io.TooLong { max } => max == 3,
+                _ => ?,
+            }
+            assert eof_long
+            assert s.read_line_str(std.u64.MAX, 10_000)? == .Some("rest")
+        }
+        // Newline-free overlong input fails immediately after one recv without reading again.
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            mock_sock_push_str_recv("abcdx", 0)
+            mock_sock_push_str_recv("should-not-be-read", 0)
+            let s = open_mock_socket()?
+            defer s.close()
+            let failed: bool = try {
+                let _ = s.read_line(4, 10_000)?
+                false
+            } catch {
+                std.io.TooLong { max } => max == 4,
+                _ => ?,
+            }
+            assert failed
+            assert MockSockCtl.recv_calls() == 1
+            let dst = std.bytes.Bytes.new()
+            assert s.read(mut dst, 16, 10_000)? == 5
+            assert std.bytes.eq(dst.view_of(), b"abcdx")
+            assert MockSockCtl.recv_calls() == 1
+        }
+        // Trailing CR at max_bytes + 1 waits for the next byte and rejects non-LF.
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            mock_sock_push_str_recv("abcd\r", 0)
+            mock_sock_push_str_recv("x\n", 0)
+            let s = open_mock_socket()?
+            defer s.close()
+            let failed: bool = try {
+                let _ = s.read_line(4, 10_000)?
+                false
+            } catch {
+                std.io.TooLong { max } => max == 4,
+                _ => ?,
+            }
+            assert failed
+            assert s.read_line_str(6, 10_000)? == .Some("abcd\rx")
+        }
+        // max_bytes == 0 rejects non-CR single byte immediately.
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            mock_sock_push_str_recv("a", 0)
+            let s = open_mock_socket()?
+            defer s.close()
+            let failed: bool = try {
+                let _ = s.read_line(0, 10_000)?
+                false
+            } catch {
+                std.io.TooLong { max } => max == 0,
+                _ => ?,
+            }
+            assert failed
+        }
+    }
+}
+
+test "socket read_line is binary-safe and read_line_str validates UTF-8" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            MockSockCtl.push_recv(move MockRecvStep.Data { bytes: [99u8, 97, 102, 0xc3], advance_ns: 0 })
+            MockSockCtl.push_recv(move MockRecvStep.Data { bytes: [0xa9u8, 0x0a, 0x00, 0x80, 0xff, 0x41, 0x0a], advance_ns: 0 })
+            MockSockCtl.push_recv(move MockRecvStep.Data { bytes: [0x61u8, 0xff, 0x0a, 111, 107, 0x0a], advance_ns: 0 })
+
+            let s = open_mock_socket()?
+            defer s.close()
+            assert s.read_line_str(64, 10_000)? == .Some("caf\u{00e9}")
+            assert s.read_line(64, 10_000)? == .Some([0x00u8, 0x80, 0xff, 0x41])
+            let bad_utf8: bool = try {
+                let _ = s.read_line_str(64, 10_000)?
+                false
+            } catch {
+                std.Malformed { at } => at == 1,
+                _ => ?,
+            }
+            assert bad_utf8
+            assert s.read_line_str(64, 10_000)? == .Some("ok")
+        }
+    }
+}
+
+test "socket write_all handles partial writes, retries, zero-length, large slices, and BrokenPipe" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            let s = open_mock_socket()?
+            defer s.close()
+
+            // Zero-length write performs no I/O even when deadline == 0.
+            MockSockCtl.clear_counts()
+            s.write_all(b"", 0)?
+            s.flush(0)?
+            assert MockSockCtl.poll_modify_calls() == 0
+            assert MockSockCtl.poll_wait_calls() == 0
+            assert MockSockCtl.send_calls() == 0
+
+            MockSockCtl.push_poll(MockPollStep.Eintr { advance_ns: 10 })
+            MockSockCtl.push_send(MockSendStep.WouldBlock { advance_ns: 10 })
+            MockSockCtl.push_send(MockSendStep.Eintr { advance_ns: 10 })
+            MockSockCtl.push_send(MockSendStep.Wrote { n: 2, advance_ns: 10 })
+            MockSockCtl.push_send(MockSendStep.WouldBlock { advance_ns: 10 })
+            MockSockCtl.push_send(MockSendStep.Wrote { n: 1, advance_ns: 10 })
+            MockSockCtl.push_send(MockSendStep.Wrote { n: 3, advance_ns: 10 })
+            s.write_all(b"abcdef", 10_000)?
+            assert MockSockCtl.sent_bytes() == std.slice.to_vec("abcdef")
+
+            // Zero-progress write fails BrokenPipe.
+            MockSockCtl.push_send(MockSendStep.Wrote { n: 0, advance_ns: 0 })
+            let short_err: bool = try {
+                s.write_all(b"x", 10_000)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.BrokenPipe,
+                _ => ?,
+            }
+            assert short_err
+
+            // Large write (> 64 KiB) chunks across the scratch buffer cleanly.
+            MockSockCtl.reset(1_000)
+            let big = Vec.with_capacity<u8>(70_000)
+            for i in 0..70_000u64 { big.push((i % 251).to_u8()) }
+            s.write_all(big.view_of(), 10_000)?
+            assert MockSockCtl.sent_bytes() == big
+        }
+    }
+}
+
+test "socket enforces strict deadlines before and mid-read/write without underflow or overflow" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(0)
+            let s = open_mock_socket()?
+            defer s.close()
+            let dst = std.bytes.Bytes.new()
+
+            // max_bytes == 0 does no I/O.
+            assert s.read(mut dst, 0, 0)? == 0
+            assert MockSockCtl.poll_modify_calls() == 0 && MockSockCtl.recv_calls() == 0
+
+            // now == 0, deadline == 0 -> TimedOut with zero poll/net calls (no underflow).
+            let r0: bool = try { let _ = s.read(mut dst, 8, 0)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            let w0: bool = try { s.write_all(b"a", 0)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            assert r0 && w0
+            assert MockSockCtl.poll_modify_calls() == 0 && MockSockCtl.poll_wait_calls() == 0 && MockSockCtl.recv_calls() == 0 && MockSockCtl.send_calls() == 0
+
+            // now > deadline -> TimedOut with zero poll/net calls.
+            MockSockCtl.set_now(1_000)
+            let r1: bool = try { let _ = s.read(mut dst, 8, 100)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            let l1: bool = try { let _ = s.read_line(8, 1_000)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            let w1: bool = try { s.write_all(b"a", 999)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            assert r1 && l1 && w1
+            assert MockSockCtl.poll_modify_calls() == 0 && MockSockCtl.poll_wait_calls() == 0
+
+            // Mid-read_line timeout preserves partial buffered bytes for the next call.
+            mock_sock_push_str_recv("par", 100)
+            mock_sock_push_str_recv("t\n", 0)
+            let mid_r: bool = try { let _ = s.read_line(16, 1_050)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            assert mid_r
+            assert s.buffered() == 3
+            assert s.read_line_str(16, 2_000)? == .Some("part")
+
+            // Mid-write_all timeout stops after the partial write without sending the remainder.
+            MockSockCtl.reset(1_000)
+            MockSockCtl.push_send(MockSendStep.Wrote { n: 2, advance_ns: 60 })
+            let mid_w: bool = try { s.write_all(b"abcdef", 1_050)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            assert mid_w
+            assert MockSockCtl.sent_bytes() == std.slice.to_vec("ab")
+
+            // u64.MAX disables the deadline (timeout_ns == None); u64.MAX - 1 clamps to FETCH_WAIT_SLICE_NS.
+            MockSockCtl.reset(100)
+            mock_sock_push_str_recv("x", 0)
+            mock_sock_push_str_recv("y", 0)
+            assert s.read(mut dst, 1, std.u64.MAX)? == 1
+            assert MockSockCtl.last_timeout() == .Some(.None)
+            assert s.read(mut dst, 1, std.u64.MAX - 1)? == 1
+            assert MockSockCtl.last_timeout() == .Some(.Some(FETCH_WAIT_SLICE_NS))
+            assert http.read_deadline(std.u64.MAX - 10, 5_000) == std.u64.MAX
+        }
+    }
+}
+
+priv fn sock_test_tls_client_session() -> tls.Session
+    fails { tls.CertWriteError, tls.ServerConfigError, tls.CertRejected, tls.Error, tls.BadServerName } {
+    let srv = sock_test_server([], 7)?
+    defer srv.close()
+    let roots = tls.TrustStore.new()
+    let root = sock_test_root()?
+    roots.insert_der(root.view_of())?
+    let cfg = tls.ClientConfig {
+        server_name: tls.ServerName.parse("127.0.0.1")?,
+        roots,
+        alpn: [],
+    }
+    let now = std.time.Timestamp { ns: 1_750_000_000i64 * 1_000_000_000i64 }
+    let c_rx = std.bytes.Bytes.new()
+    let c_tx = std.bytes.Bytes.new()
+    let chs: tls.TlsHandshake = match tls.TlsHandshake.client(move cfg, sock_test_key(10), now).step(mut c_rx, mut c_tx)? {
+        .NeedMore { hs } => hs,
+        .Established { session, .. } => return session,
+    }
+    let srv_res: Result<(), tls.Error> = try {
+        match srv.handshake(sock_test_key(11)).step(mut c_tx, mut c_rx)? {
+            .NeedMore { hs } => { let _ = hs.abort() },
+            .Established { session, .. } => session.abort(),
+        }
+        .Ok(())
+    } catch { err => .Err(err) }
+    if srv_res is .Err(err) {
+        let _ = chs.abort()
+        fail err
+    }
+    c_tx.clear()
+    match chs.step(mut c_rx, mut c_tx)? {
+        .Established { session, .. } => session,
+        .NeedMore { hs } => fail tls.Error.Truncated { at: hs.abort() },
+    }
+}
+
+test "socket rejects late poll wakeup at or after deadline without issuing I/O" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            let s = open_mock_socket()?
+            defer s.close()
+            let dst = std.bytes.Bytes.new()
+
+            // Exact deadline (1_000 + 50 == 1_050): read times out without calling Net.recv.
+            mock_sock_push_str_recv("late", 0)
+            MockSockCtl.push_poll(MockPollStep.Ready { n: 1, advance_ns: 50 })
+            let r_eq: bool = try { let _ = s.read(mut dst, 8, 1_050)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            assert r_eq && MockSockCtl.poll_wait_calls() == 1 && MockSockCtl.recv_calls() == 0 && dst.len() == 0
+
+            // Past deadline (1_000 + 80 > 1_050): read_line times out without calling Net.recv.
+            MockSockCtl.reset(1_000)
+            mock_sock_push_str_recv("late\n", 0)
+            MockSockCtl.push_poll(MockPollStep.Ready { n: 1, advance_ns: 80 })
+            let l_gt: bool = try { let _ = s.read_line(16, 1_050)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            assert l_gt && MockSockCtl.poll_wait_calls() == 1 && MockSockCtl.recv_calls() == 0
+
+            // Exact deadline on write_all: times out without calling Net.send.
+            MockSockCtl.reset(1_000)
+            MockSockCtl.push_poll(MockPollStep.Ready { n: 1, advance_ns: 50 })
+            let w_eq: bool = try { s.write_all(b"late", 1_050)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            assert w_eq && MockSockCtl.poll_wait_calls() == 1 && MockSockCtl.send_calls() == 0 && MockSockCtl.sent_bytes().len() == 0
+
+            // Past deadline on TLS flush with queued ciphertext: times out without calling Net.send.
+            MockSockCtl.reset(1_000)
+            let session = sock_test_tls_client_session()?
+            let wire = tls.io.Wire.new(std.os.from_raw(45))
+            wire.queue_write(b"queued-ciphertext")
+            let ts = http.Socket.from_tls(tls.io.Stream.from_session(move wire, move session, .None))?
+            defer ts.close_before(0)
+            MockSockCtl.push_poll(MockPollStep.Ready { n: 1, advance_ns: 60 })
+            let f_gt: bool = try { ts.flush(1_050)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+            assert f_gt && MockSockCtl.poll_wait_calls() == 1 && MockSockCtl.send_calls() == 0 && MockSockCtl.sent_bytes().len() == 0
+
+            // Waking just before deadline (1_000 + 49 < 1_050) still issues the read, write, and flush.
+            MockSockCtl.reset(1_000)
+            mock_sock_push_str_recv("ok", 0)
+            MockSockCtl.push_poll(MockPollStep.Ready { n: 1, advance_ns: 49 })
+            assert s.read(mut dst, 8, 1_050)? == 2
+            assert MockSockCtl.recv_calls() == 1
+            MockSockCtl.reset(1_000)
+            MockSockCtl.push_poll(MockPollStep.Ready { n: 1, advance_ns: 49 })
+            s.write_all(b"ok", 1_050)?
+            assert MockSockCtl.send_calls() == 1 && MockSockCtl.sent_bytes() == std.slice.to_vec("ok")
+            MockSockCtl.reset(1_000)
+            MockSockCtl.push_poll(MockPollStep.Ready { n: 1, advance_ns: 49 })
+            ts.flush(1_050)?
+            assert MockSockCtl.send_calls() == 1 && MockSockCtl.sent_bytes() == std.slice.to_vec("queued-ciphertext")
+        }
+    }
+}
+
+test "socket closes owned resources on setup failure and propagates non-retryable errors" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            MockSockCtl.set_setup_failures(true, false, false)
+            let nb_err: bool = try { let s = open_mock_socket()?; s.close(); false } catch { std.sys.IoError { kind, .. } => kind is .Invalid }
+            assert nb_err && MockSockCtl.fd_close_calls() == 1 && MockSockCtl.poll_close_calls() == 0
+
+            MockSockCtl.reset(1_000)
+            MockSockCtl.set_setup_failures(false, true, false)
+            let open_err: bool = try { let s = open_mock_socket()?; s.close(); false } catch { std.sys.IoError { kind, .. } => kind is .Invalid }
+            assert open_err && MockSockCtl.fd_close_calls() == 1 && MockSockCtl.poll_close_calls() == 0
+
+            MockSockCtl.reset(1_000)
+            MockSockCtl.set_setup_failures(false, false, true)
+            let reg_err: bool = try { let s = open_mock_socket()?; s.close(); false } catch { std.sys.IoError { kind, .. } => kind is .Denied }
+            assert reg_err && MockSockCtl.fd_close_calls() == 1 && MockSockCtl.poll_close_calls() == 1
+
+            MockSockCtl.reset(1_000)
+            MockSockCtl.push_recv(move MockRecvStep.Reset)
+            MockSockCtl.push_send(MockSendStep.BrokenPipe)
+            let s = open_mock_socket()?
+            defer s.close()
+            let dst = std.bytes.Bytes.new()
+            let got_reset: bool = try { let _ = s.read(mut dst, 8, 10_000)?; false } catch { std.sys.IoError { kind, .. } => kind is .Other { code } && code == std.os.ECONNRESET, _ => ? }
+            let got_pipe: bool = try { s.write_all(b"x", 10_000)?; false } catch { std.sys.IoError { kind, .. } => kind is .BrokenPipe, _ => ? }
+            assert got_reset && MockSockCtl.recv_calls() == 1
+            assert got_pipe && MockSockCtl.send_calls() == 1
+
+            // Socket.handshake with an already-expired deadline closes hs and poller with zero wait calls.
+            MockSockCtl.reset(1_000)
+            let cfg = tls.ClientConfig {
+                server_name: tls.ServerName.parse("127.0.0.1")?,
+                roots: tls.TrustStore.new(),
+                alpn: [],
+            }
+            let hs = tls.io.Handshake.client_manual(move cfg, std.os.from_raw(43), sock_test_key(9), std.time.Timestamp { ns: 0 })
+            let hs_to: bool = try {
+                let ts = http.Socket.handshake(move hs, 500)?
+                ts.close_before(0)
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .TimedOut,
+                _ => ?,
+            }
+            assert hs_to && MockSockCtl.poll_wait_calls() == 0 && MockSockCtl.fd_close_calls() == 1 && MockSockCtl.poll_close_calls() == 0
+
+            // Socket.handshake also closes hs when Poller setup fails.
+            MockSockCtl.reset(1_000)
+            MockSockCtl.set_setup_failures(false, true, false)
+            let cfg2 = tls.ClientConfig {
+                server_name: tls.ServerName.parse("127.0.0.1")?,
+                roots: tls.TrustStore.new(),
+                alpn: [],
+            }
+            let hs2 = tls.io.Handshake.client_manual(move cfg2, std.os.from_raw(44), sock_test_key(8), std.time.Timestamp { ns: 0 })
+            let hs_open_err: bool = try {
+                let ts = http.Socket.handshake(move hs2, 10_000)?
+                ts.close_before(0)
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .Invalid,
+                _ => ?,
+            }
+            assert hs_open_err && MockSockCtl.fd_close_calls() == 1 && MockSockCtl.poll_close_calls() == 0
+        }
+    }
+}
+
+priv fn sock_test_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+priv fn sock_test_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[0] = 0x80u8
+    serial[15] = tag
+    serial
+}
+
+priv fn sock_test_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: 2_000_000_000i64 * 1_000_000_000i64 },
+    }
+}
+
+priv fn sock_test_root() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood socket test root",
+        key: sock_test_key(1),
+        serial: sock_test_serial(0),
+        validity: sock_test_validity(),
+    })?
+}
+
+priv fn sock_test_server(alpn: Vec<str>, serial_tag: u8) -> tls.TlsServer
+    fails { tls.CertWriteError, tls.ServerConfigError } {
+    let root = sock_test_root()?
+    let leaf = tls.cert_leaf_p256("127.0.0.1", sock_test_validity(), root.view_of(), sock_test_key(1), sock_test_key(2), sock_test_serial(serial_tag))?
+    let chain = tls.cert_pem(leaf.view_of())
+    let root_pem = tls.cert_pem(root.view_of())
+    chain.push_bytes(root_pem.view_of())
+    let key_pem = tls.p256_pkcs8_pem(sock_test_key(2))?
+    defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+    let identity = tls.ServerIdentity.from_pem(chain.view_of(), key_pem.view_of(), ["localhost"])?
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: alpn.clone() })?
+}
+
+priv fn sock_test_connect_tls_hs(port: u16, alpn: Vec<str>, seed_tag: u8) -> Option<tls.io.Handshake>
+    needs { std.sys.Net } {
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch { std.sys.IoError { .. } => return .None }
+    let ok_nb: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok_nb { std.sys.Net.close_quiet(move fd); return .None }
+    let .Ok(root) = try sock_test_root() else { std.sys.Net.close_quiet(move fd); return .None }
+    let roots = tls.TrustStore.new()
+    let added: bool = (try roots.insert_der(root.view_of())).is_ok()
+    if !added { std.sys.Net.close_quiet(move fd); return .None }
+    let .Ok(name) = try tls.ServerName.parse("127.0.0.1") else { std.sys.Net.close_quiet(move fd); return .None }
+    let cfg = tls.ClientConfig { server_name: name, roots, alpn: alpn.clone() }
+    let now = std.time.Timestamp { ns: 1_750_000_000i64 * 1_000_000_000i64 }
+    .Some(tls.io.Handshake.client_manual(move cfg, move fd, sock_test_key(seed_tag), now))
+}
+
+priv fn sock_test_tls_client_inner(port: u16, gate: std.sync.Channel<u64>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let hs = match move sock_test_connect_tls_hs(port, ["proto/1"], 4) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let dl = http.read_deadline(std.sys.Clock.now(), 5_000)
+    let cs = http.Socket.handshake(move hs, dl)?
+    defer cs.close_before(dl)
+    if !cs.is_tls() || cs.alpn() != .Some("proto/1") { return false }
+    cs.flush(dl)?
+    cs.write_all(b"ping\n", dl)?
+    if cs.read_line_str(64, dl)? != .Some("pong") { return false }
+    let short_dl = http.read_deadline(std.sys.Clock.now(), 40)
+    let timed_out: bool = try { let _ = cs.read_line(64, short_dl)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+    let _ = gate.send(1u64)
+    if !timed_out { return false }
+    if cs.read_line_str(64, dl)? != .Some("part") { return false }
+    let tail = std.bytes.Bytes.new()
+    if cs.read(mut tail, 16, dl)? != 3 || !std.bytes.eq(tail.view_of(), b"RAW") { return false }
+    cs.read_line(64, dl)? is .None
+}
+
+priv fn sock_test_tls_client_run(port: u16, gate: std.sync.Channel<u64>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer gate.close()
+    try {
+        if sock_test_tls_client_inner(port, gate)? { "" } else { "client check failed" }
+    } catch {
+        std.sys.IoError { .. } => "io error",
+        std.io.TooLong { .. } => "too long",
+        std.Malformed { .. } => "malformed",
+        tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => "tls error",
+    }
+}
+
+priv fn sock_test_tls_from_tls_inner(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let hs = match move sock_test_connect_tls_hs(port, [], 6) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let dl = http.read_deadline(std.sys.Clock.now(), 5_000)
+    let stream: tls.io.Stream = loop (cur: tls.io.Handshake = move hs) {
+        if std.sys.Clock.now() >= dl {
+            cur.close()
+            fail std.sys.io(std.sys.IoKind.TimedOut, "client handshake timed out")
+        }
+        match cur.advance()? {
+            .Open(st) => break st,
+            .Waiting(next) => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next)
+            },
+        }
+    }
+    let c = http.Socket.from_tls(move stream)?
+    defer c.close_before(0)
+    if !c.is_tls() || !(c.alpn() is .None) { return false }
+    c.flush(dl)?
+    c.write_all(b"hello\n", dl)?
+    if c.read_line_str(32, dl)? != .Some("world") { return false }
+    try { let _ = c.read_line(32, 0)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut, _ => ? }
+}
+
+priv fn sock_test_tls_from_tls_client(port: u16) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        if sock_test_tls_from_tls_inner(port)? { "" } else { "from_tls client check failed" }
+    } catch {
+        std.sys.IoError { .. } => "io error",
+        std.io.TooLong { .. } => "too long",
+        std.Malformed { .. } => "malformed",
+        tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => "tls error",
+    }
+}
+
+priv fn sock_test_accept_before(listener: std.os.Fd, dl: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll: std.sys.Poller = prepare_poller(listener.borrow(), std.sys.Interest.of(.Readable))?
+    defer fetch_close_poll(mut poll)
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        match socket_wait_fd(listener.borrow(), mut poll, mut events, std.sys.Interest.of(.Readable), dl)? {
+            .Ready => (),
+            .TimedOut => fail std.sys.io(std.sys.IoKind.TimedOut, "accept timed out"),
+            .Cancelled => fail std.sys.io(std.sys.IoKind.Other { code: std.os.EINTR }, "accept cancelled"),
+        }
+        let got: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            err => if socket_is_retryable(err) { .None } else { fail err },
+        }
+        match move got {
+            .Some(fd) => break fd,
+            .None => (),
+        }
+    }
+}
+
+priv fn sock_test_serve_one(listener: std.os.Fd, srv: tls.TlsServer, seed_tag: u8, gate: std.sync.Channel<u64>, with_gate: bool, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = try { sock_test_accept_before(listener, dl)? } catch { err => return std.text.show(err) }
+    let hs = tls.io.Handshake.server_manual(srv, move fd, sock_test_key(seed_tag))
+    let sock_res: Result<http.Socket, str> = try {
+        .Ok(http.Socket.handshake(move hs, dl)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("io error"),
+        tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => .Err("tls error"),
+    }
+    let sock = match move sock_res {
+        .Ok(s) => s,
+        .Err(msg) => return msg,
+    }
+    defer sock.close_before(dl)
+    try {
+        if with_gate {
+            if !sock.is_tls() || sock.alpn() != .Some("proto/1") { return "bad alpn" }
+            if sock.read_line_str(64, dl)? != .Some("ping") { return "bad ping" }
+            sock.write_all(b"pong\r\npar", dl)?
+            let now: u64 = std.sys.Clock.now()
+            let wait_ns: u64 = if now < dl { dl - now } else { 0u64 }
+            match gate.recv_timeout(wait_ns) {
+                .Ok { .. } => (),
+                .Err(std.sync.RecvTimeoutError.Timeout) => return "gate timed out",
+                .Err(std.sync.RecvTimeoutError.Closed) => return "gate closed",
+            }
+            sock.write_all(b"t\nRAW", dl)?
+            ""
+        } else {
+            if sock.read_line_str(32, dl)? != .Some("hello") { return "bad hello" }
+            sock.write_all(b"world\n", dl)?
+            ""
+        }
+    } catch {
+        std.sys.IoError { .. } => "io error",
+        std.io.TooLong { .. } => "too long",
+        std.Malformed { .. } => "malformed",
+        tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => "tls error",
+    }
+}
+
+test "socket supports plain and TLS 1.3 loopback I/O with ALPN, timeouts, and clean EOF" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        // An idle listener times out at the deadline instead of blocking in accept.
+        let idle_to: bool = try {
+            let extra = sock_test_accept_before(listener, http.read_deadline(std.sys.Clock.now(), 10))?
+            std.sys.Net.close_quiet(move extra)
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+        }
+        assert idle_to
+
+        // Plain loopback round-trip via Socket.from_fd.
+        let dl = http.read_deadline(std.sys.Clock.now(), 2_000)
+        let c_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let s_fd = try { sock_test_accept_before(listener, dl)? } catch { err => { std.sys.Net.close_quiet(move c_fd); fail err } }
+        let client = try { http.Socket.from_fd(move c_fd)? } catch { err => { std.sys.Net.close_quiet(move s_fd); fail err } }
+        defer client.close()
+        let server = http.Socket.from_fd(move s_fd)?
+        defer server.close()
+        client.write_all(b"hi\r\nbye", dl)?
+        assert server.read_line_str(32, dl)? == .Some("hi")
+        let rest = std.bytes.Bytes.new()
+        assert server.read(mut rest, 32, dl)? == 3
+        assert std.bytes.eq(rest.view_of(), b"bye")
+
+        // TLS 1.3 loopback round-trip via Socket.handshake with ALPN, partial-line timeout, and EOF.
+        let srv1 = sock_test_server(["proto/1"], 1)?
+        defer srv1.close()
+        let gate = std.sync.Channel.new<u64>(1u64)
+        defer { let _ = std.sync.Channel.into_vec<u64>(move gate) }
+        let (srv_err1, cli_err1): (str, str) = scope {
+            let task = fork { sock_test_tls_client_run(port, gate) }
+            let tls_dl = http.read_deadline(std.sys.Clock.now(), 5_000)
+            let se = sock_test_serve_one(listener, srv1, 3, gate, true, tls_dl)
+            let ce = match std.tasks.Task.join<str, std.tasks.NoError>(move task) {
+                .Ok(v) => v,
+                .Err { .. } => "task failed",
+            }
+            (se, ce)
+        }
+        assert srv_err1 == ""
+        assert cli_err1 == ""
+
+        // TLS 1.3 loopback round-trip via Socket.from_tls and close_before(0).
+        let srv2 = sock_test_server([], 2)?
+        defer srv2.close()
+        let (srv_err2, cli_err2): (str, str) = scope {
+            let t2 = fork { sock_test_tls_from_tls_client(port) }
+            let dl2 = http.read_deadline(std.sys.Clock.now(), 5_000)
+            let se = sock_test_serve_one(listener, srv2, 5, gate, false, dl2)
+            let ce = match std.tasks.Task.join<str, std.tasks.NoError>(move t2) {
+                .Ok(v) => v,
+                .Err { .. } => "task failed",
+            }
+            (se, ce)
+        }
+        assert srv_err2 == ""
+        assert cli_err2 == ""
+    }
+}
+
+test "http.poll.wait_until clamps sub-millisecond max_slice_ns to 1 ms without stretching deadline" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll } {
+            MockSockCtl.reset(10_000_000u64)
+            let poll: std.sys.Poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poll) ?? () }
+            let events: Vec<std.sys.PollEvent> = []
+
+            assert http.poll.wait_until(mut poll, mut events, .Some(20_000_000u64), .Some(0u64))? == http.poll.Wait.Ready
+            assert MockSockCtl.last_timeout() == .Some(.Some(1_000_000u64))
+
+            assert http.poll.wait_until(mut poll, mut events, .Some(20_000_000u64), .Some(1u64))? == http.poll.Wait.Ready
+            assert MockSockCtl.last_timeout() == .Some(.Some(1_000_000u64))
+
+            assert http.poll.wait_until(mut poll, mut events, .Some(20_000_000u64), .Some(999_999u64))? == http.poll.Wait.Ready
+            assert MockSockCtl.last_timeout() == .Some(.Some(1_000_000u64))
+
+            assert http.poll.wait_until(mut poll, mut events, .Some(20_000_000u64), .Some(1_000_000u64))? == http.poll.Wait.Ready
+            assert MockSockCtl.last_timeout() == .Some(.Some(1_000_000u64))
+
+            assert http.poll.wait_until(mut poll, mut events, .Some(20_000_000u64), .Some(2_500_000u64))? == http.poll.Wait.Ready
+            assert MockSockCtl.last_timeout() == .Some(.Some(2_500_000u64))
+
+            assert http.poll.wait_until(mut poll, mut events, .Some(10_250_000u64), .Some(1u64))? == http.poll.Wait.Ready
+            assert MockSockCtl.last_timeout() == .Some(.Some(250_000u64))
+
+            assert http.poll.wait_until(mut poll, mut events, .None, .Some(1u64))? == http.poll.Wait.Ready
+            assert MockSockCtl.last_timeout() == .Some(.Some(1_000_000u64))
+        }
+    }
+}

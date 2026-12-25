@@ -1,0 +1,1270 @@
+/// Offline deterministic unit and loopback tests for `ClientFetch`,
+/// `map_fetch_error`, `map_fetch_error_for`, and `from_fetch_headers`.
+namespace http
+
+priv fn cl_test_is_body_read(err: ClientError) -> bool {
+    match err {
+        ClientError.Request { kind: RequestError.BodyRead { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+priv fn cl_test_is_malformed(raw: str) -> bool {
+    try {
+        let _ = from_fetch_headers(raw)?
+        false
+    } catch {
+        err => match err {
+            ClientError.Response { kind: ResponseError.Malformed { .. }, .. } => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn cl_test_expect_read_fails(mut h: BodyHandle) -> bool needs { Client } {
+    try {
+        let _ = Client.read_body(mut h, 64u64)?
+        false
+    } catch {
+        err => cl_test_is_body_read(err),
+    }
+}
+
+priv fn cl_test_expect_close_fails(move h: BodyHandle) -> bool needs { Client } {
+    try {
+        Client.close_body(move h)?
+        false
+    } catch {
+        err => cl_test_is_body_read(err),
+    }
+}
+
+priv fn cl_test_read_matches(mut h: BodyHandle, max_bytes: u64, want: str, want_done: bool) -> bool needs { Client } {
+    try {
+        let chunk: ClientBodyChunk = Client.read_body(mut h, max_bytes)?
+        if chunk.done != want_done {
+            return false
+        }
+        let text: str = try {
+            std.text.from_utf8_slice(chunk.data.view_of())?
+        } catch {
+            std.Malformed { .. } => return false,
+        }
+        text == want
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+}
+
+priv fn cl_test_get_err(url: str) -> Option<ClientError> needs { Client } {
+    try {
+        let _ = Client.get(url)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+priv fn cl_test_timeout_phase(move req: ClientRequest) -> Option<TimeoutPhase> needs { Client } {
+    try {
+        let _ = Client.execute(req)?
+        Option.None
+    } catch {
+        err => match err {
+            ClientError.Request { kind: RequestError.Timeout { phase }, .. } => Option.Some(phase),
+            _ => Option.None,
+        },
+    }
+}
+
+priv fn cl_deadline_is(picked: Option<StreamDeadline>, want_ns: u64, want_phase: TimeoutPhase) -> bool {
+    match picked {
+        .Some(StreamDeadline { at_ns, phase }) => at_ns == want_ns && phase == want_phase,
+        .None => false,
+    }
+}
+
+priv fn cl_test_tls_kind_of(move tls_err: tls.Error, want: TlsErrorKind) -> bool {
+    match map_fetch_error(FetchError.Tls { err: move tls_err }) {
+        ClientError.Request { kind: RequestError.Tls { kind: got, detail }, .. } =>
+            got == want && detail.len() > 0u64,
+        _ => false,
+    }
+}
+
+@inline
+priv fn cl_test_probe_cross_issuer(
+    cur_issuer: u64,
+    other_issuer: u64,
+    url1: str,
+    want1: str,
+    url2: str,
+    want2: str,
+    mut other_body1: BodyHandle,
+    move other_body2: BodyHandle,
+    count_before: || -> u64,
+    count_after: || -> u64,
+) -> bool needs { Client } {
+    let r1_res = try Client.open(ClientRequest.get(url1))
+    match r1_res {
+        Result.Err { error } => {
+            let _ = error
+            Client.close_body_quiet(move other_body2)
+            false
+        },
+        Result.Ok { value: r1 } => {
+            let (_, _, b1): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move r1)
+            defer Client.close_body_quiet(move b1)
+            let r2_res = try Client.open(ClientRequest.get(url2))
+            match r2_res {
+                Result.Err { error } => {
+                    let _ = error
+                    Client.close_body_quiet(move other_body2)
+                    false
+                },
+                Result.Ok { value: r2 } => {
+                    let (_, _, b2): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move r2)
+                    defer Client.close_body_quiet(move b2)
+                    let ids_ok: bool = cur_issuer != 0u64
+                        && cur_issuer != other_issuer
+                        && b1.slot == other_body1.slot
+                        && b1.gen == other_body1.gen
+                        && b2.slot == other_body2.slot
+                        && b2.gen == other_body2.gen
+                        && count_before() == 2u64
+                    let read_rej: bool = cl_test_expect_read_fails(mut other_body1)
+                    let close_rej: bool = cl_test_expect_close_fails(move other_body2)
+                    let intact: bool = count_after() == 2u64
+                        && cl_test_read_matches(mut b1, 64u64, want1, true)
+                        && cl_test_read_matches(mut b2, 64u64, want2, true)
+                    ids_ok && read_rej && close_rej && intact
+                },
+            }
+        },
+    }
+}
+
+priv fn cl_test_probe_stub_from_fetch(
+    fetch_issuer: u64,
+    mut fetch_body1: BodyHandle,
+    move fetch_body2: BodyHandle,
+) -> bool needs { Client, ClientStubCtrl } {
+    ClientStubCtrl.on_get("/s1", 200u16, "STUB-1")
+    ClientStubCtrl.on_get("/s2", 200u16, "STUB-2")
+    cl_test_probe_cross_issuer(
+        ClientStubCtrl.issuer_id(), fetch_issuer,
+        "https://example.test/s1", "STUB-1",
+        "https://example.test/s2", "STUB-2",
+        mut fetch_body1, move fetch_body2,
+        || -> u64 { ClientStubCtrl.open_body_count() },
+        || -> u64 { ClientStubCtrl.open_body_count() },
+    )
+}
+
+priv fn cl_test_probe_fetch_from_stub(
+    stub_issuer: u64,
+    mut stub_body1: BodyHandle,
+    move stub_body2: BodyHandle,
+) -> bool needs { Client, ClientFetchCtrl } {
+    cl_test_probe_cross_issuer(
+        ClientFetchCtrl.issuer_id(), stub_issuer,
+        "http://93.184.216.34:8023/", "final",
+        "http://93.184.216.34:8007/", "ok",
+        mut stub_body1, move stub_body2,
+        || -> u64 { ClientFetchCtrl.open_body_count() },
+        || -> u64 { ClientFetchCtrl.open_body_count() },
+    )
+}
+
+test "client fetch request helpers validate URLs, serialize headers, and enforce per-phase timeouts" {
+    let g0: ClientRequest = ClientRequest.get("https://example.test/items?a=1")
+    let g1: ClientRequest = g0.with_header("X-Trace", "t1")?
+    let g2: ClientRequest = g1.with_added_header("X-Tag", "alpha")?
+    let g3: ClientRequest = g2.with_added_header("X-Tag", "beta")?
+    let get_req: ClientRequest = g3.with_max_response_bytes(4096u64)
+    let parsed: Url = client_fetch_parse_url(get_req.method, get_req.url)?
+    assert parsed.host == "example.test" && parsed.target == "/items?a=1"
+    assert client_fetch_headers_str(get_req)? == "X-Trace: t1\r\nX-Tag: alpha\r\nX-Tag: beta\r\n"
+    let now: u64 = 0u64
+    let no_timeout_ns: u64 = CLIENT_FETCH_NO_TIMEOUT_MS * 1_000_000u64
+
+    let def_total: Option<u64> = stream_opt_deadline(now, get_req.timeout.total_ms)
+    assert def_total is .Some { .. }
+    assert cl_deadline_is(fetch_phase_deadline(now, get_req.timeout.connect_ms, TimeoutPhase.Connect, def_total), 10_000_000_000u64, TimeoutPhase.Connect)
+    assert cl_deadline_is(fetch_phase_deadline(now, get_req.timeout.headers_ms, TimeoutPhase.Header, def_total), 30_000_000_000u64, TimeoutPhase.Header)
+    assert cl_deadline_is(fetch_phase_deadline(now, get_req.timeout.idle_ms, TimeoutPhase.Idle, def_total), 30_000_000_000u64, TimeoutPhase.Idle)
+    assert fetch_deadline_ns(now, fetch_phase_deadline(now, get_req.timeout.connect_ms, TimeoutPhase.Connect, def_total)) == 10_000_000_000u64
+
+    let stream: ClientTimeout = ClientTimeout.streaming()
+    let st_total: Option<u64> = stream_opt_deadline(now, stream.total_ms)
+    assert st_total is .None
+    assert cl_deadline_is(fetch_phase_deadline(now, stream.connect_ms, TimeoutPhase.Connect, st_total), 10_000_000_000u64, TimeoutPhase.Connect)
+    assert cl_deadline_is(fetch_phase_deadline(now, stream.headers_ms, TimeoutPhase.Header, st_total), 120_000_000_000u64, TimeoutPhase.Header)
+    assert cl_deadline_is(fetch_phase_deadline(now, stream.idle_ms, TimeoutPhase.Idle, st_total), 60_000_000_000u64, TimeoutPhase.Idle)
+
+    let tight_conn: ClientTimeout = ClientTimeout { connect_ms: 500u64, headers_ms: 30_000u64, total_ms: 60_000u64, idle_ms: 30_000u64 }
+    let tc_total: Option<u64> = stream_opt_deadline(now, tight_conn.total_ms)
+    let tc_conn: Option<StreamDeadline> = fetch_phase_deadline(now, tight_conn.connect_ms, TimeoutPhase.Connect, tc_total)
+    assert cl_deadline_is(tc_conn, 500_000_000u64, TimeoutPhase.Connect)
+    assert cl_deadline_is(fetch_phase_deadline(now, tight_conn.headers_ms, TimeoutPhase.Header, tc_total), 30_000_000_000u64, TimeoutPhase.Header)
+    assert fetch_deadline_ns(now, tc_conn) == 500_000_000u64
+
+    let tight_headers: ClientTimeout = ClientTimeout { connect_ms: 5_000u64, headers_ms: 1_200u64, total_ms: 60_000u64, idle_ms: 30_000u64 }
+    let th_total: Option<u64> = stream_opt_deadline(now, tight_headers.total_ms)
+    let th_hdr: Option<StreamDeadline> = fetch_phase_deadline(now, tight_headers.headers_ms, TimeoutPhase.Header, th_total)
+    assert cl_deadline_is(fetch_phase_deadline(now, tight_headers.connect_ms, TimeoutPhase.Connect, th_total), 5_000_000_000u64, TimeoutPhase.Connect)
+    assert cl_deadline_is(th_hdr, 1_200_000_000u64, TimeoutPhase.Header)
+    assert fetch_deadline_ns(now, th_hdr) == 1_200_000_000u64
+
+    let tight_idle: ClientTimeout = ClientTimeout { connect_ms: 5_000u64, headers_ms: 10_000u64, total_ms: 60_000u64, idle_ms: 800u64 }
+    let ti_total: Option<u64> = stream_opt_deadline(now, tight_idle.total_ms)
+    let ti_idle: Option<StreamDeadline> = fetch_phase_deadline(now, tight_idle.idle_ms, TimeoutPhase.Idle, ti_total)
+    assert cl_deadline_is(fetch_phase_deadline(now, tight_idle.headers_ms, TimeoutPhase.Header, ti_total), 10_000_000_000u64, TimeoutPhase.Header)
+    assert cl_deadline_is(ti_idle, 800_000_000u64, TimeoutPhase.Idle)
+    assert fetch_deadline_ns(now, ti_idle) == 800_000_000u64
+
+    let tight_total: ClientTimeout = ClientTimeout { connect_ms: 5_000u64, headers_ms: 10_000u64, total_ms: 2_000u64, idle_ms: 10_000u64 }
+    let tt_total: Option<u64> = stream_opt_deadline(now, tight_total.total_ms)
+    let tt_conn: Option<StreamDeadline> = fetch_phase_deadline(now, tight_total.connect_ms, TimeoutPhase.Connect, tt_total)
+    assert cl_deadline_is(tt_conn, 2_000_000_000u64, TimeoutPhase.Total)
+    assert cl_deadline_is(fetch_phase_deadline(now, tight_total.headers_ms, TimeoutPhase.Header, tt_total), 2_000_000_000u64, TimeoutPhase.Total)
+    assert cl_deadline_is(fetch_phase_deadline(now, tight_total.idle_ms, TimeoutPhase.Idle, tt_total), 2_000_000_000u64, TimeoutPhase.Total)
+    assert fetch_deadline_ns(now, tt_conn) == 2_000_000_000u64
+
+    let huge_total: ClientTimeout = ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: CLIENT_FETCH_NO_TIMEOUT_MS + 5u64, idle_ms: 0u64 }
+    let huge_ns: u64 = (CLIENT_FETCH_NO_TIMEOUT_MS + 5u64) * 1_000_000u64
+    let huge_at: Option<u64> = stream_opt_deadline(now, huge_total.total_ms)
+    let huge_conn: Option<StreamDeadline> = fetch_phase_deadline(now, huge_total.connect_ms, TimeoutPhase.Connect, huge_at)
+    assert cl_deadline_is(huge_conn, huge_ns, TimeoutPhase.Total)
+    assert fetch_deadline_ns(now, huge_conn) == huge_ns
+
+    let max_with_small: ClientTimeout = ClientTimeout { connect_ms: std.u64.MAX, headers_ms: 42u64, total_ms: std.u64.MAX, idle_ms: std.u64.MAX }
+    let mws_total: Option<u64> = stream_opt_deadline(now, max_with_small.total_ms)
+    let mws_hdr: Option<StreamDeadline> = fetch_phase_deadline(now, max_with_small.headers_ms, TimeoutPhase.Header, mws_total)
+    let mws_conn: Option<StreamDeadline> = fetch_phase_deadline(now, max_with_small.connect_ms, TimeoutPhase.Connect, mws_total)
+    assert cl_deadline_is(mws_hdr, 42_000_000u64, TimeoutPhase.Header)
+    assert fetch_deadline_ns(now, mws_hdr) == 42_000_000u64
+    assert cl_deadline_is(mws_conn, std.u64.MAX, TimeoutPhase.Connect)
+    assert fetch_deadline_ns(now, mws_conn) == std.u64.MAX
+
+    let post_req: ClientRequest = ClientRequest.post("https://example.test/json").with_json_body("{\"k\":1}")
+    assert client_fetch_headers_str(post_req)? == "Content-Type: application/json\r\n"
+
+    let ct0: ClientRequest = ClientRequest.post("https://example.test/json")
+    let ct1: ClientRequest = ct0.with_header("content-type", "application/merge-patch+json")?
+    let custom_ct: ClientRequest = ct1.with_json_body("{}")
+    assert client_fetch_headers_str(custom_ct)? == "content-type: application/merge-patch+json\r\n"
+
+    let put_req: ClientRequest = ClientRequest.put("https://example.test/bin").with_bytes_body(std.bytes.of_str("abc"))
+    assert client_fetch_headers_str(put_req)? == "Content-Type: application/octet-stream\r\n"
+
+    let txt_req: ClientRequest = ClientRequest.patch("https://example.test/txt").with_text_body("hello")
+    assert client_fetch_headers_str(txt_req)? == "Content-Type: text/plain; charset=utf-8\r\n"
+
+    let del_to: ClientTimeout = ClientTimeout { connect_ms: 0u64, headers_ms: 2500u64, total_ms: 0u64, idle_ms: 0u64 }
+    let del_req: ClientRequest = ClientRequest.delete("https://example.test/items/9").with_timeout(del_to)
+    let del_total: Option<u64> = stream_opt_deadline(now, del_req.timeout.total_ms)
+    assert del_total is .None
+    let del_conn: Option<StreamDeadline> = fetch_phase_deadline(now, del_req.timeout.connect_ms, TimeoutPhase.Connect, del_total)
+    assert del_conn is .None
+    let del_hdr: Option<StreamDeadline> = fetch_phase_deadline(now, del_req.timeout.headers_ms, TimeoutPhase.Header, del_total)
+    assert cl_deadline_is(del_hdr, 2_500_000_000u64, TimeoutPhase.Header)
+    assert fetch_deadline_ns(now, del_conn) == no_timeout_ns
+    assert fetch_deadline_ns(now, del_hdr) == 2_500_000_000u64 && client_fetch_headers_str(del_req)? == ""
+
+    let conn_to: ClientTimeout = ClientTimeout { connect_ms: 750u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 }
+    let conn_total: Option<u64> = stream_opt_deadline(now, conn_to.total_ms)
+    assert conn_total is .None
+    let conn_pick: Option<StreamDeadline> = fetch_phase_deadline(now, conn_to.connect_ms, TimeoutPhase.Connect, conn_total)
+    assert cl_deadline_is(conn_pick, 750_000_000u64, TimeoutPhase.Connect)
+    assert fetch_deadline_ns(now, conn_pick) == 750_000_000u64
+    assert fetch_deadline_phase(Option.None, TimeoutPhase.Connect) == TimeoutPhase.Connect
+    assert fetch_deadline_phase(Option.None, TimeoutPhase.Idle) == TimeoutPhase.Idle
+    assert fetch_deadline_phase(Option.None, TimeoutPhase.Header) == TimeoutPhase.Header
+    assert fetch_deadline_phase(Option.Some(StreamDeadline { at_ns: 10u64, phase: TimeoutPhase.Total }), TimeoutPhase.Header) == TimeoutPhase.Total
+    let conn_hdr: Option<StreamDeadline> = fetch_phase_deadline(now, conn_to.headers_ms, TimeoutPhase.Header, conn_total)
+    assert conn_hdr is .None && fetch_deadline_ns(now, conn_hdr) == no_timeout_ns
+
+    let zero_to: ClientTimeout = ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 }
+    let zero_total: Option<u64> = stream_opt_deadline(now, zero_to.total_ms)
+    assert zero_total is .None
+    let zero_pick: Option<StreamDeadline> = fetch_phase_deadline(now, zero_to.connect_ms, TimeoutPhase.Connect, zero_total)
+    assert zero_pick is .None && fetch_deadline_ns(now, zero_pick) == no_timeout_ns
+
+    let bad_url_ok: bool = try {
+        let _ = client_fetch_parse_url(Method.Get, "not a url")?
+        false
+    } catch {
+        err => match err {
+            ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. } => true,
+            _ => false,
+        },
+    }
+    assert bad_url_ok
+
+    let raw_hdrs: ClientHeaders = ClientHeaders.new()
+    let non_utf8: Vec<u8> = [0xffu8]
+    raw_hdrs.append_bytes("X-Obs", non_utf8.view_of())?
+    let obs_req: ClientRequest = ClientRequest {
+        method: Method.Get,
+        url: "https://example.test/",
+        headers: raw_hdrs,
+    }
+    let obs_rejected: bool = try {
+        let _ = client_fetch_headers_str(obs_req)?
+        false
+    } catch {
+        err => match err {
+            ClientError.Request { kind: RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { .. } }, .. } => true,
+            _ => false,
+        },
+    }
+    assert obs_rejected
+}
+
+test "client fetch from_fetch_headers parses lossless CRLF lines and rejects malformed headers" {
+    let empty: ClientHeaders = from_fetch_headers("")?
+    assert empty.is_empty()
+
+    let parsed: ClientHeaders = from_fetch_headers("Content-Type:  text/plain; charset=utf-8 \t\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nX-Empty:\r\nX-Ws: \t \r\n")?
+    assert parsed.len() == 5u64
+    let entries: [ClientHeader] = parsed.entries()
+    assert entries[0].name == "Content-Type"
+    assert entries[1].name == "Set-Cookie"
+    assert entries[2].name == "Set-Cookie"
+    assert entries[3].name == "X-Empty"
+    assert entries[4].name == "X-Ws"
+    assert parsed.get("content-type") == Option.Some("text/plain; charset=utf-8")
+    let cookies: Vec<str> = parsed.get_all("set-cookie")
+    assert cookies.len() == 2u64 && cookies[0] == "a=1" && cookies[1] == "b=2"
+    assert parsed.get("x-empty") == Option.Some("")
+    assert parsed.get("x-ws") == Option.Some("")
+
+    assert cl_test_is_malformed("Content-Type: text/plain")
+    assert cl_test_is_malformed("Content-Type: text/plain\n")
+    assert cl_test_is_malformed("\r\n")
+    assert cl_test_is_malformed("NoColonHere\r\n")
+    assert cl_test_is_malformed(": missing-name\r\n")
+    assert cl_test_is_malformed("Bad Name: 1\r\n")
+    assert cl_test_is_malformed(" X-Lead: 1\r\n")
+    assert cl_test_is_malformed("X-Bad: a\x01b\r\n")
+
+    let bad_name = try client_fetch_parse_headers(b"X-A: 1\r\nX-\xe9: 2\r\n", .Get, "", 200)
+    assert bad_name is .Err(.Response { kind: .Malformed { detail }, .. }) && detail.contains("byte: 233")
+}
+
+test "client fetch map_fetch_error covers every FetchError variant" {
+    match map_fetch_error(FetchError.BadUrl { url: "ftp://bad.test" }) {
+        ClientError.Request { url, kind: RequestError.InvalidUrl { .. }, .. } => assert url == "ftp://bad.test",
+        _ => assert false,
+    }
+    match map_fetch_error(FetchError.Insecure { url: "http://plain.test" }) {
+        ClientError.Request { url, kind: RequestError.Insecure, .. } => assert url == "http://plain.test",
+        _ => assert false,
+    }
+    match map_fetch_error_for(Method.Post, "https://a.test/1", FetchError.Downgrade { url: "http://a.test/2" }) {
+        ClientError.Request { method, url, kind: RequestError.Downgrade { target } } =>
+            assert method == Method.Post && url == "https://a.test/1" && target == "http://a.test/2",
+        _ => assert false,
+    }
+    match map_fetch_error(FetchError.BadRedirect { why: "redirect loop" }) {
+        ClientError.Request { kind: RequestError.BadRedirect { detail }, .. } => assert detail == "redirect loop",
+        _ => assert false,
+    }
+    match map_fetch_error(FetchError.TooManyRedirects { max: 5u8 }) {
+        ClientError.Request { kind: RequestError.TooManyRedirects { max }, .. } => assert max == 5u8,
+        _ => assert false,
+    }
+    let dns_err: ClientError = map_fetch_error(FetchError.NoAddress { host: "missing.test" })
+    assert dns_err.is_retryable()
+    match dns_err {
+        ClientError.Request { kind: RequestError.Dns { host, .. }, .. } => assert host == "missing.test",
+        _ => assert false,
+    }
+    match map_fetch_error(FetchError.BadAddress { addr: "fe80::1%eth0" }) {
+        ClientError.Request { kind: RequestError.Dns { .. }, .. } => (),
+        _ => assert false,
+    }
+    match map_fetch_error(FetchError.UnsupportedAddress { addr: "2001:db8::1" }) {
+        ClientError.Request { kind: RequestError.Connect { .. }, .. } => (),
+        _ => assert false,
+    }
+    match map_fetch_error(FetchError.PrivateAddress { host: "priv.test", addr: "127.0.0.1" }) {
+        ClientError.Request { kind: RequestError.Connect { .. }, .. } => (),
+        _ => assert false,
+    }
+    let get_to: ClientError = map_fetch_error_for(Method.Get, "https://a.test", FetchError.Timeout {})
+    let post_to: ClientError = map_fetch_error_for(Method.Post, "https://a.test", FetchError.Timeout {})
+    assert get_to.is_retryable() && !post_to.is_retryable()
+    match get_to {
+        ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Total }, .. } => (),
+        _ => assert false,
+    }
+
+    let refused: ClientError = map_fetch_error(FetchError.Network { err: std.sys.io_of(std.os.ECONNREFUSED, "dial") })
+    assert refused.is_retryable()
+    match refused {
+        ClientError.Request { kind: RequestError.Connect { .. }, .. } => (),
+        _ => assert false,
+    }
+    match map_fetch_error(FetchError.Network { err: std.sys.io_of(std.os.EHOSTUNREACH, "dial") }) {
+        ClientError.Request { kind: RequestError.Connect { .. }, .. } => (),
+        _ => assert false,
+    }
+    match map_fetch_error(FetchError.Network { err: std.sys.io(std.sys.IoKind.TimedOut, "io") }) {
+        ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Total }, .. } => (),
+        _ => assert false,
+    }
+    let reset_post: ClientError = map_fetch_error_for(Method.Post, "https://a.test", FetchError.Network { err: std.sys.io_of(std.os.ECONNRESET, "io") })
+    assert !reset_post.is_retryable()
+    match reset_post {
+        ClientError.Request { kind: RequestError.Transport { .. }, .. } => (),
+        _ => assert false,
+    }
+    match map_fetch_error(FetchError.Network { err: std.sys.io(std.sys.IoKind.BrokenPipe, "io") }) {
+        ClientError.Request { kind: RequestError.Transport { .. }, .. } => (),
+        _ => assert false,
+    }
+
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.Expired, depth: 0u8 }, TlsErrorKind.Expired)
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.NotYetValid, depth: 0u8 }, TlsErrorKind.Expired)
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.UnknownIssuer, depth: 1u8 }, TlsErrorKind.UnknownCa)
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.NameMismatch, depth: 0u8 }, TlsErrorKind.HostnameMismatch)
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.BadSignature, depth: 0u8 }, TlsErrorKind.BadCert)
+    assert cl_test_tls_kind_of(tls.Error.Alert { code: 40u8, at: tls.Phase.ClientHello }, TlsErrorKind.Handshake)
+    assert cl_test_tls_kind_of(tls.Error.Alert { code: 10u8, at: tls.Phase.Connected }, TlsErrorKind.Protocol)
+    assert cl_test_tls_kind_of(tls.Error.Protocol { rule: tls.Rule.BadRecord, at: tls.Phase.ServerHello }, TlsErrorKind.Protocol)
+    assert cl_test_tls_kind_of(tls.Error.Truncated { at: tls.Phase.Connected }, TlsErrorKind.Closed)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.UnexpectedEof, "tls") }, TlsErrorKind.Closed)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.Denied, "roots") }, TlsErrorKind.Handshake)
+    assert !map_fetch_error(FetchError.Tls { err: tls.Error.Truncated { at: tls.Phase.Connected } }).is_retryable()
+
+    let bad_rep: ClientError = map_fetch_error(FetchError.Reply { err: BadReply { at: 12u64 } })
+    assert !bad_rep.is_retryable()
+    match bad_rep {
+        ClientError.Response { kind: ResponseError.Malformed { .. }, .. } => (),
+        _ => assert false,
+    }
+    let big_rep: ClientError = map_fetch_error(FetchError.TooLarge { err: BodyTooLarge { len: 100u64, max: 64u64 } })
+    assert !big_rep.is_retryable()
+    match big_rep {
+        ClientError.Response { kind: ResponseError.BodyTooLarge { seen, max }, .. } => assert seen == 100u64 && max == 64u64,
+        _ => assert false,
+    }
+    assert cl_test_is_body_read(map_fetch_error(FetchError.Short {}))
+    let cancelled_err: ClientError = map_fetch_error_for(Method.Post, "https://a.test/c", FetchError.Cancelled {})
+    assert !cancelled_err.is_retryable()
+    match cancelled_err {
+        ClientError.Request { method, url, kind: RequestError.Cancelled } =>
+            assert method == Method.Post && url == "https://a.test/c",
+        _ => assert false,
+    }
+    assert std.text.show(FetchError.Cancelled {}) == "cancelled"
+}
+
+test "client fetch maps TLS alert codes rules cert faults and io kinds like native_tls" {
+    // Certificate faults
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.UnknownIssuer, depth: 0u8 }, TlsErrorKind.UnknownCa)
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.NameMismatch, depth: 0u8 }, TlsErrorKind.HostnameMismatch)
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.NameConstraints, depth: 1u8 }, TlsErrorKind.HostnameMismatch)
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.Expired, depth: 0u8 }, TlsErrorKind.Expired)
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.NotYetValid, depth: 0u8 }, TlsErrorKind.Expired)
+    assert cl_test_tls_kind_of(tls.Error.Cert { fault: tls.CertError.BadEncoding, depth: 2u8 }, TlsErrorKind.BadCert)
+
+    // Alert codes map by code regardless of handshake phase
+    assert cl_test_tls_kind_of(tls.Error.Alert { code: 0u8, at: tls.Phase.Connected }, TlsErrorKind.Closed)
+    assert cl_test_tls_kind_of(tls.Error.Alert { code: 0u8, at: tls.Phase.ServerHello }, TlsErrorKind.Closed)
+    assert cl_test_tls_kind_of(tls.Error.Alert { code: 48u8, at: tls.Phase.Certificate }, TlsErrorKind.UnknownCa)
+    assert cl_test_tls_kind_of(tls.Error.Alert { code: 48u8, at: tls.Phase.Connected }, TlsErrorKind.UnknownCa)
+    assert cl_test_tls_kind_of(tls.Error.Alert { code: 45u8, at: tls.Phase.Certificate }, TlsErrorKind.Expired)
+    for code in [42u8, 43u8, 44u8, 46u8, 116u8] {
+        assert cl_test_tls_kind_of(tls.Error.Alert { code, at: tls.Phase.Certificate }, TlsErrorKind.BadCert)
+    }
+    assert cl_test_tls_kind_of(tls.Error.Alert { code: 112u8, at: tls.Phase.ServerHello }, TlsErrorKind.HostnameMismatch)
+    for code in [40u8, 70u8, 71u8, 120u8] {
+        assert cl_test_tls_kind_of(tls.Error.Alert { code, at: tls.Phase.ServerHello }, TlsErrorKind.Handshake)
+        assert cl_test_tls_kind_of(tls.Error.Alert { code, at: tls.Phase.Connected }, TlsErrorKind.Handshake)
+    }
+    for code in [10u8, 20u8, 47u8, 50u8, 80u8, 255u8] {
+        assert cl_test_tls_kind_of(tls.Error.Alert { code, at: tls.Phase.ClientHello }, TlsErrorKind.Protocol)
+        assert cl_test_tls_kind_of(tls.Error.Alert { code, at: tls.Phase.Connected }, TlsErrorKind.Protocol)
+    }
+
+    // Protocol rules (handshake negotiation, chain limit, and record/framing protocol errors)
+    for rule in [
+        tls.Rule.VersionDowngrade,
+        tls.Rule.NoApplicationProtocol,
+        tls.Rule.NoCommonSuite,
+        tls.Rule.NoCommonSignature,
+        tls.Rule.NoCommonGroup,
+        tls.Rule.UnrecognizedName,
+        tls.Rule.BadKeyShare,
+        tls.Rule.BadSignatureScheme,
+        tls.Rule.BadCertificateVerify,
+        tls.Rule.BadFinished,
+        tls.Rule.UnsupportedPsk,
+        tls.Rule.SecondHelloRetry,
+    ] {
+        assert cl_test_tls_kind_of(tls.Error.Protocol { rule, at: tls.Phase.Finished }, TlsErrorKind.Handshake)
+    }
+    assert cl_test_tls_kind_of(tls.Error.Protocol { rule: tls.Rule.ChainTooLarge, at: tls.Phase.Certificate }, TlsErrorKind.BadCert)
+    for rule in [
+        tls.Rule.BadRecord,
+        tls.Rule.RecordOverflow,
+        tls.Rule.BadRecordMac,
+        tls.Rule.SeqOverflow,
+        tls.Rule.UnexpectedMessage,
+        tls.Rule.KeyBoundary,
+        tls.Rule.Decode,
+        tls.Rule.IllegalParameter,
+        tls.Rule.UnsupportedExtension,
+        tls.Rule.MissingExtension,
+        tls.Rule.Renegotiation,
+        tls.Rule.BadChangeCipherSpec,
+        tls.Rule.InternalError,
+    ] {
+        assert cl_test_tls_kind_of(tls.Error.Protocol { rule, at: tls.Phase.Connected }, TlsErrorKind.Protocol)
+    }
+
+    // Transport I/O kinds
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.BrokenPipe, "tls") }, TlsErrorKind.Closed)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.UnexpectedEof, "tls") }, TlsErrorKind.Closed)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io_of(std.os.ECONNRESET, "tls") }, TlsErrorKind.Closed)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io_of(std.os.ECONNABORTED, "tls") }, TlsErrorKind.Closed)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.Other { code: std.os.EPIPE }, "tls") }, TlsErrorKind.Closed)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io_of(std.os.ECONNREFUSED, "tls") }, TlsErrorKind.Handshake)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.TimedOut, "tls") }, TlsErrorKind.Handshake)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.WouldBlock, "tls") }, TlsErrorKind.Handshake)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.Invalid, "tls") }, TlsErrorKind.Handshake)
+}
+
+test "client fetch rejects non-canonical IP hosts before DNS" {
+    provide {
+        EmptyLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, ClientFetch(ClientFetchConfig.default().with_allow_http(true)),
+    } {
+        for bad in [
+            "http://0x7f000001/", "http://0177.0.0.1/", "http://127.1/",
+            "http://127.0x.0x.0x1/", "https://0x7f.0x.0x.0x1/", "https://0X./",
+        ] {
+            let .Some(err) = cl_test_get_err(bad) else { assert false; return }
+            match err {
+                ClientError.Request { url, kind: RequestError.InvalidUrl { .. }, .. } => assert url == bad,
+                _ => assert false,
+            }
+        }
+        let .Some(err) = cl_test_get_err("https://www.0x.0x/") else { assert false; return }
+        assert err is .Request { kind: .Dns { host: "www.0x.0x", .. }, .. }
+        assert ClientFetchCtrl.open_body_count() == 0u64
+    }
+}
+
+test "client fetch enforces cleartext default and maps DNS SSRF and TlsRoots failures offline" {
+    let first_issuer: u64 = provide {
+        EmptyLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, ClientFetch(ClientFetchConfig.default()),
+    } {
+        let .Some(insec) = cl_test_get_err("http://empty.test/") else { assert false; return }
+        match insec {
+            ClientError.Request { url, kind: RequestError.Insecure, .. } => assert url == "http://empty.test/",
+            _ => assert false,
+        }
+        let .Some(dns_https) = cl_test_get_err("https://empty.test/") else { assert false; return }
+        match dns_https {
+            ClientError.Request { url, kind: RequestError.Dns { host, .. }, .. } =>
+                assert url == "https://empty.test/" && host == "empty.test",
+            _ => assert false,
+        }
+        assert ClientFetchCtrl.open_body_count() == 0u64
+        ClientFetchCtrl.issuer_id()
+    }
+
+    let http_issuer: u64 = provide {
+        EmptyLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, ClientFetch(ClientFetchConfig.default().with_allow_http(true)),
+    } {
+        let .Some(dns_http) = cl_test_get_err("http://empty.test/") else { assert false; return }
+        match dns_http {
+            ClientError.Request { kind: RequestError.Dns { host, .. }, .. } => assert host == "empty.test",
+            _ => assert false,
+        }
+        let post_err: Option<ClientError> = try {
+            let _ = Client.post("http://empty.test/submit", ClientBody.Text { data: "hi" })?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let .Some(pe) = post_err else { assert false; return }
+        match pe {
+            ClientError.Request { method, kind: RequestError.Dns { .. }, .. } => assert method == Method.Post,
+            _ => assert false,
+        }
+        let .Some(bad_u) = cl_test_get_err("not a url") else { assert false; return }
+        match bad_u {
+            ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. } => (),
+            _ => assert false,
+        }
+        assert ClientFetchCtrl.open_body_count() == 0u64
+        ClientFetchCtrl.issuer_id()
+    }
+
+    // A fresh scope mints a distinct issuer and resets allow_http back to false.
+    let second_issuer: u64 = provide {
+        EmptyLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, ClientFetch(ClientFetchConfig.default()),
+    } {
+        let .Some(insec2) = cl_test_get_err("http://empty.test/") else { assert false; return }
+        match insec2 {
+            ClientError.Request { kind: RequestError.Insecure, .. } => (),
+            _ => assert false,
+        }
+        ClientFetchCtrl.issuer_id()
+    }
+    assert first_issuer != 0u64 && http_issuer != 0u64 && second_issuer != 0u64
+    assert first_issuer != http_issuer && first_issuer != second_issuer && http_issuer != second_issuer
+
+    provide {
+        MixedLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, ClientFetch(ClientFetchConfig.default()),
+    } {
+        let .Some(ssrf) = cl_test_get_err("https://rebind.test/") else { assert false; return }
+        match ssrf {
+            ClientError.Request { kind: RequestError.Connect { .. }, .. } => (),
+            _ => assert false,
+        }
+    }
+
+    provide {
+        ZoneLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, ClientFetch(ClientFetchConfig.default()),
+    } {
+        let .Some(zone) = cl_test_get_err("https://zone.test/") else { assert false; return }
+        match zone {
+            ClientError.Request { kind: RequestError.Dns { .. }, .. } => (),
+            _ => assert false,
+        }
+    }
+
+    provide { std.sys.TlsRoots.Test } {
+        std.sys.TlsRoots.Test.set_error(std.sys.IoKind.Denied, "roots")
+        provide {
+            EmptyLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+            ClientFetch(ClientFetchConfig.default()),
+        } {
+            let .Some(tls_fail) = cl_test_get_err("https://empty.test/") else { assert false; return }
+            match tls_fail {
+                ClientError.Request { kind: RequestError.Tls { kind: TlsErrorKind.Handshake, .. }, .. } => (),
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "client fetch serves loopback responses streams chunks returns raw 302 and reuses slots" {
+    provide { std.sys.Net.Live, RealNetSys } {
+        provide {
+            LiteralLookup, LoopbackHttpNet, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+            std.sys.TlsRoots.Empty, ClientFetch(ClientFetchConfig.default().with_allow_http(true)),
+        } {
+            let issuer: u64 = ClientFetchCtrl.issuer_id()
+            assert issuer != 0u64 && ClientFetchCtrl.open_body_count() == 0u64
+
+            let ok_resp: ClientResponse = Client.get("http://93.184.216.34:8007/")?
+            assert ok_resp.status == 200u16
+            assert ok_resp.header("content-length") == Option.Some("2")
+            assert ok_resp.text()? == "ok"
+            assert ClientFetchCtrl.open_body_count() == 0u64
+
+            let raw_resp = Client.get("http://93.184.216.34:8041/")?
+            assert raw_resp.status == 999 && raw_resp.text()? == "no"
+            assert raw_resp.headers.get_bytes("X-Name") == .Some(b"caf\xe9")
+            assert raw_resp.headers.get("X-Name") is .None
+            assert raw_resp.headers.get_all("Set-Cookie").is_empty()
+
+            // Automatic redirects are disabled, so 302 returns untouched.
+            let redir: ClientResponse = Client.get("http://93.184.216.34:8005/")?
+            assert redir.status == 302u16
+            assert redir.header("location") == Option.Some("http://93.184.216.34:8006/c")
+            assert redir.bytes().len() == 0u64
+
+            // Timeout and truncated replies map cleanly without leaking slots.
+            let .Some(to_err) = cl_test_get_err("http://93.184.216.34:8012/") else { assert false; return }
+            match to_err {
+                ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Connect }, .. } => (),
+                _ => assert false,
+            }
+            let .Some(short_err) = cl_test_get_err("http://93.184.216.34:8009/") else { assert false; return }
+            assert cl_test_is_body_read(short_err)
+
+            // max_response_bytes is forwarded to fetch_once.
+            let capped_req: ClientRequest = ClientRequest.get("http://93.184.216.34:8023/").with_max_response_bytes(3u64)
+            let cap_err: Option<ClientError> = try {
+                let _ = Client.execute(capped_req)?
+                Option.None
+            } catch {
+                err => Option.Some(err),
+            }
+            let .Some(ce) = cap_err else { assert false; return }
+            match ce {
+                ClientError.Response { kind: ResponseError.BodyTooLarge { seen, max }, .. } =>
+                    assert seen == 5u64 && max == 3u64,
+                _ => assert false,
+            }
+
+            // Private IPs remain refused while allow_private_ips is false.
+            let .Some(priv_err) = cl_test_get_err("http://127.0.0.1:9/") else { assert false; return }
+            match priv_err {
+                ClientError.Request { kind: RequestError.Connect { .. }, .. } => (),
+                _ => assert false,
+            }
+
+            // Port 8023 answers with 103 Early Hints followed by 200 OK "final" (5 bytes).
+            let req_open: ClientRequest = ClientRequest.get("http://93.184.216.34:8023/")
+            let opened: OpenedResponse = Client.open(req_open)?
+            let (status, _, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            let slot_a: u32 = body.slot
+            let gen_a: u32 = body.gen
+            assert status == 200u16 && body.issuer == issuer && ClientFetchCtrl.open_body_count() == 1u64
+            assert cl_test_read_matches(mut body, 0u64, "", false)
+            assert cl_test_read_matches(mut body, 2u64, "fi", false)
+            assert cl_test_read_matches(mut body, 10u64, "nal", true)
+            assert cl_test_read_matches(mut body, 10u64, "", true)
+            Client.close_body(move body)?
+            assert ClientFetchCtrl.open_body_count() == 0u64
+
+            // Re-opening reuses slot_a with an incremented generation; stale/zero/OOB handles fail cleanly.
+            let req_b: ClientRequest = ClientRequest.get("http://93.184.216.34:8007/")
+            let opened_b: OpenedResponse = Client.open(req_b)?
+            let (_, _, body_b): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened_b)
+            defer Client.close_body_quiet(move body_b)
+            assert body_b.slot == slot_a && body_b.gen == gen_a + 1u32
+
+            let stale: BodyHandle = BodyHandle { issuer: issuer, slot: slot_a, gen: gen_a }
+            assert cl_test_expect_read_fails(mut stale)
+            assert cl_test_expect_close_fails(move stale)
+
+            let zero: BodyHandle = BodyHandle { issuer: 0u64, slot: slot_a, gen: gen_a + 1u32 }
+            assert cl_test_expect_read_fails(mut zero)
+            assert cl_test_expect_close_fails(move zero)
+
+            let oob: BodyHandle = BodyHandle { issuer: issuer, slot: 99u32, gen: 1u32 }
+            assert cl_test_expect_read_fails(mut oob)
+            assert cl_test_expect_close_fails(move oob)
+
+            assert ClientFetchCtrl.open_body_count() == 1u64
+            assert cl_test_read_matches(mut body_b, 16u64, "ok", true)
+        }
+    }
+}
+
+test "client fetch and client stub reject cross-provider handles without touching slots" {
+    provide { std.sys.Net.Live, RealNetSys } {
+        provide { LiteralLookup, LoopbackHttpNet, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+            provide { ClientFetch(ClientFetchConfig.default().with_allow_http(true)) } {
+                let fetch_issuer: u64 = ClientFetchCtrl.issuer_id()
+                let req_f1: ClientRequest = ClientRequest.get("http://93.184.216.34:8023/")
+                let o1: OpenedResponse = Client.open(req_f1)?
+                let (_, _, fb1): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move o1)
+                defer Client.close_body_quiet(move fb1)
+                let req_f2: ClientRequest = ClientRequest.get("http://93.184.216.34:8007/")
+                let o2: OpenedResponse = Client.open(req_f2)?
+                let (_, _, fb2): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move o2)
+                assert ClientFetchCtrl.open_body_count() == 2u64
+
+                let inner_stub_ok: bool = provide { Client.Stub(ClientStubConfig.empty()) } {
+                    cl_test_probe_stub_from_fetch(fetch_issuer, mut fb1, move fb2)
+                }
+                assert inner_stub_ok
+                assert ClientFetchCtrl.open_body_count() == 2u64
+                assert cl_test_read_matches(mut fb1, 64u64, "final", true)
+            }
+
+            provide { Client.Stub(ClientStubConfig.empty()) } {
+                let stub_issuer: u64 = ClientStubCtrl.issuer_id()
+                ClientStubCtrl.on_get("/outer1", 200u16, "OUTER-1")
+                ClientStubCtrl.on_get("/outer2", 200u16, "OUTER-2")
+                let req_s1: ClientRequest = ClientRequest.get("https://example.test/outer1")
+                let s1: OpenedResponse = Client.open(req_s1)?
+                let (_, _, sb1): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move s1)
+                defer Client.close_body_quiet(move sb1)
+                let req_s2: ClientRequest = ClientRequest.get("https://example.test/outer2")
+                let s2: OpenedResponse = Client.open(req_s2)?
+                let (_, _, sb2): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move s2)
+                assert ClientStubCtrl.open_body_count() == 2u64
+
+                let inner_fetch_ok: bool = provide { ClientFetch(ClientFetchConfig.default().with_allow_http(true)) } {
+                    cl_test_probe_fetch_from_stub(stub_issuer, mut sb1, move sb2)
+                }
+                assert inner_fetch_ok
+                assert ClientStubCtrl.open_body_count() == 2u64
+                assert cl_test_read_matches(mut sb1, 64u64, "OUTER-1", true)
+            }
+        }
+    }
+}
+
+priv struct ClStepChunk {
+    priv delay_ns: u64,
+    priv text: str,
+}
+
+priv struct ClStepState {
+    priv dial_delay_ns: u64 = 0u64,
+    priv chunks: Vec<ClStepChunk> = [],
+    priv next_chunk: u64 = 0u64,
+    priv want_writable: bool = false,
+    priv slow_connect: bool = false,
+    priv recv_advance_ns: u64 = 0u64,
+    priv writes: u64 = 0u64,
+    priv sent_bytes: u64 = 0u64,
+    priv closes: u64 = 0u64,
+}
+
+priv shareable service ClStepCtl {
+    fn reset()
+    fn set_dial(delay_ns: u64)
+    fn push(delay_ns: u64, text: str)
+    fn dial_delay() -> u64
+    fn set_want_writable(on: bool)
+    fn wait_for(timeout_ns: Option<u64>) -> (u64, u64)
+    fn next_chunk() -> Option<str>
+    fn set_slow_connect(on: bool)
+    fn slow_connect() -> bool
+    fn note_write()
+    fn note_send(bytes: u64)
+    fn note_close()
+    fn writes() -> u64
+    fn sent_bytes() -> u64
+    fn closes() -> u64
+    fn set_recv_advance(ns: u64)
+    fn recv_advance() -> u64
+}
+
+priv layer ClStepCtlMem: ClStepCtl {
+    let state: std.sync.Shared<std.sync.Mutex<ClStepState>> = std.sync.Shared.new_mutex<ClStepState>(ClStepState {})
+
+    fn reset() {
+        std.sync.Shared.with_mutex<ClStepState, ()>(state, |mut st: ClStepState| {
+            st.dial_delay_ns = 0u64
+            st.chunks.clear()
+            st.next_chunk = 0u64
+            st.want_writable = false
+            st.slow_connect = false
+            st.recv_advance_ns = 0u64
+            st.writes = 0u64
+            st.sent_bytes = 0u64
+            st.closes = 0u64
+        })
+    }
+
+    fn set_dial(delay_ns: u64) {
+        std.sync.Shared.with_mutex<ClStepState, ()>(state, |mut st: ClStepState| {
+            st.dial_delay_ns = delay_ns
+        })
+    }
+
+    fn push(delay_ns: u64, text: str) {
+        std.sync.Shared.with_mutex<ClStepState, ()>(state, |mut st: ClStepState| {
+            st.chunks.push(ClStepChunk { delay_ns, text: text.clone() })
+        })
+    }
+
+    fn dial_delay() -> u64 {
+        std.sync.Shared.with_mutex<ClStepState, u64>(state, |mut st: ClStepState| -> u64 {
+            st.dial_delay_ns
+        })
+    }
+
+    fn set_want_writable(on: bool) {
+        std.sync.Shared.with_mutex<ClStepState, ()>(state, |mut st: ClStepState| {
+            st.want_writable = on
+        })
+    }
+
+    fn wait_for(timeout_ns: Option<u64>) -> (u64, u64) {
+        std.sync.Shared.with_mutex<ClStepState, (u64, u64)>(state, |mut st: ClStepState| -> (u64, u64) {
+            let outcome: (u64, u64) = if st.want_writable {
+                (0u64, 1u64)
+            } else if st.next_chunk >= st.chunks.len() {
+                (0u64, 0u64)
+            } else {
+                let delay: u64 = st.chunks[st.next_chunk].delay_ns
+                match timeout_ns {
+                    .Some(t) => if delay >= t { (t, 0u64) } else { (delay, 1u64) },
+                    .None => (delay, 1u64),
+                }
+            }
+            outcome
+        })
+    }
+
+    fn next_chunk() -> Option<str> {
+        std.sync.Shared.with_mutex<ClStepState, Option<str>>(state, |mut st: ClStepState| -> Option<str> {
+            if st.next_chunk >= st.chunks.len() {
+                Option.None
+            } else {
+                let text: str = st.chunks[st.next_chunk].text.clone()
+                st.next_chunk += 1u64
+                Option.Some { value: text }
+            }
+        })
+    }
+
+    fn set_slow_connect(on: bool) {
+        std.sync.Shared.with_mutex<ClStepState, ()>(state, |mut st: ClStepState| {
+            st.slow_connect = on
+        })
+    }
+
+    fn slow_connect() -> bool {
+        std.sync.Shared.with_mutex<ClStepState, bool>(state, |mut st: ClStepState| -> bool {
+            st.slow_connect
+        })
+    }
+
+    fn note_write() {
+        std.sync.Shared.with_mutex<ClStepState, ()>(state, |mut st: ClStepState| {
+            st.writes += 1u64
+        })
+    }
+
+    fn note_send(bytes: u64) {
+        std.sync.Shared.with_mutex<ClStepState, ()>(state, |mut st: ClStepState| {
+            st.sent_bytes += bytes
+        })
+    }
+
+    fn note_close() {
+        std.sync.Shared.with_mutex<ClStepState, ()>(state, |mut st: ClStepState| {
+            st.closes += 1u64
+        })
+    }
+
+    fn writes() -> u64 {
+        std.sync.Shared.with_mutex<ClStepState, u64>(state, |mut st: ClStepState| -> u64 {
+            st.writes
+        })
+    }
+
+    fn sent_bytes() -> u64 {
+        std.sync.Shared.with_mutex<ClStepState, u64>(state, |mut st: ClStepState| -> u64 {
+            st.sent_bytes
+        })
+    }
+
+    fn closes() -> u64 {
+        std.sync.Shared.with_mutex<ClStepState, u64>(state, |mut st: ClStepState| -> u64 {
+            st.closes
+        })
+    }
+
+    fn set_recv_advance(ns: u64) {
+        std.sync.Shared.with_mutex<ClStepState, ()>(state, |mut st: ClStepState| {
+            st.recv_advance_ns = ns
+        })
+    }
+
+    fn recv_advance() -> u64 {
+        std.sync.Shared.with_mutex<ClStepState, u64>(state, |mut st: ClStepState| -> u64 {
+            st.recv_advance_ns
+        })
+    }
+}
+
+priv layer ClStepNet: std.sys.Net needs { ClStepCtl, std.sys.Clock.TestControl } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, "stepped mock")
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, "stepped mock")
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, "stepped mock")
+    }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, "stepped mock")
+    }
+    fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let delay: u64 = ClStepCtl.dial_delay()
+        let timeout_ns: Option<u64> = match timeout {
+            .Some(ts) => Option.Some { value: ts.sec.to_u64() * 1_000_000_000u64 + ts.nsec.to_u64() },
+            .None => Option.None,
+        }
+        if !ClStepCtl.slow_connect() {
+            if timeout_ns is .Some(left) {
+                if delay >= left {
+                    if left > 0u64 { std.sys.Clock.Test.advance(std.time.nanos(left)) }
+                    fail std.sys.io_of(std.os.ETIMEDOUT, "stepped connect timeout")
+                }
+            }
+        }
+        if delay > 0u64 { std.sys.Clock.Test.advance(std.time.nanos(delay)) }
+        std.os.from_raw(77)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, "stepped mock")
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, "stepped mock")
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(_fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        ClStepCtl.note_write()
+        ClStepCtl.note_send(bytes.len)
+    }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        ClStepCtl.note_write()
+        ClStepCtl.note_send(tx.len() - from)
+        tx.len() - from
+    }
+    fn send_vectored2(_fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        ClStepCtl.note_write()
+        ClStepCtl.note_send(a.len + b.len)
+        a.len + b.len
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        Option.None
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, _spare: u64) -> u64 fails { std.sys.IoError } {
+        let advance: u64 = ClStepCtl.recv_advance()
+        if advance > 0u64 { std.sys.Clock.Test.advance(std.time.nanos(advance)) }
+        match ClStepCtl.next_chunk() {
+            .Some(text) => {
+                into.reserve(text.len)
+                into.push_str(text)
+                text.len
+            },
+            .None => 0u64,
+        }
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        ClStepCtl.note_close()
+    }
+}
+
+priv layer ClStepPoll: std.sys.Poll needs { ClStepCtl, std.sys.Clock.TestControl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sys.test_poller()
+    }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        ClStepCtl.set_want_writable(interest.contains(.Writable))
+    }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let (advance_ns, ready): (u64, u64) = ClStepCtl.wait_for(timeout_ns)
+        if advance_ns > 0u64 { std.sys.Clock.Test.advance(std.time.nanos(advance_ns)) }
+        ready
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+}
+
+priv fn cl_step_begin(dial_ms: u64) needs { ClStepCtl, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    ClStepCtl.reset()
+    ClStepCtl.set_dial(dial_ms * 1_000_000u64)
+}
+
+priv fn cl_step_push(delay_ms: u64, text: str) needs { ClStepCtl } {
+    ClStepCtl.push(delay_ms * 1_000_000u64, text)
+}
+
+@timeout(ms: 2000)
+test "client fetch enforces connect headers idle and total phases independently with a stepped clock" {
+    provide {
+        std.sys.Clock.Test,
+        ClStepCtlMem,
+        ClStepNet,
+        ClStepPoll,
+        LiteralLookup,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+    } {
+        provide { ClientFetch(ClientFetchConfig.default().with_allow_http(true)) } {
+            // 1. Default: connect takes 1 s, head arrives after 15 s (> 10 s connect_ms, < 30 s headers_ms).
+            cl_step_begin(1_000u64)
+            cl_step_push(15_000u64, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            let ok_default: ClientResponse = Client.get("http://93.184.216.34:8007/default")?
+            assert ok_default.status == 200u16 && ok_default.text()? == "ok"
+
+            // 2. Streaming: 20 s head, then two 50 s body gaps (121 s total > 60 s, each < idle 60 s).
+            cl_step_begin(1_000u64)
+            cl_step_push(20_000u64, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            cl_step_push(50_000u64, "2\r\nab\r\n")
+            cl_step_push(50_000u64, "2\r\ncd\r\n0\r\n\r\n")
+            let stream_req: ClientRequest = ClientRequest.get("http://93.184.216.34:8007/stream").with_timeout(ClientTimeout.streaming())
+            let ok_stream: ClientResponse = Client.execute(stream_req)?
+            assert ok_stream.status == 200u16 && ok_stream.text()? == "abcd"
+
+            // 3. Tight connect_ms: 500 ms connect budget, 1 s dial -> Connect.
+            cl_step_begin(1_000u64)
+            let conn_req: ClientRequest = ClientRequest.get("http://93.184.216.34:8007/conn").with_timeout(
+                ClientTimeout { connect_ms: 500u64, headers_ms: 30_000u64, total_ms: 60_000u64, idle_ms: 30_000u64 },
+            )
+            assert cl_test_timeout_phase(conn_req) == Option.Some(TimeoutPhase.Connect)
+
+            // 4. Tight headers_ms: 1.2 s head budget, 1.5 s head delay -> Header.
+            cl_step_begin(100u64)
+            cl_step_push(1_500u64, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            let hdr_req: ClientRequest = ClientRequest.get("http://93.184.216.34:8007/header").with_timeout(
+                ClientTimeout { connect_ms: 5_000u64, headers_ms: 1_200u64, total_ms: 60_000u64, idle_ms: 30_000u64 },
+            )
+            assert cl_test_timeout_phase(hdr_req) == Option.Some(TimeoutPhase.Header)
+
+            // 5. Tight idle_ms: head at 200 ms, chunk 1 at 600 ms, then 900 ms gap > 800 ms -> Idle.
+            cl_step_begin(100u64)
+            cl_step_push(200u64, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            cl_step_push(400u64, "2\r\nab\r\n")
+            cl_step_push(900u64, "2\r\ncd\r\n0\r\n\r\n")
+            let idle_req: ClientRequest = ClientRequest.get("http://93.184.216.34:8007/idle").with_timeout(
+                ClientTimeout { connect_ms: 5_000u64, headers_ms: 10_000u64, total_ms: 60_000u64, idle_ms: 800u64 },
+            )
+            assert cl_test_timeout_phase(idle_req) == Option.Some(TimeoutPhase.Idle)
+
+            // 6. Tight total_ms: steady 700 ms reads crossing 2 s -> Total.
+            cl_step_begin(100u64)
+            cl_step_push(700u64, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            cl_step_push(700u64, "2\r\nab\r\n")
+            cl_step_push(700u64, "2\r\ncd\r\n0\r\n\r\n")
+            let total_req: ClientRequest = ClientRequest.get("http://93.184.216.34:8007/total").with_timeout(
+                ClientTimeout { connect_ms: 5_000u64, headers_ms: 10_000u64, total_ms: 2_000u64, idle_ms: 10_000u64 },
+            )
+            assert cl_test_timeout_phase(total_req) == Option.Some(TimeoutPhase.Total)
+
+            // 7. All zeros: slow 500 s exchange (100 s connect + 200 s head + 200 s body) still succeeds.
+            cl_step_begin(100_000u64)
+            cl_step_push(200_000u64, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+            cl_step_push(200_000u64, "ok")
+            let zero_req: ClientRequest = ClientRequest.get("http://93.184.216.34:8007/zero").with_timeout(
+                ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 },
+            )
+            let ok_zero: ClientResponse = Client.execute(zero_req)?
+            assert ok_zero.status == 200u16 && ok_zero.text()? == "ok"
+
+            // 8. Late successful connect: connect_ms 500, connect returns Ok after 600 ms -> Connect,
+            // nothing is sent, and the dialed fd is closed.
+            cl_step_begin(600u64)
+            ClStepCtl.set_slow_connect(true)
+            let late_req: ClientRequest = ClientRequest.get("http://93.184.216.34:8007/late-connect").with_timeout(
+                ClientTimeout { connect_ms: 500u64, headers_ms: 30_000u64, total_ms: 60_000u64, idle_ms: 30_000u64 },
+            )
+            assert cl_test_timeout_phase(late_req) == Option.Some(TimeoutPhase.Connect)
+            assert ClStepCtl.writes() == 0u64
+            assert ClStepCtl.closes() == 1u64
+            assert ClientFetchCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+@timeout(ms: 2000)
+test "client fetch checks the headers deadline after await_continue and socket reads with a stepped clock" {
+    provide {
+        std.sys.Clock.Test,
+        ClStepCtlMem,
+        ClStepNet,
+        ClStepPoll,
+        LiteralLookup,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+    } {
+        provide { ClientFetch(ClientFetchConfig.default().with_allow_http(true)) } {
+            // 1. Expect: 100-continue timely early final 417: clock advances 200 ms (< 1 s headers)
+            // during recv_upto; response succeeds and the deferred body is never sent.
+            cl_step_begin(100u64)
+            ClStepCtl.set_recv_advance(200_000_000u64)
+            cl_step_push(0u64, "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n")
+            let body_ok: str = "deferred-body"
+            let exp_ok_req: ClientRequest = ClientRequest.post("http://93.184.216.34:8008/expect-ok")
+                .with_header("Expect", "100-continue")?
+                .with_bytes_body(std.bytes.of_str(body_ok))
+                .with_timeout(ClientTimeout { connect_ms: 5_000u64, headers_ms: 1_000u64, total_ms: 60_000u64, idle_ms: 10_000u64 })
+            let exp_ok_hdrs: str = client_fetch_headers_str(exp_ok_req)?
+            let exp_ok_url: Url = client_fetch_parse_url(exp_ok_req.method, exp_ok_req.url)?
+            let exp_ok_full: std.bytes.Bytes = fetch_request_bytes(exp_ok_req.method, exp_ok_url, exp_ok_hdrs, exp_ok_req.body)?
+            let exp_ok_head_len: u64 = exp_ok_full.len() - body_ok.len
+            exp_ok_full.zeroize()
+            let exp_ok_resp: ClientResponse = Client.execute(exp_ok_req)?
+            assert exp_ok_resp.status == 417u16
+            assert ClStepCtl.writes() == 1u64
+            assert ClStepCtl.sent_bytes() == exp_ok_head_len
+            assert ClStepCtl.closes() == 1u64
+            assert ClientFetchCtrl.open_body_count() == 0u64
+
+            // 2. Expect: 100-continue late early final 417 (whole response): recv_upto advances
+            // 1.2 s (> 1 s headers) while delivering the complete 417 -> Header timeout, body unsent.
+            cl_step_begin(100u64)
+            ClStepCtl.set_recv_advance(1_200_000_000u64)
+            cl_step_push(0u64, "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n")
+            let body_late_417: str = "deferred-body"
+            let exp_late_417: ClientRequest = ClientRequest.post("http://93.184.216.34:8008/expect-late-417")
+                .with_header("Expect", "100-continue")?
+                .with_bytes_body(std.bytes.of_str(body_late_417))
+                .with_timeout(ClientTimeout { connect_ms: 5_000u64, headers_ms: 1_000u64, total_ms: 60_000u64, idle_ms: 10_000u64 })
+            let exp_late_417_hdrs: str = client_fetch_headers_str(exp_late_417)?
+            let exp_late_417_url: Url = client_fetch_parse_url(exp_late_417.method, exp_late_417.url)?
+            let exp_late_417_full: std.bytes.Bytes = fetch_request_bytes(exp_late_417.method, exp_late_417_url, exp_late_417_hdrs, exp_late_417.body)?
+            let exp_late_417_head_len: u64 = exp_late_417_full.len() - body_late_417.len
+            exp_late_417_full.zeroize()
+            assert cl_test_timeout_phase(exp_late_417) == Option.Some(TimeoutPhase.Header)
+            assert ClStepCtl.writes() == 1u64
+            assert ClStepCtl.sent_bytes() == exp_late_417_head_len
+            assert ClStepCtl.closes() == 1u64
+            assert ClientFetchCtrl.open_body_count() == 0u64
+
+            // 3. Expect: 100-continue late early final 200 with an incomplete body: the second
+            // "hello" chunk would complete the body, but Header timeout wins before it is read.
+            cl_step_begin(100u64)
+            ClStepCtl.set_recv_advance(1_200_000_000u64)
+            cl_step_push(0u64, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+            cl_step_push(0u64, "hello")
+            let exp_partial: ClientRequest = ClientRequest.post("http://93.184.216.34:8008/expect-partial")
+                .with_header("Expect", "100-continue")?
+                .with_bytes_body(std.bytes.of_str("deferred-body"))
+                .with_timeout(ClientTimeout { connect_ms: 5_000u64, headers_ms: 1_000u64, total_ms: 60_000u64, idle_ms: 10_000u64 })
+            assert cl_test_timeout_phase(exp_partial) == Option.Some(TimeoutPhase.Header)
+            assert ClStepCtl.writes() == 1u64
+            assert ClStepCtl.closes() == 1u64
+            assert ClientFetchCtrl.open_body_count() == 0u64
+
+            // 4. Expect: 100-continue late EOF: recv_upto advances 1.2 s and returns 0 -> Header
+            // timeout rather than Short/Transport.
+            cl_step_begin(100u64)
+            ClStepCtl.set_recv_advance(1_200_000_000u64)
+            cl_step_push(0u64, "")
+            let exp_eof: ClientRequest = ClientRequest.post("http://93.184.216.34:8008/expect-eof")
+                .with_header("Expect", "100-continue")?
+                .with_bytes_body(std.bytes.of_str("deferred-body"))
+                .with_timeout(ClientTimeout { connect_ms: 5_000u64, headers_ms: 1_000u64, total_ms: 60_000u64, idle_ms: 10_000u64 })
+            assert cl_test_timeout_phase(exp_eof) == Option.Some(TimeoutPhase.Header)
+            assert ClStepCtl.writes() == 1u64
+            assert ClStepCtl.closes() == 1u64
+            assert ClientFetchCtrl.open_body_count() == 0u64
+
+            // 5. Plain post-socket_read late bytes: non-Expect GET crosses the 1 s headers deadline
+            // during recv_upto while it returns the complete 200 response -> Header timeout.
+            cl_step_begin(100u64)
+            ClStepCtl.set_recv_advance(1_200_000_000u64)
+            cl_step_push(0u64, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            let late_plain: ClientRequest = ClientRequest.get("http://93.184.216.34:8008/late-plain").with_timeout(
+                ClientTimeout { connect_ms: 5_000u64, headers_ms: 1_000u64, total_ms: 60_000u64, idle_ms: 10_000u64 },
+            )
+            assert cl_test_timeout_phase(late_plain) == Option.Some(TimeoutPhase.Header)
+            assert ClStepCtl.writes() == 1u64
+            assert ClStepCtl.closes() == 1u64
+            assert ClientFetchCtrl.open_body_count() == 0u64
+        }
+    }
+}

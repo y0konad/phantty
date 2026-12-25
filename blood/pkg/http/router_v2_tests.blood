@@ -1,0 +1,760 @@
+/// Tests for HTTP v2 Wave 0b router additions: `PolicySummary` / `RouteKind` / `max_body`,
+/// `Router.match_target_bytes` (`OPTIONS *`, `?query`, `#`, malformed `%`, `%2F`), opt-in
+/// `ParamEncoding.Encoded`, and `HostRouter` (exact DNS/IPv4/IPv6, single-label wildcards,
+/// TLS SNI agreement, linear vs hashed scaling, and zero-allocation lookup).
+namespace http
+
+priv fn v2_spans() -> [ParamSpan; 16] {
+    [ParamSpan { off: 0, len: 0 }; 16]
+}
+
+priv fn v2_span_eq(src: [u8], sp: ParamSpan, want: [u8]) -> bool {
+    let off: u64 = sp.off.to_u64()
+    let len: u64 = sp.len.to_u64()
+    off <= src.len() && len <= src.len() - off && std.bytes.eq(src[off..off + len], want)
+}
+
+priv fn v2_build(move b: RouterBuilder) -> Router {
+    try {
+        b.compile()?
+    } catch {
+        RouteConflict.Duplicate { .. }
+            | RouteConflict.AmbiguousParam { .. }
+            | RouteConflict.AmbiguousAffix { .. }
+            | RouteConflict.DuplicateRouteId { .. }
+            | RouteConflict.InvalidPattern { .. }
+            | RouteConflict.BacktrackLimitExceeded { .. } => {
+            assert false
+            empty_router()
+        },
+    }
+}
+
+priv fn v2_build_conflict(move b: RouterBuilder) -> Option<RouteConflict> {
+    try {
+        let _ = b.compile()?
+        .None
+    } catch {
+        c => .Some(c),
+    }
+}
+
+priv fn v2_add_host_ok(mut hb: HostRouterBuilder, pattern: str, move r: Router) -> u32 {
+    try {
+        hb.add_host(pattern, move r)?
+    } catch {
+        HostConflict.InvalidHost { .. }
+            | HostConflict.DuplicateHost { .. }
+            | HostConflict.DuplicateDefault => {
+            assert false
+            NO_HOST
+        },
+    }
+}
+
+priv fn v2_add_host_err(mut hb: HostRouterBuilder, pattern: str, move r: Router) -> Option<HostConflict> {
+    try {
+        let _ = hb.add_host(pattern, move r)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn v2_set_default_ok(mut hb: HostRouterBuilder, move r: Router) -> u32 {
+    try {
+        hb.set_default(move r)?
+    } catch {
+        HostConflict.InvalidHost { .. }
+            | HostConflict.DuplicateHost { .. }
+            | HostConflict.DuplicateDefault => {
+            assert false
+            NO_HOST
+        },
+    }
+}
+
+priv fn v2_single_get(path: str, id: u32) -> Router {
+    let b: RouterBuilder = RouterBuilder.new()
+    try {
+        b.add(Method.Get, path, id)?
+    } catch {
+        _ => assert false,
+    }
+    v2_build(move b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_target_no_alloc(
+    r: Router,
+    method: Method,
+    target: [u8],
+    mut spans: [ParamSpan; 16],
+) -> TargetMatch from { r } {
+    r.match_target_bytes(method, target, mut spans)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_policy_no_alloc(r: Router, id: u32) -> Option<PolicySummary> {
+    r.policy(id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_pattern_slice_no_alloc(r: Router, sp: std.bytes.Span) -> Option<view str> from { r } {
+    r.pattern_slice(sp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_host_select_no_alloc(h: HostRouter, sni: Option<[u8]>, host: [u8]) -> HostSelect {
+    h.select_host(sni, host)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_host_sni_no_alloc(h: HostRouter, sni: [u8]) -> HostSelect {
+    h.select_sni(sni)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_host_match_no_alloc(
+    h: HostRouter,
+    sni: Option<[u8]>,
+    host: [u8],
+    method: Method,
+    path: [u8],
+    mut spans: [ParamSpan; 16],
+) -> HostMatch from { h } {
+    h.match_bytes(sni, host, method, path, mut spans)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_host_target_no_alloc(
+    h: HostRouter,
+    sni: Option<[u8]>,
+    host: [u8],
+    method: Method,
+    target: [u8],
+    mut spans: [ParamSpan; 16],
+) -> HostTargetMatch from { h } {
+    h.match_target_bytes(sni, host, method, target, mut spans)
+}
+
+test "router_v2: PolicySummary, RouteKind, max_body, and pattern_slice (dense and sparse)" {
+    let b: RouterBuilder = RouterBuilder.new()
+    try {
+        b.add(Method.Get, "/items/{id}", 100)?
+        b.add(Method.Post, "/items/{id}", 200, RoutePolicy { max_body: .Some(65_536) })?
+        b.add(Method.Put, "/items/{id}", 300, RoutePolicy { max_body: .Some(0) })?
+        b.add_stream(Method.Get, "/events", 400)?
+        b.add(Method.Post, "/events", 401, RoutePolicy { max_body: .Some(4_096) })?
+        b.add(Method.Get, "/ws", 500, RoutePolicy { route_kind: RouteKind.Upgrade })?
+        b.add(Method.Get, "/ws-head", 501, RoutePolicy { route_kind: RouteKind.Upgrade })?
+        b.add(Method.Head, "/ws-head", 502, RoutePolicy { max_body: .Some(0) })?
+        b.push_prefix("/api/v2")?
+        b.add_prefixed(
+            "/hooks",
+            Method.Post,
+            "/stripe",
+            600,
+            RoutePolicy { route_kind: RouteKind.Reply, max_body: .Some(16_384) },
+        )?
+        assert b.pop_prefix()
+    } catch {
+        _ => assert false,
+    }
+    let r: Router = v2_build(move b)
+    assert !r.dense_ids
+
+    let .Some(p_get) = v2_policy_no_alloc(r, 100) else { assert false; return }
+    assert p_get.route_kind == RouteKind.Reply
+    assert p_get.max_body is .None
+    assert p_get.encoding == ParamEncoding.Strict
+    match v2_pattern_slice_no_alloc(r, p_get.pattern_span) {
+        .Some(pat) => assert std.bytes.eq(pat, b"/items/{id}"),
+        .None => assert false,
+    }
+
+    let .Some(p_post) = v2_policy_no_alloc(r, 200) else { assert false; return }
+    assert p_post.route_kind == RouteKind.Reply
+    assert p_post.max_body == .Some(65_536)
+    assert p_post.pattern_span == p_get.pattern_span
+
+    let .Some(p_put) = v2_policy_no_alloc(r, 300) else { assert false; return }
+    assert p_put.max_body == .Some(0)
+
+    let .Some(p_sse) = v2_policy_no_alloc(r, 400) else { assert false; return }
+    assert p_sse.route_kind == RouteKind.Sse
+    let .Some(p_ev_post) = v2_policy_no_alloc(r, 401) else { assert false; return }
+    assert p_ev_post.route_kind == RouteKind.Reply && p_ev_post.max_body == .Some(4_096)
+
+    let .Some(p_ws) = v2_policy_no_alloc(r, 500) else { assert false; return }
+    assert p_ws.route_kind == RouteKind.Upgrade
+
+    let .Some(p_hook) = v2_policy_no_alloc(r, 600) else { assert false; return }
+    assert p_hook.max_body == .Some(16_384)
+    match v2_pattern_slice_no_alloc(r, p_hook.pattern_span) {
+        .Some(pat) => assert std.bytes.eq(pat, b"/api/v2/hooks/stripe"),
+        .None => assert false,
+    }
+
+    assert v2_policy_no_alloc(r, 999) is .None
+    assert v2_policy_no_alloc(r, NO_ROUTE) is .None
+
+    // Implicit HEAD rejected on Sse and Upgrade; explicit HEAD uses its own policy; implicit HEAD
+    // on Reply GET inherits GET's policy.
+    let spans: [ParamSpan; 16] = v2_spans()
+    match v2_target_no_alloc(r, Method.Head, b"/ws", mut spans) {
+        TargetMatch.WrongMethod { allow } => assert std.bytes.eq(allow, b"GET"),
+        _ => assert false,
+    }
+    match v2_target_no_alloc(r, Method.Head, b"/events", mut spans) {
+        TargetMatch.WrongMethod { allow } => assert std.bytes.eq(allow, b"GET, POST"),
+        _ => assert false,
+    }
+    match v2_target_no_alloc(r, Method.Head, b"/ws-head", mut spans) {
+        TargetMatch.Found { index, policy, .. } => assert index == 502 && policy.max_body == .Some(0),
+        _ => assert false,
+    }
+    match v2_target_no_alloc(r, Method.Head, b"/items/42", mut spans) {
+        TargetMatch.Found { index, policy, .. } => assert index == 100 && policy == p_get,
+        _ => assert false,
+    }
+
+    // `pattern_slice` rejects out-of-bounds spans safely.
+    assert v2_pattern_slice_no_alloc(r, std.bytes.Span { off: 9999, len: 1 }) is .None
+    assert v2_pattern_slice_no_alloc(r, std.bytes.Span { off: 0, len: 9999 }) is .None
+    assert v2_pattern_slice_no_alloc(r, std.bytes.Span { off: std.u32.MAX, len: 1 }) is .None
+
+    // `pattern_slice` rejects mid-UTF-8-codepoint offsets.
+    let rb: RouterBuilder = RouterBuilder.new()
+    try { rb.add(Method.Get, "/café", 0)? } catch { _ => assert false }
+    let ru: Router = v2_build(move rb)
+    // "/café" = [47, 99, 97, 102, 0xC3, 0xA9] (len 6); offset 5 is inside 'é'.
+    assert v2_pattern_slice_no_alloc(ru, std.bytes.Span { off: 0, len: 5 }) is .None
+    assert v2_pattern_slice_no_alloc(ru, std.bytes.Span { off: 5, len: 1 }) is .None
+    match v2_pattern_slice_no_alloc(ru, std.bytes.Span { off: 0, len: 6 }) {
+        .Some(pat) => assert std.bytes.eq(pat, "/café"),
+        .None => assert false,
+    }
+
+    // `Router.compile` preserves default `.None` and forwards explicit `Endpoint.with_max_body`.
+    let rc: Router = must_compile([
+        get_route("/a"),
+        post_route("/zero").with_max_body(0),
+        post_route("/capped").with_max_body(42),
+    ])
+    assert rc.policy(0) is .Some(PolicySummary { route_kind: RouteKind.Reply, max_body: .None, encoding: ParamEncoding.Strict, pattern_span: _ })
+    assert rc.policy(1) is .Some(PolicySummary { route_kind: RouteKind.Reply, max_body: .Some(0), encoding: ParamEncoding.Strict, pattern_span: _ })
+    assert rc.policy(2) is .Some(PolicySummary { route_kind: RouteKind.Reply, max_body: .Some(42), encoding: ParamEncoding.Strict, pattern_span: _ })
+    assert rc.policy(3) is .None
+    match v2_target_no_alloc(rc, Method.Post, b"/zero", mut spans) {
+        TargetMatch.Found { index, policy, .. } => assert index == 1 && policy.route_kind == RouteKind.Reply && policy.max_body == .Some(0) && policy.encoding == ParamEncoding.Strict,
+        _ => assert false,
+    }
+    match v2_target_no_alloc(rc, Method.Post, b"/capped", mut spans) {
+        TargetMatch.Found { index, policy, .. } => assert index == 2 && policy.route_kind == RouteKind.Reply && policy.max_body == .Some(42) && policy.encoding == ParamEncoding.Strict,
+        _ => assert false,
+    }
+}
+
+test "router_v2: OPTIONS *, options_allow, query splitting, bare #, and raw target validation" {
+    let spans: [ParamSpan; 16] = v2_spans()
+    let empty: Router = empty_router()
+    assert std.bytes.eq(empty.options_allow(), b"OPTIONS")
+    match v2_target_no_alloc(empty, Method.Options, b"*", mut spans) {
+        TargetMatch.OptionsStar { allow } => assert std.bytes.eq(allow, b"OPTIONS"),
+        _ => assert false,
+    }
+    assert v2_target_no_alloc(empty, Method.Get, b"*", mut spans) is TargetMatch.BadTarget
+    assert v2_target_no_alloc(empty, Method.Get, b"/x", mut spans) is TargetMatch.NotFound
+    assert v2_target_no_alloc(empty, Method.Get, b"/%zz", mut spans) is TargetMatch.BadTarget
+    assert v2_target_no_alloc(empty, Method.Get, b"/a%2Fb", mut spans) is TargetMatch.BadTarget
+    assert v2_target_no_alloc(empty, Method.Get, b"/a#b", mut spans) is TargetMatch.BadTarget
+
+    // Stream-only router omits implicit HEAD in `options_allow`.
+    let sb: RouterBuilder = RouterBuilder.new()
+    try { sb.add_stream(Method.Get, "/sse", 0)? } catch { _ => assert false }
+    let sr: Router = v2_build(move sb)
+    assert std.bytes.eq(sr.options_allow(), b"GET, OPTIONS")
+
+    // Mixed router: canonical Allow union + OPTIONS.
+    let b: RouterBuilder = RouterBuilder.new()
+    try {
+        b.add(Method.Delete, "/items/{id}", 1, RoutePolicy { max_body: .Some(0) })?
+        b.add(Method.Get, "/items/{id}", 2)?
+        b.add(Method.Post, "/items", 3)?
+        b.add(Method.Trace, "/diag", 4)?
+    } catch {
+        _ => assert false,
+    }
+    let r: Router = v2_build(move b)
+    match v2_target_no_alloc(r, Method.Options, b"*", mut spans) {
+        TargetMatch.OptionsStar { allow } => assert std.bytes.eq(allow, b"GET, HEAD, POST, DELETE, OPTIONS, TRACE"),
+        _ => assert false,
+    }
+
+    // Every non-OPTIONS method with `*` is BadTarget (`400`).
+    for m in [Method.Get, Method.Head, Method.Post, Method.Put, Method.Delete, Method.Patch, Method.Connect, Method.Trace] {
+        assert v2_target_no_alloc(r, m, b"*", mut spans) is TargetMatch.BadTarget
+    }
+
+    // Malformed targets.
+    for bad in [
+        "",
+        "*?a=1",
+        "*#frag",
+        "*foo",
+        "items",
+        "?q=1",
+        "/items#frag",
+        "/items?a=1#frag",
+        "/items/%",
+        "/items/%2",
+        "/items/%zz",
+        "/items/a%2Fb",
+        "/items/a%2fb",
+        "/items/a%2F%zz",
+    ] {
+        assert v2_target_no_alloc(r, Method.Get, bad, mut spans) is TargetMatch.BadTarget
+        assert v2_target_no_alloc(r, Method.Options, bad, mut spans) is TargetMatch.BadTarget
+    }
+
+    // Query splitting preserves `%2F` inside query while distinguishing `/x?` from `/x`.
+    let t1: [u8] = b"/items/42?next=a%2Fb&k=1"
+    match v2_target_no_alloc(r, Method.Get, t1, mut spans) {
+        TargetMatch.Found { index, param_count, query, has_query, policy } => {
+            assert index == 2 && param_count == 1 && has_query
+            assert v2_span_eq(t1, spans[0], b"42")
+            assert v2_span_eq(t1, query, b"next=a%2Fb&k=1")
+            assert policy.route_kind == RouteKind.Reply && policy.max_body is .None
+        },
+        _ => assert false,
+    }
+    let t2: [u8] = b"/items/42?"
+    match v2_target_no_alloc(r, Method.Delete, t2, mut spans) {
+        TargetMatch.Found { index, has_query, query, policy, .. } => {
+            assert index == 1 && has_query && query.len == 0 && policy.max_body == .Some(0)
+        },
+        _ => assert false,
+    }
+    let t3: [u8] = b"/items/42"
+    match v2_target_no_alloc(r, Method.Get, t3, mut spans) {
+        TargetMatch.Found { index, has_query, query, .. } => {
+            assert index == 2 && !has_query && query.len == 0
+        },
+        _ => assert false,
+    }
+
+    // WrongMethod and NotFound through `match_target_bytes`.
+    match v2_target_no_alloc(r, Method.Patch, b"/items/42?x=1", mut spans) {
+        TargetMatch.WrongMethod { allow } => assert std.bytes.eq(allow, b"GET, HEAD, DELETE"),
+        _ => assert false,
+    }
+    assert v2_target_no_alloc(r, Method.Get, b"/missing?x=1", mut spans) is TargetMatch.NotFound
+
+    // Wire integration with `http.parse_head` + `http.path_bytes`.
+    let raw_opt: [u8] = b"OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let head_opt: RequestHead = try {
+        http.parse_head(raw_opt, raw_opt.len())?
+    } catch {
+        http.Rejected { .. } => { assert false; return },
+    }
+    let pb_opt: [u8] = http.path_bytes(raw_opt, head_opt)
+    assert std.bytes.eq(pb_opt, b"*")
+    match v2_target_no_alloc(r, head_opt.method, pb_opt, mut spans) {
+        TargetMatch.OptionsStar { allow } => assert std.bytes.eq(allow, b"GET, HEAD, POST, DELETE, OPTIONS, TRACE"),
+        _ => assert false,
+    }
+    let raw_bad: [u8] = b"GET * HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let bad_rejected: bool = try {
+        let _ = http.parse_head(raw_bad, raw_bad.len())?
+        false
+    } catch {
+        http.Rejected { status, .. } => status == 400,
+    }
+    assert bad_rejected
+}
+
+test "router_v2: opt-in ParamEncoding.Encoded permits %2F in {param} while keeping traversal and strict routes blocked" {
+    let enc: RoutePolicy = RoutePolicy { encoding: ParamEncoding.Encoded }
+    let b: RouterBuilder = RouterBuilder.new()
+    try {
+        b.add(Method.Get, "/projects/{id}", 1, enc)?
+        b.add(Method.Get, "/users/{id}", 2)?
+        b.add(Method.Get, "/lit%2Fstatic", 3)?
+        b.add(Method.Get, "/lit%2Fdyn/{id}", 4, enc)?
+        b.add(Method.Get, "/files/{name}.json", 5, enc)?
+        b.add(Method.Get, "/assets/*path", 6, enc)?
+        // Shared param prefix with mixed leaves: strict `/a/{x}/strict` vs encoded `/a/{x}`.
+        b.add(Method.Get, "/a/{x}/strict", 7)?
+        b.add(Method.Get, "/a/{x}", 8, enc)?
+        // Backtracking: strict `/bt/{x}/end` rejects `%2F`, unwinds to encoded `/bt/{x}/{y}`.
+        b.add(Method.Get, "/bt/{x}/end", 9)?
+        b.add(Method.Get, "/bt/{x}/{y}", 10, enc)?
+        // Strict catch-all behind encoded param must not match `%2F` captured earlier.
+        b.add(Method.Get, "/a/{x}/*rest", 11)?
+        // Static prefix split beside encoded param, and literal suffix after encoded param.
+        b.add(Method.Get, "/projects/pinned", 12)?
+        b.add(Method.Get, "/enc-tail/{x}/meta", 13, enc)?
+    } catch {
+        _ => assert false,
+    }
+    let r: Router = v2_build(move b)
+    let spans: [ParamSpan; 16] = v2_spans()
+
+    // Valid encoded-slash captures.
+    for ok_seg in ["org%2Frepo", "org%2frepo", "a%2Fb%2Fc", "a%20b%2Fc", "plain", "%252F"] {
+        let p: str = "/projects/$ok_seg"
+        let pv: [u8] = p
+        match r.match_bytes(Method.Get, pv, mut spans) {
+            MatchResult.Found { index, param_count } => {
+                assert index == 1 && param_count == 1 && v2_span_eq(pv, spans[0], ok_seg)
+            },
+            _ => assert false,
+        }
+    }
+
+    // WrongMethod on encoded-slash param still reports canonical Allow.
+    match v2_target_no_alloc(r, Method.Post, b"/projects/org%2Frepo", mut spans) {
+        TargetMatch.WrongMethod { allow } => assert std.bytes.eq(allow, b"GET, HEAD"),
+        _ => assert false,
+    }
+
+    // Raw `/` still splits segments (never decoded before splitting).
+    assert r.match_bytes(Method.Get, b"/projects/org/repo", mut spans) is MatchResult.NotFound
+    assert v2_target_no_alloc(r, Method.Get, b"/projects/org/repo", mut spans) is TargetMatch.NotFound
+
+    // Traversal, empty sub-segments, controls, backslashes, and malformed `%` remain rejected.
+    for bad in [
+        "/projects/%2F",
+        "/projects/%2Fa",
+        "/projects/a%2F",
+        "/projects/a%2F%2Fb",
+        "/projects/..%2Fb",
+        "/projects/a%2F..",
+        "/projects/a%2F%2e%2e",
+        "/projects/a%2F.",
+        "/projects/a.%2Fb",
+        "/projects/a%20%2Fb",
+        "/projects/a%2Fb%20",
+        "/projects/a%2F%00",
+        "/projects/a%2F%5C",
+        "/projects/a%2F%7F",
+        "/projects/a%2F%zz",
+        "/projects/a%2",
+        // Strict param, static, literal trie edge, inline affix, and catch-all still reject `%2F`.
+        "/users/a%2Fb",
+        "/lit%2Fstatic",
+        "/lit%2Fdyn/42",
+        "/files/a%2Fb.json",
+        "/assets/a%2Fb",
+        // Strict suffix/catch-all leaves behind encoded `{x}` reject `%2F`.
+        "/a/1%2F2/strict",
+        "/a/1%2F2/tail",
+    ] {
+        assert r.match_bytes(Method.Get, bad, mut spans) is MatchResult.NotFound
+        assert v2_target_no_alloc(r, Method.Get, bad, mut spans) is TargetMatch.BadTarget
+    }
+
+    // Encoded `/a/{x}` and `/enc-tail/{x}/meta` succeed; strict `/a/plain/strict` and `/projects/pinned` succeed.
+    assert r.match_bytes(Method.Get, b"/a/1%2F2", mut spans) is MatchResult.Found { index: 8, param_count: 1 }
+    assert r.match_bytes(Method.Get, b"/enc-tail/org%2Frepo/meta", mut spans) is MatchResult.Found { index: 13, param_count: 1 }
+    assert r.match_bytes(Method.Get, b"/a/plain/strict", mut spans) is MatchResult.Found { index: 7, param_count: 1 }
+    assert r.match_bytes(Method.Get, b"/projects/pinned", mut spans) is MatchResult.Found { index: 12, param_count: 0 }
+    // Literal prefix match sharing leading char with `/projects/pinned` falls through to encoded param.
+    let pp: [u8] = b"/projects/pinned%2Fv2"
+    match v2_target_no_alloc(r, Method.Get, pp, mut spans) {
+        TargetMatch.Found { index, param_count, .. } => {
+            assert index == 1 && param_count == 1 && v2_span_eq(pp, spans[0], b"pinned%2Fv2")
+        },
+        _ => assert false,
+    }
+
+    // Backtrack from strict `/bt/{x}/end` to encoded `/bt/{x}/{y}`.
+    let bt_enc: [u8] = b"/bt/1%2F2/end"
+    match v2_target_no_alloc(r, Method.Get, bt_enc, mut spans) {
+        TargetMatch.Found { index, param_count, .. } => {
+            assert index == 10 && param_count == 2
+            assert v2_span_eq(bt_enc, spans[0], b"1%2F2")
+            assert v2_span_eq(bt_enc, spans[1], b"end")
+        },
+        _ => assert false,
+    }
+    // Without `%2F`, static `/bt/{x}/end` still wins.
+    assert r.match_bytes(Method.Get, b"/bt/12/end", mut spans) is MatchResult.Found { index: 9, param_count: 1 }
+
+    // Mixing Strict and Encoded on the same dynamic path fails at compile time.
+    let mb: RouterBuilder = RouterBuilder.new()
+    try {
+        mb.add(Method.Get, "/mix/{id}", 0, enc)?
+        mb.add(Method.Post, "/mix/{id}", 1)?
+    } catch {
+        _ => assert false,
+    }
+    assert v2_build_conflict(move mb) is .Some(RouteConflict.InvalidPattern { .. })
+
+    let mb2: RouterBuilder = RouterBuilder.new()
+    try {
+        mb2.add(Method.Get, "/mix/{id}", 0)?
+        mb2.add(Method.Post, "/mix/{id}", 1, enc)?
+    } catch {
+        _ => assert false,
+    }
+    assert v2_build_conflict(move mb2) is .Some(RouteConflict.InvalidPattern { .. })
+}
+
+test "router_v2: HostRouter exact, single-label wildcard, IPv4/IPv6, SNI agreement, and default" {
+    let hb: HostRouterBuilder = HostRouterBuilder.new()
+    let r_api_b: RouterBuilder = RouterBuilder.new()
+    try {
+        r_api_b.add(Method.Get, "/v1", 10)?
+        r_api_b.add(Method.Post, "/v1", 11, RoutePolicy { max_body: .Some(1024) })?
+    } catch { _ => assert false }
+    let idx_api: u32 = v2_add_host_ok(mut hb, "API.Example.COM", v2_build(move r_api_b))
+    let idx_apex: u32 = v2_add_host_ok(mut hb, "example.com.", v2_single_get("/apex", 20))
+    let idx_wc: u32 = v2_add_host_ok(mut hb, "*.Example.com", v2_single_get("/sub", 30))
+    let idx_wc2: u32 = v2_add_host_ok(mut hb, "*.sub.example.com", v2_single_get("/deep", 40))
+    let idx_local: u32 = v2_add_host_ok(mut hb, "localhost", v2_single_get("/local", 50))
+    let idx_v4: u32 = v2_add_host_ok(mut hb, "127.0.0.1", v2_single_get("/v4", 60))
+    let idx_v6: u32 = v2_add_host_ok(mut hb, "[2001:DB8::1]", v2_single_get("/v6", 70))
+    let idx_def: u32 = v2_set_default_ok(mut hb, v2_single_get("/fallback", 80))
+    assert hb.len() == 8
+
+    let hr: HostRouter = hb.compile()
+    assert hr.len() == 8 && hr.has_default()
+    assert hr.router(idx_api) is .Some(_)
+    assert hr.router(99) is .None
+
+    // Exact precedence beats wildcard, case-insensitive, port stripped, trailing dot normalized.
+    assert v2_host_select_no_alloc(hr, .None, b"api.example.com") == HostSelect.Exact { index: idx_api }
+    assert v2_host_select_no_alloc(hr, .None, b"API.EXAMPLE.COM:8443") == HostSelect.Exact { index: idx_api }
+    assert v2_host_select_no_alloc(hr, .None, b"api.example.com.:443") == HostSelect.Exact { index: idx_api }
+    assert v2_host_select_no_alloc(hr, .None, b"example.com") == HostSelect.Exact { index: idx_apex }
+    assert v2_host_select_no_alloc(hr, .None, b"LOCALHOST:3000") == HostSelect.Exact { index: idx_local }
+
+    // Single-label wildcard matches one label only.
+    assert v2_host_select_no_alloc(hr, .None, b"foo.example.com") == HostSelect.Wildcard { index: idx_wc }
+    assert v2_host_select_no_alloc(hr, .None, b"SUB.EXAMPLE.COM:443") == HostSelect.Wildcard { index: idx_wc }
+    assert v2_host_select_no_alloc(hr, .None, b"a.sub.example.com") == HostSelect.Wildcard { index: idx_wc2 }
+    assert v2_host_select_no_alloc(hr, .None, b"x.a.sub.example.com") == HostSelect.Default { index: idx_def }
+    assert v2_host_select_no_alloc(hr, .None, b"notexample.com") == HostSelect.Default { index: idx_def }
+
+    // IPv4 and canonical IPv6.
+    assert v2_host_select_no_alloc(hr, .None, b"127.0.0.1") == HostSelect.Exact { index: idx_v4 }
+    assert v2_host_select_no_alloc(hr, .None, b"127.0.0.1:8080") == HostSelect.Exact { index: idx_v4 }
+    assert v2_host_select_no_alloc(hr, .None, b"[2001:db8::1]") == HostSelect.Exact { index: idx_v6 }
+    assert v2_host_select_no_alloc(hr, .None, b"[2001:0db8:0000:0000:0000:0000:0000:0001]:443") == HostSelect.Exact { index: idx_v6 }
+    assert v2_host_select_no_alloc(hr, .None, b"[::1]") == HostSelect.Default { index: idx_def }
+
+    // TLS SNI agreement and standalone `select_sni`.
+    assert v2_host_sni_no_alloc(hr, b"api.example.com") == HostSelect.Exact { index: idx_api }
+    assert v2_host_sni_no_alloc(hr, b"foo.example.com") == HostSelect.Wildcard { index: idx_wc }
+    assert v2_host_sni_no_alloc(hr, b"other.example.org") == HostSelect.Default { index: idx_def }
+    assert v2_host_select_no_alloc(hr, .Some(b"api.example.com"), b"API.EXAMPLE.COM:443") == HostSelect.Exact { index: idx_api }
+    assert v2_host_select_no_alloc(hr, .Some(b"example.com"), b"example.com.") == HostSelect.Exact { index: idx_apex }
+
+    // SNI vs Host mismatch returns Mismatch (421) even under same wildcard or with default router.
+    assert v2_host_select_no_alloc(hr, .Some(b"a.example.com"), b"b.example.com") == HostSelect.Mismatch
+    assert v2_host_select_no_alloc(hr, .Some(b"api.example.com"), b"example.com") == HostSelect.Mismatch
+    assert v2_host_select_no_alloc(hr, .Some(b"example.com"), b"127.0.0.1") == HostSelect.Mismatch
+    assert v2_host_select_no_alloc(hr, .Some(b"example.com"), b"[2001:db8::1]") == HostSelect.Mismatch
+
+    // Invalid Host values.
+    for bad_host in [
+        "",
+        ":80",
+        "example.com:",
+        "example.com:0",
+        "example.com:65536",
+        "example.com:abc",
+        "example.com:80:443",
+        "::1",
+        "[::1",
+        "[::1]:0",
+        "[]",
+        "127.0.0.1.",
+        "127.1",
+        "0177.0.0.1",
+        ".example.com",
+        "a..example.com",
+        "example.com..",
+        "-a.example.com",
+        "a-.example.com",
+        "*.example.com",
+        "bad host",
+        "a_b.example.com",
+    ] {
+        assert v2_host_select_no_alloc(hr, .None, bad_host) == HostSelect.InvalidHost
+    }
+
+    // Invalid SNI values (RFC 6066 §3: DNS hostname only, no trailing dot/port/IP/wildcard).
+    for bad_sni in [
+        "",
+        "example.com:443",
+        "example.com.",
+        "127.0.0.1",
+        "[::1]",
+        "::1",
+        "*.example.com",
+        "bad sni",
+    ] {
+        let sb_bytes: [u8] = bad_sni
+        assert v2_host_sni_no_alloc(hr, sb_bytes) == HostSelect.InvalidHost
+        assert v2_host_select_no_alloc(hr, .Some(sb_bytes), b"example.com") == HostSelect.InvalidHost
+    }
+
+    // Combined dispatch via `match_bytes` and `match_target_bytes` (including per-host OPTIONS *).
+    let spans: [ParamSpan; 16] = v2_spans()
+    assert v2_host_match_no_alloc(hr, .Some(b"api.example.com"), b"api.example.com", Method.Get, b"/v1", mut spans)
+        == HostMatch.Found { host_index: idx_api, index: 10, param_count: 0 }
+    match v2_host_match_no_alloc(hr, .None, b"api.example.com", Method.Delete, b"/v1", mut spans) {
+        HostMatch.WrongMethod { host_index, allow } => {
+            assert host_index == idx_api && std.bytes.eq(allow, b"GET, HEAD, POST")
+        },
+        _ => assert false,
+    }
+    assert v2_host_match_no_alloc(hr, .Some(b"a.example.com"), b"b.example.com", Method.Get, b"/sub", mut spans)
+        is HostMatch.HostMismatch
+    assert v2_host_match_no_alloc(hr, .None, b"bad host", Method.Get, b"/", mut spans) is HostMatch.InvalidHost
+
+    match v2_host_target_no_alloc(hr, .None, b"api.example.com", Method.Options, b"*", mut spans) {
+        HostTargetMatch.OptionsStar { host_index, allow } => {
+            assert host_index == idx_api && std.bytes.eq(allow, b"GET, HEAD, POST, OPTIONS")
+        },
+        _ => assert false,
+    }
+    match v2_host_target_no_alloc(hr, .None, b"example.com", Method.Options, b"*", mut spans) {
+        HostTargetMatch.OptionsStar { host_index, allow } => {
+            assert host_index == idx_apex && std.bytes.eq(allow, b"GET, HEAD, OPTIONS")
+        },
+        _ => assert false,
+    }
+    assert v2_host_target_no_alloc(hr, .Some(b"a.example.com"), b"b.example.com", Method.Options, b"*", mut spans)
+        is HostTargetMatch.HostMismatch
+    assert v2_host_target_no_alloc(hr, .None, b"api.example.com", Method.Get, b"*", mut spans)
+        is HostTargetMatch.BadTarget
+
+    // Without default router, unknown host returns NotFound (not Default).
+    let nb: HostRouterBuilder = HostRouterBuilder.new()
+    let _ = v2_add_host_ok(mut nb, "*.example.com", v2_single_get("/x", 0))
+    let nr: HostRouter = nb.compile()
+    assert !nr.has_default()
+    assert nr.select_host(.None, b"example.com") == HostSelect.NotFound
+    assert nr.select_host(.None, b"a.b.example.com") == HostSelect.NotFound
+    assert nr.match_bytes(.None, b"other.com", Method.Get, b"/x", mut spans) is HostMatch.NotFound
+    assert nr.match_target_bytes(.None, b"other.com", Method.Options, b"*", mut spans) is HostTargetMatch.NotFound
+}
+
+test "router_v2: HostRouterBuilder rejects duplicates and invalid patterns, and scales past linear table" {
+    let hb: HostRouterBuilder = HostRouterBuilder.new()
+    let _ = v2_add_host_ok(mut hb, "Example.COM", empty_router())
+    let _ = v2_add_host_ok(mut hb, "*.Example.COM", empty_router())
+    let _ = v2_add_host_ok(mut hb, "[2001:DB8::1]", empty_router())
+    let _ = v2_set_default_ok(mut hb, empty_router())
+
+    assert v2_add_host_err(mut hb, "example.com", empty_router()) is .Some(HostConflict.DuplicateHost { .. })
+    assert v2_add_host_err(mut hb, "example.com.", empty_router()) is .Some(HostConflict.DuplicateHost { .. })
+    assert v2_add_host_err(mut hb, "*.example.com.", empty_router()) is .Some(HostConflict.DuplicateHost { .. })
+    assert v2_add_host_err(mut hb, "[2001:0db8:0:0::0001]", empty_router()) is .Some(HostConflict.DuplicateHost { .. })
+
+    let dup_def: Option<HostConflict> = try {
+        let _ = hb.set_default(empty_router())?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert dup_def is .Some(HostConflict.DuplicateDefault)
+
+    for bad_pat in [
+        "",
+        "*",
+        "*.",
+        "*.*",
+        "a.*.example.com",
+        "foo*.example.com",
+        "*foo.example.com",
+        "*.127.0.0.1",
+        "*.[::1]",
+        "example.com:443",
+        "127.0.0.1:80",
+        "[::1]:443",
+        "::1",
+        "127.0.0.1.",
+        "127.1",
+        ".example.com",
+        "example.com..",
+        "-bad.example.com",
+        "bad-.example.com",
+        "bad host",
+    ] {
+        assert v2_add_host_err(mut hb, bad_pat, empty_router()) is .Some(HostConflict.InvalidHost { .. })
+    }
+
+    // Over HOST_LINEAR_MAX (12): exercises hashed exact & wildcard tables and sorted IPv6 lookup.
+    let big: HostRouterBuilder = HostRouterBuilder.new()
+    for i in 0..40 {
+        let idx: u32 = v2_add_host_ok(mut big, "Host-$i.Example.COM", v2_single_get("/h", i.to_u32()))
+        assert idx == i.to_u32()
+    }
+    for i in 0..20 {
+        let idx: u32 = v2_add_host_ok(mut big, "*.Zone-$i.Example.COM", v2_single_get("/z", (100 + i).to_u32()))
+        assert idx == (40 + i).to_u32()
+    }
+    for i in 0..20 {
+        let rev: u64 = 19 - i
+        let idx: u32 = v2_add_host_ok(mut big, "[2001:db8::${rev + 1}]", v2_single_get("/v", (200 + i).to_u32()))
+        assert idx == (60 + i).to_u32()
+    }
+    let hr: HostRouter = big.compile()
+    assert hr.exact.slots.len() > 0 && hr.wildcard.slots.len() > 0
+    for i in 0..40 {
+        let q: str = "HOST-$i.example.com:443"
+        let qb: [u8] = q
+        assert hr.select_host(.None, qb) == HostSelect.Exact { index: i.to_u32() }
+    }
+    for i in 0..20 {
+        let q: str = "app.zone-$i.EXAMPLE.com"
+        let qb: [u8] = q
+        assert hr.select_host(.None, qb) == HostSelect.Wildcard { index: (40 + i).to_u32() }
+    }
+    for i in 0..20 {
+        let rev: u64 = 19 - i
+        let q: str = "[2001:0DB8::${rev + 1}]:8443"
+        let qb: [u8] = q
+        assert hr.select_host(.None, qb) == HostSelect.Exact { index: (60 + i).to_u32() }
+    }
+    assert v2_host_select_no_alloc(hr, .None, b"host-99.example.com") == HostSelect.NotFound
+    assert v2_host_select_no_alloc(hr, .None, b"x.y.zone-0.example.com") == HostSelect.NotFound
+    assert v2_host_select_no_alloc(hr, .None, b"[2001:db8::99]") == HostSelect.NotFound
+}
+
+test "router_v2: match_target_bytes preserves unencoded brackets in query strings" {
+    let r: Router = v2_single_get("/items/{id}", 2)
+    let spans: [ParamSpan; 16] = v2_spans()
+    let target: [u8] = b"/items/42?location[directory]=/tmp/a"
+    let TargetMatch.Found { index, param_count, query, has_query, .. } = v2_target_no_alloc(r, Method.Get, target, mut spans) else {
+        assert false
+        return
+    }
+    assert index == 2 && param_count == 1 && has_query
+    assert v2_span_eq(target, spans[0], b"42")
+    assert v2_span_eq(target, query, b"location[directory]=/tmp/a")
+    assert v2_target_no_alloc(r, Method.Get, b"/items/42?a[0]=1#frag", mut spans) is TargetMatch.BadTarget
+}
+
+test "HostRouterBuilder.add_host rejects wildcard bases exceeding 251 bytes (MAX_DNS_HOST_LEN - 2)" {
+    let seg: str = std.text.repeat("a", 62u64)
+    // 62 + 1 + 62 + 1 + 62 + 1 + 62 = 251 bytes -> "*.<251>" shortest match "x.<251>" is 253 bytes (valid).
+    let base251: str = "${seg}.${seg}.${seg}.${seg}"
+    assert base251.len == 251u64
+    let hb = HostRouterBuilder.new()
+    let r1 = RouterBuilder.new().compile()?
+    let _ = v2_add_host_ok(mut hb, "*.${base251}", move r1)
+
+    // 62 + 1 + 62 + 1 + 62 + 1 + 63 = 252 bytes -> shortest match is 254 > 253 (invalid).
+    let base252: str = "${base251}a"
+    assert base252.len == 252u64
+    let r2 = RouterBuilder.new().compile()?
+    assert v2_add_host_err(mut hb, "*.${base252}", move r2) is .Some(HostConflict.InvalidHost { .. })
+    let r3 = RouterBuilder.new().compile()?
+    assert v2_add_host_err(mut hb, "*.${base252}.", move r3) is .Some(HostConflict.InvalidHost { .. })
+}

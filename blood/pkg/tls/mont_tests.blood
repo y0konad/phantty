@@ -1,0 +1,278 @@
+namespace tls
+
+test "mont_adc, mont_sbb, and mont_mac handle full 64-bit boundaries" {
+    let max: u64 = 0xffffffffffffffff
+    let a = mont_adc(max, max, 1)
+    assert a.lo == max && a.hi == 1
+    let a0 = mont_adc(0, 0, 1)
+    assert a0.lo == 1 && a0.hi == 0
+    let a1 = mont_adc(0, 0, 0)
+    assert a1.lo == 0 && a1.hi == 0
+    let a2 = mont_adc(max, max, 0)
+    assert a2.lo == max - 1 && a2.hi == 1
+    let a3 = mont_adc(max, 0, 1)
+    assert a3.lo == 0 && a3.hi == 1
+    let a4 = mont_adc(0, max, 1)
+    assert a4.lo == 0 && a4.hi == 1
+    let s = mont_sbb(0, 0, 1)
+    assert s.lo == max && s.hi == 1
+    let s2 = mont_sbb(max, max, 1)
+    assert s2.lo == max && s2.hi == 1
+    let s3 = mont_sbb(5, 3, 1)
+    assert s3.lo == 1 && s3.hi == 0
+    let m = mont_mac(max, max, max, max)
+    assert m.lo == max && m.hi == max
+    // Both partial adds carry (`c1 == 1 && c2 == 1`) with full 64-bit `carry` limb.
+    let m2 = mont_mac(max, 1, 2, max)
+    assert m2.lo == 0 && m2.hi == 2
+    let s4 = mont_sbb(0, max, 1)
+    assert s4.lo == 0 && s4.hi == 1
+    let s5 = mont_sbb(0, 1, 0)
+    assert s5.lo == max && s5.hi == 1
+    let s6 = mont_sbb(1, 0, 1)
+    assert s6.lo == 0 && s6.hi == 0
+    assert mont_adc2(0, 0, 0) == (0, 0)
+    assert mont_adc2(0, 0, 1) == (1, 0)
+    assert mont_adc2(max, 0, 1) == (0, 1)
+    assert mont_adc2(0, max, 1) == (0, 1)
+    assert mont_adc2(max, max, 0) == (max - 1, 1)
+    assert mont_adc2(max, max, 1) == (max, 1)
+    assert mont_sbb2(0, 0, 0) == (0, 0)
+    assert mont_sbb2(0, 0, 1) == (max, 1)
+    assert mont_sbb2(0, 1, 0) == (max, 1)
+    assert mont_sbb2(0, max, 1) == (0, 1)
+    assert mont_sbb2(1, 0, 1) == (0, 0)
+    assert mont_sbb2(max, max, 1) == (max, 1)
+}
+
+test "mont_n0inv satisfies n0 * (-n0inv) == 1 mod 2^64" {
+    let cases: [u64; 7] = [
+        1, 3, 5, 7, 0xffffffffffffffff,
+        0xf3b9cac2fc632551, // P-256 n[0]
+        0x00000000ffffffff, // P-384 p[0]
+    ]
+    for i: u64 in 0..7 {
+        let n0: u64 = cases[i]
+        let inv: u64 = mont_n0inv(n0)
+        assert n0.wrapping_mul(inv) == 0xffffffffffffffff
+    }
+}
+
+test "mont_reduce handles t < n, t == n, t == 2n - 1, and zeroes trailing limbs" {
+    let n: [u64; 2] = [0x0000000000000005, 0x8000000000000000]
+    let out: [u64; 4] = [0xaa; 4]
+    // t = n - 1
+    mont_reduce(mut out, [4, 0x8000000000000000, 0], n, 2)
+    assert out[0] == 4 && out[1] == 0x8000000000000000 && out[2] == 0 && out[3] == 0
+    // t = n
+    out[2] = 0xbb; out[3] = 0xcc
+    mont_reduce(mut out, [5, 0x8000000000000000, 0], n, 2)
+    assert out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0
+    // t = 2n - 1 (carry limb t[2] == 1)
+    mont_reduce(mut out, [9, 0, 1], n, 2)
+    assert out[0] == 4 && out[1] == 0x8000000000000000
+}
+
+test "mont_mul_raw and mont_double_mod compute exact 1-limb and 2-limb modular products" {
+    // n = 1000000007 (odd 1-limb prime)
+    let n: [u64; 1] = [1000000007]
+    let n0inv: u64 = mont_n0inv(n[0])
+    let rr: [u64; 1] = [1]
+    let t: [u64; 2] = [0; 2]
+    for _: u64 in 0..128 { mont_double_mod(mut rr, n, mut t, 1) }
+    let a: [u64; 1] = [987654321]
+    let b: [u64; 1] = [123456789]
+    let am: [u64; 1] = [0]
+    let bm: [u64; 1] = [0]
+    let pm: [u64; 1] = [0]
+    let out: [u64; 1] = [0]
+    mont_mul_raw(mut t, a, rr, n, 1, n0inv); mont_reduce(mut am, t, n, 1)
+    mont_mul_raw(mut t, b, rr, n, 1, n0inv); mont_reduce(mut bm, t, n, 1)
+    mont_mul_raw(mut t, am, bm, n, 1, n0inv); mont_reduce(mut pm, t, n, 1)
+    mont_mul_raw(mut t, pm, [1], n, 1, n0inv); mont_reduce(mut out, t, n, 1)
+    assert out[0] == 259106859
+
+    // 2-limb odd modulus: (n2 - 1)^2 == 1 (mod n2)
+    let n2: [u64; 2] = [0xffffffffffffffc5, 0xffffffffffffffff]
+    let n2inv: u64 = mont_n0inv(n2[0])
+    let rr2: [u64; 2] = [1, 0]
+    let t2: [u64; 3] = [0; 3]
+    for _: u64 in 0..256 { mont_double_mod(mut rr2, n2, mut t2, 2) }
+    let nm1: [u64; 2] = [0xffffffffffffffc4, 0xffffffffffffffff]
+    let m1: [u64; 2] = [0; 2]
+    let sq: [u64; 2] = [0; 2]
+    let res: [u64; 2] = [0; 2]
+    mont_mul_raw(mut t2, nm1, rr2, n2, 2, n2inv); mont_reduce(mut m1, t2, n2, 2)
+    mont_mul_raw(mut t2, m1, m1, n2, 2, n2inv); mont_reduce(mut sq, t2, n2, 2)
+    mont_mul_raw(mut t2, sq, [1, 0], n2, 2, n2inv); mont_reduce(mut res, t2, n2, 2)
+    assert res[0] == 1 && res[1] == 0
+}
+
+test "mont_load_be, mont_store_be, and comparison helpers round-trip and stay exact" {
+    let raw: [u8; 10] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20]
+    let limbs: [u64; 3] = [0xdead; 3]
+    mont_load_be(mut limbs, raw)
+    assert limbs[0] == 0x456789abcdef1020 && limbs[1] == 0x0123 && limbs[2] == 0
+    let back: [u8; 10] = [0; 10]
+    mont_store_be_slice(limbs, mut back)
+    assert std.crypto.ct_eq(raw, back)
+    let buf = std.bytes.Bytes.new()
+    mont_store_be(limbs, 10, mut buf)
+    assert std.crypto.ct_eq(raw, buf.view_of())
+
+    let z: [u64; 2] = [0, 0]
+    let lo: [u64; 2] = [0xffffffffffffffff, 1]
+    let hi: [u64; 2] = [0, 2]
+    assert mont_is_zero(z, 2) == 1 && mont_is_zero(lo, 2) == 0
+    assert mont_eq(lo, lo, 2) && !mont_eq(lo, hi, 2)
+    assert mont_less(z, lo, 2) && mont_less(lo, hi, 2) && !mont_less(hi, lo, 2) && !mont_less(lo, lo, 2)
+}
+
+test "mont_mul_raw and mont_reduce handle 0, 1, n = 1, padded high-zero limbs, and k = 4/6" {
+    // n = 1 (trivial modulus): every product reduces to 0.
+    let n1: [u64; 1] = [1]
+    let inv1: u64 = mont_n0inv(1)
+    let t1: [u64; 2] = [0; 2]
+    let o1: [u64; 1] = [99]
+    mont_mul_raw(mut t1, [0], [0], n1, 1, inv1); mont_reduce(mut o1, t1, n1, 1)
+    assert o1[0] == 0
+    mont_mul_raw(mut t1, [0], [0xffffffffffffffff], n1, 1, inv1); mont_reduce(mut o1, t1, n1, 1)
+    assert o1[0] == 0
+
+    // Padded high-zero limbs: n = 3 in k = 6 limbs (n[1..6] == 0).
+    let np: [u64; 6] = [3, 0, 0, 0, 0, 0]
+    let invp: u64 = mont_n0inv(np[0])
+    let rrp: [u64; 6] = [1, 0, 0, 0, 0, 0]
+    let tp: [u64; 7] = [0; 7]
+    for _: u64 in 0..64 * 12 { mont_double_mod(mut rrp, np, mut tp, 6) }
+    let two_m: [u64; 6] = [0; 6]
+    let one_m: [u64; 6] = [0; 6]
+    let prod_m: [u64; 6] = [0; 6]
+    let outp: [u64; 6] = [0; 6]
+    mont_mul_raw(mut tp, [2, 0, 0, 0, 0, 0], rrp, np, 6, invp); mont_reduce(mut two_m, tp, np, 6)
+    mont_mul_raw(mut tp, [1, 0, 0, 0, 0, 0], rrp, np, 6, invp); mont_reduce(mut one_m, tp, np, 6)
+    mont_mul_raw(mut tp, two_m, two_m, np, 6, invp); mont_reduce(mut prod_m, tp, np, 6)
+    mont_mul_raw(mut tp, prod_m, [1, 0, 0, 0, 0, 0], np, 6, invp); mont_reduce(mut outp, tp, np, 6)
+    assert mont_eq(outp, [1, 0, 0, 0, 0, 0], 6)
+    // 1 * 2 == 2 (mod 3)
+    mont_mul_raw(mut tp, one_m, two_m, np, 6, invp); mont_reduce(mut prod_m, tp, np, 6)
+    mont_mul_raw(mut tp, prod_m, [1, 0, 0, 0, 0, 0], np, 6, invp); mont_reduce(mut outp, tp, np, 6)
+    assert mont_eq(outp, [2, 0, 0, 0, 0, 0], 6)
+    // 0 * 2 == 0 (mod 3)
+    mont_mul_raw(mut tp, [0u64; 6], two_m, np, 6, invp); mont_reduce(mut outp, tp, np, 6)
+    assert mont_is_zero(outp, 6) == 1
+
+    // k = 4 (P-256 p): (p - 2) * (p - 3) == 6 (mod p)
+    let p4: [u64; 4] = [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001]
+    let inv4: u64 = mont_n0inv(p4[0])
+    let rr4: [u64; 4] = [1, 0, 0, 0]
+    let t4: [u64; 5] = [0; 5]
+    for _: u64 in 0..64 * 8 { mont_double_mod(mut rr4, p4, mut t4, 4) }
+    let x4m: [u64; 4] = [0; 4]
+    let y4m: [u64; 4] = [0; 4]
+    let z4m: [u64; 4] = [0; 4]
+    let out4: [u64; 4] = [0; 4]
+    mont_mul_raw(mut t4, [0xfffffffffffffffd, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001], rr4, p4, 4, inv4)
+    mont_reduce(mut x4m, t4, p4, 4)
+    mont_mul_raw(mut t4, [0xfffffffffffffffc, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001], rr4, p4, 4, inv4)
+    mont_reduce(mut y4m, t4, p4, 4)
+    mont_mul_raw(mut t4, x4m, y4m, p4, 4, inv4); mont_reduce(mut z4m, t4, p4, 4)
+    mont_mul_raw(mut t4, z4m, [1, 0, 0, 0], p4, 4, inv4); mont_reduce(mut out4, t4, p4, 4)
+    assert mont_eq(out4, [6, 0, 0, 0], 4)
+
+    // k = 6 (P-384 p): (p - 2) * (p - 3) == 6 (mod p)
+    let p6: [u64; 6] = [0x00000000ffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff]
+    let inv6: u64 = mont_n0inv(p6[0])
+    let rr6: [u64; 6] = [1, 0, 0, 0, 0, 0]
+    let t6: [u64; 7] = [0; 7]
+    for _: u64 in 0..64 * 12 { mont_double_mod(mut rr6, p6, mut t6, 6) }
+    let x6m: [u64; 6] = [0; 6]
+    let y6m: [u64; 6] = [0; 6]
+    let z6m: [u64; 6] = [0; 6]
+    let out6: [u64; 6] = [0; 6]
+    mont_mul_raw(mut t6, [0x00000000fffffffd, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff], rr6, p6, 6, inv6)
+    mont_reduce(mut x6m, t6, p6, 6)
+    mont_mul_raw(mut t6, [0x00000000fffffffc, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff], rr6, p6, 6, inv6)
+    mont_reduce(mut y6m, t6, p6, 6)
+    mont_mul_raw(mut t6, x6m, y6m, p6, 6, inv6); mont_reduce(mut z6m, t6, p6, 6)
+    mont_mul_raw(mut t6, z6m, [1, 0, 0, 0, 0, 0], p6, 6, inv6); mont_reduce(mut out6, t6, p6, 6)
+    assert mont_eq(out6, [6, 0, 0, 0, 0, 0], 6)
+}
+
+@overflow(wrap)
+priv fn run_mont_sqr_raw_small_k() -> bool {
+    let ks: [u64; 9] = [1u64, 2u64, 3u64, 4u64, 6u64, 8u64, 12u64, 16u64, 23u64]
+    let n: [u64; 23] = [0u64; 23]
+    let a: [u64; 23] = [0u64; 23]
+    let t: [u64; 24] = [0u64; 24]
+    let w: [u64; 47] = [0u64; 47]
+    let rm: [u64; 23] = [0u64; 23]
+    let rs: [u64; 23] = [0u64; 23]
+    for k in ks {
+        for i in 0..k {
+            let ni: u64 = ((i + 1u64) * 0x9e37_79b9_7f4a_7c15u64) | 0x8000_0000_0000_0001u64
+            let ai: u64 = ((i + 3u64) * 0xbf58_476d_1ce4_e5b9u64) % ni
+            n[i] = ni
+            a[i] = ai
+            rm[i] = 0u64
+            rs[i] = 0u64
+        }
+        for i in 0..(k + 1u64) { t[i] = 0u64 }
+        for i in 0..(2u64 * k + 1u64) { w[i] = 0u64 }
+        let inv: u64 = mont_n0inv(n[0])
+        mont_mul_raw(mut t, a, a, n, k, inv)
+        mont_reduce(mut rm, t, n, k)
+        mont_sqr_raw(mut w, a, n, k, inv)
+        mont_reduce(mut rs, w[k..(2u64 * k + 1u64)], n, k)
+        if !mont_eq(rs, rm, k) { return false }
+    }
+    true
+}
+
+test "mont_sqr_raw matches mont_mul_raw(a, a) for k = 1 and k < 24" {
+    assert run_mont_sqr_raw_small_k()
+}
+
+test "mont_load_be and mont_store_be round-trip lengths 0..=33 and clear upper limbs" {
+    let src: [u8; 33] = [0u8; 33]
+    for i in 0u64..33u64 { src[i] = ((i * 53 + 11) & 0xff).to_u8() }
+    for n in 0u64..=33u64 {
+        let x: [u64; 8] = [0xdeadbeefcafebabeu64; 8]
+        mont_load_be(mut x, src[0..n])
+        let full: u64 = n / 8
+        let rem: u64 = n % 8
+        let used: u64 = (n + 7) / 8
+        for i in used..8u64 { assert x[i] == 0u64 }
+        if rem != 0 {
+            let want_top: u64 = 0u64
+            for i in 0u64..rem { want_top = (want_top << 8) | src[i].to_u64() }
+            assert x[full] == want_top
+            // Set nonzero high bytes above `rem` to confirm store truncates to low `n` bytes.
+            x[full] = want_top | (0xffffffffffffffffu64 << (rem * 8))
+        }
+        let out_slice: [u8; 33] = [0xffu8; 33]
+        mont_store_be_slice(x, mut out_slice[0..n])
+        for i in 0u64..n { assert out_slice[i] == src[i] }
+        for i in n..33u64 { assert out_slice[i] == 0xffu8 }
+        let out_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        out_bytes.push_bytes([0xaau8, 0x55u8])
+        mont_store_be(x, n, mut out_bytes)
+        let bv: [u8] = out_bytes.view_of()
+        assert bv.len == n + 2 && bv[0] == 0xaau8 && bv[1] == 0x55u8
+        for i in 0u64..n { assert bv[2 + i] == src[i] }
+    }
+}
+
+test "mont_addmul_row and mont_red_shift_row carry bounds on all-ones 6-limb inputs" {
+    let max: u64 = std.u64.MAX
+    let dst: [u64; 6] = [max; 6]
+    let src: [u64; 6] = [max; 6]
+    let c: u64 = mont_addmul_row(mut dst, src, max, 6)
+    // (B^6 - 1) + (B - 1)*(B^6 - 1) = B*(B^6 - 1) = (B - 1)*B^6 + (B - 1)*B^5 + ... + 0
+    assert dst == [0u64, max, max, max, max, max] && c == max
+    let t: [u64; 6] = [max; 6]
+    let n: [u64; 6] = [max; 6]
+    let rc: u64 = mont_red_shift_row(mut t, n, 1u64, 6)
+    // (2*(B^6 - 1)) >> 64: low cancels when divisible, here t[0]+1*n[0] carries 1 into limb 1.
+    assert t[0] == max && t[1] == max && t[2] == max && t[3] == max && t[4] == max && rc == 1u64
+}

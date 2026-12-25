@@ -1,0 +1,1142 @@
+/// Pure sans-I/O unit tests for `ClientHeaders`, `ClientError`, `ClientRequest`,
+/// `ClientResponse`, `RetryPolicy`/`retry_delay_ms`, and `redirect_next_request`.
+namespace http
+
+fn client_test_set_fails(mut h: ClientHeaders, name: str, value: str) -> bool {
+    try {
+        h.set(name, value)?
+        false
+    } catch {
+        err => {
+            let _ = err
+            true
+        },
+    }
+}
+
+fn client_test_set_bytes_fails(mut h: ClientHeaders, name: str, value: [u8]) -> bool {
+    try {
+        h.set_bytes(name, value)?
+        false
+    } catch {
+        err => {
+            let _ = err
+            true
+        },
+    }
+}
+
+fn client_test_req_err(method: Method, url: str, move kind: RequestError) -> ClientError {
+    ClientError.Request { method, url: url.clone(), kind }
+}
+
+fn client_test_resp_err(method: Method, url: str, status: u16, move kind: ResponseError) -> ClientError {
+    ClientError.Response {
+        method,
+        url: url.clone(),
+        status,
+        headers: ClientHeaders.new(),
+        body: [],
+        kind,
+    }
+}
+
+fn client_test_redirect_err(
+    status: u16,
+    scheme: Scheme,
+    host: str,
+    port: u16,
+    location: str,
+    move req: ClientRequest,
+) -> Option<ClientError> {
+    try {
+        let _ = redirect_next_request(status, scheme, host, port, location, move req)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+test "client headers preserve order and casing with case-insensitive lookup" {
+    let h: ClientHeaders = ClientHeaders.new()
+    assert h.is_empty()
+    assert h.len() == 0
+    assert !h.contains("Accept")
+    assert h.get("Accept") is .None
+
+    h.append("Content-Type", "application/json")?
+    h.append("Set-Cookie", "a=1")?
+    h.append("set-cookie", "b=2")?
+    h.append("X-Custom", "first")?
+
+    assert !h.is_empty()
+    assert h.len() == 4
+    assert h.contains("content-type")
+    assert h.contains("SET-COOKIE")
+    let .Some(ct) = h.get("CONTENT-TYPE") else { assert false; return }
+    assert ct == "application/json"
+    let .Some(first_cookie) = h.get("Set-Cookie") else { assert false; return }
+    assert first_cookie == "a=1"
+
+    let cookies: Vec<str> = h.get_all("set-cookie")
+    assert cookies.len() == 2
+    assert cookies[0] == "a=1"
+    assert cookies[1] == "b=2"
+
+    // Original casing and insertion order are preserved.
+    {
+        let items: [ClientHeader] = h.entries()
+        assert items.len() == 4
+        assert items[0].name == "Content-Type"
+        assert items[1].name == "Set-Cookie"
+        assert items[2].name == "set-cookie"
+        assert items[3].name == "X-Custom"
+    }
+
+    // set replaces every matching entry at the first match's slot.
+    h.set("SET-COOKIE", "c=3")?
+    assert h.len() == 3
+    let .Some(only_cookie) = h.get("set-cookie") else { assert false; return }
+    assert only_cookie == "c=3"
+    {
+        let after_set: [ClientHeader] = h.entries()
+        assert after_set[0].name == "Content-Type"
+        assert after_set[1].name == "SET-COOKIE"
+        assert after_set[2].name == "X-Custom"
+    }
+
+    // remove drops every matching entry without reordering others.
+    h.append("x-custom", "second")?
+    h.remove("X-CUSTOM")
+    assert h.len() == 2
+    assert !h.contains("X-Custom")
+    assert h.get_all("x-custom").len() == 0
+    {
+        let after_rm: [ClientHeader] = h.entries()
+        assert after_rm[0].name == "Content-Type"
+        assert after_rm[1].name == "SET-COOKIE"
+    }
+}
+
+test "client headers reject crlf and control bytes and preserve obs-text" {
+    let h: ClientHeaders = ClientHeaders.new()
+    h.set("X-Keep", "ok")?
+
+    assert !is_valid_header("", "v")
+    assert !is_valid_header("Bad Name", "v")
+    assert !is_valid_header("Bad:Name", "v")
+    assert !is_valid_header("Bad\r\nName", "v")
+    assert !is_valid_header("X-Test", "a\r\nEvil: 1")
+    assert !is_valid_header("X-Test", "a\nEvil: 1")
+    assert !is_valid_header("X-Test", "a\rEvil: 1")
+    assert is_valid_header("X-Test", "ok\tvalue")
+    assert is_valid_header("X-Test", "")
+
+    assert client_test_set_fails(mut h, "X-Keep", "bad\r\nX-Injected: 1")
+    assert client_test_set_fails(mut h, "", "value")
+    assert client_test_set_fails(mut h, "Bad Header", "value")
+    let nul_val: [u8; 3] = [0x61, 0x00, 0x62]
+    let del_val: [u8; 3] = [0x61, 0x7f, 0x62]
+    assert !is_valid_header_bytes("X-Keep", nul_val)
+    assert client_test_set_bytes_fails(mut h, "X-Keep", nul_val)
+    assert client_test_set_bytes_fails(mut h, "X-Keep", del_val)
+
+    // Failed sets must leave the existing header untouched.
+    assert h.len() == 1
+    let .Some(kept) = h.get("x-keep") else { assert false; return }
+    assert kept == "ok"
+
+    // Valid obs-text is preserved as raw bytes; UTF-8 get returns None.
+    let obs: [u8; 3] = [0x61, 0xff, 0x62]
+    h.set_bytes("X-Raw", obs)?
+    assert h.contains("x-raw")
+    assert h.get("x-raw") is .None
+    let .Some(raw) = h.get_bytes("x-raw") else { assert false; return }
+    assert raw.eq(obs)
+    assert h.get_bytes("x-missing") is .None
+
+    // An empty header value yields an empty slice.
+    let none: [u8; 0] = []
+    h.set_bytes("X-Empty", none)?
+    let .Some(empty_raw) = h.get_bytes("x-empty") else { assert false; return }
+    assert empty_raw.len() == 0u64
+}
+
+test "client error classifies retryability, status, and safe description" {
+    let url: str = "https://api.example.com/items"
+    let dns_post: ClientError = client_test_req_err(Method.Post, url, RequestError.Dns { host: "api.example.com", detail: "nxdomain" })
+    assert dns_post.is_retryable()
+    assert dns_post.status() is .None
+    assert dns_post.describe() == "POST https://api.example.com/items: dns api.example.com: nxdomain"
+
+    assert client_test_req_err(Method.Post, url, RequestError.Connect { detail: "refused" }).is_retryable()
+    assert client_test_req_err(Method.Post, url, RequestError.Timeout { phase: TimeoutPhase.Connect }).is_retryable()
+
+    assert client_test_req_err(Method.Get, url, RequestError.Timeout { phase: TimeoutPhase.Header }).is_retryable()
+    assert client_test_req_err(Method.Put, url, RequestError.Transport { detail: "reset" }).is_retryable()
+    assert client_test_req_err(Method.Delete, url, RequestError.BodyRead { detail: "eof" }).is_retryable()
+    assert !client_test_req_err(Method.Post, url, RequestError.Timeout { phase: TimeoutPhase.Header }).is_retryable()
+    assert !client_test_req_err(Method.Patch, url, RequestError.Transport { detail: "reset" }).is_retryable()
+    assert !client_test_req_err(Method.Post, url, RequestError.BodyRead { detail: "eof" }).is_retryable()
+    assert client_test_req_err(Method.Trace, url, RequestError.Timeout { phase: TimeoutPhase.Header }).is_retryable()
+    assert !client_test_req_err(Method.Connect, url, RequestError.Timeout { phase: TimeoutPhase.Header }).is_retryable()
+    assert client_test_req_err(Method.Connect, url, RequestError.Connect { detail: "refused" }).is_retryable()
+
+    assert !client_test_req_err(Method.Get, url, RequestError.InvalidUrl { detail: "bad" }).is_retryable()
+    assert !client_test_req_err(Method.Get, url, RequestError.InvalidHeader { err: InvalidHeader.EmptyName }).is_retryable()
+    assert !client_test_req_err(Method.Get, url, RequestError.Tls { kind: TlsErrorKind.Expired, detail: "expired" }).is_retryable()
+    assert !client_test_req_err(Method.Get, url, RequestError.Cancelled).is_retryable()
+    assert !client_test_req_err(Method.Get, url, RequestError.TooManyRedirects { max: 5 }).is_retryable()
+
+    assert client_test_req_err(Method.Get, url, RequestError.Timeout { phase: TimeoutPhase.Idle }).is_retryable()
+    assert client_test_req_err(Method.Get, url, RequestError.Timeout { phase: TimeoutPhase.Total }).is_retryable()
+    assert !client_test_req_err(Method.Post, url, RequestError.Timeout { phase: TimeoutPhase.Idle }).is_retryable()
+    assert !client_test_req_err(Method.Post, url, RequestError.Timeout { phase: TimeoutPhase.Total }).is_retryable()
+
+    assert client_test_resp_err(Method.Post, url, 408, ResponseError.Status).is_retryable()
+    assert client_test_resp_err(Method.Post, url, 425, ResponseError.Status).is_retryable()
+    assert client_test_resp_err(Method.Post, url, 429, ResponseError.Status).is_retryable()
+    assert client_test_resp_err(Method.Get, url, 500, ResponseError.Status).is_retryable()
+    assert client_test_resp_err(Method.Get, url, 502, ResponseError.Status).is_retryable()
+    assert client_test_resp_err(Method.Get, url, 503, ResponseError.Status).is_retryable()
+    assert client_test_resp_err(Method.Get, url, 504, ResponseError.Status).is_retryable()
+    assert client_test_resp_err(Method.Post, url, 500, ResponseError.Status).is_retryable()
+    assert client_test_resp_err(Method.Post, url, 503, ResponseError.Status).is_retryable()
+    assert !client_test_resp_err(Method.Get, url, 400, ResponseError.Status).is_retryable()
+    assert !client_test_resp_err(Method.Get, url, 401, ResponseError.Status).is_retryable()
+    assert !client_test_resp_err(Method.Get, url, 404, ResponseError.Status).is_retryable()
+    assert !client_test_resp_err(Method.Get, url, 501, ResponseError.Status).is_retryable()
+    assert !is_retryable_error(client_test_req_err(Method.Post, url, RequestError.BodyRead { detail: "eof" }))
+    assert is_retryable_error(client_test_req_err(Method.Post, url, RequestError.Connect { detail: "refused" }))
+    assert is_retryable_error(client_test_resp_err(Method.Get, url, 408, ResponseError.Status))
+    assert is_retryable_error(client_test_resp_err(Method.Get, url, 500, ResponseError.Status))
+    assert !client_test_resp_err(Method.Get, url, 503, ResponseError.BodyTooLarge { seen: 20, max: 10 }).is_retryable()
+    assert !client_test_resp_err(Method.Get, url, 200, ResponseError.Decode { detail: "bad json" }).is_retryable()
+    assert !client_test_resp_err(Method.Get, url, 502, ResponseError.Malformed { detail: "bad chunk" }).is_retryable()
+
+    let headers: ClientHeaders = ClientHeaders.new()
+    headers.set("Authorization", "Bearer top-secret")?
+    let resp_err: ClientError = ClientError.Response {
+        method: Method.Get,
+        url: url.clone(),
+        status: 503,
+        headers,
+        body: std.bytes.of_str("sensitive-body"),
+        kind: ResponseError.Status,
+    }
+    assert resp_err.status() == Option.Some(503u16)
+    let desc: str = resp_err.describe()
+    assert desc == "GET https://api.example.com/items: HTTP 503 Service Unavailable"
+    assert !desc.contains("top-secret")
+    assert !desc.contains("sensitive-body")
+
+    let custom_status: ClientError = client_test_resp_err(Method.Get, url, 499, ResponseError.Status)
+    assert custom_status.describe() == "GET https://api.example.com/items: HTTP 499"
+}
+
+test "client request builders and client response helpers work cleanly" {
+    let base_get: ClientRequest = ClientRequest.get("https://example.com/a")
+    assert base_get.method == Method.Get
+    assert base_get.body.is_empty()
+    assert base_get.timeout.connect_ms == 10_000
+    assert base_get.timeout.headers_ms == 30_000
+    assert base_get.timeout.total_ms == 60_000
+    assert base_get.timeout.idle_ms == 30_000
+    assert base_get.max_response_bytes == CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+    assert ClientRequest.put("https://example.com").method == Method.Put
+    assert ClientRequest.patch("https://example.com").method == Method.Patch
+    assert ClientRequest.delete("https://example.com").method == Method.Delete
+    assert ClientRequest.head("https://example.com").method == Method.Head
+
+    let r0: ClientRequest = ClientRequest.post("https://api.example.com/v1")
+    let r1: ClientRequest = r0.with_header("Accept", "text/plain")?
+    let r2: ClientRequest = r1.with_header("accept", "application/json")?
+    let r3: ClientRequest = r2.with_bearer("tok_123")?
+    let r4: ClientRequest = r3.with_json_body("{\"ok\":true}")
+    let custom_to: ClientTimeout = ClientTimeout { connect_ms: 1_000, headers_ms: 2_000, total_ms: 5_000, idle_ms: 1_500 }
+    let req: ClientRequest = r4.with_timeout(custom_to).with_max_response_bytes(4096)
+
+    assert req.headers.len() == 2
+    let .Some(acc) = req.headers.get("Accept") else { assert false; return }
+    assert acc == "application/json"
+    let .Some(auth) = req.headers.get("authorization") else { assert false; return }
+    assert auth == "Bearer tok_123"
+    assert req.body.len() == 11
+    let .Some(dct) = req.body.default_content_type() else { assert false; return }
+    assert dct == "application/json"
+    assert req.timeout == custom_to
+    assert req.max_response_bytes == 4096
+
+    let txt_req: ClientRequest = ClientRequest.post("https://example.com").with_text_body("hi")
+    assert txt_req.body == ClientBody.Text { data: "hi" }
+    let raw_req: ClientRequest = ClientRequest.post("https://example.com").with_bytes_body(std.bytes.of_str("bin"))
+    assert raw_req.body.len() == 3
+
+    // Bearer token rejects empty, whitespace, and CRLF.
+    let bad_empty: bool = try { let _ = ClientRequest.get("https://example.com").with_bearer("")?; false } catch { e => e is InvalidHeader.EmptyBearerToken }
+    let bad_space: bool = try { let _ = ClientRequest.get("https://example.com").with_bearer("a b")?; false } catch { e => e is InvalidHeader.BadValueByte { .. } }
+    let bad_crlf: bool = try { let _ = ClientRequest.get("https://example.com").with_bearer("a\r\nX: 1")?; false } catch { e => e is InvalidHeader.BadValueByte { .. } }
+    assert bad_empty && bad_space && bad_crlf
+
+    let rh: ClientHeaders = ClientHeaders.new()
+    rh.set("X-Req-Id", "42")?
+    let ok_resp: ClientResponse = ClientResponse {
+        status: 201,
+        headers: rh,
+        body: std.bytes.of_str("created"),
+        method: Method.Post,
+        url: "https://api.example.com/v1",
+    }
+    assert ok_resp.is_ok()
+    let .Some(rid) = ok_resp.header("x-req-id") else { assert false; return }
+    assert rid == "42"
+    assert ok_resp.bytes().eq(b"created")
+    assert ok_resp.text()? == "created"
+    let kept_resp: ClientResponse = ok_resp.filter_status_ok()?
+    assert kept_resp.status == 201
+
+    let bad_resp: ClientResponse = ClientResponse {
+        status: 404,
+        headers: ClientHeaders.new(),
+        body: std.bytes.of_str("missing"),
+        method: Method.Get,
+        url: "https://api.example.com/v1",
+    }
+    assert !bad_resp.is_ok()
+    let err_opt: Option<ClientError> = try {
+        let _ = bad_resp.filter_status_ok()?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    let .Some(err) = err_opt else { assert false; return }
+    assert err.status() == Option.Some(404u16)
+    assert !err.is_retryable()
+
+    let bad_utf8_bytes: Vec<u8> = [0xffu8, 0xfeu8]
+    let bad_utf8: ClientResponse = ClientResponse { status: 200, headers: ClientHeaders.new(), body: move bad_utf8_bytes }
+    let decode_failed: bool = try {
+        let _ = bad_utf8.text()?
+        false
+    } catch {
+        err => match err {
+            ClientError.Response { kind: ResponseError.Decode { .. }, .. } => true,
+            _ => false,
+        },
+    }
+    assert decode_failed
+}
+
+test "client timeout streaming preset tunes phases for long-running streams" {
+    let streaming: ClientTimeout = ClientTimeout.streaming()
+    assert streaming == ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 0, idle_ms: 60_000 }
+    assert streaming != ClientTimeout.default()
+    assert streaming.total_ms == 0
+    let stream_req: ClientRequest = ClientRequest.get("https://example.com/stream").with_timeout(ClientTimeout.streaming())
+    assert stream_req.timeout == ClientTimeout.streaming()
+    assert stream_req.timeout == streaming
+}
+
+test "retry delay caps exponential backoff, respects retry-after, and avoids overflow" {
+    let def: RetryPolicy = RetryPolicy.default()
+    assert def.max_attempts == 3
+    assert def.base_delay_ms == 200
+    assert def.max_delay_ms == 5_000
+
+    // With jitter_unit_u64 = MAX, full jitter hits the exact capped backoff.
+    assert retry_delay_ms(def, 0, std.u64.MAX, Option.None) == Option.Some(200u64)
+    assert retry_delay_ms(def, 1, std.u64.MAX, Option.None) == Option.Some(400u64)
+    assert retry_delay_ms(def, 2, std.u64.MAX, Option.None) is .None
+    assert retry_delay_ms(def, std.u32.MAX, std.u64.MAX, Option.None) is .None
+
+    // Jitter = 0 yields 0; midpoint yields half of capped backoff.
+    assert retry_delay_ms(def, 0, 0, Option.None) == Option.Some(0u64)
+    let half: u64 = 1u64 << 63
+    assert retry_delay_ms(def, 1, half, Option.None) == Option.Some(200u64)
+
+    // Retry-After raises the floor and is clamped to max_delay_ms.
+    assert retry_delay_ms(def, 0, 0, Option.Some(1_500)) == Option.Some(1_500u64)
+    assert retry_delay_ms(def, 0, std.u64.MAX, Option.Some(99_999)) == Option.Some(5_000u64)
+    assert retry_delay_ms(def, 0, std.u64.MAX, Option.Some(std.u64.MAX)) == Option.Some(5_000u64)
+
+    // Zero or one max_attempts disables retries completely.
+    let none0: RetryPolicy = RetryPolicy { max_attempts: 0, base_delay_ms: 100, max_delay_ms: 1_000 }
+    let none1: RetryPolicy = RetryPolicy { max_attempts: 1, base_delay_ms: 100, max_delay_ms: 1_000 }
+    assert retry_delay_ms(none0, 0, std.u64.MAX, Option.None) is .None
+    assert retry_delay_ms(none1, 0, std.u64.MAX, Option.None) is .None
+
+    // Extreme exponents and std.u64.MAX bounds never overflow or trap.
+    let huge: RetryPolicy = RetryPolicy { max_attempts: std.u32.MAX, base_delay_ms: std.u64.MAX / 2 + 7, max_delay_ms: std.u64.MAX }
+    assert retry_delay_ms(huge, 0, std.u64.MAX, Option.None) == Option.Some(std.u64.MAX / 2 + 7)
+    assert retry_delay_ms(huge, 1, std.u64.MAX, Option.None) == Option.Some(std.u64.MAX)
+    assert retry_delay_ms(huge, 100, std.u64.MAX, Option.None) == Option.Some(std.u64.MAX)
+    assert retry_delay_ms(huge, 100, 12345, Option.None) == Option.Some(12345u64)
+    assert retry_delay_ms(huge, std.u32.MAX - 2, std.u64.MAX, Option.None) == Option.Some(std.u64.MAX)
+    assert retry_delay_ms(huge, std.u32.MAX - 1, std.u64.MAX, Option.None) is .None
+
+    // Capping with base_delay_ms > max_delay_ms and odd max_delay_ms.
+    let inverted: RetryPolicy = RetryPolicy { max_attempts: 5, base_delay_ms: 10_000, max_delay_ms: 500 }
+    assert retry_delay_ms(inverted, 0, std.u64.MAX, Option.None) == Option.Some(500u64)
+    let odd: RetryPolicy = RetryPolicy { max_attempts: 5, base_delay_ms: 2, max_delay_ms: 5 }
+    assert retry_delay_ms(odd, 1, std.u64.MAX, Option.None) == Option.Some(4u64)
+    assert retry_delay_ms(odd, 2, std.u64.MAX, Option.None) == Option.Some(5u64)
+
+    // Zero base/max delays and the 63/64 shift saturation boundary.
+    let zero_base: RetryPolicy = RetryPolicy { max_attempts: 5, base_delay_ms: 0, max_delay_ms: 1_000 }
+    assert retry_delay_ms(zero_base, 0, std.u64.MAX, Option.None) == Option.Some(0u64)
+    assert retry_delay_ms(zero_base, 3, std.u64.MAX, Option.Some(250)) == Option.Some(250u64)
+    let zero_max: RetryPolicy = RetryPolicy { max_attempts: 5, base_delay_ms: 100, max_delay_ms: 0 }
+    assert retry_delay_ms(zero_max, 0, std.u64.MAX, Option.None) == Option.Some(0u64)
+    assert retry_delay_ms(zero_max, 0, std.u64.MAX, Option.Some(500)) == Option.Some(0u64)
+    let unit: RetryPolicy = RetryPolicy { max_attempts: 100, base_delay_ms: 1, max_delay_ms: std.u64.MAX }
+    assert retry_delay_ms(unit, 63, std.u64.MAX, Option.None) == Option.Some(1u64 << 63)
+    assert retry_delay_ms(unit, 64, std.u64.MAX, Option.None) == Option.Some(std.u64.MAX)
+}
+
+test "redirect planning rewrites methods, drops bodies, and strips cross-origin credentials" {
+    // Non-redirect returns None.
+    let ok_req: ClientRequest = ClientRequest.get("https://api.example.com/a")
+    assert redirect_next_request(200, Scheme.Https, "api.example.com", 443, "/b", move ok_req)? is .None
+
+    // 301/302 POST and 303 PUT rewrite to GET and drop body + body headers; same-origin keeps creds.
+    let p0: ClientRequest = ClientRequest.post("https://api.example.com/v1/items")
+    let p1: ClientRequest = p0.with_header("Content-Type", "application/json")?
+    let p2: ClientRequest = p1.with_header("X-Trace", "abc")?
+    let p3: ClientRequest = p2.with_header("Cookie", "sid=1")?
+    let p4: ClientRequest = p3.with_bearer("secret")?
+    let p_req: ClientRequest = p4.with_json_body("{\"x\":1}")
+    let .Some(r301) = redirect_next_request(301, Scheme.Https, "api.example.com", 443, "/v2/items", move p_req)? else { assert false; return }
+    assert r301.method == Method.Get
+    assert r301.url == "https://api.example.com/v2/items"
+    assert r301.body == ClientBody.Empty
+    assert !r301.headers.contains("Content-Type")
+    assert r301.headers.contains("X-Trace")
+    assert r301.headers.contains("Authorization")
+    assert r301.headers.contains("Cookie")
+
+    let p302_in: ClientRequest = ClientRequest.post("https://api.example.com/a").with_text_body("payload")
+    let .Some(r302) = redirect_next_request(302, Scheme.Https, "api.example.com", 0, "b", move p302_in)? else { assert false; return }
+    assert r302.method == Method.Get
+    assert r302.url == "https://api.example.com/b"
+    assert r302.body == ClientBody.Empty
+
+    let p303_in: ClientRequest = ClientRequest.put("https://api.example.com/a").with_text_body("payload")
+    let .Some(r303) = redirect_next_request(303, Scheme.Https, "api.example.com", 443, "https://API.EXAMPLE.COM:443/done", move p303_in)? else { assert false; return }
+    assert r303.method == Method.Get
+    assert r303.body == ClientBody.Empty
+
+    // 307 and 308 preserve method and body.
+    let p307_in: ClientRequest = ClientRequest.post("https://api.example.com/a").with_header("Content-Type", "text/plain")?.with_text_body("keep")
+    let .Some(r307) = redirect_next_request(307, Scheme.Https, "api.example.com", 443, "/b", move p307_in)? else { assert false; return }
+    assert r307.method == Method.Post
+    assert r307.body == ClientBody.Text { data: "keep" }
+    assert r307.headers.contains("Content-Type")
+
+    let p308_in: ClientRequest = ClientRequest.patch("https://api.example.com/a").with_json_body("{\"k\":2}")
+    let .Some(r308) = redirect_next_request(308, Scheme.Https, "api.example.com", 443, "/b", move p308_in)? else { assert false; return }
+    assert r308.method == Method.Patch
+    assert r308.body == ClientBody.Json { data: "{\"k\":2}" }
+
+    // Cross-origin redirect strips Authorization, Cookie, and Proxy-Authorization, keeping other headers.
+    let c0: ClientRequest = ClientRequest.get("https://api.example.com/a")
+    let c1: ClientRequest = c0.with_bearer("secret")?
+    let c2: ClientRequest = c1.with_header("cookie", "sid=1")?
+    let c3: ClientRequest = c2.with_header("Proxy-Authorization", "Basic x")?
+    let c_req: ClientRequest = c3.with_header("X-Public", "yes")?
+    let .Some(cross) = redirect_next_request(307, Scheme.Https, "api.example.com", 443, "https://other.example.net/b", move c_req)? else { assert false; return }
+    assert cross.url == "https://other.example.net/b"
+    assert !cross.headers.contains("Authorization")
+    assert !cross.headers.contains("Cookie")
+    assert !cross.headers.contains("Proxy-Authorization")
+    assert cross.headers.contains("X-Public")
+
+    // Different port on same host is also cross-origin.
+    let port_req: ClientRequest = ClientRequest.get("https://api.example.com/a").with_bearer("secret")?.with_header("Cookie", "sid=1")?
+    let .Some(cross_port) = redirect_next_request(307, Scheme.Https, "api.example.com", 443, "https://api.example.com:8443/b", move port_req)? else { assert false; return }
+    assert !cross_port.headers.contains("Authorization")
+    assert !cross_port.headers.contains("Cookie")
+
+    // Non-http/https schemes and https->http downgrades are rejected.
+    let ftp_err: Option<ClientError> = client_test_redirect_err(302, Scheme.Https, "api.example.com", 443, "ftp://files.example.com/x", ClientRequest.get("https://api.example.com/a"))
+    let .Some(fe) = ftp_err else { assert false; return }
+    assert fe is ClientError.Request { kind: RequestError.BadRedirect { .. }, .. }
+
+    let js_err: Option<ClientError> = client_test_redirect_err(302, Scheme.Https, "api.example.com", 443, "javascript:alert(1)", ClientRequest.get("https://api.example.com/a"))
+    let .Some(je) = js_err else { assert false; return }
+    assert je is ClientError.Request { kind: RequestError.BadRedirect { .. }, .. }
+
+    let file_err: Option<ClientError> = client_test_redirect_err(302, Scheme.Https, "api.example.com", 443, "file:///etc/passwd", ClientRequest.get("https://api.example.com/a"))
+    let .Some(fle) = file_err else { assert false; return }
+    assert fle is ClientError.Request { kind: RequestError.BadRedirect { .. }, .. }
+
+    let down_err: Option<ClientError> = client_test_redirect_err(302, Scheme.Https, "api.example.com", 443, "http://api.example.com/a", ClientRequest.get("https://api.example.com/a"))
+    let .Some(de) = down_err else { assert false; return }
+    assert de is ClientError.Request { kind: RequestError.Downgrade { .. }, .. }
+}
+
+test "redirect_next_request keeps origin-form targets and rejects malformed base URLs" {
+    let orig_req: ClientRequest = ClientRequest.get("/v1/items/42")
+    let .Some(orig_next) = redirect_next_request(302, Scheme.Https, "api.example.com", 443, "next", move orig_req)? else { assert false; return }
+    assert orig_next.url == "https://api.example.com/v1/items/next"
+
+    let bad_bases: [str; 6] = [
+        "",
+        "not-a-url",
+        "v1/items",
+        "ftp://api.example.com/a",
+        "http://api.example.com:99999/a",
+        "https://api.example.com/a b",
+    ]
+    for bad in bad_bases {
+        let req: ClientRequest = ClientRequest.get(bad).with_bearer("secret")?
+        let err: Option<ClientError> = client_test_redirect_err(302, Scheme.Https, "api.example.com", 443, "next", move req)
+        let .Some(e) = err else { assert false; return }
+        assert e is ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. }
+    }
+}
+
+priv fn client_test_names(h: ClientHeaders) -> Vec<str> {
+    let out: Vec<str> = []
+    let items: [ClientHeader] = h.entries()
+    for i in 0..items.len() { out.push(items[i].name.clone()) }
+    out
+}
+
+test "client headers remove and set drop every match in one pass and keep the rest in order" {
+    let h: ClientHeaders = ClientHeaders.new()
+    h.append("A", "1")?
+    h.append("x", "2")?
+    h.append("X", "3")?
+    h.append("B", "4")?
+    h.append("x", "5")?
+    h.append("C", "6")?
+    h.append("X", "7")?
+    h.remove("X")
+    let names: Vec<str> = client_test_names(h)
+    assert names.len() == 3 && names[0] == "A" && names[1] == "B" && names[2] == "C"
+    let .Some(b) = h.get("b") else { assert false; return }
+    assert b == "4"
+    h.remove("nope")
+    assert h.len() == 3
+
+    let first_last: ClientHeaders = ClientHeaders.new()
+    first_last.append("x", "1")?
+    first_last.append("K", "2")?
+    first_last.append("x", "3")?
+    first_last.remove("X")
+    let fl: Vec<str> = client_test_names(first_last)
+    assert fl.len() == 1 && fl[0] == "K"
+
+    let all: ClientHeaders = ClientHeaders.new()
+    all.append("x", "1")?
+    all.append("X", "2")?
+    all.append("x", "3")?
+    all.remove("x")
+    assert all.is_empty()
+
+    let s: ClientHeaders = ClientHeaders.new()
+    s.append("A", "1")?
+    s.append("X", "2")?
+    s.append("B", "3")?
+    s.append("x", "4")?
+    s.append("x", "5")?
+    s.append("C", "6")?
+    s.set("x", "new")?
+    let sn: Vec<str> = client_test_names(s)
+    assert sn.len() == 4 && sn[0] == "A" && sn[1] == "x" && sn[2] == "B" && sn[3] == "C"
+    let .Some(v) = s.get("x") else { assert false; return }
+    assert v == "new"
+}
+
+test "client_headers_zeroize, client_request_zeroize and client_response_zeroize clear without allocating" {
+    let empty_req: ClientRequest = ClientRequest.get("https://example.test/empty")
+    let empty_resp: ClientResponse = ClientResponse { status: 204u16 }
+    let a0: u64 = std.perf.heap_allocs()
+    client_request_zeroize(mut empty_req)
+    client_response_zeroize(mut empty_resp)
+    assert std.perf.heap_allocs() == a0
+    assert empty_req.headers.is_empty() && empty_req.body is ClientBody.Empty
+    assert empty_resp.headers.is_empty() && empty_resp.body.len() == 0u64
+
+    let raw: Vec<u8> = []
+    raw.push_bytes(b"secret-body-bytes")
+    let req_b: ClientRequest = ClientRequest.post("https://example.test/b")
+        .with_header("Authorization", "Bearer tok")?
+        .with_header("Cookie", "sid=123")?
+    req_b.body = ClientBody.Bytes { data: move raw }
+    let a1: u64 = std.perf.heap_allocs()
+    client_request_zeroize(mut req_b)
+    assert std.perf.heap_allocs() == a1
+    assert req_b.headers.is_empty() && req_b.body is ClientBody.Empty
+
+    let req_t: ClientRequest = ClientRequest.post("https://example.test/t")
+    req_t.body = ClientBody.Text { data: std.text.repeat("t", 64u64) }
+    let at: u64 = std.perf.heap_allocs()
+    client_request_zeroize(mut req_t)
+    assert std.perf.heap_allocs() == at && req_t.body is ClientBody.Empty
+
+    let req_j: ClientRequest = ClientRequest.post("https://example.test/j")
+    req_j.body = ClientBody.Json { data: std.text.repeat("j", 64u64) }
+    let aj: u64 = std.perf.heap_allocs()
+    client_request_zeroize(mut req_j)
+    assert std.perf.heap_allocs() == aj && req_j.body is ClientBody.Empty
+
+    let loc_opt: Option<str> = .Some(std.text.repeat("L", 64u64))
+    let al: u64 = std.perf.heap_allocs()
+    match move loc_opt {
+        .Some(loc) => std.text.zeroize(mut loc),
+        .None => assert false,
+    }
+    assert std.perf.heap_allocs() == al
+
+    let oh: ClientHeaders = ClientHeaders.new()
+    oh.append("Set-Cookie", "os=1")?
+    let ob: Vec<u8> = []
+    ob.push_bytes(b"ok-retry-body")
+    let outcome: Result<ClientResponse, ClientError> = .Ok(ClientResponse { status: 503u16, headers: move oh, body: move ob })
+    let ao: u64 = std.perf.heap_allocs()
+    match move outcome {
+        .Ok(rr) => {
+            client_response_zeroize(mut rr)
+            assert rr.headers.is_empty() && rr.body.len() == 0u64
+        },
+        .Err(_) => assert false,
+    }
+    assert std.perf.heap_allocs() == ao
+
+    let rbody: Vec<u8> = []
+    rbody.push_bytes(b"secret-resp")
+    let resp: ClientResponse = ClientResponse { status: 302u16, body: move rbody }
+    resp.headers.append("Set-Cookie", "s=xyz")?
+    let a2: u64 = std.perf.heap_allocs()
+    client_response_zeroize(mut resp)
+    assert std.perf.heap_allocs() == a2
+    assert resp.headers.is_empty() && resp.body.len() == 0u64
+}
+
+test "client_request_zeroize and client_response_zeroize wipe the url" {
+    // Built at run time and too long to store inline, so each url owns a heap block.
+    let token: str = std.text.repeat("s", 40u64)
+    let req: ClientRequest = ClientRequest.get("https://example.test/up?token=${token}")
+    let resp: ClientResponse = ClientResponse { status: 200u16, url: "https://example.test/up?token=${token}" }
+    assert req.url.len() > 40u64 && req.url.ends_with(token)
+    assert resp.url.len() > 40u64 && resp.url.ends_with(token)
+    let a0: u64 = std.perf.heap_allocs()
+    client_request_zeroize(mut req)
+    client_response_zeroize(mut resp)
+    assert std.perf.heap_allocs() == a0
+    assert req.url.len() == 0u64 && resp.url.len() == 0u64
+
+    // String literals own no block, so a wipe only empties them.
+    let static_req: ClientRequest = ClientRequest.get("https://example.test/up?token=secret")
+    let static_resp: ClientResponse = ClientResponse { status: 200u16, url: "https://example.test/up?token=secret" }
+    client_request_zeroize(mut static_req)
+    client_response_zeroize(mut static_resp)
+    assert static_req.url == "" && static_resp.url == ""
+}
+
+test "client_request_set_header_in_place and request header builders wipe requests cleanly" {
+    let token: str = std.text.repeat("s", 40u64)
+    let secret: str = std.text.repeat("q", 64u64)
+
+    // Failing in-place header setters wipe a request carrying a heap URL, a header, and a body
+    // without allocating, leaving the request directly observable as empty.
+    let r_set: ClientRequest = ClientRequest.post("https://example.test/up?token=${token}")
+        .with_header("X-Keep", "1")?
+        .with_text_body(secret)
+    let a_set: u64 = std.perf.heap_allocs()
+    let e_set: bool = try {
+        client_request_set_header_in_place(mut r_set, "X-Bad", "a\r\nb", false)?
+        false
+    } catch {
+        err => err is InvalidHeader.BadValueByte { .. },
+    }
+    assert e_set && std.perf.heap_allocs() == a_set
+    assert r_set.url.len() == 0u64 && r_set.headers.is_empty() && r_set.body is ClientBody.Empty
+
+    let r_add0: ClientRequest = ClientRequest.post("https://example.test/up?token=${token}")
+        .with_header("X-Keep", "1")?
+        .with_text_body(secret)
+    let a_add0: u64 = std.perf.heap_allocs()
+    let e_add0: bool = try {
+        client_request_set_header_in_place(mut r_add0, "X-Bad", "a\r\nb", true)?
+        false
+    } catch {
+        err => err is InvalidHeader.BadValueByte { .. },
+    }
+    assert e_add0 && std.perf.heap_allocs() == a_add0
+    assert r_add0.url.len() == 0u64 && r_add0.headers.is_empty() && r_add0.body is ClientBody.Empty
+
+    // `with_header` and `with_added_header` are thin move wrappers around
+    // `client_request_set_header_in_place` (raw freed-memory probes are sealed inside
+    // `std/rt/str_tests.blood`), so each failing call allocates nothing.
+    let r_hdr: ClientRequest = ClientRequest.post("https://example.test/up?token=${token}")
+        .with_header("X-Keep", "1")?
+        .with_text_body(secret)
+    let a_hdr: u64 = std.perf.heap_allocs()
+    let e_hdr: bool = try {
+        let _ = r_hdr.with_header("X-Bad", "a\r\nb")?
+        false
+    } catch {
+        err => err is InvalidHeader.BadValueByte { .. },
+    }
+    assert e_hdr && std.perf.heap_allocs() == a_hdr
+
+    let r_add: ClientRequest = ClientRequest.post("https://example.test/up?token=${token}")
+        .with_header("X-Keep", "1")?
+        .with_text_body(secret)
+    let a_add: u64 = std.perf.heap_allocs()
+    let e_add: bool = try {
+        let _ = r_add.with_added_header("X-Bad", "a\r\nb")?
+        false
+    } catch {
+        err => err is InvalidHeader.BadValueByte { .. },
+    }
+    assert e_add && std.perf.heap_allocs() == a_add
+
+    let opts: RequestOptions = RequestOptions { headers: [("X-Bad", "a\r\nb")] }
+    let r_opt: ClientRequest = ClientRequest.post("https://example.test/up?token=${token}")
+        .with_header("X-Keep", "1")?
+        .with_text_body(secret)
+    let a_opt: u64 = std.perf.heap_allocs()
+    let e_opt: bool = try {
+        let _ = r_opt.with_options(opts)?
+        false
+    } catch {
+        err => err is InvalidHeader.BadValueByte { .. },
+    }
+    assert e_opt && std.perf.heap_allocs() == a_opt
+}
+
+test "client_error_zeroize wipes owned errors in place without allocating" {
+    let token: str = std.text.repeat("s", 40u64)
+    let secret: str = std.text.repeat("b", 48u64)
+    let target: str = std.text.repeat("t", 40u64)
+
+    let headers: ClientHeaders = ClientHeaders.new()
+    headers.append("Authorization", "Bearer ${token}")?
+    let resp_err: ClientError = ClientError.Response {
+        method: Method.Get,
+        url: "https://example.test/up?token=${token}",
+        status: 500u16,
+        headers: headers.clone(),
+        body: std.bytes.of_str(secret),
+        kind: ResponseError.Status,
+    }
+    let a_resp: u64 = std.perf.heap_allocs()
+    client_error_zeroize(move resp_err)
+    assert std.perf.heap_allocs() == a_resp
+
+    let req_err: ClientError = ClientError.Request {
+        method: Method.Get,
+        url: "https://example.test/up?token=${token}",
+        kind: RequestError.Downgrade { target: "https://example.test/down?token=${target}" },
+    }
+    let a_req: u64 = std.perf.heap_allocs()
+    client_error_zeroize(move req_err)
+    assert std.perf.heap_allocs() == a_req
+}
+
+test "client_request and client_header_req preserve the request URL on success and error" {
+    let token: str = std.text.repeat("s", 40u64)
+    let full_url: str = "https://example.test/base/items?token=${token}"
+
+    let built: ClientRequest = http.internal.client_request(Method.Get, "https://example.test/base", "/items?token=${token}")?
+    assert built.url == full_url
+
+    let ok: ClientRequest = http.internal.client_header_req<str>(move built, "X-Ok", "value")?
+    assert ok.url == full_url && ok.headers.get("X-Ok") == Option.Some("value")
+
+    let bad_err: Option<ClientError> = try {
+        let _ = http.internal.client_header_req<str>(move ok, "X-Bad", "a\r\nb")?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    let .Some(err) = bad_err else { assert false; return }
+    let preserved: bool = match move err {
+        ClientError.Request { method, url, kind } => match move kind {
+            RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { .. } } =>
+                method == Method.Get && url == full_url,
+            _ => false,
+        },
+        _ => false,
+    }
+    assert preserved
+}
+
+test "redirect_next_request rejects malformed origin-form base targets as InvalidUrl" {
+    let ok_root: ClientRequest = ClientRequest.get("/")
+    let .Some(r_root) = redirect_next_request(302, Scheme.Https, "api.example.com", 443, "next", move ok_root)? else { assert false; return }
+    assert r_root.url == "https://api.example.com/next"
+
+    let ok_query: ClientRequest = ClientRequest.get("/v1/items?q=a%20b")
+    let .Some(r_query) = redirect_next_request(302, Scheme.Https, "api.example.com", 443, "next", move ok_query)? else { assert false; return }
+    assert r_query.url == "https://api.example.com/v1/next"
+
+    let bad_origins: [str; 5] = [
+        "/bad path",
+        "/a\tb",
+        "/a\r\nX-Extra: 1",
+        "/a%ZZ",
+        "/a#frag",
+    ]
+    for bad in bad_origins {
+        let req_rel: ClientRequest = ClientRequest.get(bad).with_bearer("secret")?
+        let .Some(e_rel) = client_test_redirect_err(302, Scheme.Https, "api.example.com", 443, "next", move req_rel) else { assert false; return }
+        assert e_rel is ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. }
+
+        let req_abs: ClientRequest = ClientRequest.get(bad).with_bearer("secret")?
+        let .Some(e_abs) = client_test_redirect_err(302, Scheme.Https, "api.example.com", 443, "https://api.example.com/next", move req_abs) else { assert false; return }
+        assert e_abs is ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. }
+    }
+}
+
+test "client request builders wipe prior buffers on header errors, bearer setup, and body replacement" {
+    let long_secret: str = std.text.repeat("s", 64u64)
+    let long_tok: str = std.text.repeat("t", 40u64)
+
+    let authed: ClientRequest = ClientRequest.get("https://example.test/auth").with_bearer(long_tok)?
+    let .Some(auth_val) = authed.headers.get("Authorization") else { assert false; return }
+    assert auth_val == "Bearer ${long_tok}"
+
+    let r_hdr: ClientRequest = ClientRequest.post("https://example.test/h")
+        .with_bearer(long_tok)?
+        .with_text_body(long_secret)
+    let e_hdr: bool = try {
+        let _ = r_hdr.with_header("Bad Name", "v")?
+        false
+    } catch {
+        err => err is InvalidHeader.BadNameByte { .. },
+    }
+    assert e_hdr
+
+    let r_add: ClientRequest = ClientRequest.post("https://example.test/a")
+        .with_bearer(long_tok)?
+        .with_json_body("{\"k\":\"${long_secret}\"}")
+    let e_add: bool = try {
+        let _ = r_add.with_added_header("X-Ok", "bad\r\nval")?
+        false
+    } catch {
+        err => err is InvalidHeader.BadValueByte { .. },
+    }
+    assert e_add
+
+    let r_b0: ClientRequest = ClientRequest.post("https://example.test/b0").with_bearer(long_tok)?.with_text_body(long_secret)
+    let a_b0: u64 = std.perf.heap_allocs()
+    let e_b0: bool = try { let _ = r_b0.with_bearer("")?; false } catch { err => err is InvalidHeader.EmptyBearerToken }
+    assert e_b0 && std.perf.heap_allocs() == a_b0
+
+    let r_b1: ClientRequest = ClientRequest.post("https://example.test/b1").with_bearer(long_tok)?.with_text_body(long_secret)
+    let a_b1: u64 = std.perf.heap_allocs()
+    let e_b1: bool = try { let _ = r_b1.with_bearer("abc def")?; false } catch { err => err is InvalidHeader.BadValueByte { at, byte, .. } && at == 10u64 && byte == ' ' }
+    assert e_b1 && std.perf.heap_allocs() == a_b1
+
+    let bad_long: str = "${long_tok} x"
+    let r_b2: ClientRequest = ClientRequest.post("https://example.test/b2").with_bearer(long_tok)?.with_bytes_body(std.bytes.of_str(long_secret))
+    let a_b2: u64 = std.perf.heap_allocs()
+    let e_b2: bool = try { let _ = r_b2.with_bearer(bad_long)?; false } catch { err => err is InvalidHeader.BadValueByte { at, byte, .. } && at == 47u64 && byte == ' ' }
+    assert e_b2 && std.perf.heap_allocs() == a_b2
+
+    let raw_new: Vec<u8> = std.bytes.of_str(std.text.repeat("r", 48u64))
+    let rep0: ClientRequest = ClientRequest.post("https://example.test/r")
+        .with_header("X-Keep", "1")?
+        .with_text_body(long_secret)
+    let rep1: ClientRequest = rep0.with_json_body("{\"v\":\"${long_secret}\"}")
+    let a_rep: u64 = std.perf.heap_allocs()
+    let rep2: ClientRequest = rep1.with_bytes_body(move raw_new)
+    assert std.perf.heap_allocs() == a_rep
+    let rep3: ClientRequest = rep2.with_text_body("fresh")
+    assert rep3.body == ClientBody.Text { data: "fresh" }
+    assert rep3.headers.get("X-Keep") == Option.Some("1")
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct ClientJsonItem {
+    name: str,
+    count: u64,
+}
+
+test "ClientResponse.filter_status_ok and ClientResponse.json decode and preserve response errors" {
+    let h200: ClientHeaders = ClientHeaders.new()
+    h200.set("X-Trace", "t-200")?
+    let r200: ClientResponse = ClientResponse {
+        status: 200,
+        headers: h200.clone(),
+        body: std.bytes.of_str("{\"name\":\"widget\",\"count\":7}"),
+        method: Method.Get,
+        url: "https://api.example.test/items/1",
+    }
+    let kept200: ClientResponse = r200.filter_status_ok()?
+    assert kept200.status == 200 && kept200.headers == h200
+    assert kept200.bytes().eq(b"{\"name\":\"widget\",\"count\":7}")
+    let item: ClientJsonItem = kept200.json<ClientJsonItem>()?
+    assert item == ClientJsonItem { name: "widget", count: 7 }
+
+    let r_chain: ClientResponse = ClientResponse {
+        status: 200,
+        body: std.bytes.of_str("{\"name\":\"chain\",\"count\":2}"),
+    }
+    let chained: ClientJsonItem = r_chain.filter_status_ok()?.json<ClientJsonItem>()?
+    assert chained == ClientJsonItem { name: "chain", count: 2 }
+
+    let r204: ClientResponse = ClientResponse { status: 204 }
+    let kept204: ClientResponse = r204.filter_status_ok()?
+    assert kept204.status == 204 && kept204.bytes().len() == 0u64
+
+    let h404: ClientHeaders = ClientHeaders.new()
+    h404.set("X-Err", "miss")?
+    let r404: ClientResponse = ClientResponse {
+        status: 404,
+        headers: h404.clone(),
+        body: std.bytes.of_str("not found"),
+        method: Method.Delete,
+        url: "https://api.example.test/items/9",
+    }
+    let status_ok: bool = try {
+        let _ = r404.filter_status_ok()?
+        false
+    } catch {
+        err => match err {
+            ClientError.Response { method, url, status, headers, body, kind: ResponseError.Status } =>
+                method == Method.Delete
+                    && url == "https://api.example.test/items/9"
+                    && status == 404
+                    && headers == h404
+                    && body.view_of().eq(b"not found"),
+            _ => false,
+        },
+    }
+    assert status_ok
+
+    let bad_json_hdrs: ClientHeaders = ClientHeaders.new()
+    bad_json_hdrs.set("X-Tag", "j")?
+    let bad_json: ClientResponse = ClientResponse {
+        status: 200,
+        headers: bad_json_hdrs.clone(),
+        body: std.bytes.of_str("{\"name\":\"widget\",\"count\":\"oops\"}"),
+        method: Method.Post,
+        url: "https://api.example.test/items",
+    }
+    let json_failed: bool = try {
+        let _ = bad_json.json<ClientJsonItem>()?
+        false
+    } catch {
+        err => match err {
+            ClientError.Response { method, url, status, headers, body, kind: ResponseError.Decode { detail } } =>
+                method == Method.Post
+                    && url == "https://api.example.test/items"
+                    && status == 200
+                    && headers == bad_json_hdrs
+                    && body.view_of().eq(b"{\"name\":\"widget\",\"count\":\"oops\"}")
+                    && detail.contains("invalid JSON at byte")
+                    && detail.contains("count"),
+            _ => false,
+        },
+    }
+    assert json_failed
+
+    let bad_utf8_raw: Vec<u8> = [0xffu8, 0xfeu8]
+    let bad_utf8: ClientResponse = ClientResponse {
+        status: 200,
+        headers: bad_json_hdrs.clone(),
+        body: move bad_utf8_raw,
+        method: Method.Get,
+        url: "https://api.example.test/bin",
+    }
+    let utf8_failed: bool = try {
+        let _ = bad_utf8.json<ClientJsonItem>()?
+        false
+    } catch {
+        err => match err {
+            ClientError.Response { method, url, status, headers, body, kind: ResponseError.Decode { detail } } =>
+                method == Method.Get
+                    && url == "https://api.example.test/bin"
+                    && status == 200
+                    && headers == bad_json_hdrs
+                    && body.len() == 2u64
+                    && body[0] == 0xffu8
+                    && body[1] == 0xfeu8
+                    && detail.contains("invalid UTF-8"),
+            _ => false,
+        },
+    }
+    assert utf8_failed
+}
+
+test "http.Client.Live wires as a zero-arg fail-closed Client layer" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.Client.Live } {
+        let insecure_rejected: bool = try {
+            let _ = http.Client.get("http://example.test/")?
+            false
+        } catch {
+            err => match err {
+                ClientError.Request { url, kind: RequestError.Insecure, .. } => url == "http://example.test/",
+                _ => false,
+            },
+        }
+        assert insecure_rejected
+
+        let private_rejected: bool = try {
+            let _ = http.Client.get("https://127.0.0.1/")?
+            false
+        } catch {
+            err => match err {
+                ClientError.Request { url, kind: RequestError.Connect { .. }, .. } =>
+                    url == "https://127.0.0.1/",
+                _ => false,
+            },
+        }
+        assert private_rejected
+
+        let dns_rejected: bool = try {
+            let _ = http.Client.get("https://example.test/")?
+            false
+        } catch {
+            err => match err {
+                ClientError.Request { url, kind: RequestError.Dns { host, .. }, .. } =>
+                    url == "https://example.test/" && host == "example.test",
+                _ => false,
+            },
+        }
+        assert dns_rejected
+    }
+}
+
+test "ClientRequest.with_json encodes std.Json values and preserves default content type" {
+    let item: ClientJsonItem = ClientJsonItem { name: "bolt", count: 12 }
+    let r_inf: ClientRequest = ClientRequest.post("https://api.example.test/items")
+        .with_text_body("previous-secret-body")
+        .with_json(item)
+    let r_exp: ClientRequest = ClientRequest.post("https://api.example.test/items")
+        .with_json<ClientJsonItem>(item)
+    assert r_inf.body == ClientBody.Json { data: "{\"name\":\"bolt\",\"count\":12}" }
+    assert r_exp.body == r_inf.body
+    assert r_inf.body.default_content_type() == Option<str>.Some("application/json")
+}
+
+test "ClientRequest.with_options applies headers, bearer, timeout, and max_response_bytes" {
+    let custom_timeout: ClientTimeout = ClientTimeout { connect_ms: 1_500, headers_ms: 4_000, total_ms: 9_000, idle_ms: 2_000 }
+    let req: ClientRequest = ClientRequest.get("https://api.example.test/v1/me")
+        .with_header("X-Trace", "old")?
+        .with_options(
+            headers: [("X-Trace", "new"), ("Accept", "application/json"), ("Authorization", "Basic ignored")],
+            bearer: .Some("tok-123"),
+            timeout: .Some(custom_timeout),
+            max_response_bytes: .Some(4_096u64),
+        )?
+    assert req.headers.get("X-Trace") == Option<str>.Some("new")
+    assert req.headers.get("Accept") == Option<str>.Some("application/json")
+    assert req.headers.get("Authorization") == Option<str>.Some("Bearer tok-123")
+    assert req.timeout == custom_timeout
+    assert req.max_response_bytes == 4_096u64
+
+    // Empty RequestOptions leaves request unchanged.
+    let same: ClientRequest = ClientRequest.get("https://api.example.test/v1/me")
+        .with_header("X-Keep", "yes")?
+        .with_options(RequestOptions {})?
+    assert same.headers.get("X-Keep") == Option<str>.Some("yes")
+    assert same.timeout == ClientTimeout.default()
+    assert same.max_response_bytes == CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+
+    // Invalid header name/value and invalid bearer fail InvalidHeader (including after earlier valid header).
+    let bad_hdr: bool = try {
+        let _ = ClientRequest.post("https://api.example.test/x")
+            .with_text_body(std.text.repeat("s", 48u64))
+            .with_options(headers: [("X-Ok", "1"), ("Bad Name", "v")])?
+        false
+    } catch {
+        err => err is InvalidHeader.BadNameByte { .. },
+    }
+    assert bad_hdr
+
+    let bad_val: bool = try {
+        let _ = ClientRequest.get("https://api.example.test/x")
+            .with_options(headers: [("X-Ok", "line1\r\nline2")])?
+        false
+    } catch {
+        err => err is InvalidHeader.BadValueByte { .. },
+    }
+    assert bad_val
+
+    let bad_bearer: bool = try {
+        let _ = ClientRequest.get("https://api.example.test/x")
+            .with_options(bearer: .Some(""))?
+        false
+    } catch {
+        err => err is InvalidHeader.EmptyBearerToken,
+    }
+    assert bad_bearer
+}
+
+test "Client.Host bundle supplies fail-closed Client and composes with middleware" {
+    provide { http.Client.Host, http.Client.BaseUrl("http://example.invalid") } {
+        let insecure_rejected: bool = try {
+            let _ = http.Client.get("/x")?
+            false
+        } catch {
+            err => match err {
+                ClientError.Request { url, kind: RequestError.Insecure, .. } => url == "http://example.invalid/x",
+                _ => false,
+            },
+        }
+        assert insecure_rejected
+    }
+}
+
+priv fn cl_core_phase_deadline_matches(
+    picked: Option<StreamDeadline>,
+    want_ns: u64,
+    want_phase: TimeoutPhase,
+) -> bool {
+    match picked {
+        .Some(StreamDeadline { at_ns, phase }) => at_ns == want_ns && phase == want_phase,
+        .None => false,
+    }
+}
+
+@timeout(ms: 2000)
+@tag("concurrency-repro")
+test "ClientFetch does not collapse ClientTimeout.streaming() to connect_ms (10s)" {
+    let now: u64 = 0u64
+    let st: ClientTimeout = ClientTimeout.streaming()
+    let st_total: Option<u64> = stream_opt_deadline(now, st.total_ms)
+    assert st_total is .None
+    assert cl_core_phase_deadline_matches(
+        fetch_phase_deadline(now, st.connect_ms, TimeoutPhase.Connect, st_total),
+        10_000_000_000u64,
+        TimeoutPhase.Connect,
+    )
+    assert cl_core_phase_deadline_matches(
+        fetch_phase_deadline(now, st.headers_ms, TimeoutPhase.Header, st_total),
+        120_000_000_000u64,
+        TimeoutPhase.Header,
+    )
+    assert cl_core_phase_deadline_matches(
+        fetch_phase_deadline(now, st.idle_ms, TimeoutPhase.Idle, st_total),
+        60_000_000_000u64,
+        TimeoutPhase.Idle,
+    )
+    let def: ClientTimeout = ClientTimeout.default()
+    let def_total: Option<u64> = stream_opt_deadline(now, def.total_ms)
+    let def_total_ns: u64 = match def_total {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    assert def_total is .Some { .. } && def_total_ns == 60_000_000_000u64
+    assert cl_core_phase_deadline_matches(
+        fetch_phase_deadline(now, def.connect_ms, TimeoutPhase.Connect, def_total),
+        10_000_000_000u64,
+        TimeoutPhase.Connect,
+    )
+    assert cl_core_phase_deadline_matches(
+        fetch_phase_deadline(now, def.headers_ms, TimeoutPhase.Header, def_total),
+        30_000_000_000u64,
+        TimeoutPhase.Header,
+    )
+    assert cl_core_phase_deadline_matches(
+        fetch_phase_deadline(now, def.idle_ms, TimeoutPhase.Idle, def_total),
+        30_000_000_000u64,
+        TimeoutPhase.Idle,
+    )
+}

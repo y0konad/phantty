@@ -1,0 +1,9 @@
+/// @derive(http.Api) must refuse body_plan: .Spool without max_body: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service SpoolNoMax {
+    @http.post(path: "/upload", body_plan: .Spool)
+    @http.raw_body(data)
+    fn upload(data: Vec<u8>) -> str
+}

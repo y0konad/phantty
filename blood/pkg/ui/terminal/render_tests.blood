@@ -1,0 +1,1038 @@
+/// Headless rendering tests for `render.blood` using `ui.Scene` + `ui.Window.headless`.
+namespace ui.terminal
+
+priv struct RntApp {
+    pane: PaneState,
+}
+
+priv fn rnt_app_draw(app: RntApp, mut v: ui.View<u8>) {
+    view_pane(app.pane, mut v)
+}
+
+priv fn rnt_feed(mut s: PaneState, text: str) {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.feed(bytes.view_of(), 100u64, mut actions)
+}
+
+test "view_pane renders colorful ANSI reverse video box drawing Braille curly underline and cursor cleanly" {
+    let s: PaneState = PaneState.new(12u64, 160u64, .Dark)
+    s.min_contrast = 4.5
+    // Row 0: ANSI colors + reverse video on default bg + bold/dim/strike.
+    rnt_feed(mut s, "\x1b[31mred\x1b[0m \x1b[7mreverse\x1b[0m \x1b[1;2;9mstyle\x1b[0m\r\n")
+    // Row 1: Box drawing + Powerline + Braille.
+    rnt_feed(mut s, "╭───╮ \u{e0b0} ⣀⣤⣶⣿⣶⣤⣀\r\n")
+    // Row 2: Wide curly underline exceeding 256 quad strokes (150 cols * 2 = 300 quads).
+    let curly: str = std.text.with_capacity(180u64)
+    curly.push("\x1b[4:3;58;2;255;90;90m")
+    let i: u64 = 0u64
+    while i < 150u64 {
+        curly.push("x")
+        i += 1u64
+    }
+    curly.push("\x1b[0m\r\n")
+    rnt_feed(mut s, curly)
+    // Row 3: CJK + emoji + link.
+    rnt_feed(mut s, "日本語 🚀 https://opencode.ai\r\n")
+
+    // Add scrollback so scrollbar renders.
+    let k: u64 = 0u64
+    while k < 15u64 {
+        rnt_feed(mut s, "scroll line\r\n")
+        k += 1u64
+    }
+
+    // Add selection, hover, find bar, and scroll back to top so row 0..3 are visible.
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.handle_input(PaneInput.Scroll { delta_lines: 100i64, mods: vt.KeyMods.none(), col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 200u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Double, mods: vt.KeyMods.none() }, 210u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 2u64, row: 0u64, x_pt: 16.8, y_pt: 0.0, mods: vt.KeyMods.none() }, 220u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 10u64, row: 3u64, x_pt: 84.0, y_pt: 54.0, mods: vt.KeyMods.none() }, 230u64, mut actions)
+    s.set_find_query("red")
+
+    let w: ui.Scene<u8> = ui.Scene.open<u8>(512u64, 1400.0, 260.0)
+    w.prefer(.Instant)
+    let sh: ui.Window = ui.Window.headless(.Dark)
+    let text: ui.OutlineText = ui.OutlineText { advance: 8.4 }
+    let app: RntApp = RntApp { pane: move s }
+    let kind: ui.engine.FrameKind = w.step_with(app, mut sh, text, rnt_app_draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.runs.len() > 0u64
+    assert sh.core.fb.strokes.len() >= 300u64
+    w.close()
+}
+
+test "view_pane renders unfocused cursor IME preedit and SafePaste overlay cleanly" {
+    let s: PaneState = PaneState.new(8u64, 40u64, .Light)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    rnt_feed(mut s, "hello")
+    s.handle_input(PaneInput.Preedit { text: "かな", cursor: 6u64 }, 10u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 20u64, mut actions)
+    s.handle_input(PaneInput.Paste("a\nb\nc"), 30u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_)
+
+    let w: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 500.0, 240.0)
+    w.prefer(.Instant)
+    let sh: ui.Window = ui.Window.headless(.Light)
+    let text: ui.OutlineText = ui.OutlineText { advance: 8.4 }
+    let app: RntApp = RntApp { pane: move s }
+    let kind: ui.engine.FrameKind = w.step_with(app, mut sh, text, rnt_app_draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.runs.len() >= 3u64
+    w.close()
+}
+
+test "view_pane renders focused multibyte IME preedit with display-width backing and caret" {
+    let s: PaneState = PaneState.new(8u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    rnt_feed(mut s, "hi ")
+    s.handle_input(PaneInput.Preedit { text: "かな", cursor: 3u64 }, 10u64, mut actions)
+    assert s.focused && (s.ime is ImeState.Preedit { .. })
+
+    let w: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 500.0, 240.0)
+    w.prefer(.Instant)
+    let sh: ui.Window = ui.Window.headless(.Dark)
+    let text: ui.OutlineText = ui.OutlineText { advance: 8.4 }
+    let app: RntApp = RntApp { pane: move s }
+    let kind: ui.engine.FrameKind = w.step_with(app, mut sh, text, rnt_app_draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert sh.core.fb.quads.len() >= 4u64
+    w.close()
+}
+
+test "Selection highlight matches cell columns for multibyte, wide glyphs, and soft-wrapped lines" {
+    let s: PaneState = PaneState.new(6u64, 10u64, .Dark)
+    rnt_feed(mut s, "é abc\r\n界 abc\r\n0123456789xy")
+
+    let sel_e: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(0u64, 2u64), focus: vt.AbsPoint.new(0u64, 2u64), kind: .Word }
+    assert rn_selection_span(s, sel_e, 0u64, 0u64, 10u64, 0u64, 0u64) == .Some((2u64, 5u64))
+
+    let sel_cjk_word: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(1u64, 3u64), focus: vt.AbsPoint.new(1u64, 3u64), kind: .Word }
+    assert rn_selection_span(s, sel_cjk_word, 1u64, 1u64, 10u64, 0u64, 0u64) == .Some((3u64, 6u64))
+
+    let sel_wide_head: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(1u64, 0u64), focus: vt.AbsPoint.new(1u64, 0u64), kind: .Char }
+    assert rn_selection_span(s, sel_wide_head, 1u64, 1u64, 10u64, 0u64, 0u64) == .Some((0u64, 2u64))
+    let sel_wide_tail: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(1u64, 1u64), focus: vt.AbsPoint.new(1u64, 1u64), kind: .Char }
+    assert rn_selection_span(s, sel_wide_tail, 1u64, 1u64, 10u64, 0u64, 0u64) == .Some((0u64, 2u64))
+
+    let (lsr, ler) = rn_line_sel_bounds(s.snap, s.snap_top_continued, 3u64, 3u64)
+    assert lsr == 2u64 && ler == 3u64
+    let sel_line: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(3u64, 0u64), focus: vt.AbsPoint.new(3u64, 0u64), kind: .Line }
+    assert rn_selection_span(s, sel_line, 2u64, 2u64, 10u64, lsr, ler) == .Some((0u64, 10u64))
+    assert rn_selection_span(s, sel_line, 3u64, 3u64, 10u64, lsr, ler) == .Some((0u64, 10u64))
+}
+
+test "Search match row span covers multi-row soft wraps including continuations" {
+    let m: vt.SearchMatch = vt.SearchMatch { abs_row: 0u64, start_col: 8u64, end_col: 13u64 }
+    assert rn_match_row_span(m, 0u64, 10u64) == .Some((8u64, 10u64))
+    assert rn_match_row_span(m, 1u64, 10u64) == .Some((0u64, 3u64))
+    assert rn_match_row_span(m, 2u64, 10u64) is .None
+}
+
+test "ATTR_HIDDEN suppresses foreground decorations and unmerged regional indicators stay split" {
+    let s_vis: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    rnt_feed(mut s_vis, "\x1b[4;9;53mhello\x1b[0m")
+    let s_hid: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    rnt_feed(mut s_hid, "\x1b[8;4;9;53mhello\x1b[0m")
+    let w1: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 120.0)
+    w1.prefer(.Instant)
+    let sh1: ui.Window = ui.Window.headless(.Dark)
+    let _ = w1.step_with(RntApp { pane: move s_vis }, mut sh1, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let vis_quads: u64 = sh1.core.fb.quads.len()
+    w1.close()
+    let w2: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 120.0)
+    w2.prefer(.Instant)
+    let sh2: ui.Window = ui.Window.headless(.Dark)
+    let _ = w2.step_with(RntApp { pane: move s_hid }, mut sh2, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let hid_quads: u64 = sh2.core.fb.quads.len()
+    w2.close()
+    assert hid_quads + 3u64 <= vis_quads
+
+    let flags: str = "🇺🇸"
+    let empty_ri: [u64] = []
+    assert se_next_pinned_cluster(flags, 0u64, flags.len(), .Wcwidth, 0u64, 0u64, empty_ri) == 4u64
+    assert se_next_pinned_cluster(flags, 0u64, flags.len(), .Unicode, 0u64, 0u64, empty_ri) == 8u64
+    let unmerged: [u64] = [0u64]
+    assert se_next_pinned_cluster(flags, 0u64, flags.len(), .Unicode, 0u64, 0u64, unmerged) == 4u64
+}
+
+test "ca_light_t bounds huge finite cell heights and wrapped Line selection stays highlighted when scrolled far offscreen" {
+    let nan: f32 = 0.0 / 0.0
+    assert ca_light_t(1.0e12) == 65_535.0
+    assert ca_light_t(nan) == 1.0
+
+    // 4-row soft-wrapped logical line ("0123456789abcdef") in a 2x4 viewport.
+    let s: PaneState = PaneState.new(2u64, 4u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    rnt_feed(mut s, "0123456789abcdef")
+    let none: vt.KeyMods = vt.KeyMods.none()
+    // Scroll to top (rows 0..1 visible), triple-click row 0.
+    s.handle_input(PaneInput.Scroll { delta_lines: 10i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Triple, mods: none }, 20u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, mods: none }, 30u64, mut actions)
+    assert s.sel_line_range == .Some((0u64, 3u64))
+    // Scroll down so rows 2..3 are visible (rows 0 and 1 are both offscreen).
+    s.handle_input(PaneInput.Scroll { delta_lines: -10i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 40u64, mut actions)
+    assert s.sel_line_range == .Some((0u64, 3u64))
+    let .Some(sel_top) = s.selection else { assert false; return }
+    assert rn_selection_span(s, sel_top, 0u64, rn_viewport_abs_row(s.snap, 0u64), 4u64, 0u64, 3u64) == .Some((0u64, 4u64))
+    assert rn_selection_span(s, sel_top, 1u64, rn_viewport_abs_row(s.snap, 1u64), 4u64, 0u64, 3u64) == .Some((0u64, 4u64))
+
+    // Triple-click bottom row (abs 3), scroll back to top (rows 0..1 visible).
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 1u64, x_pt: 0.0, y_pt: 18.0, clicks: .Triple, mods: none }, 50u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 1u64, x_pt: 0.0, y_pt: 18.0, mods: none }, 60u64, mut actions)
+    s.handle_input(PaneInput.Scroll { delta_lines: 10i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 70u64, mut actions)
+    assert s.sel_line_range == .Some((0u64, 3u64))
+    let .Some(sel_bot) = s.selection else { assert false; return }
+    assert rn_selection_span(s, sel_bot, 0u64, rn_viewport_abs_row(s.snap, 0u64), 4u64, 0u64, 3u64) == .Some((0u64, 4u64))
+    assert rn_selection_span(s, sel_bot, 1u64, rn_viewport_abs_row(s.snap, 1u64), 4u64, 0u64, 3u64) == .Some((0u64, 4u64))
+}
+
+test "Direct-run selection span matches full-row alignment for Char, Block, and interior Word rows" {
+    let s: PaneState = PaneState.new(5u64, 10u64, .Dark)
+    rnt_feed(mut s, "a界b中c\r\né plain!\r\n0123456789\r\n界界界界界")
+    let cols: u64 = 10u64
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let no_pua: Vec<u64> = Vec.new<u64>()
+        let cells: Vec<RnCellInfo> = rn_build_row_cells(
+            s.snap.rows[r],
+            r,
+            cols,
+            s.snap_width_method,
+            s.snap_unmerged_ri.view_of(),
+            no_pua.view_of(),
+        )
+        let cv: [RnCellInfo] = cells.view_of()
+        let a: u64 = 0u64
+        while a <= cols + 1u64 {
+            let b: u64 = 0u64
+            while b <= cols + 1u64 {
+                let lo: u64 = if a <= b { a } else { b }
+                let hi: u64 = if a <= b { b } else { a }
+                let c0_raw: u64 = if lo >= cols { cols } else { lo }
+                let c1_raw: u64 = if hi >= cols { cols } else { hi + 1u64 }
+                let (e0, e1) = rn_align_wide_span(cv, cols, c0_raw, c1_raw)
+                let want: Option<(u64, u64)> = if e0 < e1 { .Some((e0, e1)) } else { .None }
+                let sel_char: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(r, a), focus: vt.AbsPoint.new(r, b), kind: .Char }
+                let sel_blk: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(r, a), focus: vt.AbsPoint.new(r, b), kind: .Block }
+                assert rn_selection_span(s, sel_char, r, r, cols, 0u64, 0u64) == want
+                assert rn_selection_span(s, sel_blk, r, r, cols, 0u64, 0u64) == want
+                b += 1u64
+            }
+            a += 1u64
+        }
+        r += 1u64
+    }
+    // Interior rows of multi-row Char and Word selections span the full width without full-row build.
+    let multi_char: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(0u64, 3u64), focus: vt.AbsPoint.new(3u64, 1u64), kind: .Char }
+    assert rn_selection_span(s, multi_char, 1u64, 1u64, cols, 0u64, 0u64) == .Some((0u64, cols))
+    assert rn_selection_span(s, multi_char, 2u64, 2u64, cols, 0u64, 0u64) == .Some((0u64, cols))
+    let multi_word: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(0u64, 0u64), focus: vt.AbsPoint.new(2u64, 5u64), kind: .Word }
+    assert rn_selection_span(s, multi_word, 1u64, 1u64, cols, 0u64, 0u64) == .Some((0u64, cols))
+}
+
+test "Find highlight skips scrolled-off matches and still paints visible matches" {
+    let s: PaneState = PaneState.new(3u64, 12u64, .Dark)
+    rnt_feed(mut s, "hit 0\r\nline 1\r\nhit 2\r\nline 3\r\nhit 4\r\nhit 5")
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.handle_input(PaneInput.OpenFind, 1u64, mut actions)
+    s.set_find_query("hit")
+    let w: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 120.0)
+    w.prefer(.Instant)
+    let sh: ui.Window = ui.Window.headless(.Dark)
+    let _ = w.step_with(RntApp { pane: move s }, mut sh, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let with_find: u64 = sh.core.fb.quads.len()
+    w.close()
+
+    let s2: PaneState = PaneState.new(3u64, 12u64, .Dark)
+    rnt_feed(mut s2, "hit 0\r\nline 1\r\nhit 2\r\nline 3\r\nhit 4\r\nhit 5")
+    let w2: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 120.0)
+    w2.prefer(.Instant)
+    let sh2: ui.Window = ui.Window.headless(.Dark)
+    let _ = w2.step_with(RntApp { pane: move s2 }, mut sh2, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let without_find: u64 = sh2.core.fb.quads.len()
+    w2.close()
+    assert with_find > without_find
+}
+
+test "view_pane attaches accessibility descriptions for root, find bar, and SafePaste dialog" {
+    let s: PaneState = PaneState.new(6u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    rnt_feed(mut s, "\x1b]2;build\x07ok match match match match match")
+
+    // Default root carries title, dimensions, cursor position, and active line snippet.
+    let w1: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 500.0, 200.0)
+    w1.prefer(.Instant)
+    let sh1: ui.Window = ui.Window.headless(.Dark)
+    let app1: RntApp = RntApp { pane: move s }
+    let _ = w1.step_with(app1, mut sh1, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let root_id: ui.Id = ui.key("term_root")
+    let root_spoken: str = w1.a11y.speak(root_id)
+    assert root_spoken.contains("Terminal: build")
+    assert root_spoken.contains("6x40")
+    w1.close()
+
+    // Find bar speaks query and "2 of 5".
+    let s2: PaneState = PaneState.new(6u64, 40u64, .Dark)
+    rnt_feed(mut s2, "m a m b m c m d m")
+    s2.set_find_query("m")
+    s2.find_next(1i64)
+    let w2: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 500.0, 200.0)
+    w2.prefer(.Instant)
+    let sh2: ui.Window = ui.Window.headless(.Dark)
+    let _ = w2.step_with(RntApp { pane: move s2 }, mut sh2, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let find_id: ui.Id = root_id.child("term_find_wrap").child("term_find_pill")
+    let find_spoken: str = w2.a11y.speak(find_id)
+    assert find_spoken.contains("Find in terminal")
+    assert find_spoken.contains("2 of 5")
+    w2.close()
+
+    // SafePaste card exposes Role.Dialog and "Confirm paste".
+    let s3: PaneState = PaneState.new(6u64, 40u64, .Dark)
+    rnt_feed(mut s3, "ready")
+    s3.handle_input(PaneInput.Paste("a\nb\nc"), 10u64, mut actions)
+    let w3: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 500.0, 240.0)
+    w3.prefer(.Instant)
+    let sh3: ui.Window = ui.Window.headless(.Dark)
+    let _ = w3.step_with(RntApp { pane: move s3 }, mut sh3, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let card_id: ui.Id = root_id.child("term_paste_backdrop").child("term_paste_card")
+    let .Some(card_sem) = w3.a11y.node(card_id) else { assert false; return }
+    assert card_sem.role is ui.engine.Role.Dialog
+    assert w3.a11y.speak(card_id).contains("Confirm paste")
+    w3.close()
+}
+
+test "view_pane places separated paint_text runs at their column without per-run a11y nodes" {
+    let s: PaneState = PaneState.new(4u64, 24u64, .Dark)
+    rnt_feed(mut s, "ab\x1b[1;11H\x1b[1mcd\x1b[0m")
+    let cw: f32 = s.metrics.cell_w
+    let w: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 500.0, 200.0)
+    w.prefer(.Instant)
+    let sh: ui.Window = ui.Window.headless(.Dark)
+    let _ = w.step_with(RntApp { pane: move s }, mut sh, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    assert sh.core.fb.runs.len() == 2u64
+    let r1: [f32; 4] = std.simd.f32x4.to_array(sh.core.fb.runs[1u64].rect)
+    assert r1[0u64] >= 9.0 * cw
+    let cd_id: ui.Id = ui.key("term_root").child("term_grid").index(0u64).child("r").child("t1")
+    assert w.a11y.node(cd_id) is .None
+    w.close()
+}
+
+test "view_pane omits IME preedit quads when password_input is enabled" {
+    let s_off: PaneState = PaneState.new(6u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    rnt_feed(mut s_off, "Password: ")
+    s_off.ime = ImeState.Preedit { text: "かな", cursor: 6u64 }
+    let w1: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 500.0, 200.0)
+    w1.prefer(.Instant)
+    let sh1: ui.Window = ui.Window.headless(.Dark)
+    let _ = w1.step_with(RntApp { pane: move s_off }, mut sh1, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let q_with: u64 = sh1.core.fb.quads.len()
+    w1.close()
+
+    let s_on: PaneState = PaneState.new(6u64, 40u64, .Dark)
+    rnt_feed(mut s_on, "Password: ")
+    s_on.set_password_input(true)
+    s_on.handle_input(PaneInput.Preedit { text: "かな", cursor: 6u64 }, 10u64, mut actions)
+    let w2: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 500.0, 200.0)
+    w2.prefer(.Instant)
+    let sh2: ui.Window = ui.Window.headless(.Dark)
+    let _ = w2.step_with(RntApp { pane: move s_on }, mut sh2, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let q_without: u64 = sh2.core.fb.quads.len()
+    w2.close()
+
+    assert q_with > q_without
+}
+
+test "rn_is_color_emoji separates color emoji from VS15 text, lone RI, CJK, and box art" {
+    assert rn_is_color_emoji("✅")
+    assert rn_is_color_emoji("⚡")
+    assert rn_is_color_emoji("☕")
+    assert rn_is_color_emoji("✨")
+    assert rn_is_color_emoji("🚀")
+    assert rn_is_color_emoji("🇺🇸")
+    assert rn_is_color_emoji("❤️")
+    assert rn_is_color_emoji("👩‍💻")
+    assert rn_is_color_emoji("\u{1F5A5}\u{FE0F}")
+    assert rn_is_color_emoji("🀄")
+    assert rn_is_color_emoji("🃏")
+    assert rn_is_color_emoji("1\u{FE0F}\u{20E3}")
+    assert rn_is_color_emoji("#\u{FE0F}\u{20E3}")
+    assert rn_is_color_emoji("*\u{FE0F}\u{20E3}")
+    assert !rn_is_color_emoji("A\u{FE0F}")
+    assert !rn_is_color_emoji("1\u{FE0F}")
+    assert !rn_is_color_emoji("1")
+    assert !rn_is_color_emoji("\u{1F846}")
+    assert !rn_is_color_emoji("\u{1F846}\u{FE0F}")
+    assert !rn_is_color_emoji("\u{1F650}")
+    assert !rn_is_color_emoji("\u{1F700}")
+    assert !rn_is_color_emoji("\u{1FA00}")
+    assert !rn_is_color_emoji("\u{1F5A5}")
+    assert !rn_is_color_emoji("\u{1F321}")
+    assert !rn_is_color_emoji("\u{1F170}")
+    assert !rn_is_color_emoji("❤\u{FE0E}")
+    assert !rn_is_color_emoji("🚀\u{FE0E}")
+    assert !rn_is_color_emoji("\u{1F1FA}")
+    assert !rn_is_color_emoji("\u{1F1FA}\u{FE0F}")
+    assert !rn_is_color_emoji("❯")
+    assert !rn_is_color_emoji("─")
+    assert !rn_is_color_emoji("█")
+    assert !rn_is_color_emoji("⣿")
+    assert !rn_is_color_emoji("\u{E0B0}")
+    assert !rn_is_color_emoji("日")
+    assert !rn_is_color_emoji("A")
+    assert !rn_is_color_emoji("·")
+    assert !rn_is_color_emoji("→")
+    assert !rn_is_color_emoji("✓")
+    assert !rn_is_color_emoji("")
+}
+
+test "view_pane gates ICON_EMOJI on color_emoji_icons, skips ATTR_HIDDEN and VS15, and omits hidden runs from a11y" {
+    // color_emoji_icons = true emits square ICON_EMOJI.
+    let s_on: PaneState = PaneState.new(4u64, 24u64, .Dark)
+    s_on.color_emoji_icons = true
+    rnt_feed(mut s_on, "A 🚀 \x1b[8m🔥\x1b[0m ❤\u{FE0E} 日")
+    let w_on: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 300.0, 120.0)
+    w_on.prefer(.Instant)
+    let sh_on: ui.Window = ui.Window.headless(.Dark)
+    let _ = w_on.step_with(RntApp { pane: move s_on }, mut sh_on, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    assert sh_on.core.fb.icons.len() == 1u64
+    let runs_on: u64 = sh_on.core.fb.runs.len()
+    let ic: ui.engine.IconRun = sh_on.core.fb.icons[0u64]
+    assert (ic.kind & ui.engine.ICON_KIND_MASK) == ui.engine.ICON_EMOJI
+    assert ic.rgba[3u64] == 255u8
+    let rect: [f32; 4] = std.simd.f32x4.to_array(ic.rect)
+    assert (rect[2u64] - rect[3u64]).abs() < 0.01 && rect[2u64] > 0.0
+    w_on.close()
+
+    // color_emoji_icons = false (default) emits zero icons and falls back to pinned text run.
+    let s_off: PaneState = PaneState.new(4u64, 24u64, .Dark)
+    assert !s_off.color_emoji_icons
+    rnt_feed(mut s_off, "A 🚀 \x1b[8m🔥\x1b[0m ❤\u{FE0E} 日")
+    let w_off: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 300.0, 120.0)
+    w_off.prefer(.Instant)
+    let sh_off: ui.Window = ui.Window.headless(.Dark)
+    let _ = w_off.step_with(RntApp { pane: move s_off }, mut sh_off, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    assert sh_off.core.fb.icons.len() == 0u64
+    assert sh_off.core.fb.runs.len() > runs_on
+    w_off.close()
+
+    // Accessibility root cursor-row snippet omits ATTR_HIDDEN (SGR 8) runs.
+    let s_hid: PaneState = PaneState.new(4u64, 32u64, .Dark)
+    rnt_feed(mut s_hid, "pw: \x1b[8msecret\x1b[0m ok")
+    let w_hid: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 300.0, 120.0)
+    w_hid.prefer(.Instant)
+    let sh_hid: ui.Window = ui.Window.headless(.Dark)
+    let _ = w_hid.step_with(RntApp { pane: move s_hid }, mut sh_hid, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let spoken: str = w_hid.a11y.speak(ui.key("term_root"))
+    assert spoken.contains("pw:") && spoken.contains("ok")
+    assert !spoken.contains("secret")
+    w_hid.close()
+}
+
+test "rn_underline_ratio clears centered text baseline across standard metrics" {
+    let ch: f32 = 16.95
+    let asc: f32 = 12.067
+    let desc: f32 = 3.066
+    let text_baseline: f32 = (ch + asc - desc) * 0.5
+    let ratio: f32 = rn_underline_ratio(ch, asc, desc)
+    let ul_y: f32 = ratio * ch
+    assert ul_y - text_baseline >= 1.99
+    assert ratio <= 0.95
+
+    let out: Vec<ArtPrim> = Vec.new<ArtPrim>()
+    underline_prims(.Double, 4u64, 7.83, ch, ratio, mut out)
+    assert out.len() == 2u64
+    match out[0u64] {
+        .Rect { y, .. } => assert y > text_baseline,
+        _ => assert false,
+    }
+    match out[1u64] {
+        .Rect { y, h, .. } => assert y + h <= ch - 0.49,
+        _ => assert false,
+    }
+}
+test "rn_is_emoji_presentation and rn_is_emoji_scalar match UCD 16 tables in pkg/regex across all Unicode scalars" {
+    let .Some(pres_ranges) = regex.ucd.lookup_script("Emoji_Presentation") else { assert false; return }
+    let .Some(emoji_ranges) = regex.ucd.lookup_script("Emoji") else { assert false; return }
+    let pres_len: u64 = pres_ranges.len()
+    let emoji_len: u64 = emoji_ranges.len()
+    assert pres_len == 160u64 && emoji_len == 300u64
+
+    let pi: u64 = 0u64
+    let ei: u64 = 0u64
+    let pres_count: u64 = 0u64
+    let emoji_count: u64 = 0u64
+    let cp: u32 = 0u32
+    while cp <= 0x10FFFFu32 {
+        if cp < 0xD800u32 || cp > 0xDFFFu32 {
+            while pi + 1u64 < pres_len && pres_ranges.get(pi + 1u64) < cp {
+                pi += 2u64
+            }
+            let want_pres: bool = pi + 1u64 < pres_len && cp >= pres_ranges.get(pi)
+            assert rn_is_emoji_presentation(cp) == want_pres
+            if want_pres {
+                assert !rn_in_range_pairs(cp, rn_EMOJI_TEXT_RANGES[..])
+                pres_count += 1u64
+            }
+
+            while ei + 1u64 < emoji_len && emoji_ranges.get(ei + 1u64) < cp {
+                ei += 2u64
+            }
+            let want_emoji: bool = ei + 1u64 < emoji_len && cp >= emoji_ranges.get(ei)
+            assert rn_is_emoji_scalar(cp) == want_emoji
+            if want_emoji {
+                emoji_count += 1u64
+            }
+        }
+        cp += 1u32
+    }
+    assert pres_count == 1212u64
+    assert emoji_count == 1431u64
+
+    // Spot-check ASCII keycap bases, Regional Indicators, and UCD 16 additions.
+    assert rn_is_emoji_scalar(0x23u32) && !rn_is_emoji_presentation(0x23u32)
+    assert rn_is_emoji_scalar(0x2Au32) && !rn_is_emoji_presentation(0x2Au32)
+    assert rn_is_emoji_scalar(0x30u32) && rn_is_emoji_scalar(0x39u32)
+    assert rn_is_emoji_presentation(0x1F1E6u32) && rn_is_emoji_presentation(0x1F1FFu32)
+    assert rn_is_emoji_presentation(0x1FA89u32) && rn_is_emoji_presentation(0x1FAC6u32) && rn_is_emoji_presentation(0x1FAE9u32)
+}
+
+test "rn_font_for_style selects bold_italic_face when bound and falls back to bold_face otherwise" {
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    assert s.bold_italic_face == ui.FACE_MONO
+    s.mono_face = ui.FACE_MONO
+    s.bold_face = ui.FACE_USER
+    s.italic_face = ui.FACE_USER + 1u8
+
+    let plain_st: vt.Style = vt.Style.default()
+    let bold_st: vt.Style = vt.Style {
+        fg: plain_st.fg,
+        bg: plain_st.bg,
+        underline_color: plain_st.underline_color,
+        attrs: vt.ATTR_BOLD,
+        underline: plain_st.underline,
+    }
+    let italic_st: vt.Style = vt.Style {
+        fg: plain_st.fg,
+        bg: plain_st.bg,
+        underline_color: plain_st.underline_color,
+        attrs: vt.ATTR_ITALIC,
+        underline: plain_st.underline,
+    }
+    let bi_st: vt.Style = vt.Style {
+        fg: plain_st.fg,
+        bg: plain_st.bg,
+        underline_color: plain_st.underline_color,
+        attrs: vt.ATTR_BOLD | vt.ATTR_ITALIC,
+        underline: plain_st.underline,
+    }
+
+    // Unbound (default ui.FACE_MONO): bold+italic falls back to bold_face.
+    assert rn_font_for_style(s, plain_st, 13.0).face == ui.FACE_MONO
+    assert rn_font_for_style(s, bold_st, 13.0).face == ui.FACE_USER
+    assert rn_font_for_style(s, italic_st, 13.0).face == ui.FACE_USER + 1u8
+    assert rn_font_for_style(s, bi_st, 13.0).face == ui.FACE_USER
+
+    // Bound: bold+italic selects bold_italic_face while plain/bold/italic stay unchanged.
+    s.bold_italic_face = ui.FACE_USER + 2u8
+    assert rn_font_for_style(s, plain_st, 13.0).face == ui.FACE_MONO
+    assert rn_font_for_style(s, bold_st, 13.0).face == ui.FACE_USER
+    assert rn_font_for_style(s, italic_st, 13.0).face == ui.FACE_USER + 1u8
+    assert rn_font_for_style(s, bi_st, 13.0).face == ui.FACE_USER + 2u8
+}
+
+test "view_pane defers emoji children past paint_text and keeps retained node count flat on dense styled grids" {
+    // Mixed row: emoji followed by pinned and ASCII runs must retain every text run on the row.
+    let sm: PaneState = PaneState.new(2u64, 32u64, .Dark)
+    sm.color_emoji_icons = true
+    rnt_feed(mut sm, "A🚀B\x1b[32mCD\x1b[0m日")
+    let wm: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 400.0, 80.0)
+    wm.prefer(.Instant)
+    let shm: ui.Window = ui.Window.headless(.Dark)
+    let _ = wm.step_with(RntApp { pane: move sm }, mut shm, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    assert shm.core.fb.icons.len() == 1u64
+    assert shm.core.fb.runs.len() == 4u64
+    wm.close()
+
+    // Dense styled grid: 200 distinct color runs emit 200 paint_texts without allocating 200 Decl nodes.
+    let sd: PaneState = PaneState.new(10u64, 24u64, .Dark)
+    let row_buf: str = std.text.with_capacity(2048u64)
+    let r: u64 = 0u64
+    while r < 10u64 {
+        let c: u64 = 0u64
+        while c < 20u64 {
+            row_buf.push("\x1b[38;5;")
+            std.text.push_u64(mut row_buf, 16u64 + ((r * 20u64 + c) % 200u64))
+            row_buf.push("mX")
+            c += 1u64
+        }
+        if r + 1u64 < 10u64 { row_buf.push("\r\n") }
+        r += 1u64
+    }
+    rnt_feed(mut sd, row_buf)
+    let wd: ui.Scene<u8> = ui.Scene.open<u8>(64u64, 400.0, 240.0)
+    wd.prefer(.Instant)
+    let shd: ui.Window = ui.Window.headless(.Dark)
+    let _ = wd.step_with(RntApp { pane: move sd }, mut shd, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    assert shd.core.fb.runs.len() == 200u64
+    assert wd.slab.v.decl.paint_texts.len() == 200u64
+    assert wd.slab.v.decl.kind.len() < 40u64
+    wd.close()
+}
+
+priv struct RntPairApp {
+    left: PaneState,
+    right: PaneState,
+}
+
+priv fn rnt_draw_pair(s: RntPairApp, mut v: ui.View<u8>) {
+    v.row("split", ui.Box.fill()) { mut v =>
+        v.col_ix(1u64, ui.Box { w: .Fixed { pt: 200.0 }, h: .Fill }) { mut v =>
+            view_pane(s.left, mut v)
+        }
+        v.col_ix(2u64, ui.Box { w: .Fixed { pt: 200.0 }, h: .Fill }) { mut v =>
+            view_pane(s.right, mut v)
+        }
+    }
+}
+
+test "view_pane honors bg_alpha, dim_alpha, cursor_blink_enabled, and multi-pane col_ix scoping" {
+    let z: f32 = 0.0
+    assert rn_clamp_alpha(-0.5, 1.0, 1.0) == 0.0
+    assert rn_clamp_alpha(1.5, 0.85, 0.0) == 0.85
+    assert rn_clamp_alpha(z / z, 1.0, 1.0) == 1.0
+    assert rn_clamp_alpha(1.0 / z, 1.0, 1.0) == 1.0
+    assert rn_clamp_alpha(0.75, 1.0, 1.0) == 0.75
+
+    let p1: PaneState = PaneState.new(2u64, 8u64, .Dark)
+    p1.bg_alpha = 0.75
+    p1.dim_alpha = 0.0
+    p1.cursor_blink_enabled = false
+    p1.cursor_blink_on = false
+    assert rn_cursor_visible_now(p1, true)
+    rnt_feed(mut p1, "left")
+
+    let p2: PaneState = PaneState.new(2u64, 8u64, .Dark)
+    p2.bg_alpha = 0.75
+    p2.dim_alpha = 0.0
+    p2.focused = false
+    rnt_feed(mut p2, "right")
+
+    let pair_plain: RntPairApp = RntPairApp { left: move p1, right: move p2 }
+    let w1: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 400.0, 200.0)
+    w1.prefer(.Instant)
+    let sh1: ui.Window = ui.Window.headless(.Dark)
+    let _ = w1.step_with(pair_plain, mut sh1, ui.OutlineText { advance: 8.4 }, rnt_draw_pair)
+    let q_plain: u64 = sh1.core.fb.quads.len()
+    assert sh1.core.fb.runs.len() >= 2u64
+    w1.close()
+
+    pair_plain.right.dim_alpha = 0.25
+    let w2: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 400.0, 200.0)
+    w2.prefer(.Instant)
+    let sh2: ui.Window = ui.Window.headless(.Dark)
+    let _ = w2.step_with(pair_plain, mut sh2, ui.OutlineText { advance: 8.4 }, rnt_draw_pair)
+    assert sh2.core.fb.quads.len() == q_plain + 1u64
+    assert sh2.core.fb.runs.len() >= 2u64
+    w2.close()
+}
+
+test "IME preedit blends selection_bg over base_bg at clamped selection_alpha and honors OSC 17/19" {
+    let dark_bg: Srgb = Srgb { r: 15u8, g: 17u8, b: 22u8 }
+    let dark_fg: Srgb = Srgb { r: 224u8, g: 228u8, b: 235u8 }
+    let white_sel: Srgb = Srgb { r: 255u8, g: 255u8, b: 255u8 }
+
+    let p: PaneState = PaneState.new(2u64, 12u64, .Dark)
+    p.snap_theme.bg = dark_bg
+    p.snap_theme.fg = dark_fg
+    p.snap_theme.selection_bg = white_sel
+    p.snap_theme.selection_alpha = 0.25
+
+    // Bright selection_bg at low selection_alpha stays tinted near dark_bg instead of washing out at 0.92.
+    let (fill_25, fg_25): (ui.Color, Srgb) = rn_ime_preedit_colors(p, dark_bg, dark_fg)
+    let want_25: ui.Color = ui.Color.over_srgb(srgb_to_ui(dark_bg, rn_IME_PREEDIT_ALPHA), srgb_to_ui(white_sel, 1.0), 0.25)
+    assert fill_25 == want_25
+    assert fill_25.a == rn_IME_PREEDIT_ALPHA
+    assert fg_25 == dark_fg
+    let blended_25: Srgb = Srgb {
+        r: ui.linear_to_srgb_u8(fill_25.r),
+        g: ui.linear_to_srgb_u8(fill_25.g),
+        b: ui.linear_to_srgb_u8(fill_25.b),
+    }
+    assert srgb_contrast_ratio(fg_25, blended_25) > 5.0
+    assert srgb_contrast_ratio(fg_25, white_sel) < 1.5
+
+    // Non-finite, negative, and > 1.0 selection_alpha clamp cleanly (NaN/Inf/neg -> 0.0, >1 -> 1.0).
+    let z: f32 = 0.0
+    let want_0: ui.Color = srgb_to_ui(dark_bg, rn_IME_PREEDIT_ALPHA)
+    let want_1: ui.Color = srgb_to_ui(white_sel, rn_IME_PREEDIT_ALPHA)
+    p.snap_theme.selection_alpha = 0.0
+    assert rn_ime_preedit_colors(p, dark_bg, dark_fg).0 == want_0
+    p.snap_theme.selection_alpha = -0.5
+    assert rn_ime_preedit_colors(p, dark_bg, dark_fg).0 == want_0
+    p.snap_theme.selection_alpha = z / z
+    assert rn_ime_preedit_colors(p, dark_bg, dark_fg).0 == want_0
+    p.snap_theme.selection_alpha = 1.0 / z
+    assert rn_ime_preedit_colors(p, dark_bg, dark_fg).0 == want_0
+    p.snap_theme.selection_alpha = 1.75
+    assert rn_ime_preedit_colors(p, dark_bg, dark_fg).0 == want_1
+
+    // Single selection_bg_override still uses clamped selection_alpha; paired OSC 17/19 uses full tint and fg.
+    let ov_bg: Srgb = Srgb { r: 0xFFu8, g: 0xEEu8, b: 0x00u8 }
+    let ov_fg: Srgb = Srgb { r: 0x11u8, g: 0x11u8, b: 0x11u8 }
+    p.snap_theme.selection_alpha = 0.30
+    p.selection_bg_override = .Some(ov_bg)
+    let (fill_bg_only, fg_bg_only): (ui.Color, Srgb) = rn_ime_preedit_colors(p, dark_bg, dark_fg)
+    assert fill_bg_only == ui.Color.over_srgb(srgb_to_ui(dark_bg, rn_IME_PREEDIT_ALPHA), srgb_to_ui(ov_bg, 1.0), 0.30)
+    assert fg_bg_only == dark_fg
+
+    p.selection_fg_override = .Some(ov_fg)
+    let (fill_pair, fg_pair): (ui.Color, Srgb) = rn_ime_preedit_colors(p, dark_bg, dark_fg)
+    assert fill_pair == srgb_to_ui(ov_bg, rn_IME_PREEDIT_ALPHA)
+    assert fg_pair == ov_fg
+
+    // Single selection_fg_override matches rn_effective_cell_ink while keeping theme selection_alpha.
+    p.selection_bg_override = .None
+    let (fill_fg_only, fg_fg_only): (ui.Color, Srgb) = rn_ime_preedit_colors(p, dark_bg, dark_fg)
+    assert fill_fg_only == ui.Color.over_srgb(srgb_to_ui(dark_bg, rn_IME_PREEDIT_ALPHA), srgb_to_ui(white_sel, 1.0), 0.30)
+    assert fg_fg_only == ov_fg
+
+    // End-to-end headless view_pane: white selection_bg with selection_alpha = 0.25 paints a much
+    // darker preedit quad than selection_alpha = 1.0 (not hardcoded 0.92).
+    p.selection_bg_override = .None
+    p.selection_fg_override = .None
+    p.cursor_blink_enabled = false
+    p.ime = ImeState.Preedit { text: "ab", cursor: 1u64 }
+    let theme_low: Theme = Theme.dark()
+    theme_low.bg = dark_bg
+    theme_low.fg = dark_fg
+    theme_low.selection_bg = white_sel
+    theme_low.selection_alpha = 0.25
+    p.set_custom_theme(move theme_low, .Dark)
+    rnt_feed(mut p, "x")
+    let app: RntApp = RntApp { pane: move p }
+    let sc1: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 100.0)
+    sc1.prefer(.Instant)
+    let sh1: ui.Window = ui.Window.headless(.Dark)
+    let _ = sc1.step_with(app, mut sh1, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let w_target: f32 = app.pane.metrics.cell_w * 2.0
+    let h_target: f32 = app.pane.metrics.cell_h
+    let low_r: f32 = -1.0
+    for q in sh1.core.fb.quads {
+        let rc = std.simd.f32x4.to_array(q.rect)
+        if std.f32.abs(rc[2] - w_target) < 0.5 && std.f32.abs(rc[3] - h_target) < 0.5 {
+            low_r = std.simd.f16x4.to_array(q.fill)[0].to_f32()
+        }
+    }
+    sc1.close()
+
+    let theme_hi: Theme = Theme.dark()
+    theme_hi.bg = dark_bg
+    theme_hi.fg = dark_fg
+    theme_hi.selection_bg = white_sel
+    theme_hi.selection_alpha = 1.0
+    app.pane.set_custom_theme(move theme_hi, .Dark)
+    let sc2: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 100.0)
+    sc2.prefer(.Instant)
+    let sh2: ui.Window = ui.Window.headless(.Dark)
+    let _ = sc2.step_with(app, mut sh2, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let hi_r: f32 = -1.0
+    for q in sh2.core.fb.quads {
+        let rc = std.simd.f32x4.to_array(q.rect)
+        if std.f32.abs(rc[2] - w_target) < 0.5 && std.f32.abs(rc[3] - h_target) < 0.5 {
+            hi_r = std.simd.f16x4.to_array(q.fill)[0].to_f32()
+        }
+    }
+    sc2.close()
+
+    assert low_r > 0.0 && low_r < 0.25
+    assert hi_r > 0.80
+}
+
+test "a11y_find_desc and view_pane reflect find-bar select-all highlight" {
+    let empty_fb: FindBar = FindBar { query: "", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: false, all_selected: true }
+    assert a11y_find_desc(empty_fb) == "Find in terminal, empty"
+    let plain_fb: FindBar = FindBar { query: "abc", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: false, all_selected: false }
+    assert a11y_find_desc(plain_fb) == "Find in terminal: abc, no matches"
+    let sel_fb: FindBar = FindBar { query: "abc", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: false, all_selected: true }
+    assert a11y_find_desc(sel_fb) == "Find in terminal: abc, selected, no matches"
+
+    let pane: PaneState = PaneState.new(6u64, 40u64, .Dark)
+    let th: Theme = Theme.dark()
+    th.bg = Srgb { r: 0u8, g: 0u8, b: 0u8 }
+    th.fg = Srgb { r: 240u8, g: 240u8, b: 240u8 }
+    th.selection_bg = Srgb { r: 255u8, g: 0u8, b: 0u8 }
+    th.selection_alpha = 1.0
+    pane.set_custom_theme(move th, .Dark)
+    pane.set_find_query("abc")
+    let app: RntApp = RntApp { pane: move pane }
+
+    let sc_plain: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 400.0, 120.0)
+    sc_plain.prefer(.Instant)
+    let sh_plain: ui.Window = ui.Window.headless(.Dark)
+    let _ = sc_plain.step_with(app, mut sh_plain, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let plain_red: u64 = 0u64
+    for q in sh_plain.core.fb.quads {
+        let f = std.simd.f16x4.to_array(q.fill)
+        if (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 && f[0].to_f32() > 0.8 && f[1].to_f32() < 0.1 {
+            plain_red += 1u64
+        }
+    }
+    sc_plain.close()
+
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let cmd_or_ctrl: vt.KeyMods = match app.pane.platform {
+        .MacOs => vt.KeyMods { super_key: true, ..vt.KeyMods.none() },
+        .Other => vt.KeyMods { ctrl: true, ..vt.KeyMods.none() },
+    }
+    app.pane.handle_input(PaneInput.Key(vt.KeyEvent {
+        key: .Char(97u32), mods: cmd_or_ctrl, action: .Press, text: "", shifted_key: .None, base_layout_key: .None,
+    }), 10u64, mut actions)
+    assert app.pane.find_all_selected()
+
+    let sc_sel: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 400.0, 120.0)
+    sc_sel.prefer(.Instant)
+    let sh_sel: ui.Window = ui.Window.headless(.Dark)
+    let _ = sc_sel.step_with(app, mut sh_sel, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let sel_red: u64 = 0u64
+    for q in sh_sel.core.fb.quads {
+        let f = std.simd.f16x4.to_array(q.fill)
+        if (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 && f[0].to_f32() > 0.8 && f[1].to_f32() < 0.1 {
+            sel_red += 1u64
+        }
+    }
+    sc_sel.close()
+
+    assert plain_red == 0u64
+    assert sel_red == 1u64
+}
+
+priv fn rnt_bytes_eq(buf: [u8], off: u64, ln: u64, want: str) -> bool {
+    if ln != want.len() || off + ln > buf.len() { return false }
+    let i: u64 = 0u64
+    while i < ln {
+        if buf[off + i] != want.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "bidi reordering reverses RTL runs, mirrors RTL brackets, keeps wide pairs, and skips pure LTR" {
+    let app = RntApp { pane: PaneState.new(6u64, 16u64, ThemeKind.Dark) }
+    assert !app.pane.bidi_enabled
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    // Row 0: ASCII + box drawing + CJK (pinned, no RTL/AN).
+    app.pane.feed(std.bytes.of_str("hi \u{2500} \u{4e2d}").view_of(), 1u64, mut actions)
+    // Row 1: "abשלוםcd". While bidi_enabled is false (default), mapping stays identity.
+    app.pane.feed(std.bytes.of_str("\r\nab\u{05e9}\u{05dc}\u{05d5}\u{05dd}cd").view_of(), 2u64, mut actions)
+    assert rn_bidi_row_map(app.pane, 1u64, 16u64) is .None
+    assert se_remap_ptr_col(app.pane, 1u64, 2u64) == 2u64
+
+    // Enable bidi: row 0 still skips with zero heap allocations.
+    app.pane.bidi_enabled = true
+    let before_allocs: u64 = std.perf.heap_allocs()
+    assert rn_bidi_row_map(app.pane, 0u64, 16u64) is .None
+    assert std.perf.heap_allocs() == before_allocs
+
+    // Row 1: logical 2..6 maps to visual 5,4,3,2; "ab" and "cd" stay put.
+    assert se_remap_ptr_col(app.pane, 1u64, 0u64) == 0u64
+    assert se_remap_ptr_col(app.pane, 1u64, 2u64) == 5u64
+    assert se_remap_ptr_col(app.pane, 1u64, 3u64) == 4u64
+    assert se_remap_ptr_col(app.pane, 1u64, 4u64) == 3u64
+    assert se_remap_ptr_col(app.pane, 1u64, 5u64) == 2u64
+    assert se_remap_ptr_col(app.pane, 1u64, 6u64) == 6u64
+
+    // Row 2: "א(ב)ג" -> RTL mirrors '(' <-> ')' so visual '(' sits left of visual ')'.
+    app.pane.feed(std.bytes.of_str("\r\n\u{05d0}(\u{05d1})\u{05d2}").view_of(), 3u64, mut actions)
+    // Row 3: "א【ב" (U+3010 is wide neutral BIDI_ON, so N1 places it in the RTL run)
+    // -> logical 0:א, 1:【(P), 2:【(T), 3:ב -> visual [3, 1, 2, 0] keeping (P, T) paired and mirrored to 】.
+    app.pane.feed(std.bytes.of_str("\r\n\u{05d0}\u{3010}\u{05d1}").view_of(), 4u64, mut actions)
+    assert se_remap_ptr_col(app.pane, 3u64, 0u64) == 3u64
+    assert se_remap_ptr_col(app.pane, 3u64, 1u64) == 1u64
+    assert se_remap_ptr_col(app.pane, 3u64, 2u64) == 2u64
+    assert se_remap_ptr_col(app.pane, 3u64, 3u64) == 0u64
+
+    // Row 4: "a<RLM>זח" — VT attaches U+200F to 'a' (3 cells total); Unicode clustering must not
+    // spend a cell on U+200F and drop 'ח'.
+    let empty_ri: [u64] = []
+    let rlm_str: str = "a\u{200f}\u{05d6}\u{05d7}"
+    assert se_next_pinned_cluster(rlm_str, 0u64, rlm_str.len(), .Unicode, 0u64, 0u64, empty_ri) == 4u64
+    app.pane.feed(std.bytes.of_str("\r\na\u{200f}\u{05d6}\u{05d7}").view_of(), 5u64, mut actions)
+    assert se_remap_ptr_col(app.pane, 4u64, 0u64) == 0u64
+    assert se_remap_ptr_col(app.pane, 4u64, 1u64) == 2u64
+    assert se_remap_ptr_col(app.pane, 4u64, 2u64) == 1u64
+
+    // Row 5: bracket with combining mark mirrors base scalar while preserving combining bytes.
+    app.pane.feed(std.bytes.of_str("\r\n\u{05d0}(\u{0301}\u{05d1}").view_of(), 6u64, mut actions)
+
+    // Render and inspect paint_texts x-positions and mirrored glyphs.
+    let sc: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 160.0)
+    sc.prefer(.Instant)
+    let sh: ui.Window = ui.Window.headless(.Dark)
+    let _ = sc.step_with(app, mut sh, ui.OutlineText { advance: 8.0 }, rnt_app_draw)
+    let x_shin: f32 = -1.0
+    let x_mem: f32 = -1.0
+    let x_open: f32 = -1.0
+    let x_close: f32 = -1.0
+    let x_zayin: f32 = -1.0
+    let x_het: f32 = -1.0
+    let saw_mirrored_wide: bool = false
+    let saw_mirrored_comb: bool = false
+    let tbuf: [u8] = sc.slab.v.decl.bytes.view_of()
+    for pt in sc.slab.v.decl.paint_texts {
+        let off: u64 = pt.byte_off.to_u64()
+        let ln: u64 = pt.byte_len.to_u64()
+        if rnt_bytes_eq(tbuf, off, ln, "\u{05e9}") { x_shin = pt.x }
+        if rnt_bytes_eq(tbuf, off, ln, "\u{05dd}") { x_mem = pt.x }
+        if rnt_bytes_eq(tbuf, off, ln, "(") { x_open = pt.x }
+        if rnt_bytes_eq(tbuf, off, ln, ")") { x_close = pt.x }
+        if rnt_bytes_eq(tbuf, off, ln, "\u{05d6}") { x_zayin = pt.x }
+        if rnt_bytes_eq(tbuf, off, ln, "\u{05d7}") { x_het = pt.x }
+        if rnt_bytes_eq(tbuf, off, ln, "\u{3011}") { saw_mirrored_wide = true }
+        if rnt_bytes_eq(tbuf, off, ln, ")\u{0301}") { saw_mirrored_comb = true }
+    }
+    assert x_mem >= 0.0 && x_shin > x_mem
+    assert x_open >= 0.0 && x_open < x_close
+    assert x_het >= 0.0 && x_zayin > x_het
+    assert saw_mirrored_wide && saw_mirrored_comb
+    sc.close()
+
+    // rn_next_visual_seg splits l2v = [3, 1, 2, 0] into [3..=3] and [0..=2].
+    let bm = RnBidiRow {
+        v2l: [3u64, 1u64, 2u64, 0u64],
+        l2v: [3u64, 1u64, 2u64, 0u64],
+        rtl: [true, true, true, true],
+    }
+    let (lo0, hi0, c1) = rn_next_visual_seg(bm, 0u64, 4u64)
+    assert lo0 == 3u64 && hi0 == 3u64 && c1 == 1u64
+    let (lo1, hi1, c2) = rn_next_visual_seg(bm, c1, 4u64)
+    assert lo1 == 0u64 && hi1 == 2u64 && c2 == 4u64
+
+    // .Rtl and .Auto base directions right-align an RTL row (and keep LTR runs left-to-right).
+    let prtl: PaneState = PaneState.new(1u64, 8u64, ThemeKind.Dark)
+    prtl.bidi_enabled = true
+    prtl.bidi_direction = .Rtl
+    prtl.feed(std.bytes.of_str("ab").view_of(), 1u64, mut actions)
+    assert se_remap_ptr_col(prtl, 0u64, 6u64) == 0u64
+    assert se_remap_ptr_col(prtl, 0u64, 7u64) == 1u64
+    let pauto: PaneState = PaneState.new(1u64, 8u64, ThemeKind.Dark)
+    pauto.bidi_enabled = true
+    pauto.bidi_direction = .Auto
+    pauto.feed(std.bytes.of_str("\u{05d0}\u{05d1}").view_of(), 1u64, mut actions)
+    assert se_remap_ptr_col(pauto, 0u64, 7u64) == 0u64
+    assert se_remap_ptr_col(pauto, 0u64, 6u64) == 1u64
+
+    // ECMA-48 BDSM (CSI 8 l) disables implicit reordering even while bidi_enabled is true;
+    // CSI 8 h restores it.
+    app.pane.feed(std.bytes.of_str("\x1b[8l").view_of(), 7u64, mut actions)
+    assert !app.pane.snap_bidi_implicit
+    assert rn_bidi_row_map(app.pane, 1u64, 16u64) is .None
+    assert se_remap_ptr_col(app.pane, 1u64, 2u64) == 2u64
+    app.pane.feed(std.bytes.of_str("\x1b[8h").view_of(), 8u64, mut actions)
+    assert app.pane.snap_bidi_implicit
+    assert se_remap_ptr_col(app.pane, 1u64, 2u64) == 5u64
+
+    // Wcwidth absorbs trailing ZWJ onto the preceding cell without swallowing the next scalar.
+    let zwj_str: str = "\u{05d6}\u{200d}\u{05d7}"
+    assert se_next_pinned_cluster(zwj_str, 0u64, zwj_str.len(), .Wcwidth, 0u64, 0u64, empty_ri) == 5u64
+
+    // Disabling bidi restores identity column mapping.
+    app.pane.bidi_enabled = false
+    assert rn_bidi_row_map(app.pane, 1u64, 16u64) is .None
+    assert se_remap_ptr_col(app.pane, 1u64, 2u64) == 2u64
+}
+
+test "rn_bidi_row_map preserves trailing directional marks attached to pinned clusters" {
+    let actions: Vec<PaneAction> = Vec.new()
+    let pane = PaneState.new(7, 8, .Dark)
+    pane.bidi_enabled = true
+    pane.bidi_direction = .Ltr
+
+    // Row 0: "<Alef>!<RLM>" — trailing RLM turns '!' into R via N1 under LTR base.
+    pane.feed(std.bytes.of_str("\u{05d0}!\u{200f}").view_of(), 1, mut actions)
+    let m0 = rn_bidi_row_map(pane, 0, 2)
+    assert m0 is .Some(_)
+    if m0 is .Some(b0) {
+        assert b0.v2l[0] == 1
+        assert b0.v2l[1] == 0
+        assert b0.rtl[0]
+        assert b0.rtl[1]
+    }
+
+    // Row 1: "<Alef>!<LRM><Bet>" — trailing LRM breaks the R-N-R bridge so '!' stays LTR.
+    pane.feed(std.bytes.of_str("\r\n\u{05d0}!\u{200e}\u{05d1}").view_of(), 2, mut actions)
+    let m1 = rn_bidi_row_map(pane, 1, 3)
+    assert m1 is .Some(_)
+    if m1 is .Some(b1) {
+        assert b1.v2l[0] == 0
+        assert b1.v2l[1] == 1
+        assert b1.v2l[2] == 2
+        assert b1.rtl[0]
+        assert !b1.rtl[1]
+        assert b1.rtl[2]
+    }
+
+    // Row 2: "a<RLM>" — resolves to pure LTR identity after dropping the synthetic RLM slot.
+    pane.feed(std.bytes.of_str("\r\na\u{200f}").view_of(), 3, mut actions)
+    assert rn_bidi_row_map(pane, 2, 1) is .None
+
+    // Row 3: ".<RLM>1" under Auto — attached RLM selects RTL base direction.
+    pane.bidi_direction = .Auto
+    pane.feed(std.bytes.of_str("\r\n.\u{200f}1").view_of(), 4, mut actions)
+    let m3 = rn_bidi_row_map(pane, 3, 2)
+    assert m3 is .Some(_)
+    if m3 is .Some(b3) {
+        assert b3.v2l[0] == 1
+        assert b3.v2l[1] == 0
+        assert b3.rtl[0]
+        assert !b3.rtl[1]
+    }
+
+    // Row 4: ".<ALM>1" under Auto — attached Arabic Letter Mark also selects RTL base direction.
+    pane.feed(std.bytes.of_str("\r\n.\u{061c}1").view_of(), 5, mut actions)
+    let m4 = rn_bidi_row_map(pane, 4, 2)
+    assert m4 is .Some(_)
+    if m4 is .Some(b4) {
+        assert b4.v2l[0] == 1
+        assert b4.v2l[1] == 0
+        assert b4.rtl[0]
+        assert !b4.rtl[1]
+    }
+
+    // Row 5: "<Alef>!<U+093C><Bet>" under Ltr — an unenumerated combining mark still falls back
+    // to BIDI_L in ui.tokens.bidi_class and must not be injected as a fake LRM breaking R-N-R.
+    assert ui.tokens.bidi_class(0x093C) == ui.tokens.BIDI_L
+    assert !is_bidi_direction_mark(0x093C)
+    assert !is_bidi_direction_mark(0xE0100)
+    pane.bidi_direction = .Ltr
+    pane.feed(std.bytes.of_str("\r\n\u{05d0}!\u{093c}\u{05d1}").view_of(), 6, mut actions)
+    let m5 = rn_bidi_row_map(pane, 5, 3)
+    assert m5 is .Some(_)
+    if m5 is .Some(b5) {
+        assert b5.v2l[0] == 2
+        assert b5.v2l[1] == 1
+        assert b5.v2l[2] == 0
+        assert b5.rtl[0]
+        assert b5.rtl[1]
+        assert b5.rtl[2]
+    }
+
+    // Row 6: "<Alef><U+3010><RLM>" under Ltr — trailing RLM turns the wide neutral bracket RTL
+    // while keeping its (WIDE_PRIMARY, WIDE_TAIL) cell pair (1, 2) adjacent in logical order.
+    pane.feed(std.bytes.of_str("\r\n\u{05d0}\u{3010}\u{200f}").view_of(), 7, mut actions)
+    let m6 = rn_bidi_row_map(pane, 6, 3)
+    assert m6 is .Some(_)
+    if m6 is .Some(b6) {
+        assert b6.v2l[0] == 1
+        assert b6.v2l[1] == 2
+        assert b6.v2l[2] == 0
+        assert b6.rtl[0]
+        assert b6.rtl[1]
+        assert b6.rtl[2]
+    }
+}

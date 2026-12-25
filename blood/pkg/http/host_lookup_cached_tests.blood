@@ -1,0 +1,1361 @@
+/// Tests for [[HostCache]], `http.HostLookup.FromCache` and `http.HostLookup.Cached`.
+namespace http
+
+/// Longest any test waits on another task. It is only reached when a test is about to fail.
+priv const HOST_CACHE_T_WAIT_NS: u64 = 5_000_000_000u64
+
+/// Deterministic `std.crypto.SipKey` for pure tests that should not depend on `std.sys.Random`.
+priv fn host_cache_t_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([7u8; 16])
+}
+
+priv enum HostCacheTAnswer {
+    Addrs { addrs: Vec<str> },
+    TimedOut,
+}
+
+priv struct HostCacheTState {
+    priv answers: Vec<HostCacheTAnswer>,
+    priv calls: u64,
+    priv hosts: Vec<str>,
+}
+
+priv struct HostCacheTInner {
+    priv gated_call: u64,
+    priv entered: std.sync.WaitFlag,
+    priv gate: std.sync.WaitFlag,
+    priv state: std.sync.Mutex<HostCacheTState>,
+}
+
+/// A scripted resolver: call `n` (from 1) gives the `n`th answer and the last answer repeats. Call
+/// number `gated_call` sets `entered`, then waits for `gate`; `0` gates none.
+priv struct HostCacheTProbe {
+    priv inner: std.sync.Shared<HostCacheTInner>,
+}
+
+priv fn host_cache_t_probe(move answers: Vec<HostCacheTAnswer>, gated_call: u64) -> HostCacheTProbe {
+    let inner: HostCacheTInner = HostCacheTInner {
+        gated_call,
+        entered: std.sync.WaitFlag.new(),
+        gate: std.sync.WaitFlag.new(),
+        state: std.sync.Mutex.new<HostCacheTState>(HostCacheTState { answers, calls: 0u64, hosts: [] }),
+    }
+    HostCacheTProbe { inner: std.sync.Shared.new<HostCacheTInner>(move inner) }
+}
+
+priv fn host_cache_t_drop_probe(move probe: HostCacheTProbe) {
+    let HostCacheTProbe { inner } = move probe
+    std.sync.Shared.release_with<HostCacheTInner>(move inner, |move p: HostCacheTInner| {
+        let HostCacheTInner { gated_call: _, entered, gate, state } = move p
+        std.sync.WaitFlag.close(move entered)
+        std.sync.WaitFlag.close(move gate)
+        let _ = std.sync.Mutex.into_inner<HostCacheTState>(move state)
+    })
+}
+
+priv fn host_cache_t_addr(addr: str) -> HostCacheTAnswer {
+    HostCacheTAnswer.Addrs { addrs: [addr.clone()] }
+}
+
+priv fn host_cache_t_empty() -> HostCacheTAnswer {
+    HostCacheTAnswer.Addrs { addrs: [] }
+}
+
+priv fn host_cache_t_inner_calls(p: HostCacheTInner) -> u64 {
+    std.sync.Mutex.with<HostCacheTState, u64>(p.state, |mut st: HostCacheTState| -> u64 { st.calls })
+}
+
+priv fn host_cache_t_calls(probe: HostCacheTProbe) -> u64 {
+    std.sync.Shared.with<HostCacheTInner, u64>(probe.inner, |p: HostCacheTInner| -> u64 { host_cache_t_inner_calls(p) })
+}
+
+priv fn host_cache_t_inner_record_host(p: HostCacheTInner, host: str) {
+    std.sync.Mutex.with<HostCacheTState, ()>(p.state, |mut st: HostCacheTState| {
+        st.hosts.push(host.clone())
+    })
+}
+
+/// Records `host` as one argument the wrapped resolver received.
+priv fn host_cache_t_record_host(probe: HostCacheTProbe, host: str) {
+    std.sync.Shared.with<HostCacheTInner, ()>(probe.inner, |p: HostCacheTInner| {
+        host_cache_t_inner_record_host(p, host)
+    })
+}
+
+priv fn host_cache_t_inner_hosts(p: HostCacheTInner) -> Vec<str> {
+    std.sync.Mutex.with<HostCacheTState, Vec<str>>(p.state, |mut st: HostCacheTState| -> Vec<str> {
+        st.hosts.clone()
+    })
+}
+
+/// Every host argument the wrapped resolver has received, in call order.
+priv fn host_cache_t_hosts(probe: HostCacheTProbe) -> Vec<str> {
+    std.sync.Shared.with<HostCacheTInner, Vec<str>>(probe.inner, |p: HostCacheTInner| -> Vec<str> {
+        host_cache_t_inner_hosts(p)
+    })
+}
+
+/// Whether the gated call arrived in time.
+priv fn host_cache_t_wait_entered(probe: HostCacheTProbe) -> bool {
+    std.sync.Shared.with<HostCacheTInner, bool>(probe.inner, |p: HostCacheTInner| -> bool {
+        p.entered.wait_timeout(HOST_CACHE_T_WAIT_NS)
+    })
+}
+
+priv fn host_cache_t_open_gate(probe: HostCacheTProbe) {
+    std.sync.Shared.with<HostCacheTInner, ()>(probe.inner, |p: HostCacheTInner| {
+        p.gate.notify_all()
+    })
+}
+
+/// Counts one call and returns its number and answer, `None` standing for a timeout.
+priv fn host_cache_t_inner_take(p: HostCacheTInner) -> (u64, Option<Vec<str>>) {
+    std.sync.Mutex.with<HostCacheTState, (u64, Option<Vec<str>>)>(
+        p.state,
+        |mut st: HostCacheTState| -> (u64, Option<Vec<str>>) {
+            let at: u64 = std.num.min<u64>(st.calls, st.answers.len() - 1u64)
+            st.calls += 1u64
+            let answer: Option<Vec<str>> = match st.answers[at] {
+                .Addrs { addrs } => Option.Some(addrs.clone()),
+                .TimedOut => Option.None,
+            }
+            (st.calls, move answer)
+        },
+    )
+}
+
+/// Waits at the gate with no lock held, so other calls go through meanwhile.
+priv fn host_cache_t_inner_answer(p: HostCacheTInner) -> Option<Vec<str>> {
+    let (call, answer): (u64, Option<Vec<str>>) = host_cache_t_inner_take(p)
+    if call == p.gated_call {
+        p.entered.notify_all()
+        let _ = p.gate.wait_timeout(HOST_CACHE_T_WAIT_NS)
+    }
+    answer
+}
+
+priv fn host_cache_t_answer(probe: HostCacheTProbe) -> Option<Vec<str>> {
+    std.sync.Shared.with<HostCacheTInner, Option<Vec<str>>>(probe.inner, |p: HostCacheTInner| -> Option<Vec<str>> {
+        host_cache_t_inner_answer(p)
+    })
+}
+
+priv layer HostCacheTLookup(probe: HostCacheTProbe): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        host_cache_t_record_host(probe, host)
+        match host_cache_t_answer(probe) {
+            .Some(addrs) => move addrs,
+            .None => fail http.FetchError.Timeout {},
+        }
+    }
+}
+
+/// Scripted resolver for tests that never gate a call. Unlike [[HostCacheTLookup]], it reaches no
+/// waiting helper, so its call graph has no VM-fiber edges and runs natively.
+priv layer HostCacheTFlatLookup(probe: HostCacheTProbe): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        host_cache_t_record_host(probe, host)
+        match host_cache_t_plain_answer(probe) {
+            .Some(addrs) => move addrs,
+            .None => fail http.FetchError.Timeout {},
+        }
+    }
+}
+
+priv fn host_cache_t_plain_answer(probe: HostCacheTProbe) -> Option<Vec<str>> {
+    std.sync.Shared.with<HostCacheTInner, Option<Vec<str>>>(probe.inner, |p: HostCacheTInner| -> Option<Vec<str>> {
+        let (_, answer): (u64, Option<Vec<str>>) = host_cache_t_inner_take(p)
+        answer
+    })
+}
+
+/// The addresses `host` resolves to separated by spaces, or the error as text.
+priv fn host_cache_t_ask(host: str) -> str needs { http.HostLookup } {
+    let out: str = ""
+    try {
+        let addrs: Vec<str> = http.HostLookup.resolve(host)?
+        for addr in addrs {
+            if out != "" { out.push(" ") }
+            out.push(addr)
+        }
+    } catch {
+        err => err.show(mut out),
+    }
+    out
+}
+
+/// Waits of 1 ms that `host_cache_t_wait_refresher` and `host_cache_t_wait_unclaimed` make before
+/// they give up, about 2 seconds.
+priv const HOST_CACHE_T_POLLS: u64 = 2_000u64
+
+/// Whether [[HostCache.run_refresher]] took charge of `cache` in time.
+priv fn host_cache_t_wait_refresher(cache: HostCache) -> bool {
+    let tick: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    for _ in 0u64..HOST_CACHE_T_POLLS {
+        if host_cache_is_refresher_active(cache) { return true }
+        let _ = tick.wait_timeout(1_000_000u64)
+    }
+    host_cache_is_refresher_active(cache)
+}
+
+/// Whether the refresh of `host` ended in time.
+priv fn host_cache_t_wait_unclaimed(cache: HostCache, host: str) -> bool {
+    let tick: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    for _ in 0u64..HOST_CACHE_T_POLLS {
+        if host_cache_t_token(cache, host) == Option.Some(0u64) { return true }
+        let _ = tick.wait_timeout(1_000_000u64)
+    }
+    host_cache_t_token(cache, host) == Option.Some(0u64)
+}
+
+/// Sets `done` once [[HostCache.run_refresher]] returns.
+priv fn host_cache_t_run_then_set(cache: HostCache, done: std.sync.WaitFlag) needs { http.HostLookup, std.sys.Clock } {
+    cache.run_refresher()
+    done.notify_all()
+}
+
+/// Stores `addrs` for `host` as the answer of a lookup that starts and ends at `now`.
+priv fn host_cache_t_put(cache: HostCache, host: str, addrs: Vec<str>, now: u64) {
+    let seq: u64 = host_cache_next_seq(cache)
+    host_cache_store(cache, host, addrs, seq, now, false)
+}
+
+/// The claim a caller asking for `host` at `now` takes, or `0` if it takes none.
+priv fn host_cache_t_claim(cache: HostCache, host: str, now: u64) -> u64 {
+    match host_cache_plan(cache, host, now) {
+        .Serve { .. } => 0u64,
+        .Lookup { seq, claimed } => if claimed { seq } else { 0u64 },
+    }
+}
+
+/// The first stored address a caller asking for `host` at `now` is given, or `""` if it has to ask
+/// the resolver.
+priv fn host_cache_t_served(cache: HostCache, host: str, now: u64) -> str {
+    match host_cache_plan(cache, host, now) {
+        .Serve { addrs } => addrs[0u64].clone(),
+        .Lookup { .. } => "",
+    }
+}
+
+priv fn host_cache_t_inner_token(inn: HostCacheInner, host: str) -> Option<u64> {
+    std.sync.Mutex.with<HostCacheState, Option<u64>>(inn.state, |mut st: HostCacheState| -> Option<u64> {
+        let at: u64 = st.entries.index_of_str_opt(host) ?? return Option.None
+        Option.Some(st.entries.values_view()[at].refresh_token)
+    })
+}
+
+/// The claim on `host` (`0` when nobody holds one), or `None` when `host` is not stored.
+priv fn host_cache_t_token(cache: HostCache, host: str) -> Option<u64> {
+    std.sync.Shared.with<HostCacheInner, Option<u64>>(cache.inner, |inn: HostCacheInner| -> Option<u64> {
+        host_cache_t_inner_token(inn, host)
+    })
+}
+
+/// Whether [[HostCache.run_refresher]] is serving `cache` now.
+priv fn host_cache_is_refresher_active(cache: HostCache) -> bool {
+    std.sync.Shared.with<HostCacheInner, bool>(cache.inner, |inn: HostCacheInner| -> bool {
+        host_inner_is_refresher_active(inn)
+    })
+}
+
+priv fn host_inner_is_refresher_active(inn: HostCacheInner) -> bool {
+    std.sync.Mutex.with<HostCacheState, bool>(inn.state, |mut st: HostCacheState| -> bool { st.refresher_active })
+}
+
+priv fn host_cache_t_inner_pop(inn: HostCacheInner) -> Option<RefreshItem> {
+    match inn.refresh_ch {
+        .Some(ch) => match ch.try_recv() {
+            .Ok(item) => Option.Some(move item),
+            .Err(_) => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// Takes the oldest queued refresh, as the refresher does but without waiting for one.
+priv fn host_cache_t_pop(cache: HostCache) -> Option<RefreshItem> {
+    std.sync.Shared.with<HostCacheInner, Option<RefreshItem>>(cache.inner, |inn: HostCacheInner| -> Option<RefreshItem> {
+        host_cache_t_inner_pop(inn)
+    })
+}
+
+/// Runs the oldest queued refresh. `false` when nothing was queued or the cache is closed.
+priv fn host_cache_t_refresh_next(cache: HostCache) -> bool needs { http.HostLookup, std.sys.Clock } {
+    let .Some(item) = host_cache_t_pop(cache) else { return false }
+    host_cache_refresh_queued(cache, item)
+}
+
+priv fn host_cache_t_prewarm_ok(cache: HostCache) -> bool needs { http.HostLookup, std.sys.Clock } {
+    let warmed: Option<u64> = try cache.prewarm(["api.test"])
+    warmed is .Some(_)
+}
+
+/// Takes every step of a lookup while this thread already holds the lock. A step that locked it
+/// again would trap.
+priv fn host_cache_t_inner_skips_lock(inn: HostCacheInner) -> bool {
+    std.sync.Mutex.with<HostCacheState, bool>(inn.state, |mut st: HostCacheState| -> bool {
+        let seq: u64 = host_inner_next_seq(inn)
+        host_inner_store(inn, "api.test", ["192.0.2.1"], seq, 0u64, false)
+        let asks: bool = match host_inner_plan(inn, "api.test", 0u64) {
+            .Serve { .. } => false,
+            .Lookup { claimed, .. } => !claimed,
+        }
+        host_inner_unclaim(inn, "api.test", seq)
+        asks && host_inner_usable(inn, "api.test", 0u64) is .None && st.entries.len() == 0u64
+    })
+}
+
+priv fn host_cache_t_skips_lock(cache: HostCache) -> bool {
+    std.sync.Shared.with<HostCacheInner, bool>(cache.inner, |inn: HostCacheInner| -> bool {
+        host_cache_t_inner_skips_lock(inn)
+    })
+}
+
+test "HostLookup.CachedWithKey answers IP literals without asking the wrapped resolver" {
+    let probe: HostCacheTProbe = host_cache_t_probe([HostCacheTAnswer.TimedOut], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test, http.HostLookup.CachedWithKey(host_cache_t_key(), 100u64) } {
+        assert host_cache_t_ask("127.0.0.1") == "127.0.0.1"
+        assert host_cache_t_ask("[::1]") == "::1"
+        assert host_cache_t_calls(probe) == 0u64
+        assert host_cache_t_ask("api.test") == "timed out"
+        assert host_cache_t_calls(probe) == 1u64
+    }
+}
+
+test "HostCache serves a fresh answer without a lookup and looks up again past the stale window" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1"), host_cache_t_addr("192.0.2.2")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 50u64 })
+    defer cache.release()
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test, http.HostLookup.FromCache(cache) } {
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        std.sys.Clock.Test.advance(std.time.nanos(99))
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        assert host_cache_t_calls(probe) == 1u64
+
+        // t = 150 is exactly where the stale window closes.
+        std.sys.Clock.Test.advance(std.time.nanos(51))
+        assert host_cache_t_ask("api.test") == "192.0.2.2"
+        assert host_cache_t_calls(probe) == 2u64
+        assert host_cache_t_ask("api.test") == "192.0.2.2"
+        assert host_cache_t_calls(probe) == 2u64
+    }
+}
+
+test "HostCache.prewarm looks up each distinct name once and fails on the first error" {
+    let probe: HostCacheTProbe = host_cache_t_probe(
+        [host_cache_t_addr("192.0.2.1"), host_cache_t_addr("192.0.2.2"), HostCacheTAnswer.TimedOut],
+        0u64,
+    )
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64 })
+    defer cache.release()
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        let warmed: u64 = cache.prewarm(["api.test", "127.0.0.1", "[::1]", "api.test", "db.test"])?
+        assert warmed == 2u64
+        assert host_cache_t_calls(probe) == 2u64
+        provide { http.HostLookup.FromCache(cache) } {
+            assert host_cache_t_ask("api.test") == "192.0.2.1"
+            assert host_cache_t_ask("db.test") == "192.0.2.2"
+        }
+        assert host_cache_t_calls(probe) == 2u64
+
+        let failed: Option<u64> = try cache.prewarm(["down.test", "never.test"])
+        assert failed is .None
+        assert host_cache_t_calls(probe) == 3u64
+    }
+}
+
+test "a stale host is served at once while the refresher looks it up once" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1"), host_cache_t_addr("192.0.2.2")], 2u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, HostCacheTLookup(probe), std.sys.Clock.Test } {
+        let _ = cache.prewarm(["api.test"])?
+        std.sys.Clock.Test.advance(std.time.nanos(150))
+
+        // The refresher is claimed here and its loop forked below, so these two asks are certain to
+        // find it active and cannot race its start.
+        assert host_cache_claim_refresher(cache)
+        provide { http.HostLookup.FromCache(cache) } {
+            assert host_cache_t_ask("api.test") == "192.0.2.1"
+            assert host_cache_t_ask("api.test") == "192.0.2.1"
+        }
+        assert host_cache_t_calls(probe) == 1u64
+
+        let (entered, during, stored): (bool, str, bool) = scope {
+            let refresher = fork { host_cache_serve_refreshes(cache) }
+            defer cache.close()
+            let blocked: bool = host_cache_t_wait_entered(probe)
+            let served: str = provide { http.HostLookup.FromCache(cache) } { host_cache_t_ask("api.test") }
+            host_cache_t_open_gate(probe)
+            let stored: bool = host_cache_t_wait_unclaimed(cache, "api.test")
+            cache.close()
+            std.tasks.Task.join_ok<()>(move refresher)
+            (blocked, move served, stored)
+        }
+        assert entered
+        assert during == "192.0.2.1"
+        assert stored
+        provide { http.HostLookup.FromCache(cache) } {
+            assert host_cache_t_ask("api.test") == "192.0.2.2"
+        }
+        assert host_cache_t_calls(probe) == 2u64
+    }
+}
+
+test "HostCache.run_refresher refreshes a stale host, admits no second run and stops on close" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1"), host_cache_t_addr("192.0.2.2")], 2u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    let second_done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, HostCacheTLookup(probe), std.sys.Clock.Test } {
+        let _ = cache.prewarm(["api.test"])?
+        let (first, active, second_rejected, entered, stored, still_active, second_ask): (str, bool, bool, bool, bool, bool, str) = scope {
+            let refresher = fork { cache.run_refresher() }
+            defer cache.close()
+            let active: bool = host_cache_t_wait_refresher(cache)
+
+            // Forked, so a second run that wrongly started would fail here instead of hanging.
+            let second = fork { host_cache_t_run_then_set(cache, second_done) }
+            let second_rejected: bool = second_done.wait_timeout(HOST_CACHE_T_WAIT_NS)
+
+            std.sys.Clock.Test.advance(std.time.nanos(150))
+            let first: str = provide { http.HostLookup.FromCache(cache) } { host_cache_t_ask("api.test") }
+            let entered: bool = host_cache_t_wait_entered(probe)
+            host_cache_t_open_gate(probe)
+            let stored: bool = host_cache_t_wait_unclaimed(cache, "api.test")
+            let second_ask: str = provide { http.HostLookup.FromCache(cache) } { host_cache_t_ask("api.test") }
+            let still_active: bool = host_cache_is_refresher_active(cache)
+
+            // The queue is empty, so this wakes a refresher that is waiting for work.
+            cache.close()
+            std.tasks.Task.join_ok<()>(move second)
+            std.tasks.Task.join_ok<()>(move refresher)
+            (move first, active, second_rejected, entered, stored, still_active, move second_ask)
+        }
+        assert first == "192.0.2.1"
+        assert active
+        assert second_rejected
+        assert entered
+        assert stored
+        assert still_active
+        assert second_ask == "192.0.2.2"
+        assert host_cache_t_calls(probe) == 2u64
+        assert !host_cache_is_refresher_active(cache)
+
+        cache.close()
+        cache.run_refresher()
+        assert !host_cache_claim_refresher(cache)
+    }
+}
+
+test "without a refresher one caller refreshes a stale host while another gets the old answer" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1"), host_cache_t_addr("192.0.2.2")], 2u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        HostCacheTLookup(probe),
+        std.sys.Clock.Test,
+        http.HostLookup.FromCache(cache),
+    } {
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        std.sys.Clock.Test.advance(std.time.nanos(150))
+        let (entered, during, refreshed): (bool, str, str) = scope {
+            let caller = fork { host_cache_t_ask("api.test") }
+            let blocked: bool = host_cache_t_wait_entered(probe)
+            let served: str = host_cache_t_ask("api.test")
+            host_cache_t_open_gate(probe)
+            let fresh: str = std.tasks.Task.join_ok<str>(move caller)
+            (blocked, move served, move fresh)
+        }
+        assert entered
+        assert during == "192.0.2.1"
+        assert refreshed == "192.0.2.2"
+        assert host_cache_t_calls(probe) == 2u64
+    }
+}
+
+test "a failed or empty refresh keeps the stale answer and a failed first lookup reports its error" {
+    let probe: HostCacheTProbe = host_cache_t_probe(
+        [
+            host_cache_t_addr("192.0.2.1"),
+            HostCacheTAnswer.TimedOut,
+            host_cache_t_empty(),
+            host_cache_t_addr("192.0.2.2"),
+            HostCacheTAnswer.TimedOut,
+            host_cache_t_empty(),
+        ],
+        0u64,
+    )
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test, http.HostLookup.FromCache(cache) } {
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        std.sys.Clock.Test.advance(std.time.nanos(150))
+
+        // Each of these asks the resolver again, so a failed refresh gave its claim back.
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        assert host_cache_t_calls(probe) == 2u64
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        assert host_cache_t_calls(probe) == 3u64
+        assert host_cache_t_ask("api.test") == "192.0.2.2"
+        assert host_cache_t_calls(probe) == 4u64
+
+        std.sys.Clock.Test.advance(std.time.nanos(2_000))
+        assert host_cache_t_ask("api.test") == "timed out"
+        assert host_cache_t_ask("new.test") == "no address for new.test"
+        assert host_cache_t_calls(probe) == 6u64
+    }
+}
+
+test "HostCache at max_entries evicts the entry that expires first" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 0u64, max_entries: 2u64 })
+    defer cache.release()
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test, http.HostLookup.FromCache(cache) } {
+        let _ = host_cache_t_ask("a.test")
+        std.sys.Clock.Test.advance(std.time.nanos(10))
+        let _ = host_cache_t_ask("b.test")
+        std.sys.Clock.Test.advance(std.time.nanos(10))
+        let _ = host_cache_t_ask("c.test")
+        assert host_cache_t_calls(probe) == 3u64
+
+        let _ = host_cache_t_ask("b.test")
+        let _ = host_cache_t_ask("c.test")
+        assert host_cache_t_calls(probe) == 3u64
+
+        // "a.test" was evicted, and storing it again evicts "b.test".
+        let _ = host_cache_t_ask("a.test")
+        assert host_cache_t_calls(probe) == 4u64
+        let _ = host_cache_t_ask("c.test")
+        assert host_cache_t_calls(probe) == 4u64
+        let _ = host_cache_t_ask("b.test")
+        assert host_cache_t_calls(probe) == 5u64
+    }
+}
+
+test "HostCache spares a host being refreshed from eviction and close gives queued claims back" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64, max_entries: 2u64 })
+    defer cache.release()
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test, http.HostLookup.FromCache(cache) } {
+        let _ = host_cache_t_ask("a.test")
+        std.sys.Clock.Test.advance(std.time.nanos(10))
+        let _ = host_cache_t_ask("b.test")
+        std.sys.Clock.Test.advance(std.time.nanos(140))
+
+        // Claimed but never run, so the refresh of "a.test" stays queued.
+        assert host_cache_claim_refresher(cache)
+        let _ = host_cache_t_ask("a.test")
+        assert host_cache_t_calls(probe) == 2u64
+
+        // "a.test" expires first, but "b.test" is the one not being refreshed.
+        let _ = host_cache_t_ask("c.test")
+        assert host_cache_t_calls(probe) == 3u64
+        let _ = host_cache_t_ask("a.test")
+        assert host_cache_t_calls(probe) == 3u64
+        let _ = host_cache_t_ask("b.test")
+        assert host_cache_t_calls(probe) == 4u64
+
+        cache.close()
+        let _ = host_cache_t_ask("a.test")
+        assert host_cache_t_calls(probe) == 5u64
+    }
+}
+
+test "HostCache with max_entries 0 stores nothing and a huge ttl_ns does not overflow" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let none: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, max_entries: 0u64 })
+    defer none.release()
+    let forever: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: std.u64.MAX, stale_ns: std.u64.MAX })
+    defer forever.release()
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_000))
+        provide { http.HostLookup.FromCache(none) } {
+            assert host_cache_t_ask("api.test") == "192.0.2.1"
+            assert host_cache_t_ask("api.test") == "192.0.2.1"
+        }
+        assert host_cache_t_calls(probe) == 2u64
+
+        provide { http.HostLookup.FromCache(forever) } {
+            assert host_cache_t_ask("api.test") == "192.0.2.1"
+            std.sys.Clock.Test.advance(std.time.nanos(1_000_000_000_000))
+            assert host_cache_t_ask("api.test") == "192.0.2.1"
+        }
+        assert host_cache_t_calls(probe) == 3u64
+    }
+}
+
+test "HostLookup.CachedWithKey keeps one table per provide scope and a zero ttl_ns caches nothing" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1"), host_cache_t_addr("192.0.2.2")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        provide { http.HostLookup.CachedWithKey(host_cache_t_key(), 100u64) } {
+            http.HostLookup.prewarm(["api.test", "api.test"])?
+            assert host_cache_t_calls(probe) == 1u64
+            assert host_cache_t_ask("api.test") == "192.0.2.1"
+            assert host_cache_t_calls(probe) == 1u64
+
+            std.sys.Clock.Test.advance(std.time.nanos(150))
+            assert host_cache_t_ask("api.test") == "192.0.2.2"
+            assert host_cache_t_calls(probe) == 2u64
+        }
+        provide { http.HostLookup.CachedWithKey(host_cache_t_key(), 100u64) } {
+            assert host_cache_t_ask("api.test") == "192.0.2.2"
+            assert host_cache_t_calls(probe) == 3u64
+        }
+        provide { http.HostLookup.CachedWithKey(host_cache_t_key(), 0u64) } {
+            assert host_cache_t_ask("api.test") == "192.0.2.2"
+            assert host_cache_t_ask("api.test") == "192.0.2.2"
+            assert host_cache_t_calls(probe) == 5u64
+        }
+    }
+}
+
+test "a claim on an evicted host cannot give back a later claim on the same name" {
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64, max_entries: 1u64 })
+    defer cache.release()
+    host_cache_t_put(cache, "a.test", ["192.0.2.1"], 0u64)
+    let old: u64 = host_cache_t_claim(cache, "a.test", 150u64)
+    assert old != 0u64
+
+    host_cache_t_put(cache, "b.test", ["192.0.2.2"], 150u64)
+    assert host_cache_t_token(cache, "a.test") is .None
+    host_cache_t_put(cache, "a.test", ["192.0.2.3"], 150u64)
+    let current: u64 = host_cache_t_claim(cache, "a.test", 300u64)
+    assert current > old
+
+    host_cache_unclaim(cache, "a.test", old)
+    assert host_cache_t_token(cache, "a.test") == Option.Some(current)
+    assert host_cache_t_served(cache, "a.test", 300u64) == "192.0.2.3"
+
+    // The lookup behind the old claim can also succeed late. That changes nothing either.
+    host_cache_store(cache, "a.test", ["192.0.2.9"], old, 300u64, false)
+    assert host_cache_t_token(cache, "a.test") == Option.Some(current)
+    assert host_cache_t_served(cache, "a.test", 300u64) == "192.0.2.3"
+
+    host_cache_unclaim(cache, "a.test", current)
+    assert host_cache_t_token(cache, "a.test") == Option.Some(0u64)
+}
+
+test "a lookup that started earlier never replaces a later answer or gives back a later claim" {
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    let older: u64 = host_cache_next_seq(cache)
+    let newer: u64 = host_cache_next_seq(cache)
+    assert older < newer
+    host_cache_store(cache, "api.test", ["192.0.2.20"], newer, 0u64, false)
+    host_cache_store(cache, "api.test", ["192.0.2.10"], older, 50u64, false)
+    assert host_cache_t_served(cache, "api.test", 99u64) == "192.0.2.20"
+
+    // Still expires at 100: the older answer did not extend it to 150.
+    let between: u64 = host_cache_next_seq(cache)
+    let claim: u64 = host_cache_t_claim(cache, "api.test", 100u64)
+    assert claim > between
+    host_cache_store(cache, "api.test", ["192.0.2.10"], older, 120u64, false)
+    assert host_cache_t_served(cache, "api.test", 120u64) == "192.0.2.20"
+    assert host_cache_t_token(cache, "api.test") == Option.Some(claim)
+
+    // This one is later than the stored answer but earlier than the claim: it stores, and the claim stays.
+    host_cache_store(cache, "api.test", ["192.0.2.30"], between, 120u64, false)
+    assert host_cache_t_served(cache, "api.test", 120u64) == "192.0.2.30"
+    assert host_cache_t_token(cache, "api.test") == Option.Some(claim)
+
+    host_cache_store(cache, "api.test", ["192.0.2.40"], claim, 130u64, false)
+    assert host_cache_t_served(cache, "api.test", 130u64) == "192.0.2.40"
+    assert host_cache_t_token(cache, "api.test") == Option.Some(0u64)
+}
+
+test "a slow HostCache.prewarm does not replace the answer of a lookup that started after it" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1"), host_cache_t_addr("192.0.2.2")], 1u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64 })
+    defer cache.release()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, HostCacheTLookup(probe), std.sys.Clock.Test } {
+        let (entered, during, warmed): (bool, str, bool) = scope {
+            let warming = fork { host_cache_t_prewarm_ok(cache) }
+            let blocked: bool = host_cache_t_wait_entered(probe)
+            let served: str = provide { http.HostLookup.FromCache(cache) } { host_cache_t_ask("api.test") }
+            host_cache_t_open_gate(probe)
+            let ok: bool = std.tasks.Task.join_ok<bool>(move warming)
+            (blocked, move served, ok)
+        }
+        assert entered
+        assert during == "192.0.2.2"
+        assert warmed
+        provide { http.HostLookup.FromCache(cache) } {
+            assert host_cache_t_ask("api.test") == "192.0.2.2"
+        }
+        assert host_cache_t_calls(probe) == 2u64
+    }
+}
+
+test "HostCache.close stops a refresh that left the queue but has not started" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.2")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    host_cache_t_put(cache, "taken.test", ["192.0.2.1"], 0u64)
+    host_cache_t_put(cache, "queued.test", ["192.0.2.1"], 0u64)
+    assert host_cache_claim_refresher(cache)
+    assert host_cache_t_served(cache, "taken.test", 150u64) == "192.0.2.1"
+    assert host_cache_t_served(cache, "queued.test", 150u64) == "192.0.2.1"
+    assert (host_cache_t_token(cache, "taken.test") ?? 0u64) != 0u64
+    assert (host_cache_t_token(cache, "queued.test") ?? 0u64) != 0u64
+
+    let taken: Option<RefreshItem> = host_cache_t_pop(cache)
+    cache.close()
+    assert host_cache_t_token(cache, "queued.test") == Option.Some(0u64)
+    assert host_cache_t_pop(cache) is .None
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        let ran: Option<bool> = match taken {
+            .Some(item) => Option.Some(host_cache_refresh_queued(cache, item)),
+            .None => Option.None,
+        }
+        assert ran == Option.Some(false)
+    }
+    assert host_cache_t_calls(probe) == 0u64
+    assert host_cache_t_token(cache, "taken.test") == Option.Some(0u64)
+
+    // A closed cache queues nothing: the caller that finds a stale answer refreshes it.
+    let own: u64 = host_cache_t_claim(cache, "taken.test", 150u64)
+    assert own != 0u64
+    assert host_cache_t_pop(cache) is .None
+    assert host_cache_t_served(cache, "taken.test", 150u64) == "192.0.2.1"
+}
+
+test "a failed or empty background refresh keeps the stale answer and gives its claim back" {
+    let probe: HostCacheTProbe = host_cache_t_probe(
+        [HostCacheTAnswer.TimedOut, host_cache_t_empty(), host_cache_t_addr("192.0.2.2")],
+        0u64,
+    )
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    host_cache_t_put(cache, "api.test", ["192.0.2.1"], 0u64)
+    assert host_cache_claim_refresher(cache)
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(150))
+        for call in 1u64..3u64 {
+            assert host_cache_t_served(cache, "api.test", 150u64) == "192.0.2.1"
+            assert (host_cache_t_token(cache, "api.test") ?? 0u64) != 0u64
+            assert host_cache_t_refresh_next(cache)
+            assert host_cache_t_calls(probe) == call
+            assert host_cache_t_token(cache, "api.test") == Option.Some(0u64)
+        }
+
+        assert host_cache_t_served(cache, "api.test", 150u64) == "192.0.2.1"
+        assert host_cache_t_refresh_next(cache)
+        assert host_cache_t_served(cache, "api.test", 150u64) == "192.0.2.2"
+        assert host_cache_t_token(cache, "api.test") == Option.Some(0u64)
+        assert host_cache_t_calls(probe) == 3u64
+    }
+}
+
+test "a refresher that ends while the cache is open gives queued claims back to later callers" {
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    assert host_cache_claim_refresher(cache)
+    host_cache_t_put(cache, "a.test", ["192.0.2.1"], 0u64)
+    assert host_cache_t_served(cache, "a.test", 150u64) == "192.0.2.1"
+    assert (host_cache_t_token(cache, "a.test") ?? 0u64) != 0u64
+
+    host_cache_end_refresher(cache)
+    assert host_cache_t_pop(cache) is .None && host_cache_t_token(cache, "a.test") == Option.Some(0u64)
+    assert host_cache_t_claim(cache, "a.test", 150u64) != 0u64
+}
+
+test "a full refresh queue still serves the stale answer and leaves the host for a later caller" {
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    assert host_cache_claim_refresher(cache)
+    for i in 0u64..HOST_CACHE_REFRESH_QUEUE {
+        let host: str = "h${i}.test"
+        host_cache_t_put(cache, host, ["192.0.2.1"], 0u64)
+        assert host_cache_t_served(cache, host, 150u64) == "192.0.2.1"
+        assert (host_cache_t_token(cache, host) ?? 0u64) != 0u64
+    }
+
+    host_cache_t_put(cache, "late.test", ["192.0.2.2"], 0u64)
+    assert host_cache_t_served(cache, "late.test", 150u64) == "192.0.2.2"
+    assert host_cache_t_token(cache, "late.test") == Option.Some(0u64)
+
+    assert host_cache_t_pop(cache) is .Some(_)
+    assert host_cache_t_served(cache, "late.test", 150u64) == "192.0.2.2"
+    assert (host_cache_t_token(cache, "late.test") ?? 0u64) != 0u64
+}
+
+test "HostCache with ttl_ns 0 asks every time and serves the old answer only inside stale_ns" {
+    let probe: HostCacheTProbe = host_cache_t_probe(
+        [
+            host_cache_t_addr("192.0.2.1"),
+            HostCacheTAnswer.TimedOut,
+            host_cache_t_addr("192.0.2.2"),
+            HostCacheTAnswer.TimedOut,
+        ],
+        0u64,
+    )
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 0u64, stale_ns: 50u64 })
+    defer cache.release()
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test, http.HostLookup.FromCache(cache) } {
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        assert host_cache_t_calls(probe) == 2u64
+        assert host_cache_t_ask("api.test") == "192.0.2.2"
+        assert host_cache_t_calls(probe) == 3u64
+
+        std.sys.Clock.Test.advance(std.time.nanos(50))
+        assert host_cache_t_ask("api.test") == "timed out"
+        assert host_cache_t_calls(probe) == 4u64
+    }
+}
+
+test "HostCache with stale_ns 0 reports a failed lookup from the instant the answer expires" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1"), HostCacheTAnswer.TimedOut], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 0u64 })
+    defer cache.release()
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test, http.HostLookup.FromCache(cache) } {
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        std.sys.Clock.Test.advance(std.time.nanos(99))
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        assert host_cache_t_calls(probe) == 1u64
+
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert host_cache_t_ask("api.test") == "timed out"
+        assert host_cache_t_calls(probe) == 2u64
+    }
+}
+
+test "a saturated deadline never passes, even when the clock reads std.u64.MAX" {
+    assert !host_is_expired(99u64, Option.Some(100u64))
+    assert host_is_expired(100u64, Option.Some(100u64))
+    assert host_is_expired(std.u64.MAX, Option.Some(std.u64.MAX - 1u64))
+    assert !host_is_expired(std.u64.MAX, Option.None)
+
+    let fresh: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: std.u64.MAX, stale_ns: 0u64 })
+    defer fresh.release()
+    host_cache_t_put(fresh, "api.test", ["192.0.2.1"], 1_000u64)
+    assert host_cache_t_served(fresh, "api.test", std.u64.MAX) == "192.0.2.1"
+    assert host_cache_t_token(fresh, "api.test") == Option.Some(0u64)
+
+    let stale: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: std.u64.MAX })
+    defer stale.release()
+    host_cache_t_put(stale, "api.test", ["192.0.2.1"], 0u64)
+    assert host_cache_t_claim(stale, "api.test", std.u64.MAX) != 0u64
+    assert host_cache_t_served(stale, "api.test", std.u64.MAX) == "192.0.2.1"
+    assert host_cache_usable(stale, "api.test", std.u64.MAX) is .Some(_)
+}
+
+test "HostCache evicts the entry that expires first when every entry is being refreshed" {
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64, max_entries: 2u64 })
+    defer cache.release()
+    // Stored second, so evicting whatever was stored first would pick the wrong one.
+    host_cache_t_put(cache, "later.test", ["192.0.2.1"], 10u64)
+    host_cache_t_put(cache, "sooner.test", ["192.0.2.2"], 0u64)
+    let later: u64 = host_cache_t_claim(cache, "later.test", 150u64)
+    let sooner: u64 = host_cache_t_claim(cache, "sooner.test", 150u64)
+    assert later != 0u64 && sooner != 0u64
+
+    host_cache_t_put(cache, "new.test", ["192.0.2.3"], 150u64)
+    assert host_cache_t_token(cache, "sooner.test") is .None
+    assert host_cache_t_token(cache, "later.test") == Option.Some(later)
+    assert host_cache_t_token(cache, "new.test") == Option.Some(0u64)
+}
+
+test "a shared HostCache handle keeps the table after the original is released" {
+    let original: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64 })
+    let kept: HostCache = original.share()
+    defer kept.release()
+    host_cache_t_put(original, "api.test", ["192.0.2.1"], 0u64)
+    HostCache.release(move original)
+    assert host_cache_t_served(kept, "api.test", 50u64) == "192.0.2.1"
+}
+
+test "HostLookup.CachedWithKey serves concurrent forks from one table" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1"), host_cache_t_addr("192.0.2.2")], 2u64)
+    defer host_cache_t_drop_probe(move probe)
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        HostCacheTLookup(probe),
+        std.sys.Clock.Test,
+        http.HostLookup.CachedWithKey(host_cache_t_key(), 100u64),
+    } {
+        assert host_cache_t_ask("api.test") == "192.0.2.1"
+        let (left, right): (str, str) = scope {
+            let a = fork { host_cache_t_ask("api.test") }
+            let b = fork { host_cache_t_ask("api.test") }
+            let from_a: str = std.tasks.Task.join_ok<str>(move a)
+            let from_b: str = std.tasks.Task.join_ok<str>(move b)
+            (move from_a, move from_b)
+        }
+        assert left == "192.0.2.1"
+        assert right == "192.0.2.1"
+        assert host_cache_t_calls(probe) == 1u64
+
+        std.sys.Clock.Test.advance(std.time.nanos(150))
+        let (entered, during, refreshed): (bool, str, str) = scope {
+            let caller = fork { host_cache_t_ask("api.test") }
+            let blocked: bool = host_cache_t_wait_entered(probe)
+            let served: str = host_cache_t_ask("api.test")
+            host_cache_t_open_gate(probe)
+            let fresh: str = std.tasks.Task.join_ok<str>(move caller)
+            (blocked, move served, move fresh)
+        }
+        assert entered
+        assert during == "192.0.2.1"
+        assert refreshed == "192.0.2.2"
+        assert host_cache_t_calls(probe) == 2u64
+    }
+}
+
+test "a cache that stores nothing takes no lock and runs no refresher" {
+    let uncached: HostCache = host_cache_for_ttl(host_cache_t_key(), 0u64)
+    defer uncached.release()
+    let empty: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, max_entries: 0u64 })
+    defer empty.release()
+    assert host_cache_t_skips_lock(uncached)
+    assert host_cache_t_skips_lock(empty)
+    assert !host_cache_claim_refresher(uncached)
+    assert !host_cache_claim_refresher(empty)
+    assert host_cache_next_refresh(empty) is .None
+}
+
+test "HostCache.prewarm keeps the answers it stored before a lookup failed" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1"), HostCacheTAnswer.TimedOut], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64 })
+    defer cache.release()
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        let warmed: Option<u64> = try cache.prewarm(["ok.test", "bad.test"])
+        assert warmed is .None
+        assert host_cache_t_calls(probe) == 2u64
+        provide { http.HostLookup.FromCache(cache) } {
+            assert host_cache_t_ask("ok.test") == "192.0.2.1"
+        }
+        assert host_cache_t_calls(probe) == 2u64
+        assert host_cache_t_token(cache, "bad.test") is .None
+    }
+}
+
+test "a queued refresh of an evicted or superseded host is skipped and cannot resurrect it" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.9")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64, max_entries: 1u64 })
+    defer cache.release()
+    host_cache_t_put(cache, "a.test", ["192.0.2.1"], 0u64)
+    assert host_cache_claim_refresher(cache)
+    assert host_cache_t_served(cache, "a.test", 150u64) == "192.0.2.1"
+    match host_cache_t_pop(cache) {
+        .Some(item) => {
+            // Evict the host before the refresh starts: it is skipped and stays gone.
+            host_cache_t_put(cache, "b.test", ["192.0.2.2"], 150u64)
+            provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+                assert host_cache_refresh_queued(cache, item)
+            }
+            assert host_cache_t_calls(probe) == 0u64
+            assert host_cache_t_token(cache, "a.test") is .None
+            assert host_cache_t_served(cache, "b.test", 150u64) == "192.0.2.2"
+        },
+        .None => assert false,
+    }
+
+    let superseded: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer superseded.release()
+    host_cache_t_put(superseded, "c.test", ["192.0.2.3"], 0u64)
+    assert host_cache_claim_refresher(superseded)
+    assert host_cache_t_served(superseded, "c.test", 150u64) == "192.0.2.3"
+    match host_cache_t_pop(superseded) {
+        .Some(item) => {
+            let old_token: u64 = item.token
+            assert old_token != 0u64
+            host_cache_unclaim(superseded, "c.test", old_token)
+            assert host_cache_t_served(superseded, "c.test", 150u64) == "192.0.2.3"
+            let newer: u64 = host_cache_t_token(superseded, "c.test") ?? 0u64
+            assert newer != 0u64 && newer != old_token
+            provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+                assert host_cache_refresh_queued(superseded, item)
+            }
+            assert host_cache_t_calls(probe) == 0u64
+            assert host_cache_t_token(superseded, "c.test") == Option.Some(newer)
+        },
+        .None => assert false,
+    }
+
+    // A refresh that answers after its host was evicted must not resurrect it or evict the replacement.
+    let gated: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.9")], 1u64)
+    defer host_cache_t_drop_probe(move gated)
+    let inflight: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64, max_entries: 1u64 })
+    defer inflight.release()
+    host_cache_t_put(inflight, "a.test", ["192.0.2.1"], 0u64)
+    assert host_cache_claim_refresher(inflight)
+    assert host_cache_t_served(inflight, "a.test", 150u64) == "192.0.2.1"
+    let token: u64 = host_cache_t_token(inflight, "a.test") ?? 0u64
+    assert token != 0u64
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, HostCacheTLookup(gated), std.sys.Clock.Test } {
+        let (entered, stored): (bool, bool) = scope {
+            let refresh = fork { host_cache_refresh_queued(inflight, RefreshItem { host: "a.test", token }) }
+            let entered: bool = host_cache_t_wait_entered(gated)
+            host_cache_t_put(inflight, "b.test", ["192.0.2.2"], 150u64)
+            host_cache_t_open_gate(gated)
+            let stored: bool = std.tasks.Task.join_ok<bool>(move refresh)
+            (entered, stored)
+        }
+        assert entered
+        assert stored
+    }
+    assert host_cache_t_calls(gated) == 1u64
+    assert host_cache_t_token(inflight, "a.test") is .None
+    assert host_cache_t_token(inflight, "b.test") == Option.Some(0u64)
+    assert host_cache_t_served(inflight, "b.test", 150u64) == "192.0.2.2"
+}
+
+test "HostCache deadlines at now == std.u64.MAX never make ttl_ns 0 immortal" {
+    let zero: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 0u64, stale_ns: 10u64 })
+    defer zero.release()
+    host_cache_t_put(zero, "api.test", ["192.0.2.1"], std.u64.MAX)
+    assert host_cache_t_served(zero, "api.test", std.u64.MAX) == ""
+    assert (host_cache_t_token(zero, "api.test") ?? 0u64) != 0u64
+
+    let one: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 1u64, stale_ns: 0u64 })
+    defer one.release()
+    host_cache_t_put(one, "api.test", ["192.0.2.1"], std.u64.MAX)
+    assert host_cache_t_served(one, "api.test", std.u64.MAX) == "192.0.2.1"
+    assert host_cache_t_token(one, "api.test") == Option.Some(0u64)
+}
+
+test "HostCache.new and HostLookup.Cached draw a SecureMap key from std.sys.Random" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let counts: std.sync.Shared<std.sync.Mutex<(u64, u64)>> =
+        std.sync.Shared.new_mutex<(u64, u64)>((0u64, 0u64))
+    defer std.sync.Shared.release_mutex<(u64, u64)>(move counts)
+    provide { CjCountRandom(counts), HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        let counted: HostCache = HostCache.new(HostCacheConfig { ttl_ns: 100u64 })?
+        defer counted.release()
+        let after_new: (u64, u64) = std.sync.Shared.with_mutex<(u64, u64), (u64, u64)>(counts, |mut st: (u64, u64)| -> (u64, u64) { st })
+        assert after_new == (1u64, 16u64)
+        provide { http.HostLookup.FromCache(counted) } {
+            for host in ["h1.test", "h2.test", "h3.test", "h4.test", "h5.test", "h6.test"] {
+                assert host_cache_t_ask(host) == "192.0.2.1"
+            }
+            assert host_cache_t_calls(probe) == 6u64
+            for host in ["h1.test", "h2.test", "h3.test", "h4.test", "h5.test", "h6.test"] {
+                assert host_cache_t_ask(host) == "192.0.2.1"
+            }
+            assert host_cache_t_calls(probe) == 6u64
+        }
+        let after_lookups: (u64, u64) = std.sync.Shared.with_mutex<(u64, u64), (u64, u64)>(counts, |mut st: (u64, u64)| -> (u64, u64) { st })
+        assert after_lookups == (1u64, 16u64)
+        provide { http.HostLookup.Cached(100u64) } {
+            let after_cached: (u64, u64) = std.sync.Shared.with_mutex<(u64, u64), (u64, u64)>(counts, |mut st: (u64, u64)| -> (u64, u64) { st })
+            assert after_cached == (2u64, 32u64)
+            for host in ["c1.test", "c2.test", "c3.test", "c4.test", "c5.test", "c6.test"] {
+                assert host_cache_t_ask(host) == "192.0.2.1"
+            }
+            assert host_cache_t_calls(probe) == 12u64
+            for host in ["c1.test", "c2.test", "c3.test", "c4.test", "c5.test", "c6.test"] {
+                assert host_cache_t_ask(host) == "192.0.2.1"
+            }
+            assert host_cache_t_calls(probe) == 12u64
+            let after_cached_lookups: (u64, u64) = std.sync.Shared.with_mutex<(u64, u64), (u64, u64)>(counts, |mut st: (u64, u64)| -> (u64, u64) { st })
+            assert after_cached_lookups == (2u64, 32u64)
+        }
+    }
+
+    provide { std.sys.Random.Live, HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        let live: HostCache = HostCache.new(HostCacheConfig { ttl_ns: 100u64 })?
+        defer live.release()
+        provide { http.HostLookup.FromCache(live) } {
+            assert host_cache_t_ask("live-new.test") == "192.0.2.1"
+            assert host_cache_t_ask("live-new.test") == "192.0.2.1"
+        }
+        provide { http.HostLookup.Cached(100u64) } {
+            assert host_cache_t_ask("live-cached.test") == "192.0.2.1"
+            assert host_cache_t_ask("live-cached.test") == "192.0.2.1"
+        }
+        assert host_cache_t_calls(probe) == 14u64
+    }
+
+    let want_kind: std.sys.IoKind = std.sys.io_of(std.os.EIO, "").kind
+    let new_failed: bool = provide { CjFailRandom } {
+        try {
+            let cache: HostCache = HostCache.new(HostCacheConfig { ttl_ns: 100u64 })?
+            HostCache.release(move cache)
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind == want_kind
+        }
+    }
+    assert new_failed
+
+    let cached_failed: bool = provide { CjFailRandom, HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        try {
+            provide { http.HostLookup.Cached(100u64) } {
+                let _ = host_cache_t_ask("api.test")
+            }
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind == want_kind
+        }
+    }
+    assert cached_failed
+    assert host_cache_t_calls(probe) == 14u64
+}
+
+test "HostCache evicts an entry past stale_until before a fresh idle entry" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.9")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 50u64, max_entries: 2u64 })
+    defer cache.release()
+    host_cache_t_put(cache, "a.test", ["192.0.2.1"], 0u64)
+    assert host_cache_claim_refresher(cache)
+    assert host_cache_t_served(cache, "a.test", 110u64) == "192.0.2.1"
+    host_cache_t_put(cache, "b.test", ["192.0.2.2"], 160u64)
+    host_cache_t_put(cache, "c.test", ["192.0.2.3"], 160u64)
+    assert host_cache_t_token(cache, "a.test") is .None
+    assert host_cache_t_token(cache, "b.test") == Option.Some(0u64)
+    assert host_cache_t_served(cache, "b.test", 160u64) == "192.0.2.2"
+    assert host_cache_t_served(cache, "c.test", 160u64) == "192.0.2.3"
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        match host_cache_t_pop(cache) {
+            .Some(item) => assert host_cache_refresh_queued(cache, item),
+            .None => assert false,
+        }
+    }
+    assert host_cache_t_calls(probe) == 0u64
+}
+
+test "HostCache lowercases host names before keying and querying the resolver" {
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.1"), host_cache_t_addr("192.0.2.2")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64 })
+    defer cache.release()
+    provide { HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        let warmed: u64 = cache.prewarm(["API.test", "api.test", "[2001:DB8::1]", "2001:DB8::2"])?
+        assert warmed == 1u64
+        assert host_cache_t_calls(probe) == 1u64
+        provide { http.HostLookup.FromCache(cache) } {
+            assert host_cache_t_ask("Api.Test") == "192.0.2.1"
+            assert host_cache_t_calls(probe) == 1u64
+            assert host_cache_t_ask("OTHER.test") == "192.0.2.2"
+            assert host_cache_t_ask("other.test") == "192.0.2.2"
+            assert host_cache_t_calls(probe) == 2u64
+            assert host_cache_t_ask("[2001:DB8::1]") == "2001:DB8::1"
+            assert host_cache_t_calls(probe) == 2u64
+        }
+    }
+    let seen: Vec<str> = host_cache_t_hosts(probe)
+    assert seen.len() == 2u64
+    assert seen[0u64] == "api.test"
+    assert seen[1u64] == "other.test"
+}
+
+test "HostCache.close drops an in-flight refresh answer and releases its claim" {
+    let gated: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.9")], 1u64)
+    defer host_cache_t_drop_probe(move gated)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    host_cache_t_put(cache, "a.test", ["192.0.2.1"], 0u64)
+    assert host_cache_claim_refresher(cache)
+    assert host_cache_t_served(cache, "a.test", 150u64) == "192.0.2.1"
+    let queued: Option<RefreshItem> = host_cache_t_pop(cache)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, HostCacheTLookup(gated), std.sys.Clock.Test } {
+        match queued {
+            .Some(item) => {
+                let (entered, ran): (bool, bool) = scope {
+                    let refresh = fork { host_cache_refresh_queued(cache, item) }
+                    let entered: bool = host_cache_t_wait_entered(gated)
+                    cache.close()
+                    host_cache_t_open_gate(gated)
+                    let ran: bool = std.tasks.Task.join_ok<bool>(move refresh)
+                    (entered, ran)
+                }
+                assert entered
+                assert ran
+            },
+            .None => assert false,
+        }
+    }
+    assert host_cache_t_calls(gated) == 1u64
+    assert host_cache_t_token(cache, "a.test") == Option.Some(0u64)
+    match host_cache_usable(cache, "a.test", 150u64) {
+        .Some(addrs) => assert addrs[0u64] == "192.0.2.1",
+        .None => assert false,
+    }
+}
+
+test "a paused refresh that answers after its host is evicted and reclaimed changes nothing" {
+    let gated: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.9")], 1u64)
+    defer host_cache_t_drop_probe(move gated)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64, max_entries: 1u64 })
+    defer cache.release()
+    host_cache_t_put(cache, "a.test", ["192.0.2.1"], 0u64)
+    assert host_cache_claim_refresher(cache)
+    assert host_cache_t_served(cache, "a.test", 150u64) == "192.0.2.1"
+    match host_cache_t_pop(cache) {
+        .Some(queued) => {
+            let old_token: u64 = queued.token
+            assert old_token != 0u64
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, HostCacheTLookup(gated), std.sys.Clock.Test } {
+                std.sys.Clock.Test.advance(std.time.nanos(150))
+                let (entered, ran, evicted_old, served_new, new_token): (bool, bool, bool, bool, u64) = scope {
+                    let refresh = fork { host_cache_refresh_queued(cache, queued) }
+                    let entered: bool = host_cache_t_wait_entered(gated)
+                    host_cache_t_put(cache, "b.test", ["192.0.2.2"], 150u64)
+                    let evicted_old: bool = host_cache_t_token(cache, "a.test") is .None
+                    host_cache_t_put(cache, "a.test", ["192.0.2.3"], 150u64)
+                    std.sys.Clock.Test.advance(std.time.nanos(150))
+                    let served_new: bool = host_cache_t_served(cache, "a.test", 300u64) == "192.0.2.3"
+                    let new_token: u64 = host_cache_t_token(cache, "a.test") ?? 0u64
+                    let _ = host_cache_t_pop(cache)
+                    host_cache_t_open_gate(gated)
+                    let ran: bool = std.tasks.Task.join_ok<bool>(move refresh)
+                    (entered, ran, evicted_old, served_new, new_token)
+                }
+                assert entered
+                assert ran
+                assert evicted_old
+                assert served_new
+                assert new_token != 0u64
+                assert new_token != old_token
+                assert host_cache_t_token(cache, "a.test") == Option.Some(new_token)
+                assert host_cache_t_served(cache, "a.test", 300u64) == "192.0.2.3"
+            }
+        },
+        .None => assert false,
+    }
+    assert host_cache_t_calls(gated) == 1u64
+}
+
+test "an inline claimed refresh past stale_until reports the resolver error and releases its claim" {
+    let gated: HostCacheTProbe = host_cache_t_probe([HostCacheTAnswer.TimedOut], 1u64)
+    defer host_cache_t_drop_probe(move gated)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 50u64 })
+    defer cache.release()
+    host_cache_t_put(cache, "a.test", ["192.0.2.1"], 0u64)
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        HostCacheTLookup(gated),
+        std.sys.Clock.Test,
+        http.HostLookup.FromCache(cache),
+    } {
+        std.sys.Clock.Test.advance(std.time.nanos(110))
+        let (entered, claimed, answer): (bool, bool, str) = scope {
+            let caller = fork { host_cache_t_ask("a.test") }
+            let entered: bool = host_cache_t_wait_entered(gated)
+            let claimed: bool = (host_cache_t_token(cache, "a.test") ?? 0u64) != 0u64
+            std.sys.Clock.Test.advance(std.time.nanos(100))
+            host_cache_t_open_gate(gated)
+            let answer: str = std.tasks.Task.join_ok<str>(move caller)
+            (entered, claimed, move answer)
+        }
+        assert entered
+        assert claimed
+        assert answer == "timed out"
+        assert host_cache_t_token(cache, "a.test") == Option.Some(0u64)
+    }
+    assert host_cache_t_calls(gated) == 1u64
+}
+
+test "cancelling HostCache.run_refresher stops before buffered items and releases their claims" {
+    // Native-only: `scope_cancelled()` is false under the BIR VM.
+    if std.perf.steps() != 0u64 { return }
+    let gated: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.2")], 1u64)
+    defer host_cache_t_drop_probe(move gated)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    host_cache_t_put(cache, "a.test", ["192.0.2.1"], 0u64)
+    host_cache_t_put(cache, "b.test", ["192.0.2.1"], 0u64)
+    host_cache_t_put(cache, "c.test", ["192.0.2.1"], 0u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, HostCacheTLookup(gated), std.sys.Clock.Test } {
+        let (active, entered, queued_a, queued_b, queued_c, claimed_b, claimed_c): (bool, bool, bool, bool, bool, bool, bool) = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let refresher = fork { cache.run_refresher() }
+            let active: bool = host_cache_t_wait_refresher(cache)
+            let queued_a: bool = host_cache_t_served(cache, "a.test", 150u64) == "192.0.2.1"
+            let entered: bool = host_cache_t_wait_entered(gated)
+            let queued_b: bool = entered && host_cache_t_served(cache, "b.test", 150u64) == "192.0.2.1"
+            let queued_c: bool = entered && host_cache_t_served(cache, "c.test", 150u64) == "192.0.2.1"
+            let claimed_b: bool = entered && (host_cache_t_token(cache, "b.test") ?? 0u64) != 0u64
+            let claimed_c: bool = entered && (host_cache_t_token(cache, "c.test") ?? 0u64) != 0u64
+            if entered {
+                tok.cancel()
+                host_cache_t_open_gate(gated)
+            } else {
+                cache.close()
+                host_cache_t_open_gate(gated)
+            }
+            std.tasks.Task.join_ok<()>(move refresher)
+            (active, entered, queued_a, queued_b, queued_c, claimed_b, claimed_c)
+        }
+        assert active
+        assert queued_a
+        assert entered
+        assert queued_b
+        assert queued_c
+        assert claimed_b
+        assert claimed_c
+        assert host_cache_t_calls(gated) == 1u64
+        let hosts: Vec<str> = host_cache_t_hosts(gated)
+        assert hosts.len() == 1u64
+        assert hosts[0u64] == "a.test"
+        assert host_cache_t_pop(cache) is .None
+        assert host_cache_t_token(cache, "a.test") == Option.Some(0u64)
+        assert host_cache_t_token(cache, "b.test") == Option.Some(0u64)
+        assert host_cache_t_token(cache, "c.test") == Option.Some(0u64)
+        assert host_cache_t_claim(cache, "b.test", 150u64) != 0u64
+        assert host_cache_t_claim(cache, "c.test", 150u64) != 0u64
+        assert host_cache_claim_refresher(cache)
+        host_cache_end_refresher(cache)
+    }
+}
+
+test "a cancelled scope stops a refresh that left the queue before lookup and skips run_refresher" {
+    // Native-only: `scope_cancelled()` is false under the BIR VM.
+    if std.perf.steps() != 0u64 { return }
+    let probe: HostCacheTProbe = host_cache_t_probe([host_cache_t_addr("192.0.2.2")], 0u64)
+    defer host_cache_t_drop_probe(move probe)
+    let cache: HostCache = HostCache.with_key(host_cache_t_key(), HostCacheConfig { ttl_ns: 100u64, stale_ns: 1_000u64 })
+    defer cache.release()
+    host_cache_t_put(cache, "taken.test", ["192.0.2.1"], 0u64)
+    host_cache_t_put(cache, "queued.test", ["192.0.2.1"], 0u64)
+    assert host_cache_claim_refresher(cache)
+    assert host_cache_t_served(cache, "taken.test", 150u64) == "192.0.2.1"
+    assert host_cache_t_served(cache, "queued.test", 150u64) == "192.0.2.1"
+    assert (host_cache_t_token(cache, "taken.test") ?? 0u64) != 0u64
+    assert (host_cache_t_token(cache, "queued.test") ?? 0u64) != 0u64
+
+    let taken: Option<RefreshItem> = host_cache_t_pop(cache)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, HostCacheTFlatLookup(probe), std.sys.Clock.Test } {
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            tok.cancel()
+            let ran: Option<bool> = match taken {
+                .Some(item) => Option.Some(host_cache_refresh_queued(cache, item)),
+                .None => Option.None,
+            }
+            assert ran == Option.Some(false)
+            assert host_cache_t_calls(probe) == 0u64
+            assert host_cache_t_token(cache, "taken.test") == Option.Some(0u64)
+            host_cache_end_refresher(cache)
+            assert host_cache_t_token(cache, "queued.test") == Option.Some(0u64)
+
+            // Still cancelled and open: this returns at once instead of waiting for work.
+            cache.run_refresher()
+        }
+    }
+    assert host_cache_claim_refresher(cache)
+    host_cache_end_refresher(cache)
+}

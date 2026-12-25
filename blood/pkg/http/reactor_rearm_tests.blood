@@ -1,0 +1,419 @@
+/// Regression tests for listener re-arm backoff and deregister failure handling in [[Reactor]].
+namespace http
+
+priv const REARM_TEST_LISTENER: i32 = 17
+
+priv layer FailRegisterAndDeregisterPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sys.test_poller()
+    }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOMEM, "register")
+    }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "deregister")
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout)? }
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
+}
+
+test "wait_until arms accept backoff when queue_at_cap re-arm fails" {
+    provide { std.sys.Poll.Test } {
+        let r: Reactor = Reactor.open(Config { queue_at_cap: true }, REARM_TEST_LISTENER, 2)?
+        std.sys.Poll.deregister(mut r.poll, REARM_TEST_LISTENER)?
+        r.listen_armed = false
+        r.accept_paused = Option.None
+        r.open = 0
+        provide { std.sys.Poll = FailRegisterAndDeregisterPoll } {
+            r.wait(100)?
+            assert !r.listen_armed
+            assert r.accept_paused is Option.None
+            assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(ACCEPT_BACKOFF_MS * 1_000_000)
+            // A follow-up wait after the backoff elapses retries non-fatally rather than failing wait_until.
+            r.wait(100 + ACCEPT_BACKOFF_MS)?
+        }
+        assert !r.listen_armed
+        assert r.accept_paused is Option.None
+        assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(ACCEPT_BACKOFF_MS * 1_000_000)
+    }
+}
+
+test "pause_accepts keeps listen_armed true when deregister fails and wait skips re-register" {
+    provide { std.sys.Poll.Test } {
+        let r: Reactor = Reactor.open(Config {}, REARM_TEST_LISTENER, 2)?
+        assert r.listen_armed
+        provide { std.sys.Poll = FailRegisterAndDeregisterPoll } {
+            pause_accepts(mut r, 50)
+            assert r.listen_armed
+            assert r.accept_paused == Option.Some(50 + ACCEPT_BACKOFF_MS)
+            // Once backoff elapses, wait_until must not call register (which fails here) while still armed.
+            r.wait(50 + ACCEPT_BACKOFF_MS)?
+        }
+        assert r.listen_armed
+        assert r.accept_paused is Option.None
+    }
+}
+
+priv shareable service RearmCtl {
+    fn set_fail_left(n: u64);
+    fn set_err(code: i32);
+    fn on_register() -> i32;
+    fn attempts() -> u64;
+    fn reset_attempts();
+}
+
+priv layer RearmCtlMem: RearmCtl {
+    let fail_left: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let err_code: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(0)
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn set_fail_left(n: u64) { std.sync.Atomic.store(fail_left, n, std.sync.Ordering.Release) }
+    fn set_err(code: i32) { std.sync.Atomic.store(err_code, code, std.sync.Ordering.Release) }
+    fn on_register() -> i32 {
+        let seen: u64 = std.sync.Atomic.load(calls, std.sync.Ordering.Acquire)
+        std.sync.Atomic.store(calls, seen + 1, std.sync.Ordering.Release)
+        let left: u64 = std.sync.Atomic.load(fail_left, std.sync.Ordering.Acquire)
+        if left > 0 {
+            std.sync.Atomic.store(fail_left, left - 1, std.sync.Ordering.Release)
+            std.sync.Atomic.load(err_code, std.sync.Ordering.Acquire)
+        } else {
+            0
+        }
+    }
+    fn attempts() -> u64 { std.sync.Atomic.load(calls, std.sync.Ordering.Acquire) }
+    fn reset_attempts() { std.sync.Atomic.store(calls, 0, std.sync.Ordering.Release) }
+}
+
+priv layer ScriptedRearmPoll: std.sys.Poll needs { RearmCtl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        let code: i32 = RearmCtl.on_register()
+        if code != 0 { fail std.sys.io_of(code, "register") }
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout)? }
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
+}
+
+test "queue_at_cap transient re-arm failures are bounded and ignore early wakeups" {
+    provide { RearmCtlMem, std.sys.Poll.Test } {
+        let r: Reactor = Reactor.open(Config { queue_at_cap: true }, REARM_TEST_LISTENER, 2)?
+        std.sys.Poll.deregister(mut r.poll, REARM_TEST_LISTENER)?
+        r.listen_armed = false
+        r.open = 0
+        RearmCtl.set_err(std.os.ENOMEM)
+        RearmCtl.set_fail_left(MAX_REARM_RETRIES + 4)
+        provide { std.sys.Poll = ScriptedRearmPoll } {
+            let t: u64 = 100
+            r.wait(t)?
+            assert !r.listen_armed && r.rearm_failures == 1 && RearmCtl.attempts() == 1
+            assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(ACCEPT_BACKOFF_MS * 1_000_000)
+            // Early wakeup and slot-free sync before backoff elapses do not re-register or burn budget.
+            sync_cap_listener(mut r)
+            r.wait(t + 40)?
+            assert !r.listen_armed && r.rearm_failures == 1 && RearmCtl.attempts() == 1
+            assert std.sys.test_poll_last_timeout(r.poll) == Option.Some((ACCEPT_BACKOFF_MS - 40) * 1_000_000)
+            t = t + ACCEPT_BACKOFF_MS
+            for _i: u64 in 1..(MAX_REARM_RETRIES - 1) {
+                r.wait(t)?
+                assert !r.listen_armed
+                assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(ACCEPT_BACKOFF_MS * 1_000_000)
+                t = t + ACCEPT_BACKOFF_MS
+            }
+            assert r.rearm_failures == MAX_REARM_RETRIES - 1
+            let waits_before: u64 = std.sys.test_poll_waits(r.poll)
+            let code: i32 = try { r.wait(t)?; 0 } catch { err => errno_of(err) }
+            assert code == std.os.ENOMEM && !r.listen_armed
+            assert std.sys.test_poll_waits(r.poll) == waits_before
+            assert r.rearm_retry_at == Option.Some(t + ACCEPT_BACKOFF_MS)
+            // A caller that retries after the backoff still observes the error instead of sleeping forever.
+            let code2: i32 = try { r.wait(t + ACCEPT_BACKOFF_MS)?; 0 } catch { err => errno_of(err) }
+            assert code2 == std.os.ENOMEM
+        }
+    }
+}
+
+test "queue_at_cap re-arm fails immediately on permanent errors and resets on recovery or cap" {
+    provide { RearmCtlMem, std.sys.Poll.Test } {
+        let perm_codes: Vec<i32> = [std.os.EBADF, std.os.EINVAL]
+        for expected in perm_codes {
+            let r: Reactor = Reactor.open(Config { queue_at_cap: true }, REARM_TEST_LISTENER, 2)?
+            std.sys.Poll.deregister(mut r.poll, REARM_TEST_LISTENER)?
+            r.listen_armed = false
+            r.open = 0
+            RearmCtl.reset_attempts()
+            RearmCtl.set_err(expected)
+            RearmCtl.set_fail_left(10)
+            provide { std.sys.Poll = ScriptedRearmPoll } {
+                let got: i32 = try { r.wait(100)?; 0 } catch { err => errno_of(err) }
+                assert got == expected && !r.listen_armed
+                assert RearmCtl.attempts() == 1 && std.sys.test_poll_waits(r.poll) == 0
+                assert r.rearm_retry_at == Option.Some(100 + ACCEPT_BACKOFF_MS)
+            }
+        }
+        // Recovery before exhaustion re-arms the listener and clears the retry counter and deadline.
+        let r: Reactor = Reactor.open(Config { queue_at_cap: true }, REARM_TEST_LISTENER, 2)?
+        std.sys.Poll.deregister(mut r.poll, REARM_TEST_LISTENER)?
+        r.listen_armed = false
+        r.open = 0
+        RearmCtl.set_err(std.os.ENOMEM)
+        RearmCtl.set_fail_left(MAX_REARM_RETRIES - 1)
+        provide { std.sys.Poll = ScriptedRearmPoll } {
+            let t: u64 = 100
+            for _i: u64 in 0..(MAX_REARM_RETRIES - 1) {
+                r.wait(t)?
+                t = t + ACCEPT_BACKOFF_MS
+            }
+            r.wait(t)?
+            assert r.listen_armed && r.rearm_failures == 0 && r.rearm_retry_at is Option.None
+            assert std.sys.test_poll_registered(r.poll, REARM_TEST_LISTENER)
+            assert std.sys.test_poll_last_timeout(r.poll) is Option.None
+        }
+        // Returning to cap or starting a drain clears pending backoff state.
+        assert is_transient_rearm_error(std.sys.io_of(std.os.EMFILE, ""))
+        assert is_transient_rearm_error(std.sys.io_of(std.os.ENOSPC, ""))
+        assert !is_transient_rearm_error(std.sys.io_of(std.os.EPERM, ""))
+        std.sys.Poll.deregister(mut r.poll, REARM_TEST_LISTENER)?
+        r.listen_armed = false
+        RearmCtl.set_fail_left(10)
+        provide { std.sys.Poll = ScriptedRearmPoll } {
+            r.wait(1000)?
+            assert r.rearm_failures == 1 && r.rearm_retry_at is .Some(_)
+            r.open = 2
+            sync_cap_listener(mut r)
+            assert r.rearm_failures == 0 && r.rearm_retry_at is Option.None
+            r.open = 0
+            r.wait(1100)?
+            assert r.rearm_failures == 1 && r.rearm_retry_at is .Some(_)
+            let t = mem_net(0, 0)
+            r.begin_drain(mut t, 1100, 50)
+            assert r.rearm_failures == 0 && r.rearm_retry_at is Option.None && !r.listen_armed
+        }
+    }
+}
+
+test "Reactor caps RX growth for validated partial body and preserves idle footprint and pipelined suffix" {
+    provide { std.sys.Poll.Test, EchoLayer } {
+        let router: Router = must_compile_app()
+        let t = mem_net(1, 1 << 20)
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 4)?
+        defer r.close(mut t)
+        std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
+        r.wait(0)?
+        r.dispatch_service(mut t, router, clock(0))?
+        assert r.open == 1
+
+        // Head + partial body filling SERVE_READ for a 5000-byte POST.
+        r.slots[0].conn.rx.reserve(SERVE_READ)
+        let h5 = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n"
+        let first_len = SERVE_READ - h5.len()
+        let part1: str = ""
+        for _i in 0..first_len { part1.push("a") }
+        t.peers[0].inbox = "${h5}${part1}"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(1)?
+        r.dispatch_service(mut t, router, clock(1))?
+        assert EchoCtrl.hits() == 0 && has_body_len_hint(r.slots[0].conn)
+
+        // Next read brings only 10 bytes: Reactor sizes rx to exact frame + slack instead of doubling to 8176.
+        t.peers[0].inbox = "0123456789"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(2)?
+        r.dispatch_service(mut t, router, clock(2))?
+        assert EchoCtrl.hits() == 0 && r.slots[0].conn.rx.cap() == h5.len() + 5000 + RX_BODY_SLACK
+
+        // Remaining body plus a pipelined GET completes both and drops the oversized RX buffer on idle.
+        let rest: str = ""
+        for _i in 0..(5000 - first_len - 10) { rest.push("c") }
+        t.peers[0].inbox = "${rest}GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
+        r.wait(3)?
+        r.dispatch_service(mut t, router, clock(3))?
+        assert EchoCtrl.hits() == 2
+        assert t.peers[0].got.ends_with("hello\n")
+        assert r.slots[0].conn.rx.len() == 0 && r.slots[0].conn.rx.cap() == 0
+        assert !has_body_len_hint(r.slots[0].conn)
+    }
+}
+
+priv shareable service DeregCtl {
+    fn set_fail_left(n: u64);
+    fn on_deregister() -> bool;
+    fn attempts() -> u64;
+}
+
+priv layer DeregCtlMem: DeregCtl {
+    let fail_left: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn set_fail_left(n: u64) { std.sync.Atomic.store(fail_left, n, std.sync.Ordering.Release) }
+    fn on_deregister() -> bool {
+        let _ = std.sync.Atomic.fetch_add(calls, 1, std.sync.Ordering.AcqRel)
+        let left: u64 = std.sync.Atomic.load(fail_left, std.sync.Ordering.Acquire)
+        if left > 0 {
+            std.sync.Atomic.store(fail_left, left - 1, std.sync.Ordering.Release)
+            false
+        } else {
+            true
+        }
+    }
+    fn attempts() -> u64 { std.sync.Atomic.load(calls, std.sync.Ordering.Acquire) }
+}
+
+priv layer ScriptedDeregPoll: std.sys.Poll needs { DeregCtl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        if !DeregCtl.on_deregister() { fail std.sys.io_of(std.os.EIO, "deregister") }
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout)? }
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
+}
+
+@derive(Copy)
+priv struct NoopDrainHandler {}
+
+impl Handler for NoopDrainHandler {
+    fn check_head(mut _h: Self, _head: RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut _h: Self, _req: WireRequest, _rx: [u8], _date: [u8], _close: bool, mut _tx: std.bytes.Bytes) { () }
+}
+
+test "accept_paused transient re-arm failures back off and are bounded" {
+    provide { RearmCtlMem, std.sys.Poll.Test } {
+        let r: Reactor = Reactor.open(Config {}, REARM_TEST_LISTENER, 2)?
+        pause_accepts(mut r, 0)
+        assert !r.listen_armed && r.accept_paused == Option.Some(ACCEPT_BACKOFF_MS)
+        RearmCtl.set_err(std.os.EMFILE)
+        RearmCtl.set_fail_left(MAX_REARM_RETRIES + 2)
+        provide { std.sys.Poll = ScriptedRearmPoll } {
+            let t: u64 = ACCEPT_BACKOFF_MS
+            r.wait(t)?
+            assert !r.listen_armed && r.rearm_failures == 1 && RearmCtl.attempts() == 1
+            assert r.accept_paused == Option.Some(t + ACCEPT_BACKOFF_MS)
+            assert r.rearm_retry_at is Option.None
+            assert std.sys.test_poll_last_timeout(r.poll) == Option.Some(ACCEPT_BACKOFF_MS * 1_000_000)
+            // Early wakeup before backoff expires does not re-register or burn retry budget.
+            r.wait(t + 30)?
+            assert !r.listen_armed && r.rearm_failures == 1 && RearmCtl.attempts() == 1
+            assert std.sys.test_poll_last_timeout(r.poll) == Option.Some((ACCEPT_BACKOFF_MS - 30) * 1_000_000)
+            t = t + ACCEPT_BACKOFF_MS
+            for _i in 1..(MAX_REARM_RETRIES - 1) {
+                r.wait(t)?
+                assert !r.listen_armed && r.accept_paused == Option.Some(t + ACCEPT_BACKOFF_MS)
+                t = t + ACCEPT_BACKOFF_MS
+            }
+            assert r.rearm_failures == MAX_REARM_RETRIES - 1
+            let waits_before: u64 = std.sys.test_poll_waits(r.poll)
+            let code: i32 = try { r.wait(t)?; 0 } catch { err => errno_of(err) }
+            assert code == std.os.EMFILE && !r.listen_armed
+            assert std.sys.test_poll_waits(r.poll) == waits_before
+            assert r.accept_paused == Option.Some(t + ACCEPT_BACKOFF_MS)
+            let code2: i32 = try { r.wait(t + ACCEPT_BACKOFF_MS)?; 0 } catch { err => errno_of(err) }
+            assert code2 == std.os.EMFILE
+        }
+
+        // Permanent errors fail immediately on the first attempt without calling Poll.wait.
+        let perm_codes: Vec<i32> = [std.os.EBADF, std.os.EINVAL]
+        for expected in perm_codes {
+            let rp: Reactor = Reactor.open(Config {}, REARM_TEST_LISTENER, 2)?
+            pause_accepts(mut rp, 0)
+            RearmCtl.reset_attempts()
+            RearmCtl.set_err(expected)
+            RearmCtl.set_fail_left(4)
+            provide { std.sys.Poll = ScriptedRearmPoll } {
+                let got: i32 = try { rp.wait(ACCEPT_BACKOFF_MS)?; 0 } catch { err => errno_of(err) }
+                assert got == expected && !rp.listen_armed
+                assert RearmCtl.attempts() == 1 && std.sys.test_poll_waits(rp.poll) == 0
+                assert rp.rearm_failures == MAX_REARM_RETRIES
+                assert rp.accept_paused == Option.Some(2 * ACCEPT_BACKOFF_MS)
+            }
+        }
+
+        // Recovery before exhaustion clears pause and retry counters; queue_at_cap does not double-try.
+        let rr: Reactor = Reactor.open(Config { queue_at_cap: true }, REARM_TEST_LISTENER, 2)?
+        pause_accepts(mut rr, 0)
+        RearmCtl.reset_attempts()
+        RearmCtl.set_err(std.os.EMFILE)
+        RearmCtl.set_fail_left(MAX_REARM_RETRIES - 1)
+        provide { std.sys.Poll = ScriptedRearmPoll } {
+            let t: u64 = ACCEPT_BACKOFF_MS
+            for i in 0..(MAX_REARM_RETRIES - 1) {
+                rr.wait(t)?
+                assert RearmCtl.attempts() == i + 1 && rr.accept_paused == Option.Some(t + ACCEPT_BACKOFF_MS)
+                t = t + ACCEPT_BACKOFF_MS
+            }
+            rr.wait(t)?
+            assert rr.listen_armed && rr.rearm_failures == 0
+            assert rr.accept_paused is Option.None && rr.rearm_retry_at is Option.None
+            assert std.sys.test_poll_registered(rr.poll, REARM_TEST_LISTENER)
+        }
+    }
+}
+
+test "begin_drain keeps listen_armed on deregister failure and retries on listener event" {
+    provide { DeregCtlMem, std.sys.Poll.Test, EchoLayer } {
+        let router: Router = must_compile_app()
+        let t = mem_net(1, 1024)
+        let r: Reactor = Reactor.open(Config {}, REARM_TEST_LISTENER, 4)?
+        DeregCtl.set_fail_left(1)
+        provide { std.sys.Poll = ScriptedDeregPoll } {
+            r.begin_drain(mut t, 100, 500)
+            assert r.is_draining() && r.listen_armed
+            assert DeregCtl.attempts() == 1
+            assert std.sys.test_poll_registered(r.poll, REARM_TEST_LISTENER)
+
+            // A turn without a listener event does not retry deregister.
+            r.wait(110)?
+            r.dispatch_service(mut t, router, clock(110))?
+            assert r.listen_armed && DeregCtl.attempts() == 1
+
+            // A failing retry on a listener event keeps listen_armed true and does not accept.
+            DeregCtl.set_fail_left(1)
+            std.sys.test_poll_ready(mut r.poll, REARM_TEST_LISTENER, std.sys.ReadySet.of(.Readable))?
+            r.wait(120)?
+            r.dispatch_service(mut t, router, clock(120))?
+            assert r.listen_armed && DeregCtl.attempts() == 2 && t.backlog.len() == 1
+
+            // Once deregister succeeds on a listener event, listen_armed clears and further events stop retrying.
+            std.sys.test_poll_ready(mut r.poll, REARM_TEST_LISTENER, std.sys.ReadySet.of(.Readable))?
+            r.wait(130)?
+            r.dispatch_service(mut t, router, clock(130))?
+            assert !r.listen_armed && DeregCtl.attempts() == 3
+            assert !std.sys.test_poll_registered(r.poll, REARM_TEST_LISTENER)
+            assert t.backlog.len() == 1
+
+            // Re-dispatching with the same buffered listener event does not deregister again.
+            r.dispatch_service(mut t, router, clock(140))?
+            assert !r.listen_armed && DeregCtl.attempts() == 3 && t.backlog.len() == 1
+        }
+    }
+
+    provide { DeregCtlMem, std.sys.Poll.Test } {
+        let t = mem_net(1, 1024)
+        let h = NoopDrainHandler {}
+        let r: Reactor = Reactor.open(Config {}, REARM_TEST_LISTENER, 4)?
+        DeregCtl.set_fail_left(1)
+        provide { std.sys.Poll = ScriptedDeregPoll } {
+            r.begin_drain(mut t, 100, 500)
+            assert r.listen_armed
+            std.sys.test_poll_ready(mut r.poll, REARM_TEST_LISTENER, std.sys.ReadySet.of(.Readable))?
+            r.wait(110)?
+            r.dispatch_with(mut t, mut h, clock(110))?
+            assert !r.listen_armed && !std.sys.test_poll_registered(r.poll, REARM_TEST_LISTENER)
+            assert t.backlog.len() == 1
+        }
+    }
+}

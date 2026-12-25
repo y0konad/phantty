@@ -1,0 +1,631 @@
+/// phantty: terminal emulator in Blood on `pkg/ui` (GPU) + `pkg/ui/terminal` + `pkg/vt` + `pkg/pty`.
+namespace phantty
+
+priv const EVENT_BUF_CAP: u64 = 32u64
+priv const RX_CAP: u64 = 65_536u64
+priv const IDLE_WAIT_MS: u64 = 1_000u64
+/// Posted by the host when the PTY master becomes readable (`Window.watch_fd`).
+priv const EV_PTY_WAKE: u32 = 0x4002u32
+priv const MAX_ACTIONS_PER_TURN: u64 = 16u64
+priv const MAX_READS_PER_FRAME: u64 = 16u64
+priv const MAX_BYTES_PER_FRAME: u64 = 1_048_576u64
+
+priv enum Action {
+    Run,
+    ShowConfig,
+    ListThemes,
+    Version,
+    Help,
+    Invalid { msg: str },
+}
+
+priv struct Cli {
+    action: Action = Action.Run,
+    command: Option<str> = .None,
+    config_path: Option<str> = .None,
+}
+
+/// Linear per-tab resources kept outside `App` (which must be `Discard` for `ui.Scene`).
+priv struct Slot {
+    sess: ui.terminal.LocalSession,
+    wake: Option<ui.FdWake>,
+    fd: i32,
+}
+
+/// Drawable state. Only the panes and window metrics live here.
+priv struct App {
+    panes: Vec<ui.terminal.PaneState>,
+    active: u64,
+    win_w: f32,
+    win_h: f32,
+}
+
+priv fn draw(app: App, mut v: ui.View<u8>) {
+    v.col("phantty_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("tabbar", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            for i in 0..app.panes.len() {
+                let raw_title: str = app.panes[i].published_title()
+                let title: str = if raw_title.len() > 0u64 { raw_title.clone() } else { "shell".clone() }
+                let label: str = if i == app.active { "* ${title}" } else { "  ${title}" }
+                v.text("tab_${i}", label, ui.StyleId.none())
+            }
+        }
+        v.stack("pane_stack", ui.Box.fill()) { mut v =>
+            ui.terminal.view_pane(app.panes[app.active], mut v)
+        }
+    }
+}
+
+priv fn on(mut _app: App, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> {
+    cmds
+}
+
+priv fn help_text() -> str {
+    "phantty 0.2.0-blood\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
+}
+
+priv fn themes_text() -> str {
+    "phantty-default\ncatppuccin-mocha\ntokyo-night\ngruvbox-dark\ndracula\nnord\n"
+}
+
+priv fn show_config_output(cfg: Config) -> str {
+    "font-family = \"${cfg.font_family}\"\nfont-size = ${cfg.font_size}\ntheme = ${cfg.theme}\nwindow-width = ${cfg.window_width}\nwindow-height = ${cfg.window_height}\nwindow-padding-x = ${cfg.pad_x}\nwindow-padding-y = ${cfg.pad_y}\nscrollback-limit = ${cfg.scrollback}\nshell = \"${cfg.shell}\"\nbackground-opacity = ${cfg.background_opacity}\n"
+}
+
+priv fn write_out(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn write_err(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(text)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn parse_argv(words: Vec<str>) -> Cli {
+    let cli: Cli = Cli {}
+    let i: u64 = 0u64
+    let done: bool = false
+    while i < words.len() && !done {
+        let w: str = words[i].clone()
+        if w == "-e" || w == "--cmd" {
+            if i + 1u64 < words.len() {
+                cli.command = .Some(words[i + 1u64].clone())
+                i += 2u64
+            } else {
+                cli.action = .Invalid { msg: "missing argument for -e" }
+                done = true
+            }
+        } else if w == "-c" || w == "--config" {
+            if i + 1u64 < words.len() {
+                cli.config_path = .Some(words[i + 1u64].clone())
+                i += 2u64
+            } else {
+                cli.action = .Invalid { msg: "missing argument for --config" }
+                done = true
+            }
+        } else if w == "+show-config" {
+            cli.action = .ShowConfig
+            i += 1u64
+            done = true
+        } else if w == "+list-themes" {
+            cli.action = .ListThemes
+            i += 1u64
+            done = true
+        } else if w == "-v" || w == "--version" {
+            cli.action = .Version
+            i += 1u64
+            done = true
+        } else if w == "-h" || w == "--help" {
+            cli.action = .Help
+            i += 1u64
+            done = true
+        } else {
+            cli.action = .Invalid { msg: "unknown argument: ${w}" }
+            done = true
+        }
+    }
+    cli
+}
+
+priv fn window_scale(sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    let backing: f32 = match sh.window_display() {
+        .Some(dm) => if std.f32.is_finite(dm.scale) && dm.scale > 0.0 { dm.scale } else { 1.0 },
+        .None => 1.0,
+    }
+    let ui_s: f32 = sh.ui_scale()
+    let eff_ui: f32 = if std.f32.is_finite(ui_s) && ui_s > 0.0 { ui_s } else { 1.0 }
+    let total: f32 = backing * eff_ui
+    if std.f32.is_finite(total) && total > 0.0 { total } else { 1.0 }
+}
+
+priv fn measure_metrics(sh: ui.Window, defaults: ui.terminal.CellMetrics, font_size: f32) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let scale_factor: f32 = window_scale(sh)
+    let sample_w: f32 = sh.measure_text("MMMMMMMMMM", font_size, ui.FACE_MONO, "")
+    let cell_w: f32 = if std.f32.is_finite(sample_w) && sample_w >= 20.0 {
+        sample_w / 10.0
+    } else {
+        defaults.cell_w
+    }
+    match sh.font_metrics(font_size, ui.FACE_MONO) {
+        .Some(fm) => {
+            if fm.valid() {
+                let raw_h: f32 = fm.line_h()
+                let cell_h: f32 = if raw_h >= 8.0 { raw_h * 1.12 } else { defaults.cell_h }
+                ui.terminal.CellMetrics {
+                    cell_w,
+                    cell_h,
+                    ascent: fm.ascent,
+                    descent: fm.descent,
+                    pad_x: defaults.pad_x,
+                    pad_y: defaults.pad_y,
+                    scale_factor,
+                }
+            } else {
+                ui.terminal.CellMetrics { cell_w, scale_factor, ..defaults }
+            }
+        }
+        .None => ui.terminal.CellMetrics { cell_w, scale_factor, ..defaults },
+    }
+}
+
+priv fn idle_wait_ms(pane: ui.terminal.PaneState, now_ns: u64) -> u64 {
+    let ms: u64 = IDLE_WAIT_MS
+    match pane.next_tick_deadline_ns(now_ns) {
+        .Some(dl) => {
+            let rem: u64 = if dl > now_ns { (dl - now_ns + 999_999u64) / 1_000_000u64 } else { 0u64 }
+            if rem < ms { rem } else { ms }
+        }
+        .None => ms,
+    }
+}
+
+priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, mut actions: Vec<ui.terminal.PaneAction>, now_ns: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc }
+{
+    let rounds: u64 = 0u64
+    while actions.len() > 0u64 && rounds < MAX_ACTIONS_PER_TURN {
+        rounds += 1u64
+        let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+        for act in move drained {
+            match move act {
+                .SendBytes(bytes) => {
+                    let sent: u64 = try {
+                        slot.sess.send(bytes.view_of())?
+                    } catch {
+                        _ => 0u64,
+                    }
+                    let _ = sent
+                }
+                .ResizePty { size, pixels } => {
+                    let done: bool = try {
+                        slot.sess.resize(size, pixels)?
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                    let _ = done
+                }
+                .TitleChanged(title) => {
+                    let _ = sh.set_title(title)
+                }
+                .CopyText(text) => {
+                    let _ = sh.clipboard_write(text)
+                }
+                .RequestPaste => {
+                    if sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
+                        pane.handle_input(ui.terminal.PaneInput.Paste(clip), now_ns, mut actions)
+                    }
+                }
+                .Bell => {}
+                .OpenLink(_) => {}
+                .OscExt(_) => {}
+                .CwdChanged(_) => {}
+                .TmuxControl(_) => {}
+            }
+        }
+    }
+}
+
+priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64, kitty_limits: ui.terminal.KittyTransferLimits) -> u64
+    needs { ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Clock }
+{
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let got: u64 = 0u64
+    let read_time: u64 = 0u64
+    let reads: u64 = 0u64
+    while reads < MAX_READS_PER_FRAME && got < MAX_BYTES_PER_FRAME {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
+        let n: u64 = try {
+            match slot.sess.poll_read(mut chunk)? {
+                .Ready(k) => k,
+                .Pending => 0u64,
+                .Eof => 0u64,
+            }
+        } catch {
+            _ => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        if read_time == 0u64 {
+            read_time = std.sys.Clock.now()
+        }
+        pane.feed_local(chunk.view_of(), now_ns, kitty_limits, mut actions)
+        got += n
+        reads += 1u64
+    }
+    pane.tick(now_ns, mut actions)
+    if pane.has_pending_snapshot() {
+        pane.flush_snapshot()
+    }
+    dispatch_actions(sh, mut pane, mut slot, mut actions, now_ns)
+    read_time
+}
+
+priv fn open_tab(
+    sh: ui.Window,
+    metrics: ui.terminal.CellMetrics,
+    size: vt.GridSize,
+    font_size: f32,
+    scrollback: u64,
+    theme_kind_val: ui.terminal.ThemeKind,
+    platform: ui.terminal.HostPlatform,
+    program: str,
+    command: Option<str>,
+) -> Option<Slot> needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let spawn_args: Vec<str> = Vec.new<str>()
+    match command {
+        .Some(cmd) => {
+            spawn_args.push("-c")
+            spawn_args.push(cmd.clone())
+        }
+        .None => {}
+    }
+    let session: ui.terminal.LocalSession = try {
+        ui.terminal.LocalSession.spawn(program, spawn_args.view_of(), "", size)?
+    } catch {
+        _ => {
+            return .None
+        },
+    }
+    let fd: i32 = match session.wait_handle().as_raw_fd() {
+        .Some(f) => f,
+        .None => -1i32,
+    }
+    let wake: Option<ui.FdWake> = if fd >= 0i32 { sh.watch_fd(fd, EV_PTY_WAKE) } else { .None }
+    .Some(Slot { sess: move session, wake: move wake, fd })
+}
+
+priv fn new_pane(metrics: ui.terminal.CellMetrics, size: vt.GridSize, font_size: f32, scrollback: u64, theme_kind_val: ui.terminal.ThemeKind, platform: ui.terminal.HostPlatform) -> ui.terminal.PaneState {
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(size.rows, size.cols, theme_kind_val, scrollback, platform)
+    pane.set_metrics(metrics, font_size)
+    pane
+}
+
+priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
+    needs {
+        ui.WindowHost,
+        pty.PtySys,
+        ui.terminal.KittyTransferSys,
+        std.os.Libc,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Stdio,
+    }
+{
+    let platform: ui.terminal.HostPlatform = ui.terminal.HostPlatform.current()
+    let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    let win_w: f32 = cfg.window_width.to_f32()
+    let win_h: f32 = cfg.window_height.to_f32()
+    let theme_kind_val: ui.terminal.ThemeKind = theme_kind(cfg.theme)
+    let ui_theme: ui.tokens.Theme = match theme_kind_val {
+        .Dark => ui.tokens.Theme.Dark,
+        .Light => ui.tokens.Theme.Light,
+    }
+    let sh: ui.Window = ui.Window.open(win_w, win_h, "phantty", ui_theme, ui.SurfaceMode.Standard { start_hidden: false, min_w_pt: 240.0, min_h_pt: 140.0 })
+    if !sh.is_open() {
+        return 1u8
+    }
+    let _ = sh.font(ui.FACE_MONO, cfg.font_family, 0u8)
+    let measured: ui.terminal.CellMetrics = measure_metrics(sh, defaults, cfg.font_size)
+    let metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics {
+        pad_x: cfg.pad_x,
+        pad_y: cfg.pad_y,
+        ..measured
+    }
+    let size: vt.GridSize = metrics.grid_for(win_w, win_h)
+
+    let shell_env: Option<str> = std.sys.Env.var("SHELL")
+    let env_shell: str = match shell_env {
+        .Some(s) => if s.len() > 0u64 { s } else { "/bin/bash" },
+        .None => "/bin/bash",
+    }
+    let program: str = if cfg.shell.len() > 0u64 { cfg.shell.clone() } else { env_shell }
+    let kitty_limits: ui.terminal.KittyTransferLimits = ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))
+    let cur_metrics: ui.terminal.CellMetrics = metrics
+    let cur_font_size: f32 = cfg.font_size
+    let cur_scrollback: u64 = cfg.scrollback
+    let cur_theme: ui.terminal.ThemeKind = theme_kind_val
+    let cur_cfg: Config = config_clone(cfg)
+    let trace_on: bool = match std.sys.Env.var("PHANTTY_TRACE_LATENCY") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    let first_byte_ns: u64 = 0u64
+
+    let first_slot: Option<Slot> = open_tab(sh, metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform, program, command)
+    let .Some(s0) = move first_slot else {
+        sh.close()
+        return 1u8
+    }
+    let slots: Vec<Slot> = Vec.new<Slot>()
+    slots.push(move s0)
+    let panes: Vec<ui.terminal.PaneState> = Vec.new<ui.terminal.PaneState>()
+    let p0: ui.terminal.PaneState = new_pane(metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform)
+    apply_theme(mut p0, cfg, theme_kind_val)
+    panes.push(move p0)
+
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        EVENT_BUF_CAP,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 },
+    )
+    let scene: ui.Scene<u8> = ui.Scene.open<u8>(512u64, win_w, win_h)
+    scene.prefer(.Instant)
+    let app: App = App { panes: move panes, active: 0u64, win_w, win_h }
+    let tracker: ui.terminal.InputTracker = ui.terminal.InputTracker.new()
+    let open: bool = true
+    let first_frame: bool = true
+
+    while open {
+        let now_ns: u64 = std.sys.Clock.now()
+        // Pump every tab (bounded per frame) before handling input; the active
+        // tab's fresh prompt paints in this same turn.
+        let t_i: u64 = 0u64
+        while t_i < app.panes.len() {
+            let rt: u64 = pump_tab(sh, mut app.panes[t_i], mut slots[t_i], now_ns, kitty_limits)
+            if rt > 0u64 && first_byte_ns == 0u64 {
+                first_byte_ns = rt
+            }
+            t_i += 1u64
+        }
+
+        let wait_ms: u64 = if app.panes[app.active].dirty || app.panes[app.active].has_pending_snapshot() || app.panes[app.active].has_pending_media_sync() || first_frame || slots[app.active].sess.has_pending_tx() {
+            0u64
+        } else {
+            idle_wait_ms(app.panes[app.active], now_ns)
+        }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut(mut ev_buf, 0u64, EVENT_BUF_CAP)
+        let count: u64 = sh.poll(wait_ms, mut into)
+
+        for j in 0..count {
+            let ev: ui.engine.HostEvent = ev_buf.get(j)
+            if ev.kind == ui.engine.EV_QUIT {
+                open = false
+                break
+            }
+            if ev.kind == EV_PTY_WAKE {
+                continue
+            }
+            if ev.kind == ui.engine.EV_KEY {
+                let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, platform)
+                if mods.ctrl && mods.shift && !mods.alt && !mods.super_key {
+                    if ev.a == ui.engine.HOST_KEY_RIGHT {
+                        if app.panes.len() > 1u64 {
+                            app.active = (app.active + 1u64) % app.panes.len()
+                        }
+                        continue
+                    }
+                    if ev.a == ui.engine.HOST_KEY_LEFT {
+                        if app.panes.len() > 1u64 {
+                            app.active = if app.active == 0u64 { app.panes.len() - 1u64 } else { app.active - 1u64 }
+                        }
+                        continue
+                    }
+                    if ev.a == 116i32 || ev.a == 84i32 {
+                        let no_cmd: Option<str> = .None
+                        let nt: Option<Slot> = open_tab(sh, cur_metrics, size, cur_font_size, cur_scrollback, cur_theme, platform, program, no_cmd)
+                        match move nt {
+                            .Some(ft) => {
+                                slots.push(move ft)
+                                let np: ui.terminal.PaneState = new_pane(cur_metrics, size, cur_font_size, cur_scrollback, cur_theme, platform)
+                                apply_theme(mut np, cur_cfg, cur_theme)
+                                app.panes.push(move np)
+                                app.active = app.panes.len() - 1u64
+                            }
+                            .None => {}
+                        }
+                        continue
+                    }
+                    if ev.a == 113i32 || ev.a == 81i32 {
+                        if app.panes.len() > 1u64 {
+                            let idx: u64 = app.active
+                            let old_slots: Vec<Slot> = std.mem.replace(mut slots, Vec.new<Slot>())
+                            let kept_slots: Vec<Slot> = Vec.new<Slot>()
+                            let old_panes: Vec<ui.terminal.PaneState> = std.mem.replace(mut app.panes, Vec.new<ui.terminal.PaneState>())
+                            let kept_panes: Vec<ui.terminal.PaneState> = Vec.new<ui.terminal.PaneState>()
+                            let n: u64 = 0u64
+                            for sl in move old_slots {
+                                if n == idx {
+                                    match move sl.wake {
+                                        .Some(w) => w.close(),
+                                        .None => {}
+                                    }
+                                    let _ = sl.sess.kill_and_close()
+                                } else {
+                                    kept_slots.push(move sl)
+                                }
+                                n += 1u64
+                            }
+                            let m: u64 = 0u64
+                            for pn in move old_panes {
+                                if m != idx {
+                                    kept_panes.push(move pn)
+                                }
+                                m += 1u64
+                            }
+                            let placeholder: Vec<Slot> = std.mem.replace(mut slots, move kept_slots)
+                            for ph in move placeholder {
+                                let _ = ph.sess.kill_and_close()
+                            }
+                            app.panes = move kept_panes
+                            if app.active >= app.panes.len() {
+                                app.active = app.panes.len() - 1u64
+                            }
+                        }
+                        continue
+                    }
+                    if ev.a == 114i32 || ev.a == 82i32 {
+                        let reloaded: Config = load_config(config_path)
+                        let _ = sh.font(ui.FACE_MONO, reloaded.font_family, 0u8)
+                        let rm: ui.terminal.CellMetrics = measure_metrics(sh, defaults, reloaded.font_size)
+                        let nm: ui.terminal.CellMetrics = ui.terminal.CellMetrics { pad_x: reloaded.pad_x, pad_y: reloaded.pad_y, ..rm }
+                        let nt_theme: ui.terminal.ThemeKind = theme_kind(reloaded.theme)
+                        let q: u64 = 0u64
+                        while q < app.panes.len() {
+                            app.panes[q].set_metrics(nm, reloaded.font_size)
+                            app.panes[q].set_theme(nt_theme)
+                            apply_theme(mut app.panes[q], reloaded, nt_theme)
+                            app.panes[q].dirty = true
+                            q += 1u64
+                        }
+                        cur_metrics = nm
+                        cur_font_size = reloaded.font_size
+                        cur_scrollback = reloaded.scrollback
+                        cur_theme = nt_theme
+                        cur_cfg = move reloaded
+                        continue
+                    }
+                    if ev.a >= 49i32 && ev.a <= 57i32 {
+                        let digit_idx: u64 = (ev.a - 49i32).to_u64()
+                        if digit_idx < app.panes.len() {
+                            app.active = digit_idx
+                        }
+                        continue
+                    }
+                }
+            }
+            let ev_mono_ns: u64 = std.sys.Clock.now()
+            let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: ev_mono_ns, ..ev }
+            let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
+                overlay_open: !(app.panes[app.active].overlay is ui.terminal.Overlay.None),
+                has_selection: app.panes[app.active].selection is .Some(_),
+                platform,
+            }
+            if ui.terminal.translate_host_event(ev_mono, app.panes[app.active].metrics, app.panes[app.active].term.size(), 0.0, 0.0, ctx, "", mut tracker) is .Some(inp) {
+                let input_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                app.panes[app.active].handle_input(inp, ev_mono_ns, mut input_actions)
+                dispatch_actions(sh, mut app.panes[app.active], mut slots[app.active], mut input_actions, ev_mono_ns)
+            }
+        }
+
+        // Re-arm every one-shot PTY watch after draining.
+        let r_i: u64 = 0u64
+        while r_i < slots.len() {
+            if slots[r_i].wake is .Some(w) {
+                let _ = ui.FdWake.rearm(w)
+            }
+            r_i += 1u64
+        }
+
+        if app.panes[app.active].has_pending_media_sync() {
+            app.panes[app.active].sync_gpu_media(mut sh)
+        }
+
+        let need_draw: bool = app.panes[app.active].dirty || first_frame
+        if need_draw {
+            app.panes[app.active].dirty = false
+            first_frame = false
+            scene.invalidate()
+            let kind: ui.engine.FrameKind = scene.step_host_with(app, mut sh, draw)
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+            if first_byte_ns > 0u64 {
+                if trace_on {
+                    let lat: u64 = std.sys.Clock.now() - first_byte_ns
+                    write_err("latency_ns=${lat}\n")
+                }
+                first_byte_ns = 0u64
+            }
+        }
+    }
+
+    if app.panes[app.active].has_pending_media_sync() {
+        app.panes[app.active].release_gpu_media(mut sh)
+    }
+    let all_slots: Vec<Slot> = move slots
+    for sl in move all_slots {
+        match move sl.wake {
+            .Some(w) => w.close(),
+            .None => {}
+        }
+        let _ = sl.sess.kill_and_close()
+    }
+    sh.close()
+    0u8
+}
+
+pub fn main() -> u8 {
+    let words: Vec<str> = provide { std.sys.SystemEnv } { std.os.args() }
+    let cli: Cli = parse_argv(words)
+    let cfg: Config = provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs } {
+        load_config(cli.config_path)
+    }
+    let early: Option<u8> = provide { std.sys.SystemStdio } {
+        match cli.action {
+            .Version => .Some(if write_out(std.text.concat(VERSION, "\n")) { 0u8 } else { 1u8 }),
+            .Help => .Some(if write_out(help_text()) { 0u8 } else { 1u8 }),
+            .ListThemes => .Some(if write_out(themes_text()) { 0u8 } else { 1u8 }),
+            .ShowConfig => .Some(if write_out(show_config_output(cfg)) { 0u8 } else { 1u8 }),
+            .Invalid { msg } => {
+                write_err(std.text.concat(msg, "\n"))
+                .Some(2u8)
+            }
+            .Run => .None,
+        }
+    }
+    if early is .Some(code) {
+        return code
+    }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Dns.Live,
+        std.os.Libc,
+        pty.PtySys,
+        ui.terminal.KittyTransferSys,
+        ui.WindowHost,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        run(cfg, cli.config_path, cli.command)
+    }
+}
+
+test "cli parses -e and --config and rejects unknown args" {
+    let cli = parse_argv(["-e", "ls -la", "--config", "/tmp/x"])
+    assert cli.command is .Some(_)
+    assert cli.config_path is .Some(_)
+    assert cli.action is .Run
+    let bad = parse_argv(["--nope"])
+    assert bad.action is .Invalid { .. }
+    let ver = parse_argv(["--version"])
+    assert ver.action is .Version
+}

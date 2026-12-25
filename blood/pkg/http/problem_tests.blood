@@ -1,0 +1,185 @@
+/// Tests for RFC 9457 Problem Details helpers, `Problem` trait, extensions, and wire framing.
+namespace http
+
+@derive(Copy, Eq, Show)
+priv struct ProbMissingItem {
+    id: u64,
+}
+
+impl Problem for ProbMissingItem {
+    fn into_problem(move value: Self) -> ProblemDetails {
+        ProblemDetails {
+            kind: "https://example.test/problems/missing-item",
+            title: "Item Not Found",
+            status: .Some(404),
+            detail: "item ${value.id} was not found",
+            instance: "/items/${value.id}",
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ProbWithExt {
+    @std.Json(flatten: true) problem: ProblemDetails,
+    item_id: u64,
+}
+
+priv fn decode_problem(text: str) -> ProblemDetails {
+    try {
+        std.json.decode<ProblemDetails>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            ProblemDetails {}
+        }
+    }
+}
+
+priv fn problem_wire(move a: Response, mode: BodyMode) -> str {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let empty_date: [u8; 0] = []
+    write_response(mut tx, move a, empty_date, false, mode)
+    tx.to_str() ?? ""
+}
+
+test "ProblemDetails omits empty fields, renames type, and round-trips partial objects" {
+    let minimal: ProblemDetails = ProblemDetails.from_status(404)
+    assert minimal.status is .Some(404)
+    assert minimal.title == "Not Found"
+    assert minimal.effective_type() == "about:blank"
+
+    let enc: str = std.json.encode(minimal)
+    assert enc == "{\"title\":\"Not Found\",\"status\":404}"
+    assert decode_problem(enc) == minimal
+
+    let partial: ProblemDetails = decode_problem("{\"title\":\"bad \\\"input\\\"\"}")
+    assert partial.kind == "" && partial.title == "bad \"input\"" && partial.status is .None
+    assert partial.detail == "" && partial.instance == ""
+    assert partial.effective_type() == "about:blank"
+
+    let full: ProblemDetails = ProblemDetails {
+        kind: "https://example.test/e",
+        title: "Conflict",
+        status: .Some(409),
+        detail: "already exists",
+        instance: "/runs/7",
+    }
+    assert full.effective_type() == "https://example.test/e"
+    let full_enc: str = std.json.encode(full)
+    assert full_enc.contains("\"type\":\"https://example.test/e\"")
+    assert decode_problem(full_enc) == full
+}
+
+test "Response.problem, Problem trait, IntoResponse, and Status mapping" {
+    let from_trait: Response = Response.problem(move ProbMissingItem { id: 42 })
+    assert from_trait.status == 404
+    assert from_trait.content_type == PROBLEM_MEDIA_TYPE
+    let decoded: ProblemDetails = decode_problem(resp_body_text(from_trait.body))
+    assert decoded.kind == "https://example.test/problems/missing-item"
+    assert decoded.detail == "item 42 was not found"
+    assert decoded.instance == "/items/42"
+
+    let via_into: Response = IntoResponse.into_response(move decoded)
+    assert via_into.status == 404 && via_into.content_type == PROBLEM_MEDIA_TYPE
+
+    // Absent status falls back to HTTP 500 without fabricating a JSON status member.
+    let no_status: Response = Response.problem(move ProblemDetails { title: "Opaque" })
+    assert no_status.status == 500 && no_status.body == Body.Text("{\"title\":\"Opaque\"}")
+
+    // Status-based problem never leaks IoError paths.
+    let io_err = std.sys.io(std.sys.IoKind.Other { code: 5 }, "/private/secret/db.sqlite")
+    let io_ans: Response = Response.status_problem_of(io_err)
+    assert io_ans.status == 500 && io_ans.content_type == PROBLEM_MEDIA_TYPE
+    assert !resp_body_text(io_ans.body).contains("secret")
+    assert io_ans.body == Body.Text("{\"title\":\"Internal Server Error\",\"status\":500}")
+
+    // Out-of-range statuses clamp both HTTP status and JSON `status` to 500 (RFC 9457 §3.1.2).
+    for bad in [0u16, 99u16, 600u16, 999u16] {
+        let clamped_status: Response = Response.status_problem(bad)
+        assert clamped_status.status == 500
+        assert clamped_status.body == Body.Text("{\"title\":\"Internal Server Error\",\"status\":500}")
+        let clamped_direct: Response = Response.problem(move ProblemDetails { status: .Some(bad), title: "Oops" })
+        assert clamped_direct.status == 500
+        assert clamped_direct.body == Body.Text("{\"title\":\"Oops\",\"status\":500}")
+    }
+
+    // Valid unassigned status keeps its code and uses the fallback title.
+    let unassigned: Response = Response.status_problem(599)
+    assert unassigned.status == 599 && unassigned.body == Body.Text("{\"title\":\"HTTP error\",\"status\":599}")
+
+    // Response.into_json_error preserves application/problem+json verbatim.
+    let kept: Response = Response.into_json_error(move from_trait)
+    assert kept.content_type == PROBLEM_MEDIA_TYPE && kept.body == via_into.body
+}
+
+test "Response.problem_json flattens typed RFC 9457 extension members and frames on the wire" {
+    let ext: ProbWithExt = ProbWithExt {
+        problem: ProblemDetails.from_status(404),
+        item_id: 99,
+    }
+    let ans: Response = Response.problem_json(404, ext)
+    assert ans.status == 404 && ans.content_type == PROBLEM_MEDIA_TYPE
+    let ans_text: str = resp_body_text(ans.body)
+    assert ans_text.contains("\"title\":\"Not Found\"")
+    assert ans_text.contains("\"item_id\":99")
+    let parsed: ProbWithExt = std.json.decode<ProbWithExt>(ans_text)?
+    assert parsed.item_id == 99 && parsed.problem.status is .Some(404)
+
+    let full_wire: str = problem_wire(move ans, BodyMode.Full)
+    assert full_wire.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert full_wire.contains("Content-Type: application/problem+json\r\n")
+    assert full_wire.contains("\"item_id\":99")
+
+    let head_wire: str = problem_wire(move Response.status_problem(422), BodyMode.HeadOnly)
+    assert head_wire.starts_with("HTTP/1.1 422 Unprocessable Content\r\n")
+    assert head_wire.contains("Content-Type: application/problem+json\r\n")
+    assert head_wire.ends_with("\r\n\r\n")
+
+    let clamped: str = problem_wire(move Response.status_problem(999), BodyMode.Full)
+    assert clamped.starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+    assert clamped.ends_with("\r\n\r\n{\"title\":\"Internal Server Error\",\"status\":500}")
+}
+
+@derive(Copy)
+priv struct ProbUnauthorized {}
+
+impl Problem for ProbUnauthorized {
+    fn into_problem(move _value: Self) -> ProblemDetails {
+        ProblemDetails {
+            title: "Unauthorized",
+            status: .Some(401),
+            detail: "missing bearer token",
+        }
+    }
+}
+
+test "Response.problem chains with Response.with_added_header and reads back via Response.header" {
+    let unauth: Response = Response.problem(move ProbUnauthorized {})
+        .with_added_header("WWW-Authenticate", "Bearer")
+        .with_added_header("X-Request-Id", "req-1")
+        .with_added_header("X-Request-Id", "req-2")
+    assert unauth.status == 401
+    assert unauth.content_type == PROBLEM_MEDIA_TYPE
+    let decoded: ProblemDetails = decode_problem(resp_body_text(unauth.body))
+    assert decoded.status is .Some(401) && decoded.title == "Unauthorized" && decoded.detail == "missing bearer token"
+    assert unauth.header("www-authenticate") == .Some("Bearer")
+    assert unauth.header("WWW-AUTHENTICATE") == .Some("Bearer")
+    assert unauth.header("content-type") == .Some(PROBLEM_MEDIA_TYPE)
+    assert unauth.header("x-request-id") == .Some("req-1")
+    assert unauth.header("X-Missing") is .None
+    assert unauth.header("www-auth") is .None
+    assert unauth.header("www-authenticate-extra") is .None
+    assert unauth.header("") is .None
+
+    let raw: Response = Response {
+        status: 200,
+        content_type: "",
+        headers: "X-Ows: \t  spaced value \t \r\nX-Tight:abc\r\nX-Empty:  \t\r\nX-Prefix-Long: nope\r\nX-Prefix: yes\r\n",
+        body: Body.Empty,
+    }
+    assert raw.header("x-ows") == .Some("spaced value")
+    assert raw.header("x-tight") == .Some("abc")
+    assert raw.header("x-empty") == .Some("")
+    assert raw.header("x-prefix") == .Some("yes")
+    assert raw.header("content-type") is .None
+}

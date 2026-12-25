@@ -1,0 +1,171 @@
+/// Tests for `encode.blood`: SSE event formatting/writing (with `SseParser` round-trips) and
+/// standalone HTTP/1.1 chunked framing (with `ChunkedDecoder` round-trips and zero-alloc checks).
+namespace http
+
+test "format_sse_event and write_sse_event encode fields, match sse_event, and sanitize CR/LF" {
+    let full: str = format_sse_event(.Some("update"), .Some("42"), "hello", .Some(3000))
+    assert full == "event: update\nid: 42\nretry: 3000\ndata: hello\n\n"
+
+    let bare: str = format_sse_event(.None, .None, "ping", .None)
+    assert bare == "data: ping\n\n"
+
+    // Empty event name is omitted; empty data still emits one `data: ` line.
+    assert format_sse_event(.Some(""), .None, "", .None) == "data: \n\n"
+
+    // `id: Some("")` emits an empty id line to reset the client's last event ID buffer.
+    assert format_sse_event(.None, .Some(""), "reset", .None) == "id: \ndata: reset\n\n"
+
+    // Retry boundary values (0 and u64.MAX).
+    assert format_sse_event(.None, .None, "x", .Some(0)) == "retry: 0\ndata: x\n\n"
+    assert format_sse_event(.None, .None, "x", .Some(std.u64.MAX)) == "retry: 18446744073709551615\ndata: x\n\n"
+
+    // Multi-line data across LF, CR, CRLF, blank lines, and trailing newline.
+    let multi: str = format_sse_event(.None, .None, "a\nb\rc\r\n\r\nevent: forged\n", .None)
+    assert multi == "data: a\ndata: b\ndata: c\ndata: \ndata: event: forged\ndata: \n\n"
+
+    // CR/LF inside event or id is replaced with ASCII space (matching sse_event).
+    let sanitized: str = format_sse_event(.Some("a\r\ndata: evil"), .Some("1\n2\r3"), "ok", .None)
+    assert sanitized == "event: a  data: evil\nid: 1 2 3\ndata: ok\n\n"
+
+    // Exact byte parity with existing `http.sse_event` when `retry_ms` is None.
+    let writer_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    sse_event(mut writer_out, "msg", "9", "line1\r\nline2")
+    let new_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    write_sse_event(mut new_out, .Some("msg"), .Some("9"), "line1\r\nline2", .None)
+    assert new_out.to_str()? == writer_out.to_str()?
+
+    // UTF-8 multibyte text and payload > 256 bytes round-trip cleanly.
+    let long_data: str = std.text.with_capacity(320)
+    for _i in 0..40 {
+        long_data.push("aé€😀")
+    }
+    let long_frame: str = format_sse_event(.Some("utf8"), .Some("id-1"), long_data, .Some(500))
+    let p: SseParser = SseParser.new()
+    let at: u64 = 0
+    let .Some(ev) = p.step(long_frame, mut at)? else { assert false; return }
+    assert ev.event == "utf8" && ev.id == "id-1" && ev.data == long_data && ev.retry == .Some(500u64)
+}
+
+test "write_sse_event round-trips through SseParser for id persistence, reset, and injection safety" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    write_sse_event(mut stream, .Some("note"), .Some("7"), "hello\nworld", .Some(1500))
+    write_sse_event(mut stream, .None, .None, "keeps-id", .None)
+    write_sse_event(mut stream, .None, .Some(""), "resets-id", .None)
+    write_sse_event(mut stream, .Some("bad\r\ndata: injected"), .Some("x\ny"), "safe", .None)
+
+    let raw: [u8] = stream.view_of()
+    let p: SseParser = SseParser.new()
+    let at: u64 = 0
+
+    let .Some(e1) = p.step(raw, mut at)? else { assert false; return }
+    assert e1.event == "note" && e1.id == "7" && e1.data == "hello\nworld" && e1.retry == .Some(1500u64)
+
+    let .Some(e2) = p.step(raw, mut at)? else { assert false; return }
+    assert e2.event == "message" && e2.id == "7" && e2.data == "keeps-id" && e2.retry is .None
+
+    let .Some(e3) = p.step(raw, mut at)? else { assert false; return }
+    assert e3.event == "message" && e3.id == "" && e3.data == "resets-id" && e3.retry is .None
+
+    let .Some(e4) = p.step(raw, mut at)? else { assert false; return }
+    assert e4.event == "bad  data: injected" && e4.id == "x y" && e4.data == "safe"
+
+    assert p.step(raw, mut at)? is .None
+}
+
+test "encode_chunk and encode_final_chunk match RFC 9112 framing, write_chunk, and ChunkedDecoder" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    // Empty chunk is a no-op so it never emits a premature terminator.
+    encode_chunk(mut out, b"")
+    assert out.len() == 0
+
+    encode_chunk(mut out, b"Wiki")
+    encode_chunk(mut out, b"pedia")
+    encode_chunk(mut out, b" in\r\n\r\nchunks.")
+    encode_final_chunk(mut out)
+    assert out.to_str()? == "4\r\nWiki\r\n5\r\npedia\r\ne\r\n in\r\n\r\nchunks.\r\n0\r\n\r\n"
+
+    // Empty stream closes with `0\r\n\r\n`.
+    let empty_stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    encode_final_chunk(mut empty_stream)
+    assert empty_stream.to_str()? == "0\r\n\r\n"
+
+    // Multi-digit lowercase hex lengths (16 = 0x10, 255 = 0xff) and embedded NUL/binary bytes.
+    let bin_255: Vec<u8> = []
+    for i in 0..255 {
+        bin_255.push((i % 251).to_u8())
+    }
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    encode_chunk(mut framed, b"0123456789abcdef")
+    encode_chunk(mut framed, bin_255.view_of())
+    encode_final_chunk(mut framed)
+
+    assert std.bytes.eq(framed.view_range(0, 4), b"10\r\n")
+    assert std.bytes.eq(framed.view_range(22, 26), b"ff\r\n")
+
+    // Exact round-trip via ChunkedDecoder.
+    let dec: ChunkedDecoder = ChunkedDecoder.new()
+    let decoded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300)
+    let consumed: u64 = dec.feed(framed.view_of(), mut decoded)?
+    dec.finish()?
+    assert consumed == framed.len()
+    assert decoded.len() == 16 + 255
+    assert std.bytes.eq(decoded.view_range(0, 16), b"0123456789abcdef")
+    assert std.bytes.eq(decoded.view_range(16, 271), bin_255.view_of())
+
+    // Parity with ChunkWriter's write_chunk / finish_chunks.
+    let cw_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    let resp: ResponseWriter = begin_response(mut cw_buf, 200, b"")
+    let cw: ChunkWriter = begin_chunks(mut cw_buf, move resp)
+    let head_len: u64 = cw_buf.len()
+    write_chunk(mut cw_buf, cw, b"")
+    write_chunk(mut cw_buf, cw, b"hello")
+    write_chunk(mut cw_buf, cw, b"0123456789abcdef")
+    assert finish_chunks(mut cw_buf, move cw, "")
+
+    let raw_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    encode_chunk(mut raw_buf, b"")
+    encode_chunk(mut raw_buf, b"hello")
+    encode_chunk(mut raw_buf, b"0123456789abcdef")
+    encode_final_chunk(mut raw_buf)
+    assert std.bytes.eq(cw_buf.view_range(head_len, cw_buf.len()), raw_buf.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn enc_chunk_zero_alloc(mut out: std.bytes.Bytes, payload: [u8]) -> u64 {
+    encode_chunk(mut out, b"")
+    encode_chunk(mut out, payload)
+    encode_final_chunk(mut out)
+    out.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn enc_sse_zero_alloc(mut out: std.bytes.Bytes, data: str) -> u64 {
+    write_sse_event(mut out, .Some("tick"), .Some("12"), data, .Some(250))
+    out.len()
+}
+
+test "encode_chunk, encode_final_chunk, and write_sse_event perform zero heap allocations into reserved buffers" {
+    let chunk_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let chunk_len: u64 = enc_chunk_zero_alloc(mut chunk_out, b"0123456789abcdef0123456789abcdef")
+    assert chunk_len == chunk_out.len()
+    assert chunk_out.to_str()? == "20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n"
+
+    let sse_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let sse_len: u64 = enc_sse_zero_alloc(mut sse_out, "line one\nline two")
+    assert sse_len == sse_out.len()
+    assert sse_out.to_str()? == "event: tick\nid: 12\nretry: 250\ndata: line one\ndata: line two\n\n"
+
+    // Exercise small/large framing boundary lengths (1-digit/2-digit hex and 104/105 split).
+    let lens: [u64; 5] = [1u64, 15u64, 16u64, 104u64, 105u64]
+    let pfx: [str; 5] = ["1\r\n", "f\r\n", "10\r\n", "68\r\n", "69\r\n"]
+    for i in 0u64..5u64 {
+        let pay: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lens[i])
+        for j in 0u64..lens[i] { pay.push_byte((65u64 + (j % 26u64)).to_u8()) }
+        let enc: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_chunk(mut enc, pay.view_of())
+        encode_final_chunk(mut enc)
+        let s: str = enc.to_str()?
+        assert s.starts_with(pfx[i]) && s.ends_with("\r\n0\r\n\r\n")
+        assert s.len() == pfx[i].len() + lens[i] + 7u64
+    }
+}

@@ -1,0 +1,977 @@
+/// Pure offline tests for composable `http.Client` middleware layers (`Client.BaseUrl`,
+/// `Client.DefaultHeader`, `Client.Bearer`, `Client.Cookies`, `Client.Redirects`, `Client.Retry`).
+namespace http
+
+test "Client.BaseUrl, Client.DefaultHeader, and Client.Bearer compose without overriding explicit values" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.on_get("/v1/items", 200u16, "ok")
+        provide {
+            Client.BaseUrl("https://api.example.test/"), Client.DefaultHeader("X-App", "blood"),
+            Client.Bearer("secret-tok"),
+        } {
+            let r1: ClientResponse = Client.get("/v1/items")?
+            assert r1.status == 200u16
+            assert r1.text()? == "ok"
+
+            let custom: ClientRequest = ClientRequest.get("/v1/items")
+                .with_header("X-App", "custom")?
+                .with_bearer("override")?
+            assert Client.execute(custom)?.status == 200u16
+
+            let abs_req: ClientRequest = ClientRequest.get("https://other.test/v1/items")
+            assert Client.execute(abs_req)?.status == 200u16
+        }
+        let sent: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        assert sent[0u64].url == "https://api.example.test/v1/items"
+        assert sent[0u64].headers.get("X-App") == .Some("blood")
+        assert sent[0u64].headers.get("Authorization") == .Some("Bearer secret-tok")
+        assert sent[1u64].headers.get("X-App") == .Some("custom")
+        assert sent[1u64].headers.get("Authorization") == .Some("Bearer override")
+        assert sent[2u64].url == "https://other.test/v1/items"
+        assert client_layer_join_base("https://api.example.test", "/v1/items") == "https://api.example.test/v1/items"
+        assert client_layer_join_base("https://api.example.test", "//other.test/x") == "//other.test/x"
+    }
+}
+
+test "Client.Redirects and Client.Retry preserve streaming and honor Retry-After and limits" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        let loc_hdrs: ClientHeaders = ClientHeaders.new()
+        loc_hdrs.set("Location", "/final")?
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/start" }, 302u16, move loc_hdrs, b"redirecting".to_vec()))
+        ClientStubCtrl.on_get("/final", 200u16, "streamed-ok")
+
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let opened: OpenedResponse = Client.open(ClientRequest.get("https://example.test/start"))?
+            let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            defer Client.close_body_quiet(move body)
+            assert status == 200u16
+            let c1: ClientBodyChunk = Client.read_body(mut body, 4u64)?
+            assert c1.data == [115u8, 116u8, 114u8, 101u8]
+            assert !c1.done
+            let c2: ClientBodyChunk = Client.read_body(mut body, 64u64)?
+            assert c2.done
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+
+        provide { Client.Redirects(RedirectConfig { max_redirects: 0u32 }) } {
+            let too_many: bool = try {
+                let _ = Client.get("https://example.test/start")?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Request { kind: RequestError.TooManyRedirects { .. }, .. } => true,
+                    _ => false,
+                },
+            }
+            assert too_many
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // Retry closes discarded 503 attempt body, honors Retry-After: 2, and streams the winning body.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        let r_hdrs: ClientHeaders = ClientHeaders.new()
+        r_hdrs.set("Retry-After", "2")?
+        MwSeqCtrl.push(StubReply.Ok { status: 503u16, headers: move r_hdrs, body: b"busy".to_vec() }, 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "recovered"), 0u64)
+        let retry_cfg: RetryConfig = RetryConfig.backoff(BackoffOptions { attempts: 3u64, base_ms: 100u64, max_delay_ms: 5_000u64, jitter: false })
+        provide { Client.Retry(move retry_cfg) } {
+            let opened: OpenedResponse = Client.open(ClientRequest.get("https://example.test/flaky"))?
+            let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            defer Client.close_body_quiet(move body)
+            assert status == 200u16
+            let c: ClientBodyChunk = Client.read_body(mut body, 3u64)?
+            assert c.data == [114u8, 101u8, 99u8]
+        }
+        assert ClientStubCtrl.request_count() == 2u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+        let sleeps: Vec<u64> = MwClockCtl.sleeps()
+        assert sleeps.len() == 1u64 && sleeps[0u64] == 2_000_000_000u64
+    }
+
+    // Non-idempotent POST is not retried by default.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "nope"), 0u64)
+        provide { Client.Retry(RetryConfig { schedule: schedule.recurs(2u64) }) } {
+            let res: ClientResponse = Client.execute(ClientRequest.post("https://example.test/submit"))?
+            assert res.status == 503u16
+        }
+        assert ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "Client.Cookies stores Set-Cookie and replays Cookie only on matching requests" {
+    let jar: std.sync.Shared<std.sync.Mutex<CookieJar>> =
+        std.sync.Shared.new_mutex<CookieJar>(CookieJar.with_key(std.crypto.SipKey.from_bytes([3u8; 16])))
+    defer std.sync.Shared.release_mutex<CookieJar>(move jar)
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock } {
+        let login_hdrs: ClientHeaders = ClientHeaders.new()
+        login_hdrs.append("Set-Cookie", "sid=abc; Secure; HttpOnly; Path=/")?
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Post, StubMatch.Exact { path: "/login" }, 200u16, move login_hdrs, []))
+        ClientStubCtrl.on_get("/me", 200u16, "ok")
+
+        provide { Client.Cookies(jar) } {
+            assert Client.execute(ClientRequest.post("https://example.test/login"))?.status == 200u16
+            assert Client.get("https://example.test/me")?.status == 200u16
+            assert Client.get("http://example.test/me")?.status == 200u16
+            assert Client.get("https://other.test/me")?.status == 200u16
+            let explicit: ClientRequest = ClientRequest.get("https://example.test/me").with_header("Cookie", "custom=1")?
+            assert Client.execute(explicit)?.status == 200u16
+        }
+        let sent: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert sent.len() == 5u64
+        assert sent[1u64].headers.get("Cookie") == .Some("sid=abc")
+        assert sent[2u64].headers.get("Cookie") is .None
+        assert sent[3u64].headers.get("Cookie") is .None
+        assert sent[4u64].headers.get("Cookie") == .Some("custom=1")
+        let count: u64 = std.sync.Shared.with_mutex<CookieJar, u64>(jar, |mut j: CookieJar| -> u64 { j.len() })
+        assert count == 1u64
+    }
+}
+
+priv layer SlowCloseClient(advance_ns: u64): Client needs { Client, MwClockCtl } {
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        Client.open(req)?
+    }
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        Client.close_body(move handle)?
+        MwClockCtl.advance(advance_ns)
+    }
+
+    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<ClientResponse, ClientError>> = []
+        for req in reqs {
+            let res: Result<ClientResponse, ClientError> = try {
+                let opened: OpenedResponse = Client.open(req)?
+                let (status, headers, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+                let body_out: Vec<u8> = []
+                let limit: u64 = req.max_response_bytes
+                let read_res: Result<(), ClientError> = try {
+                    loop {
+                        let have: u64 = body_out.len()
+                        let rem: u64 = limit - have
+                        let probe: u64 = if rem == std.u64.MAX { std.u64.MAX } else { rem + 1u64 }
+                        let ask: u64 = if probe < CLIENT_READ_CHUNK_BYTES { probe } else { CLIENT_READ_CHUNK_BYTES }
+                        let chunk: ClientBodyChunk = Client.read_body(mut body, ask)?
+                        let ClientBodyChunk { data, done } = move chunk
+                        defer std.crypto.Wipe.wipe_in_place(mut data)
+                        let n: u64 = data.len()
+                        if n > rem {
+                            let seen: u64 = if n > std.u64.MAX - have { std.u64.MAX } else { have + n }
+                            fail ClientError.Response {
+                                method: req.method,
+                                url: req.url.clone(),
+                                status,
+                                headers: headers.clone(),
+                                body: [],
+                                kind: ResponseError.BodyTooLarge { seen, max: limit },
+                            }
+                        }
+                        if n > 0u64 {
+                            body_out.push_bytes(data.view_of())
+                        }
+                        if done {
+                            break
+                        }
+                    }
+                    .Ok(())
+                } catch {
+                    err => .Err(err)
+                }
+                let close_res: Result<(), ClientError> = try Client.close_body(move body)
+                if close_res is .Ok(_) {
+                    MwClockCtl.advance(advance_ns)
+                }
+                match read_res {
+                    .Err(err) => {
+                        std.crypto.Wipe.wipe_in_place(mut body_out)
+                        fail err
+                    },
+                    .Ok(_) => (),
+                }
+                .Ok(ClientResponse {
+                    status,
+                    headers,
+                    body: move body_out,
+                    method: req.method,
+                    url: req.url.clone(),
+                })
+            } catch {
+                err => .Err(err)
+            }
+            out.push(res)
+        }
+        out
+    }
+}
+
+test "Client.Retry does not sleep past deadline when close_body blocks" {
+    provide {
+        Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient,
+        SlowCloseClient(60_000_000u64),
+    } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "late"), 0u64)
+        let cfg: RetryConfig = RetryConfig.backoff(BackoffOptions {
+            attempts: 3u64,
+            base_ms: 80u64,
+            max_delay_ms: 80u64,
+            deadline_ms: Option.Some(100u64),
+            jitter: false,
+        })
+        provide { Client.Retry(move cfg) } {
+            let res: ClientResponse = Client.get("https://example.test/slow-close")?
+            assert res.status == 200u16
+        }
+        // 80ms backoff minus 60ms spent in close_body => sleeps only 20ms (total 80ms < 100ms).
+        let sleeps: Vec<u64> = MwClockCtl.sleeps()
+        assert sleeps.len() == 1u64 && sleeps[0u64] == 20_000_000u64
+        // Plus 60ms when Client.get closes the winning 200 body => 140ms total.
+        assert MwClockCtl.now() == 140_000_000u64
+    }
+
+    // When close_body exhausts the remaining deadline budget, fail Timeout without sleeping.
+    provide {
+        Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient,
+        SlowCloseClient(120_000_000u64),
+    } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy"), 0u64)
+        let cfg: RetryConfig = RetryConfig.backoff(BackoffOptions {
+            attempts: 3u64,
+            base_ms: 80u64,
+            max_delay_ms: 80u64,
+            deadline_ms: Option.Some(100u64),
+            jitter: false,
+        })
+        provide { Client.Retry(move cfg) } {
+            let timed_out: bool = try {
+                let _ = Client.get("https://example.test/slow-close-expire")?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Total }, .. } => true,
+                    _ => false,
+                },
+            }
+            assert timed_out
+        }
+        assert MwClockCtl.sleeps().len() == 0u64
+    }
+}
+
+test "Client.Cookies and Client.Bearer cross-origin redirect stacking preserves origin isolation" {
+    let jar: std.sync.Shared<std.sync.Mutex<CookieJar>> =
+        std.sync.Shared.new_mutex<CookieJar>(CookieJar.with_key(std.crypto.SipKey.from_bytes([3u8; 16])))
+    defer std.sync.Shared.release_mutex<CookieJar>(move jar)
+
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock } {
+        let hop_hdrs: ClientHeaders = ClientHeaders.new()
+        hop_hdrs.set("Location", "https://b.test/landing")?
+        hop_hdrs.append("Set-Cookie", "origin=a; Path=/")?
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/go" }, 302u16, move hop_hdrs, []))
+        let end_hdrs: ClientHeaders = ClientHeaders.new()
+        end_hdrs.append("Set-Cookie", "origin=b; Path=/")?
+        ClientStubCtrl.add_route(StubRoute.ok(Method.Get, StubMatch.Exact { path: "/landing" }, 200u16, move end_hdrs, b"done".to_vec()))
+
+        provide { Client.Cookies(jar), Client.Redirects(RedirectConfig {}), Client.Bearer("secret-a") } {
+            let res: ClientResponse = Client.get("https://a.test/go")?
+            assert res.status == 200u16
+        }
+        let sent: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0u64].headers.get("Authorization") == .Some("Bearer secret-a")
+        // Cross-origin hop must not receive a.test's bearer token or a.test's cookie.
+        assert sent[1u64].headers.get("Authorization") is .None
+        assert sent[1u64].headers.get("Cookie") is .None
+        // Each host's Set-Cookie is attributed to its own origin.
+        std.sync.Shared.with_mutex<CookieJar, ()>(jar, |mut j: CookieJar| {
+            assert j.cookie_header("a.test", "/", true, 0i64) == .Some("origin=a")
+            assert j.cookie_header("b.test", "/", true, 0i64) == .Some("origin=b")
+        })
+    }
+}
+
+priv fn cl_layer_err(req: ClientRequest) -> Option<ClientError> needs { Client } {
+    try {
+        let _ = Client.execute(req)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+test "Client.Redirects normalizes errors escaping after a redirect hop" {
+    // Hop-0 POST Connect stays Connect, retryable, and leaves no open body.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.on_error(Method.Post, StubMatch.Exact { path: "/orders" }, RequestError.Connect { detail: "refused" })
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let .Some(err) = cl_layer_err(ClientRequest.post("https://example.test/orders")) else {
+                assert false
+                return
+            }
+            assert err.is_retryable()
+            assert err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/orders",
+                kind: RequestError.Connect { detail: "refused" },
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // POST -> 303 -> GET: Connect, Dns, and Timeout(Connect) demote under POST.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        provide { Client.Redirects(RedirectConfig {}) } {
+            mw_add_redirect_route(Method.Post, "https://example.test/orders", 303u16, "/orders/7")?
+            ClientStubCtrl.on_error(Method.Get, StubMatch.Exact { path: "/orders/7" }, RequestError.Connect { detail: "refused" })
+            let .Some(connect_err) = cl_layer_err(ClientRequest.post("https://example.test/orders")) else {
+                assert false
+                return
+            }
+            assert !connect_err.is_retryable()
+            assert connect_err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/orders/7",
+                kind: RequestError.Transport { detail: "refused" },
+            }
+
+            ClientStubCtrl.clear_routes()
+            mw_add_redirect_route(Method.Post, "https://example.test/orders", 303u16, "/orders/7")?
+            ClientStubCtrl.on_error(
+                Method.Get,
+                StubMatch.Exact { path: "/orders/7" },
+                RequestError.Dns { host: "next.test", detail: "nx" },
+            )
+            let .Some(dns_err) = cl_layer_err(ClientRequest.post("https://example.test/orders")) else {
+                assert false
+                return
+            }
+            assert !dns_err.is_retryable()
+            assert dns_err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/orders/7",
+                kind: RequestError.Transport { detail: "next.test: nx" },
+            }
+
+            ClientStubCtrl.clear_routes()
+            mw_add_redirect_route(Method.Post, "https://example.test/orders", 303u16, "/orders/7")?
+            ClientStubCtrl.on_error(
+                Method.Get,
+                StubMatch.Exact { path: "/orders/7" },
+                RequestError.Timeout { phase: TimeoutPhase.Connect },
+            )
+            let .Some(timeout_err) = cl_layer_err(ClientRequest.post("https://example.test/orders")) else {
+                assert false
+                return
+            }
+            assert !timeout_err.is_retryable()
+            assert timeout_err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/orders/7",
+                kind: RequestError.Timeout { phase: TimeoutPhase.Total },
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // POST -> 303 -> GET: Transport reports POST and is not retryable.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.test/orders", 303u16, "/orders/7")?
+        ClientStubCtrl.on_error(
+            Method.Get,
+            StubMatch.Exact { path: "/orders/7" },
+            RequestError.Transport { detail: "reset" },
+        )
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let .Some(err) = cl_layer_err(ClientRequest.post("https://example.test/orders")) else {
+                assert false
+                return
+            }
+            assert !err.is_retryable()
+            assert err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/orders/7",
+                kind: RequestError.Transport { detail: "reset" },
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+priv fn cl_add_body_err(
+    method: Method,
+    path: str,
+    status: u16,
+    move prefix: Vec<u8>,
+    move kind: RequestError,
+) needs { ClientStubCtrl } {
+    let route: StubRoute = StubRoute {
+        method: Option.Some(method),
+        matcher: StubMatch.Exact { path: path.clone() },
+        reply: StubReply.BodyErr {
+            status,
+            prefix: move prefix,
+            kind: move kind,
+        },
+    }
+    ClientStubCtrl.add_route(route)
+}
+
+priv layer ClCloseFailClient: Client needs { Client } {
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        Client.open(req)?
+    }
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        Client.close_body_quiet(move handle)
+        fail ClientError.Request {
+            method: Method.Get,
+            url: "https://example.test/final",
+            kind: RequestError.Connect { detail: "close-refused" },
+        }
+    }
+
+    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<ClientResponse, ClientError>> = []
+        for req in reqs {
+            // Reads the body to the end and closes it quietly, so the refused close never surfaces.
+            let res: Result<ClientResponse, ClientError> = try Client.execute(req)
+            out.push(move res)
+        }
+        out
+    }
+}
+
+priv layer ClReuseHandleClient: Client {
+    let cap: BodyMintCap = next_client_issuer()
+
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        if req.method is Method.Post && req.url == "https://example.test/start" {
+            let loc_res: Result<ClientHeaders, InvalidHeader> = try mw_headers_one("Location", "/final")
+            let hdrs: ClientHeaders = match loc_res {
+                .Ok(value) => value,
+                .Err(err) => fail ClientError.Request {
+                    method: Method.Post,
+                    url: req.url.clone(),
+                    kind: RequestError.InvalidHeader { err },
+                },
+            }
+            return OpenedResponse.new(303u16, move hdrs, BodyHandle.mint(cap, 0u32, 1u32))
+        }
+        if req.method is Method.Get && req.url == "https://example.test/final" {
+            return OpenedResponse.new(200u16, ClientHeaders.new(), BodyHandle.mint(cap, 0u32, 2u32))
+        }
+        if req.method is Method.Post && req.url == "https://example.test/keep" {
+            let loc_res: Result<ClientHeaders, InvalidHeader> = try mw_headers_one("Location", "/keep-final")
+            let hdrs: ClientHeaders = match loc_res {
+                .Ok(value) => value,
+                .Err(err) => fail ClientError.Request {
+                    method: Method.Post,
+                    url: req.url.clone(),
+                    kind: RequestError.InvalidHeader { err },
+                },
+            }
+            return OpenedResponse.new(303u16, move hdrs, BodyHandle.mint(cap, 1u32, 1u32))
+        }
+        if req.method is Method.Get && req.url == "https://example.test/keep-final" {
+            return OpenedResponse.new(200u16, ClientHeaders.new(), BodyHandle.mint(cap, 1u32, 1u32))
+        }
+        if req.method is Method.Post && req.url == "https://example.test/direct" {
+            return OpenedResponse.new(200u16, ClientHeaders.new(), BodyHandle.mint(cap, 0u32, 2u32))
+        }
+        fail ClientError.Request {
+            method: req.method,
+            url: req.url.clone(),
+            kind: RequestError.Transport { detail: "unexpected route" },
+        }
+    }
+
+    fn read_body(mut handle: BodyHandle, _max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        let _ = BodyHandle.parts(cap, handle)
+        fail ClientError.Request {
+            method: Method.Post,
+            url: "https://example.test/direct",
+            kind: RequestError.Connect { detail: "reuse-hop0" },
+        }
+    }
+
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        let _ = BodyHandle.unpack(cap, move handle)
+    }
+
+    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<ClientResponse, ClientError>> = []
+        for req in reqs {
+            let known: bool =
+                (req.method is Method.Post
+                    && (req.url == "https://example.test/start"
+                        || req.url == "https://example.test/keep"
+                        || req.url == "https://example.test/direct"))
+                || (req.method is Method.Get
+                    && (req.url == "https://example.test/final"
+                        || req.url == "https://example.test/keep-final"))
+            if known {
+                out.push(.Err(ClientError.Request {
+                    method: Method.Post,
+                    url: "https://example.test/direct",
+                    kind: RequestError.Connect { detail: "reuse-hop0" },
+                }))
+            } else {
+                out.push(.Err(ClientError.Request {
+                    method: req.method,
+                    url: req.url.clone(),
+                    kind: RequestError.Transport { detail: "unexpected route" },
+                }))
+            }
+        }
+        out
+    }
+}
+
+priv fn cl_redirect_ok_round() -> bool needs { http.Client } {
+    let open_res: Result<OpenedResponse, ClientError> =
+        try Client.open(ClientRequest.post("https://example.test/ok-redir"))
+    let opened: OpenedResponse = match open_res {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+    defer Client.close_body_quiet(move body)
+    if status != 200u16 { return false }
+    let chunk_res: Result<ClientBodyChunk, ClientError> = try Client.read_body(mut body, 8u64)
+    let chunk: ClientBodyChunk = match chunk_res {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    chunk.done && chunk.data == std.bytes.of_str("ok")
+}
+
+priv fn cl_redirect_err_round() -> bool needs { http.Client } {
+    let open_res: Result<OpenedResponse, ClientError> =
+        try Client.open(ClientRequest.post("https://example.test/err-redir"))
+    let opened: OpenedResponse = match open_res {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+    defer Client.close_body_quiet(move body)
+    if status != 200u16 { return false }
+    let err_opt: Option<ClientError> = try {
+        let _ = Client.read_body(mut body, 8u64)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    let .Some(err) = err_opt else { return false }
+    !err.is_retryable() && err is ClientError.Request {
+        method: Method.Post,
+        url: "https://example.test/err-final",
+        kind: RequestError.Transport { detail: "mid" },
+    }
+}
+
+priv fn cl_redirect_direct_round() -> bool needs { http.Client } {
+    let open_res: Result<OpenedResponse, ClientError> =
+        try Client.open(ClientRequest.get("https://example.test/hop0"))
+    let opened: OpenedResponse = match open_res {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+    defer Client.close_body_quiet(move body)
+    if status != 200u16 { return false }
+    let chunk_res: Result<ClientBodyChunk, ClientError> = try Client.read_body(mut body, 8u64)
+    let chunk: ClientBodyChunk = match chunk_res {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    chunk.done && chunk.data == std.bytes.of_str("direct")
+}
+
+priv fn cl_redirect_fork_worker(rounds: u64) -> bool needs { http.Client } {
+    for _ in 0u64..rounds {
+        if !cl_redirect_ok_round() { return false }
+        if !cl_redirect_err_round() { return false }
+        if !cl_redirect_direct_round() { return false }
+    }
+    true
+}
+
+priv fn cl_redirect_fork_workers(
+    count: u64,
+    rounds: u64,
+) -> bool needs { http.Client, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for _ in 0u64..count {
+            let t: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                cl_redirect_fork_worker(rounds)
+            }
+            tasks.push_linear(move t)
+        }
+        let all_ok: bool = true
+        Vec.drain_with<std.tasks.Task<bool, std.tasks.NoError>>(move tasks, |move t: std.tasks.Task<bool, std.tasks.NoError>| {
+            if !(std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false) {
+                all_ok = false
+            }
+        })
+        all_ok
+    }
+}
+
+test "Client.Redirects normalizes buffered body read failures after a redirect" {
+    // BodyRead keeps its kind under POST.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.test/orders", 303u16, "/orders/7")?
+        cl_add_body_err(Method.Get, "/orders/7", 200u16, [], RequestError.BodyRead { detail: "read-cut" })
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let .Some(err) = cl_layer_err(ClientRequest.post("https://example.test/orders")) else {
+                assert false
+                return
+            }
+            assert !err.is_retryable()
+            assert err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/orders/7",
+                kind: RequestError.BodyRead { detail: "read-cut" },
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // Connect read failure demotes to Transport under POST.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.test/orders", 303u16, "/orders/7")?
+        cl_add_body_err(Method.Get, "/orders/7", 200u16, [], RequestError.Connect { detail: "read-connect" })
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let .Some(err) = cl_layer_err(ClientRequest.post("https://example.test/orders")) else {
+                assert false
+                return
+            }
+            assert !err.is_retryable()
+            assert err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/orders/7",
+                kind: RequestError.Transport { detail: "read-connect" },
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Redirects normalizes streaming read failures after a redirect" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.test/orders", 303u16, "/orders/7")?
+        cl_add_body_err(
+            Method.Get,
+            "/orders/7",
+            200u16,
+            b"hi".to_vec(),
+            RequestError.Timeout { phase: TimeoutPhase.Connect },
+        )
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let opened: OpenedResponse = Client.open(ClientRequest.post("https://example.test/orders"))?
+            let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            defer Client.close_body_quiet(move body)
+            assert status == 200u16
+            let c1: ClientBodyChunk = Client.read_body(mut body, 8u64)?
+            assert c1.data == [104u8, 105u8]
+            let err_opt: Option<ClientError> = try {
+                let _ = Client.read_body(mut body, 8u64)?
+                Option.None
+            } catch {
+                err => Option.Some(err),
+            }
+            let .Some(err) = err_opt else {
+                assert false
+                return
+            }
+            assert !err.is_retryable()
+            assert err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/orders/7",
+                kind: RequestError.Timeout { phase: TimeoutPhase.Total },
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Redirects normalizes missing Location redirect body failures after a redirect" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.test/orders", 303u16, "/orders/7")?
+        cl_add_body_err(Method.Get, "/orders/7", 302u16, [], RequestError.BodyRead { detail: "no-loc-cut" })
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let .Some(err) = cl_layer_err(ClientRequest.post("https://example.test/orders")) else {
+                assert false
+                return
+            }
+            assert !err.is_retryable()
+            assert err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/orders/7",
+                kind: RequestError.BodyRead { detail: "no-loc-cut" },
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Redirects keeps hop-0 body read Connect errors retryable" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        cl_add_body_err(Method.Post, "/orders", 200u16, [], RequestError.Connect { detail: "hop0-cut" })
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let .Some(err) = cl_layer_err(ClientRequest.post("https://example.test/orders")) else {
+                assert false
+                return
+            }
+            assert err.is_retryable()
+            assert err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/orders",
+                kind: RequestError.Connect { detail: "hop0-cut" },
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Redirects normalizes close_body failures and tracks handles until close" {
+    // Post-redirect close failure normalizes to POST Transport and not retryable.
+    provide { Client.Stub(ClientStubConfig.empty()), ClCloseFailClient } {
+        mw_add_redirect_route(Method.Post, "https://example.test/orders", 303u16, "/final")?
+        ClientStubCtrl.on_get("/final", 200u16, "ok")
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let opened: OpenedResponse = Client.open(ClientRequest.post("https://example.test/orders"))?
+            let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            assert status == 200u16
+            let err_opt: Option<ClientError> = try {
+                Client.close_body(move body)?
+                Option.None
+            } catch {
+                err => Option.Some(err),
+            }
+            let .Some(err) = err_opt else {
+                assert false
+                return
+            }
+            assert !err.is_retryable()
+            assert err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/final",
+                kind: RequestError.Transport { detail: "close-refused" },
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // Hop-0 close failure stays Connect.
+    provide { Client.Stub(ClientStubConfig.empty()), ClCloseFailClient } {
+        ClientStubCtrl.on_post("/final", 200u16, "ok")
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let opened: OpenedResponse = Client.open(ClientRequest.post("https://example.test/final"))?
+            let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            assert status == 200u16
+            let err_opt: Option<ClientError> = try {
+                Client.close_body(move body)?
+                Option.None
+            } catch {
+                err => Option.Some(err),
+            }
+            let .Some(err) = err_opt else {
+                assert false
+                return
+            }
+            assert err is ClientError.Request {
+                kind: RequestError.Connect { detail: "close-refused" },
+                ..
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // Read errors keep the tracked entry until close_body consumes the handle.
+    provide { Client.Stub(ClientStubConfig.empty()), ClCloseFailClient } {
+        mw_add_redirect_route(Method.Post, "https://example.test/orders", 303u16, "/orders/7")?
+        cl_add_body_err(Method.Get, "/orders/7", 200u16, [], RequestError.Connect { detail: "cut" })
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let opened: OpenedResponse = Client.open(ClientRequest.post("https://example.test/orders"))?
+            let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            assert status == 200u16
+            let e1_opt: Option<ClientError> = try {
+                let _ = Client.read_body(mut body, 8u64)?
+                Option.None
+            } catch {
+                err => Option.Some(err),
+            }
+            match e1_opt {
+                .Some(err) => {
+                    assert !err.is_retryable()
+                    assert err is ClientError.Request {
+                        method: Method.Post,
+                        url: "https://example.test/orders/7",
+                        kind: RequestError.Transport { detail: "cut" },
+                    }
+                },
+                .None => assert false,
+            }
+            let e2_opt: Option<ClientError> = try {
+                let _ = Client.read_body(mut body, 8u64)?
+                Option.None
+            } catch {
+                err => Option.Some(err),
+            }
+            match e2_opt {
+                .Some(err) => {
+                    assert !err.is_retryable()
+                    assert err is ClientError.Request {
+                        method: Method.Post,
+                        url: "https://example.test/orders/7",
+                        kind: RequestError.Transport { detail: "cut" },
+                    }
+                },
+                .None => assert false,
+            }
+            let e3_opt: Option<ClientError> = try {
+                Client.close_body(move body)?
+                Option.None
+            } catch {
+                err => Option.Some(err),
+            }
+            match e3_opt {
+                .Some(err) => {
+                    assert !err.is_retryable()
+                    assert err is ClientError.Request {
+                        method: Method.Post,
+                        url: "https://example.test/final",
+                        kind: RequestError.Transport { detail: "close-refused" },
+                    }
+                },
+                .None => assert false,
+            }
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.Redirects restores original method on post-redirect non-transport errors" {
+    for bad in [MwBadHop.DuplicateLocation, MwBadHop.MaxRedirects, MwBadHop.Downgrade, MwBadHop.BadScheme] {
+        let cfg: RedirectConfig = if bad is MwBadHop.MaxRedirects {
+            RedirectConfig { max_redirects: 1u32 }
+        } else {
+            RedirectConfig {}
+        }
+        provide { Client.Stub(ClientStubConfig.empty()) } {
+            mw_add_bad_hop(bad)?
+            provide { Client.Redirects(cfg) } {
+                let .Some(err) = cl_layer_err(ClientRequest.post("https://example.com/orders")) else {
+                    assert false
+                    return
+                }
+                assert mw_bad_hop_ok(err, bad)
+            }
+            assert ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "Client.Redirects close_body evicts tracked handles for reused issuer, slot, and gen" {
+    provide { ClReuseHandleClient } {
+        provide { Client.Redirects(RedirectConfig {}) } {
+            let keep_opened: OpenedResponse = Client.open(ClientRequest.post("https://example.test/keep"))?
+            let (keep_status, _keep_hdrs, keep_body): (u16, ClientHeaders, BodyHandle) =
+                OpenedResponse.into_parts(move keep_opened)
+            defer Client.close_body_quiet(move keep_body)
+            assert keep_status == 200u16
+
+            let opened: OpenedResponse = Client.open(ClientRequest.post("https://example.test/start"))?
+            let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+            assert status == 200u16
+            Client.close_body(move body)?
+
+            let direct: OpenedResponse = Client.open(ClientRequest.post("https://example.test/direct"))?
+            let (direct_status, _direct_hdrs, direct_body): (u16, ClientHeaders, BodyHandle) =
+                OpenedResponse.into_parts(move direct)
+            defer Client.close_body_quiet(move direct_body)
+            assert direct_status == 200u16
+            let err_opt: Option<ClientError> = try {
+                let _ = Client.read_body(mut direct_body, 8u64)?
+                Option.None
+            } catch {
+                err => Option.Some(err),
+            }
+            let .Some(err) = err_opt else {
+                assert false
+                return
+            }
+            assert err.is_retryable()
+            assert err is ClientError.Request {
+                method: Method.Post,
+                url: "https://example.test/direct",
+                kind: RequestError.Connect { detail: "reuse-hop0" },
+            }
+        }
+    }
+}
+
+test "redirect body tracking count survives duplicate insert and double remove" {
+    let tracked = redirect_bodies_new()
+    defer redirect_bodies_drop(move tracked)
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let cap: BodyMintCap = next_client_issuer()
+    let handle: BodyHandle = BodyHandle.mint(cap, 0u32, 7u32)
+    let key1 = redirect_body_key(handle)
+    let _ = BodyHandle.unpack(cap, move handle)
+    let handle2: BodyHandle = BodyHandle.mint(cap, 2u32, 1u32)
+    let key2 = redirect_body_key(handle2)
+    let _ = BodyHandle.unpack(cap, move handle2)
+
+    redirect_bodies_insert(tracked, count, key2, Method.Get)
+    assert count.load(std.sync.Ordering.Acquire) == 1u64
+
+    redirect_bodies_insert(tracked, count, key1, Method.Post)
+    assert count.load(std.sync.Ordering.Acquire) == 2u64
+
+    redirect_bodies_insert(tracked, count, key1, Method.Put)
+    assert count.load(std.sync.Ordering.Acquire) == 2u64
+
+    let first: Option<Method> = redirect_bodies_remove(tracked, count, key1)
+    assert first is .Some(m) && m is Method.Put
+    assert count.load(std.sync.Ordering.Acquire) == 1u64
+
+    let second: Option<Method> = redirect_bodies_remove(tracked, count, key1)
+    assert second is .None
+    assert count.load(std.sync.Ordering.Acquire) == 1u64
+
+    let third: Option<Method> = redirect_bodies_remove(tracked, count, key2)
+    assert third is .Some(m) && m is Method.Get
+    assert count.load(std.sync.Ordering.Acquire) == 0u64
+
+    let fourth: Option<Method> = redirect_bodies_remove(tracked, count, key2)
+    assert fourth is .None
+    assert count.load(std.sync.Ordering.Acquire) == 0u64
+}
+
+test "Client.Redirects is shareable across PoolTasks fork workers" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.test/ok-redir", 303u16, "/ok-final")?
+        ClientStubCtrl.on_get("/ok-final", 200u16, "ok")
+        mw_add_redirect_route(Method.Post, "https://example.test/err-redir", 303u16, "/err-final")?
+        cl_add_body_err(Method.Get, "/err-final", 200u16, [], RequestError.Connect { detail: "mid" })
+        ClientStubCtrl.on_get("/hop0", 200u16, "direct")
+        provide { Client.Redirects(RedirectConfig {}) } {
+            assert cl_redirect_fork_workers(4u64, 4u64)
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}

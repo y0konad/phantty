@@ -1,0 +1,210 @@
+namespace ui.kit.odometer_tests
+
+test "a decimal carry moves three faces together; the next place enters only when needed" {
+    let o = ui.kit.Odometer.new(199, 4, 0.5)
+    assert o.set(200, false)
+    assert o.wheels[0].phase.to == 10.0 && o.wheels[1].phase.to == 10.0 && o.wheels[2].phase.to == 2.0
+    assert o.advance(1.0 / 60.0)
+    let first = o.wheels[0].faces()
+    assert first.first == 9 && first.second == 0 && first.fraction > 0.0
+    assert (o.wheels[2].faces().fraction - first.fraction).abs() < 0.00001
+    assert o.wheels[3].faces().reveal == 0.0
+    assert o.set(999, true) && o.set(1000, false)
+    assert o.advance(0.06) && o.wheels[3].faces().reveal == 0.0
+    assert o.advance(0.02) && o.wheels[3].faces().reveal > 0.0
+    assert !o.advance(1.0) && o.wheels[3].faces().first == 1
+    assert !o.set(10000, false) && o.label == "1000"
+    assert o.set(46, true) && !o.advance(0.016)
+    assert o.wheels[2].faces().reveal == 0.0 && o.label == "46"
+}
+
+test "a reversal holds both the last painted position and its velocity and crosses zero backwards" {
+    let o = ui.kit.Odometer.new(10, 2, 0.5)
+    assert o.set(19, false) && o.advance(0.012)
+    let before = o.wheels[0].phase
+    assert before.v > 0.0
+    assert o.set(18, false)
+    let after = o.wheels[0].phase
+    assert before.v == after.v && before.x == after.x && after.to == -2.0
+    assert o.advance(0.1)
+    let both = o.wheels[0].faces()
+    assert both.first == 8 || both.first == 9
+    assert both.second == (both.first + 1) % 10
+    assert !o.advance(1.0) && o.wheels[0].faces().first == 8
+}
+
+@budget(max_heap_allocs: 0)
+fn ramp(mut o: ui.kit.Odometer) {
+    for i: u64 in 0..88 {
+        let x = i.to_f32() / 87.0
+        let n = (4812.0 * x * x * (3.0 - 2.0 * x)).to_u64()
+        let _ = o.advance(1.0 / 60.0)
+        assert o.set(n, false)
+        for w in o.wheels {
+            let f = w.faces()
+            assert (w.phase.to - w.phase.x).abs() < 15.0
+            assert f.fraction >= 0.0 && f.fraction < 1.0 && f.first < 10 && f.second < 10
+            assert w.phase.v >= -0.005 && w.phase.v < 75.0
+        }
+    }
+    o.finish(0.26)
+    for _ in 0..16 { let _ = o.advance(1.0 / 60.0) }
+}
+
+test "the 87-interval ramp burst never blanks, adds laps, allocates, or creeps after settling at 4812" {
+    let o = ui.kit.Odometer.new(0, 4, 0.5)
+    let a = std.perf.heap_allocs()
+    ramp(mut o)
+    assert std.perf.heap_allocs() == a
+    assert o.label == "4812" && !o.advance(0.016)
+    let expected: [u64; 4] = [2, 1, 8, 4]
+    for i in 0..4 {
+        let w = o.wheels[i]
+        let f = w.faces()
+        assert f.first == expected[i] && f.fraction == 0.0 && f.reveal == 1.0 && w.phase.v == 0.0
+    }
+}
+
+struct Meter { number: ui.kit.Odometer }
+
+priv fn meter_draw(s: Meter, mut v: ui.View<u64>) {
+    ui.kit.rolling_number(mut v, "value", s.number, ui.kit.NumberType {
+        column: 18.0, height: 34.0, size: 23.0
+        color: ui.Color.srgb(240, 242, 239, 1.0), overlay: true
+    })
+}
+
+priv fn meter_on(mut s: Meter, move next: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    let _ = s.number.set(next, false)
+    let _ = s.number.advance(0.05)
+    cmds
+}
+
+test "fixed slots clip two fractional faces per moving digit and expose one semantic value" {
+    let model = Meter { number: ui.kit.Odometer.new(199, 4, 0.5) }
+    let w = ui.Scene.open<u64>(64, 72.0, 34.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(model, mut sh, ui.OutlineText {}, meter_draw)
+    assert sh.core.fb.runs.len() == 3
+    for r in sh.core.fb.runs { assert r.fade_y == 0.0 }
+    let rest = std.simd.f32x4.to_array(sh.core.fb.runs[0].rect)
+    assert rest[0] == 18.0
+    ui.dispatch_with(mut w, mut model, 200, meter_draw, meter_on)
+    let _ = w.step_with(model, mut sh, ui.OutlineText {}, meter_draw)
+    assert w.a11y.curr.nodes.len() == 1
+    assert sh.core.fb.runs.len() == 6
+    for i in 0..3 {
+        let run = sh.core.fb.runs[2 * i]
+        let other = sh.core.fb.runs[2 * i + 1]
+        let rect = std.simd.f32x4.to_array(run.rect)
+        let clip = std.simd.f32x4.to_array(run.clip)
+        assert rect[0] == (i + 1).to_f32() * 18.0 && clip[3] == 34.0 && clip[2] == 18.0
+        let a = std.simd.f32x2.to_array(run.shift)[1]
+        let b = std.simd.f32x2.to_array(other.shift)[1]
+        assert a < 0.0 && b > 0.0 && (b - a - 34.0).abs() < 0.0001
+        assert run.fade_y > 2.5 && run.loose == 0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn steady_update(mut o: ui.kit.Odometer, value: u64) -> bool {
+    o.update(value, 1.0 / 60.0, false)
+}
+
+test "Odometer.update advances with zero allocations when steady and snaps under reduced motion" {
+    let o = ui.kit.Odometer.new(42, 4, 0.5)
+    let allocs = std.perf.heap_allocs()
+    assert !steady_update(mut o, 42)
+    assert std.perf.heap_allocs() == allocs
+    assert o.label == "42"
+
+    assert o.update(123, 1.0 / 60.0, false)
+    assert o.label == "123" && o.target == 123
+    assert o.wheels[0].faces().fraction > 0.0
+
+    // Reduced motion snaps immediately and stops animating.
+    assert !o.update(7, 1.0 / 60.0, true)
+    assert o.label == "7" && o.target == 7
+    assert o.wheels[0].faces().first == 7 && o.wheels[0].faces().fraction == 0.0 && o.wheels[0].phase.v == 0.0
+    assert o.wheels[1].faces().reveal == 0.0 && o.wheels[2].faces().reveal == 0.0
+
+    // Overflowing the configured column count preserves the prior target and label.
+    assert !o.update(10000, 1.0 / 60.0, true)
+    assert o.label == "7" && o.target == 7
+}
+
+test "Odometer.with_spring advances on the exact spring without legacy duration scaling" {
+    let spring = ui.motion.Spring { duration: 0.30, bounce: 0.0 }
+    let o = ui.kit.Odometer.with_spring(0, 2, spring)
+    let ref = ui.motion.rest(0.0)
+    ui.motion.retarget(mut ref, 1.0)
+    let _ = o.set(1, false)
+    assert o.advance(1.0 / 60.0)
+    let _ = ui.motion.advance(mut ref, spring, 1.0 / 60.0, 0.0005)
+    assert o.wheels[0].phase.x == ref.x && o.wheels[0].phase.v == ref.v
+
+    let legacy = ui.kit.Odometer.new(0, 2, 0.30)
+    let _ = legacy.set(1, false)
+    assert legacy.advance(1.0 / 60.0)
+    assert (legacy.wheels[0].phase.x - ref.x).abs() > 0.001
+
+    let bouncy = ui.motion.Spring { duration: 0.30, bounce: 0.5 }
+    let bo = ui.kit.Odometer.with_spring(0, 2, bouncy)
+    let bref = ui.motion.rest(0.0)
+    ui.motion.retarget(mut bref, 1.0)
+    let _ = bo.set(1, false)
+    assert bo.advance(1.0 / 60.0)
+    let _ = ui.motion.advance(mut bref, bouncy, 1.0 / 60.0, 0.0005)
+    assert bo.wheels[0].phase.x == bref.x && bo.wheels[0].phase.v == bref.v
+    assert bo.wheels[0].phase.x != ref.x
+}
+
+test "Odometer.with_spring retargets bursts and keeps NaN or out-of-range bounce finite" {
+    let o = ui.kit.Odometer.with_spring(0, 4, ui.motion.Spring { duration: 0.30, bounce: 0.0 })
+    let burst: [u64; 5] = [1200u64, 4567u64, 89u64, 9001u64, 23u64]
+    for v in burst {
+        let _ = o.set(v, false)
+        let _ = o.advance(1.0 / 60.0)
+        for w in o.wheels {
+            assert std.f32.is_finite(w.phase.x) && std.f32.is_finite(w.phase.v) && std.f32.is_finite(w.phase.to)
+            let f = w.faces()
+            assert f.fraction >= 0.0 && f.fraction < 1.0 && f.first < 10 && f.second < 10
+        }
+    }
+    let nan: f32 = 0.0 / 0.0
+    let bounces: [f32; 3] = [nan, 5.0, -5.0]
+    for bounce in bounces {
+        let b = ui.kit.Odometer.with_spring(0, 4, ui.motion.Spring { duration: 0.30, bounce })
+        let values: [u64; 3] = [9876u64, 321u64, 6543u64]
+        for v in values {
+            let _ = b.set(v, false)
+            let _ = b.advance(1.0 / 30.0)
+            for w in b.wheels {
+                assert std.f32.is_finite(w.phase.x) && std.f32.is_finite(w.phase.v) && std.f32.is_finite(w.phase.to)
+                let f = w.faces()
+                assert f.fraction >= 0.0 && f.fraction < 1.0 && f.first < 10 && f.second < 10
+            }
+        }
+    }
+}
+
+test "NumberType.from_theme computes tabular dimensions and theme ink" {
+    let dark = ui.kit.NumberType.from_theme(.Dark, 20.0)
+    assert dark.size == 20.0 && dark.column == 20.0 * 0.72 && dark.height == 20.0 * 1.4
+    assert dark.color == ui.Theme.dark().text
+    assert !dark.overlay
+
+    let light = ui.kit.NumberType.from_theme(.Light, 16.0)
+    assert light.size == 16.0 && light.column == 16.0 * 0.72 && light.height == 16.0 * 1.4
+    assert light.color == ui.Theme.light().text
+    assert light.color != dark.color
+
+    let nan: f32 = 0.0 / 0.0
+    let inf: f32 = 1.0 / 0.0
+    let bad: [f32; 4] = [-10.0, -0.0, nan, inf]
+    for sz in bad {
+        let clamped = ui.kit.NumberType.from_theme(.Dark, sz)
+        assert clamped.column == 0.0 && clamped.height == 0.0 && clamped.size == 0.0
+    }
+}

@@ -1,0 +1,8 @@
+/// With http loaded, blood edit must refuse the final read of text: use_after_move.
+namespace http.refusals
+
+pub fn read_reply_body(body: str) -> u64 {
+    let text = body.concat("\n")
+    http.Response.text(200, move text)
+    text.len
+}

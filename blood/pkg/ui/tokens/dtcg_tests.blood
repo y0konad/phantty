@@ -1,0 +1,660 @@
+/// Pure `needs {}` tests for DTCG JSON parsing, tier/alias resolution, OKLCH -> sRGB conversion
+/// with chroma-bisection gamut mapping, `ThemeDraft` application, and deterministic `.blood` emit.
+namespace ui.tokens.dtcg_tests
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn chan_close(got: u32, want: u32, tol: u32) -> bool {
+    let dr = abs_diff_u32((got >> 24) & 255u32, (want >> 24) & 255u32)
+    let dg = abs_diff_u32((got >> 16) & 255u32, (want >> 16) & 255u32)
+    let db = abs_diff_u32((got >> 8) & 255u32, (want >> 8) & 255u32)
+    let da = abs_diff_u32(got & 255u32, want & 255u32)
+    dr <= tol && dg <= tol && db <= tol && da == 0u32
+}
+
+priv fn srgb_byte_to_lin(b: u32) -> f64 {
+    let c: f64 = b.to_f64() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn rgba8_to_oklch(rgba: u32) -> (f64, f64, f64) {
+    let r = srgb_byte_to_lin((rgba >> 24) & 255u32)
+    let g = srgb_byte_to_lin((rgba >> 16) & 255u32)
+    let b = srgb_byte_to_lin((rgba >> 8) & 255u32)
+    let l = std.f64.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = std.f64.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = std.f64.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    let ol = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+    let oa = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+    let ob = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    let c = std.f64.hypot(oa, ob)
+    let h = std.f64.rem_euclid(std.f64.atan2(ob, oa) * (180.0 / std.f64.PI), 360.0)
+    (ol, c, h)
+}
+
+priv fn must_oklch(l: f64, c: f64, h: f64, a: f64) -> u32 {
+    match ui.tokens.oklch_to_srgba8(l, c, h, a) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0u32
+        }
+    }
+}
+
+priv fn must_parse(src: str) -> ui.tokens.DtcgDoc {
+    match ui.tokens.parse_dtcg(src) {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            ui.tokens.DtcgDoc { tokens: [] }
+        }
+    }
+}
+
+priv fn must_resolve(src: str) -> ui.tokens.ResolvedTokens fails { ui.tokens.DtcgError } {
+    let doc = match ui.tokens.parse_dtcg(src) {
+        .Ok(d) => d
+        .Err(e) => fail e
+    }
+    match ui.tokens.resolve_dtcg(doc) {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+priv fn must_emit(resolved: ui.tokens.ResolvedTokens, ns: str) -> str {
+    match ui.tokens.emit_tokens_blood(resolved, ns) {
+        .Ok(code) => code
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "oklch_to_srgba8 converts reference black, white, alpha, and sRGB primaries" {
+    assert ui.tokens.oklch_to_srgba8(0.0, 0.0, 0.0, 1.0) == .Ok(0x0000_00ffu32)
+    assert ui.tokens.oklch_to_srgba8(1.0, 0.0, 0.0, 1.0) == .Ok(0xffff_ffffu32)
+    assert ui.tokens.oklch_to_srgba8(0.0, 0.4, 120.0, 0.5) == .Ok(0x0000_0080u32)
+    assert ui.tokens.oklch_to_srgba8(1.0, 0.4, 240.0, 0.5) == .Ok(0xffff_ff80u32)
+    assert ui.tokens.oklch_to_srgba8(0.5, 0.0, 0.0, 0.0) == .Ok(0x6363_6300u32)
+    assert ui.tokens.oklch_to_srgba8(0.5, 0.0, 0.0, 0.5) == .Ok(0x6363_6380u32)
+
+    // sRGB primary and secondary round-trips within +-1/255.
+    let red = must_oklch(0.6279553606, 0.2576833077, 29.2338851923, 1.0)
+    let green = must_oklch(0.8664396115, 0.2948272403, 142.4953388878, 1.0)
+    let blue = must_oklch(0.4520137184, 0.3132143717, 264.0520206381, 1.0)
+    let cyan = must_oklch(0.9053992301, 0.1545500111, 194.7689479320, 1.0)
+    let magenta = must_oklch(0.7016738559, 0.3224909648, 328.3634179235, 1.0)
+    let yellow = must_oklch(0.9679827203, 0.2110059077, 109.7692320765, 1.0)
+    assert chan_close(red, 0xff00_00ffu32, 1u32)
+    assert chan_close(green, 0x00ff_00ffu32, 1u32)
+    assert chan_close(blue, 0x0000_ffffu32, 1u32)
+    assert chan_close(cyan, 0x00ff_ffffu32, 1u32)
+    assert chan_close(magenta, 0xff00_ffffu32, 1u32)
+    assert chan_close(yellow, 0xffff_00ffu32, 1u32)
+
+    // Hue wrapping (negative and >360 degrees).
+    assert must_oklch(0.65, 0.15, -30.0, 1.0) == must_oklch(0.65, 0.15, 330.0, 1.0)
+    assert must_oklch(0.65, 0.15, 390.0, 1.0) == must_oklch(0.65, 0.15, 30.0, 1.0)
+}
+
+test "oklch_to_srgba8 gamut-maps high-chroma colors preserving hue and lightness" {
+    let mapped = must_oklch(0.7, 0.4, 150.0, 1.0)
+    assert chan_close(mapped, 0x00be_58ffu32, 1u32)
+    let (ol, oc, oh) = rgba8_to_oklch(mapped)
+    assert (ol - 0.7).abs() < 0.01
+    assert oc > 0.15 && oc < 0.25
+    assert (oh - 150.0).abs() < 1.0
+
+    // Extreme finite chroma clamps cleanly without overflowing or returning NaN.
+    let huge = must_oklch(0.7, 1.0e200, 150.0, 1.0)
+    assert huge == mapped
+}
+
+test "oklch_to_srgba8 rejects NaN, inf, and out-of-range inputs" {
+    let nan_v = std.f64.NAN
+    let inf_v = std.f64.INFINITY
+    let ninf_v = std.f64.NEG_INFINITY
+    assert ui.tokens.oklch_to_srgba8(nan_v, 0.0, 0.0, 1.0) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(0.5, nan_v, 0.0, 1.0) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(0.5, 0.1, nan_v, 1.0) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(0.5, 0.1, 0.0, nan_v) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(inf_v, 0.0, 0.0, 1.0) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(0.5, inf_v, 0.0, 1.0) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(0.5, 0.1, ninf_v, 1.0) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(0.5, 0.1, 0.0, inf_v) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(-0.001, 0.0, 0.0, 1.0) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(1.001, 0.0, 0.0, 1.0) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(0.5, -0.001, 0.0, 1.0) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(0.5, 0.0, 0.0, -0.001) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+    assert ui.tokens.oklch_to_srgba8(0.5, 0.0, 0.0, 1.001) is .Err(ui.tokens.DtcgError.InvalidColor { .. })
+}
+
+test "parse_dtcg supports hex, oklch CSS, DTCG color objects, dimensions, numbers, and fontFamily" {
+    let src = r##"{
+        "$description": "Root token file",
+        "primitive": {
+            "color": {
+                "$type": "color",
+                "$description": "Color ramp",
+                "rgb3": { "$value": "#f0a" },
+                "rgba4": { "$value": "#f0a8" },
+                "rgb6": { "$value": "#112233" },
+                "rgba8": { "$value": "#11223344" },
+                "ok_deg": { "$value": "oklch(0 0 0)" },
+                "ok_pct": { "$value": "OKLCH( 100%  0  180deg / 50% )" },
+                "ok_rad": { "$value": "oklch(0.65 0.15 3.141592653589793rad/0.5)" },
+                "ok_turn": { "$value": "oklch(0.65 0.15 0.5turn / 50%)" },
+                "obj_oklch": {
+                    "$value": { "colorSpace": "oklch", "components": [0.7, 0.4, 150], "alpha": 1.0, "hex": "#00be58" }
+                },
+                "obj_srgb": {
+                    "$value": { "colorSpace": "srgb", "components": [1.0, 0.0, 0.5], "alpha": 0.5 }
+                }
+            },
+            "dim": {
+                "$type": "dimension",
+                "px": { "$value": "12px" },
+                "pt": { "$value": "1.5pt" },
+                "rem": { "$value": "1.25rem" },
+                "dp": { "$value": "-4dp" },
+                "override_num": { "$type": "number", "$value": 1.5, "$description": "overrides inherited type" }
+            },
+            "num": {
+                "$type": "number",
+                "zero": { "$value": 0 },
+                "neg_zero": { "$value": -0.0 },
+                "pi": { "$value": 3.25 }
+            },
+            "font": {
+                "$type": "fontFamily",
+                "single": { "$value": "Inter" },
+                "stack": { "$value": ["JetBrains Mono", "monospace"] }
+            }
+        }
+    }"##
+    let r = must_resolve(src)?
+    assert r.color("primitive.color.rgb3") == .Some(0xff00_aaffu32)
+    assert r.color("primitive.color.rgba4") == .Some(0xff00_aa88u32)
+    assert r.color("primitive.color.rgb6") == .Some(0x1122_33ffu32)
+    assert r.color("primitive.color.rgba8") == .Some(0x1122_3344u32)
+    assert r.color("primitive.color.ok_deg") == .Some(0x0000_00ffu32)
+    assert r.color("primitive.color.ok_pct") == .Some(0xffff_ff80u32)
+    assert r.color("primitive.color.ok_rad") == r.color("primitive.color.ok_turn")
+    assert r.color("primitive.color.obj_oklch") == .Some(must_oklch(0.7, 0.4, 150.0, 1.0))
+    assert r.color("primitive.color.obj_srgb") == .Some(0xff00_8080u32)
+
+    assert r.dim("primitive.dim.px") == .Some(ui.tokens.Pt64 { raw: 768 })
+    assert r.dim("primitive.dim.pt") == .Some(ui.tokens.Pt64 { raw: 96 })
+    assert r.dim("primitive.dim.rem") == .Some(ui.tokens.Pt64 { raw: 1280 })
+    assert r.dim("primitive.dim.dp") == .Some(ui.tokens.Pt64 { raw: -256 })
+    assert r.number("primitive.dim.override_num") == .Some(1.5)
+    assert r.dim("primitive.dim.override_num").is_none()
+
+    assert r.number("primitive.num.zero") == .Some(0.0)
+    assert r.number("primitive.num.neg_zero") == .Some(0.0)
+    assert r.number("primitive.num.pi") == .Some(3.25)
+    assert r.font_family("primitive.font.single") is .Some(f1) && f1 == "Inter"
+    assert r.font_family("primitive.font.stack") is .Some(f2) && f2 == "JetBrains Mono"
+    assert r.color("primitive.missing").is_none()
+}
+
+test "resolve_dtcg resolves multi-hop aliases, flags primitive private, and enforces tiers" {
+    let src = r##"{
+        "primitive": {
+            "gray": { "$type": "color", "900": { "$value": "#111827" } },
+            "space": { "$type": "dimension", "md": { "$value": "12px" } }
+        },
+        "semantic": {
+            "surface": { "$type": "color", "base": { "$value": "{primitive.gray.900}" } },
+            "gap": { "$value": "{primitive.space.md}" }
+        },
+        "component": {
+            "card": {
+                "bg": { "$type": "color", "$value": "{semantic.surface.base}" },
+                "pad": { "$value": "{semantic.gap}" },
+                "border": { "$type": "dimension", "$value": "1px" }
+            }
+        }
+    }"##
+    let r = must_resolve(src)?
+    assert r.len() == 7
+    assert r.color("primitive.gray.900") == .Some(0x1118_27ffu32)
+    assert r.color("semantic.surface.base") == .Some(0x1118_27ffu32)
+    assert r.color("component.card.bg") == .Some(0x1118_27ffu32)
+    assert r.dim("semantic.gap") == .Some(ui.tokens.Pt64 { raw: 768 })
+    assert r.dim("component.card.pad") == .Some(ui.tokens.Pt64 { raw: 768 })
+    assert r.dim("component.card.border") == .Some(ui.tokens.Pt64 { raw: 64 })
+
+    assert r.get_view("primitive.gray.900") is .Some(pt) && pt.is_private && pt.tier == ui.tokens.DtcgTier.Primitive
+    assert r.get_view("semantic.surface.base") is .Some(st) && !st.is_private && st.tier == ui.tokens.DtcgTier.Semantic
+    assert r.get_view("component.card.bg") is .Some(ct) && !ct.is_private && ct.tier == ui.tokens.DtcgTier.Component
+}
+
+test "resolve_dtcg rejects semantic literals, missing aliases, type mismatches, cycles, and unknown tiers" {
+    let sem_lit = must_parse(r##"{
+        "semantic": { "bg": { "$type": "color", "$value": "#ffffff" } }
+    }"##)
+    assert ui.tokens.resolve_dtcg(sem_lit) is .Err(e1) && e1 == ui.tokens.DtcgError.SemanticLiteral { path: "semantic.bg" }
+
+    let sem_dim_lit = must_parse(r##"{
+        "semantic": { "pad": { "$type": "dimension", "$value": "8px" } }
+    }"##)
+    assert ui.tokens.resolve_dtcg(sem_dim_lit) is .Err(e2) && e2 == ui.tokens.DtcgError.SemanticLiteral { path: "semantic.pad" }
+
+    let missing = must_parse(r##"{
+        "semantic": { "bg": { "$type": "color", "$value": "{primitive.nope}" } }
+    }"##)
+    assert ui.tokens.resolve_dtcg(missing) is .Err(e3) && e3 == ui.tokens.DtcgError.MissingAlias { from: "semantic.bg", target: "primitive.nope" }
+
+    let mismatch = must_parse(r##"{
+        "primitive": { "sp": { "$type": "dimension", "$value": "8px" } },
+        "semantic": { "bg": { "$type": "color", "$value": "{primitive.sp}" } }
+    }"##)
+    assert ui.tokens.resolve_dtcg(mismatch) is .Err(e4) && e4 == ui.tokens.DtcgError.AliasTypeMismatch { from: "semantic.bg", target: "primitive.sp" }
+
+    let cycle = must_parse(r##"{
+        "semantic": {
+            "a": { "$value": "{semantic.b}" },
+            "b": { "$value": "{semantic.a}" }
+        }
+    }"##)
+    assert ui.tokens.resolve_dtcg(cycle) is .Err(ui.tokens.DtcgError.AliasCycle { .. })
+
+    let self_cycle = must_parse(r##"{
+        "semantic": { "a": { "$value": "{semantic.a}" } }
+    }"##)
+    assert ui.tokens.resolve_dtcg(self_cycle) is .Err(e5) && e5 == ui.tokens.DtcgError.AliasCycle { path: "semantic.a" }
+
+    let unknown_tier = must_parse(r##"{
+        "custom": { "x": { "$type": "number", "$value": 7 } }
+    }"##)
+    assert ui.tokens.resolve_dtcg(unknown_tier) is .Err(e6) && e6 == ui.tokens.DtcgError.UnknownTier { path: "custom.x" }
+    assert ui.tokens.resolve_dtcg_with(unknown_tier, ui.tokens.TierPolicy.AllowOther) is .Ok(custom_r)
+        && custom_r.number("custom.x") == .Some(7.0)
+}
+
+test "parse_dtcg rejects nesting depth past MAX_DTCG_DEPTH and malformed values" {
+    // Build depth 32 (allowed) and depth 33 (rejected).
+    let d32_open: str = ""
+    let d32_close: str = ""
+    for _ in 0..31 {
+        d32_open.push("{\"g\":")
+        d32_close.push("}")
+    }
+    let ok_src: str = "${d32_open}{\"leaf\":{\"\x24type\":\"color\",\"\x24value\":{\"colorSpace\":\"oklch\",\"components\":[0.5,0.1,120]}}}${d32_close}"
+    let ok_doc = must_parse(ok_src)
+    assert ok_doc.len() == 1
+
+    let bad_src: str = "{\"g\":${ok_src}}"
+    assert ui.tokens.parse_dtcg(bad_src) is .Err(ui.tokens.DtcgError.DepthExceeded { .. })
+
+    // Malformed / non-finite / overflow cases.
+    assert ui.tokens.parse_dtcg("[]") == .Err(ui.tokens.DtcgError.RootNotObject)
+    assert ui.tokens.parse_dtcg("{bad") is .Err(ui.tokens.DtcgError.InvalidJson { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"color","$value":"#12"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"color","$value":"oklch(NaN 0 0)"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"color","$value":"oklch(0.5 inf 0)"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"color","$value":"oklch(0.5 0 0 / )"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"dimension","$value":"1e30px"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"dimension","$value":"NaNpx"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"dimension","$value":"12"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"dimension","$value":"12 px"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"number","$value":1e400}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"color","$value":"{}"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"color","$value":"{a..b}"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$value":"#fff"}}}"##)
+        is .Err(ui.tokens.DtcgError.MissingType { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"bogus","$value":"x"}}}"##)
+        is .Err(ui.tokens.DtcgError.UnknownType { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"color","$value":"#fff","child":{"$value":"#000"}}}}"##)
+        is .Err(ui.tokens.DtcgError.MixedGroupAndToken { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"color","$value":"#fff","$bogus":1}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidKey { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a.b":{"$type":"color","$value":"#fff"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidKey { .. })
+}
+
+test "emit_tokens_blood is deterministic across shuffled key order, separates priv/pub, and rejects collisions" {
+    let src_a = r##"{
+        "primitive": {
+            "gray-900": { "$type": "color", "$value": "#111827" },
+            "space-md": { "$type": "dimension", "$value": "12px" },
+            "ratio": { "$type": "number", "$value": 1.5 },
+            "font-ui": { "$type": "fontFamily", "$value": "Inter \"Pro\" $v" }
+        },
+        "semantic": {
+            "bg": { "$type": "color", "$value": "{primitive.gray-900}" }
+        },
+        "component": {
+            "btn-pad": { "$type": "dimension", "$value": "{primitive.space-md}" }
+        }
+    }"##
+    let src_b = r##"{
+        "component": {
+            "btn-pad": { "$value": "{primitive.space-md}", "$type": "dimension" }
+        },
+        "semantic": {
+            "bg": { "$value": "{primitive.gray-900}", "$type": "color" }
+        },
+        "primitive": {
+            "font-ui": { "$value": "Inter \"Pro\" $v", "$type": "fontFamily" },
+            "ratio": { "$value": 1.5, "$type": "number" },
+            "space-md": { "$value": "12px", "$type": "dimension" },
+            "gray-900": { "$value": "#111827", "$type": "color" }
+        }
+    }"##
+    let ra = must_resolve(src_a)?
+    let rb = must_resolve(src_b)?
+    let out_a = must_emit(ra, "app.tokens")
+    let out_b = must_emit(rb, "app.tokens")
+    assert out_a == out_b
+    assert out_a.starts_with("/// Generated by ui_tokens.dtcg — do not edit by hand.\nnamespace app.tokens\n\n")
+    assert out_a.contains("priv const PRIMITIVE_GRAY_900: u32 = 0x111827ffu32\n")
+    assert out_a.contains("priv const PRIMITIVE_SPACE_MD: ui.tokens.Pt64 = ui.tokens.Pt64 { raw: 768i64 }\n")
+    assert out_a.contains("priv const PRIMITIVE_RATIO: f64 = 1.5\n")
+    assert out_a.contains(r##"priv const PRIMITIVE_FONT_UI: str = "Inter \"Pro\" $$v""##)
+    assert out_a.contains("pub const SEMANTIC_BG: u32 = 0x111827ffu32\n")
+    assert out_a.contains("pub const COMPONENT_BTN_PAD: ui.tokens.Pt64 = ui.tokens.Pt64 { raw: 768i64 }\n")
+
+    // Identifier collision: `primitive.a.b` vs `primitive.a-b` both sanitize to `PRIMITIVE_A_B`.
+    let collide = must_resolve(r##"{
+        "primitive": {
+            "a": { "b": { "$type": "color", "$value": "#000" } },
+            "a-b": { "$type": "color", "$value": "#fff" }
+        }
+    }"##)?
+    assert ui.tokens.emit_tokens_blood(collide, "app.tokens") == .Err(ui.tokens.DtcgError.IdentCollision {
+        ident: "PRIMITIVE_A_B",
+        first: "primitive.a-b",
+        second: "primitive.a.b",
+    })
+
+    // Invalid namespace strings are rejected.
+    assert ui.tokens.emit_tokens_blood(ra, "") is .Err(ui.tokens.DtcgError.InvalidNamespace { .. })
+    assert ui.tokens.emit_tokens_blood(ra, "a..b") is .Err(ui.tokens.DtcgError.InvalidNamespace { .. })
+    assert ui.tokens.emit_tokens_blood(ra, "1bad") is .Err(ui.tokens.DtcgError.InvalidNamespace { .. })
+    assert ui.tokens.emit_tokens_blood(ra, "a; evil") is .Err(ui.tokens.DtcgError.InvalidNamespace { .. })
+}
+
+test "apply_to_draft populates ThemeDraft atomically and bakes into ThemeTable" {
+    let r = must_resolve(r##"{
+        "primitive": {
+            "bg": { "$type": "color", "$value": "#101418" },
+            "fg": { "$type": "color", "$value": "#f4f6f8" },
+            "pad": { "$type": "dimension", "$value": "1rem" }
+        },
+        "semantic": {
+            "bg": { "$type": "color", "$value": "{primitive.bg}" },
+            "fg": { "$type": "color", "$value": "{primitive.fg}" },
+            "pad": { "$type": "dimension", "$value": "{primitive.pad}" }
+        }
+    }"##)?
+    let draft = ui.tokens.ThemeDraft.new(ui.tokens.ThemeKey.zero())
+    assert draft.set_face(ui.tokens.FontSlot.Ui, ui.tokens.FaceId { ix: 0 })
+    let colors: [ui.tokens.DtcgColorBinding; 2] = [
+        ui.tokens.DtcgColorBinding { path: "semantic.bg", tok: ui.tokens.TOK_SURFACE_BASE },
+        ui.tokens.DtcgColorBinding { path: "semantic.fg", tok: ui.tokens.TOK_INK_TEXT },
+    ]
+    let dims: [ui.tokens.DtcgDimBinding; 1] = [
+        ui.tokens.DtcgDimBinding { path: "semantic.pad", tok: ui.tokens.TOK_DIM_SPACE_LG },
+    ]
+    assert r.apply_to_draft(mut draft, colors, dims).is_ok()
+
+    // Failed apply leaves draft untouched.
+    let bad_colors: [ui.tokens.DtcgColorBinding; 1] = [
+        ui.tokens.DtcgColorBinding { path: "semantic.missing", tok: ui.tokens.TOK_INK_ACCENT },
+    ]
+    assert r.apply_to_draft(mut draft, bad_colors, []) is .Err(ui.tokens.DtcgError.MissingToken { .. })
+
+    let ns: [ui.tokens.TokNs; 0] = []
+    let checks: [ui.tokens.ContrastCheck; 1] = [
+        ui.tokens.ContrastCheck.aaa(ui.tokens.TOK_INK_TEXT, ui.tokens.TOK_SURFACE_BASE, ui.tokens.Surface.Canvas),
+    ]
+    let tbl = draft.bake(ns, checks)?
+    assert tbl.dim(ui.tokens.TOK_DIM_SPACE_LG) == .Some(ui.tokens.Pt64 { raw: 1024 })
+    assert tbl.color(ui.tokens.TOK_INK_TEXT, ui.tokens.Surface.Canvas)
+        == .Some(ui.tokens.pack_linear_premul_rgba8(0xf4f6_f8ffu32))
+}
+test "oklch_to_srgba8 matches built-in DARK_TONES and DARK_INKS tables within 1/255" {
+    for i in 0..5 {
+        let row = ui.tokens.DARK_TONES[i]
+        let got = must_oklch(row.l.to_f64(), row.c.to_f64(), row.h.to_f64(), 1.0)
+        assert chan_close(got, (row.rgb << 8) | 0xffu32, 1u32)
+    }
+    for i in 0..8 {
+        let row = ui.tokens.DARK_INKS[i]
+        let got = must_oklch(row.l.to_f64(), row.c.to_f64(), row.h.to_f64(), 1.0)
+        assert chan_close(got, (row.rgb << 8) | 0xffu32, 1u32)
+    }
+}
+
+test "parse_dtcg validates duplicate keys, root token, extreme depth, color objects, and fontFamily" {
+    // Root object cannot itself be a token.
+    assert ui.tokens.parse_dtcg(r##"{"$type":"color","$value":"#fff"}"##)
+        is .Err(ui.tokens.DtcgError.InvalidKey { .. })
+
+    // Duplicate token key and duplicate metadata key.
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"color","$value":"#fff"},"a":{"$type":"color","$value":"#000"}}}"##)
+        is .Err(ui.tokens.DtcgError.DuplicateToken { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"a":{"$type":"color","$type":"color","$value":"#fff"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidKey { .. })
+
+    // Duplicate key past the 16-entry linear scan threshold.
+    let wide: str = "{\"primitive\":{\"$$type\":\"number\""
+    for i in 0..20 {
+        wide.push(",\"k")
+        std.text.push_u64(mut wide, i)
+        wide.push("\":{\"")
+        wide.push(r"$value")
+        wide.push("\":")
+        std.text.push_u64(mut wide, i)
+        wide.push("}")
+    }
+    let wide_ok = "${wide}}}"
+    assert must_parse(wide_ok).len() == 20
+    let wide_dup: str = "${wide},\"k5\":{\"$$value\":99}}}"
+    assert ui.tokens.parse_dtcg(wide_dup) is .Err(ui.tokens.DtcgError.DuplicateToken { .. })
+
+    // Extreme JSON nesting (past JSON decode slack) reports DepthExceeded.
+    let deep_open: str = ""
+    let deep_close: str = ""
+    for _ in 0..80 {
+        deep_open.push("{\"a\":")
+        deep_close.push("}")
+    }
+    assert ui.tokens.parse_dtcg("${deep_open}{}${deep_close}")
+        is .Err(ui.tokens.DtcgError.DepthExceeded { .. })
+
+    // DTCG color object validation and default alpha.
+    let def_alpha = must_resolve(r##"{"primitive":{"c":{"$type":"color","$value":{"colorSpace":"srgb","components":[0.0,1.0,0.0]}}}}"##)?
+    assert def_alpha.color("primitive.c") == .Some(0x00ff_00ffu32)
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":{"components":[0,0,0]}}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":{"colorSpace":"srgb"}}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":{"colorSpace":"display-p3","components":[0,0,0]}}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":{"colorSpace":"srgb","components":[1.5,0,0]}}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":{"colorSpace":"srgb","components":[0,0]}}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":{"colorSpace":"srgb","components":[0,0,0],"alpha":1.5}}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":{"colorSpace":"srgb","components":[0,0,0],"extra":1}}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+
+    // oklch() syntax and bounds edge cases.
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":"oklch(0.5, 0.1, 120)"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":"oklch(0.5 0.1 120grad)"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":"oklch(0.5 0.1 120 / 0.5 / 0.5)"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":"oklch(0.5 0.1 120 / 101%)"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":"oklch(0.5 0.1 1e308rad)"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"c":{"$type":"color","$value":"oklch(50% -0.1 120)"}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+
+    // fontFamily validation.
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"f":{"$type":"fontFamily","$value":""}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"f":{"$type":"fontFamily","$value":[]}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"f":{"$type":"fontFamily","$value":["Inter",123]}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"f":{"$type":"fontFamily","$value":["Inter",""]}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+    assert ui.tokens.parse_dtcg(r##"{"primitive":{"f":{"$type":"fontFamily","$value":42}}}"##)
+        is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+}
+
+@derive(Copy)
+priv enum ChainOrder { Forward, Reverse }
+
+priv fn alias_chain_doc(hops: u64, order: ChainOrder) -> ui.tokens.DtcgDoc {
+    let tokens: Vec<ui.tokens.DtcgToken> = []
+    for k in 0..=hops {
+        let i: u64 = match order { ChainOrder.Forward => k, ChainOrder.Reverse => hops - k }
+        let path: str = if i == 0 {
+            "primitive.base"
+        } else {
+            let s: str = "semantic.n"
+            std.text.push_u64(mut s, i)
+            s
+        }
+        let val: ui.tokens.DtcgValue = if i == 0 {
+            ui.tokens.DtcgValue.Number(42.0)
+        } else {
+            let tgt: str = if i == 1 {
+                "primitive.base"
+            } else {
+                let s: str = "semantic.n"
+                std.text.push_u64(mut s, i - 1)
+                s
+            }
+            ui.tokens.DtcgValue.Alias { target: move tgt }
+        }
+        tokens.push(ui.tokens.DtcgToken { path: move path, declared_type: .None, value: move val })
+    }
+    ui.tokens.DtcgDoc { tokens: move tokens }
+}
+
+test "resolve_dtcg enforces order-independent MAX_ALIAS_HOPS, transitive type check, and non-finite numbers" {
+    assert ui.tokens.resolve_dtcg(alias_chain_doc(ui.tokens.MAX_ALIAS_HOPS, ChainOrder.Forward)) is .Ok(r_fwd)
+        && r_fwd.number("semantic.n128") == .Some(42.0)
+    assert ui.tokens.resolve_dtcg(alias_chain_doc(ui.tokens.MAX_ALIAS_HOPS, ChainOrder.Reverse)) is .Ok(r_rev)
+        && r_rev.number("semantic.n128") == .Some(42.0)
+    assert ui.tokens.resolve_dtcg(alias_chain_doc(ui.tokens.MAX_ALIAS_HOPS + 1, ChainOrder.Forward))
+        is .Err(ui.tokens.DtcgError.AliasCycle { .. })
+    assert ui.tokens.resolve_dtcg(alias_chain_doc(ui.tokens.MAX_ALIAS_HOPS + 1, ChainOrder.Reverse))
+        is .Err(ui.tokens.DtcgError.AliasCycle { .. })
+
+    // Transitive alias type mismatch via an untyped intermediate token.
+    let trans = must_parse(r##"{
+        "primitive": { "c": { "$type": "color", "$value": "#ff0000" } },
+        "semantic": {
+            "mid": { "$value": "{primitive.c}" },
+            "bad": { "$type": "dimension", "$value": "{semantic.mid}" }
+        }
+    }"##)
+    assert ui.tokens.resolve_dtcg(trans) is .Err(te)
+        && te == ui.tokens.DtcgError.AliasTypeMismatch { from: "semantic.bad", target: "semantic.mid" }
+
+    // Manually constructed non-finite Number is rejected.
+    let bad_nan = ui.tokens.DtcgDoc {
+        tokens: [ui.tokens.DtcgToken {
+            path: "primitive.x",
+            declared_type: .Some(ui.tokens.DtcgType.Number),
+            value: ui.tokens.DtcgValue.Number(std.f64.NAN),
+        }],
+    }
+    assert ui.tokens.resolve_dtcg(bad_nan) is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+}
+
+test "emit_tokens_blood escapes strings, preserves UTF-8, handles leading digits, and catches case collisions" {
+    let r = must_resolve(r##"{
+        "primitive": {
+            "esc": { "$type": "fontFamily", "$value": "A\\B\nC\tD\rE\u0000F\u0001 日本語" }
+        }
+    }"##)?
+    let code = must_emit(r, "ui_tokens")
+    assert code.contains(r##"priv const PRIMITIVE_ESC: str = "A\\B\nC\tD\rE\0F\x01 日本語""##)
+
+    let empty = must_resolve("{}")?
+    assert must_emit(empty, "my.tokens")
+        == "/// Generated by ui_tokens.dtcg — do not edit by hand.\nnamespace my.tokens\n"
+
+    let custom_doc = must_parse(r##"{"2xl":{"$type":"number","$value":2}}"##)
+    assert ui.tokens.resolve_dtcg_with(custom_doc, ui.tokens.TierPolicy.AllowOther) is .Ok(cr)
+        && must_emit(cr, "my.tokens").contains("pub const _2XL: f64 = 2.0\n")
+
+    let case_col = must_resolve(r##"{
+        "primitive": {
+            "foo": { "$type": "number", "$value": 1 },
+            "FOO": { "$type": "number", "$value": 2 }
+        }
+    }"##)?
+    assert ui.tokens.emit_tokens_blood(case_col, "my.tokens") is .Err(ui.tokens.DtcgError.IdentCollision { .. })
+}
+
+test "apply_to_draft rejects wrong type, out-of-range slot, and i32 overflow without mutating draft" {
+    let r = must_resolve(r##"{
+        "primitive": {
+            "bg": { "$type": "color", "$value": "#112233" },
+            "pad": { "$type": "dimension", "$value": "8px" },
+            "huge": { "$type": "dimension", "$value": "50000000px" }
+        },
+        "semantic": {
+            "bg": { "$type": "color", "$value": "{primitive.bg}" },
+            "pad": { "$type": "dimension", "$value": "{primitive.pad}" },
+            "huge": { "$type": "dimension", "$value": "{primitive.huge}" }
+        }
+    }"##)?
+    let draft = ui.tokens.ThemeDraft.new(ui.tokens.ThemeKey.zero())
+    assert draft.set_face(ui.tokens.FontSlot.Ui, ui.tokens.FaceId { ix: 0 })
+    assert draft.set_color_rgba(ui.tokens.TOK_SURFACE_BASE, 0x0000_00ffu32)
+
+    // First binding is valid, second is wrong type -> draft must remain untouched.
+    let mixed_colors: [ui.tokens.DtcgColorBinding; 2] = [
+        ui.tokens.DtcgColorBinding { path: "semantic.bg", tok: ui.tokens.TOK_SURFACE_BASE },
+        ui.tokens.DtcgColorBinding { path: "semantic.pad", tok: ui.tokens.TOK_INK_TEXT },
+    ]
+    assert r.apply_to_draft(mut draft, mixed_colors, []) is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+
+    let oob_color: [ui.tokens.DtcgColorBinding; 1] = [
+        ui.tokens.DtcgColorBinding { path: "semantic.bg", tok: ui.tokens.TokColor { ix: 512 } },
+    ]
+    assert r.apply_to_draft(mut draft, oob_color, []) is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+
+    let oob_dim: [ui.tokens.DtcgDimBinding; 1] = [
+        ui.tokens.DtcgDimBinding { path: "semantic.pad", tok: ui.tokens.TokDim { ix: 128 } },
+    ]
+    assert r.apply_to_draft(mut draft, [], oob_dim) is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+
+    let huge_dim: [ui.tokens.DtcgDimBinding; 1] = [
+        ui.tokens.DtcgDimBinding { path: "semantic.huge", tok: ui.tokens.TOK_DIM_SPACE_SM },
+    ]
+    assert r.apply_to_draft(mut draft, [], huge_dim) is .Err(ui.tokens.DtcgError.InvalidValue { .. })
+
+    // Verify original color stayed 0x0000_00ff (was not mutated by failed mixed_colors).
+    let tbl = draft.bake([], [])?
+    assert tbl.raw_color(ui.tokens.TOK_SURFACE_BASE) == .Some(0x0000_00ffu32)
+}

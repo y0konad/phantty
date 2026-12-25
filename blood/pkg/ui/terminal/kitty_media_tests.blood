@@ -1,0 +1,1714 @@
+/// Pure unit tests for Kitty graphics snapshot resolution, GPU texture sync planning, PNG decode
+/// caching, custom-glyph LRU capping, and animation deadline tracking (`namespace ui.terminal`).
+namespace ui.terminal
+
+priv const kmt_TRIANGLE_GLYF_B64: str = "AAEAZABkA4QDhAACAAABAQEB9P5wAyADhPzgAAA="
+
+priv fn kmt_metrics(cw: f32, ch: f32, scale: f32) -> CellMetrics {
+    CellMetrics {
+        cell_w: cw,
+        cell_h: ch,
+        ascent: ch * 0.75,
+        descent: ch * 0.25,
+        pad_x: 0.0,
+        pad_y: 0.0,
+        scale_factor: scale,
+    }
+}
+
+priv fn kmt_approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+priv fn kmt_feed_kitty_ctrl(mut term: vt.Terminal, ctrl: str) {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctrl.len() + 6u64)
+    buf.push_str("\x1b_G")
+    buf.push_str(ctrl)
+    buf.push_str("\x1b\\")
+    term.feed(buf.view_of())
+}
+
+priv fn kmt_feed_kitty_raw(mut term: vt.Terminal, ctrl: str, raw: [u8]) {
+    let b64: str = std.enc.base64_str(raw, std.enc.Base64.Standard)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctrl.len() + b64.len() + 7u64)
+    buf.push_str("\x1b_G")
+    buf.push_str(ctrl)
+    buf.push_byte(';')
+    buf.push_str(b64)
+    buf.push_str("\x1b\\")
+    term.feed(buf.view_of())
+}
+
+priv fn kmt_feed_glyph_apc(mut term: vt.Terminal, body: str) {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 10u64)
+    buf.push_str("\x1b_25a1;")
+    buf.push_str(body)
+    buf.push_str("\x1b\\")
+    term.feed(buf.view_of())
+}
+
+priv fn kmt_solid_rgba(pixels: u64, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(pixels * 4u64)
+    let i: u64 = 0u64
+    while i < pixels {
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+        out.push_byte(a)
+        i += 1u64
+    }
+    out
+}
+
+priv fn kmt_unwrap_u64(v: Option<u64>) -> u64 {
+    match v {
+        .Some(x) => x,
+        .None => {
+            assert false
+            0u64
+        },
+    }
+}
+
+priv fn kmt_encode_png(w: u32, h: u32, move pixels: Vec<u8>) -> Vec<u8> {
+    let img: image.Image = image.Image { w, h, pixels: move pixels }
+    let res: Option<Vec<u8>> = try {
+        .Some(image.png_encode(img)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+    match move res {
+        .Some(encoded) => encoded,
+        .None => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+priv fn kmt_commit_fake(
+    mut cache: MediaCache,
+    move ops: Vec<MediaGpuOp>,
+    mut next_id: u32,
+) -> (u64, u64, u64) {
+    let uploads: u64 = 0u64
+    let replaces: u64 = 0u64
+    let releases: u64 = 0u64
+    let results: Vec<MediaUploadResult> = Vec.new<MediaUploadResult>()
+    for op in move ops {
+        match move op {
+            .Upload { slot_key, .. } => {
+                let id: ui.ImageId = ui.ImageId { raw: next_id }
+                next_id += 1u32
+                results.push(MediaUploadResult { slot_key, image_id: id })
+                uploads += 1u64
+            },
+            .Replace { slot_key, image_id, .. } => {
+                results.push(MediaUploadResult { slot_key, image_id })
+                replaces += 1u64
+            },
+            .Release { .. } => {
+                releases += 1u64
+            },
+        }
+    }
+    commit_media_sync(mut cache, results.view_of())
+    (uploads, replaces, releases)
+}
+
+priv fn kmt_find_draw_by_image(snap: MediaSnapshot, image_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < snap.draws.len() {
+        if snap.draws[i].tex_key.id == image_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn kmt_find_draw_by_placement(snap: MediaSnapshot, image_id: u32, placement_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < snap.draws.len() {
+        if snap.draws[i].key_a == image_id && snap.draws[i].key_b == placement_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn kmt_op_rgba_eq(op: MediaGpuOp, expected: [u8]) -> bool {
+    match op {
+        .Upload { rgba, .. } => std.bytes.eq(rgba.view_of(), expected),
+        .Replace { rgba, .. } => std.bytes.eq(rgba.view_of(), expected),
+        .Release { .. } => false,
+    }
+}
+
+priv fn kmt_image_frame(term: vt.Terminal, image_id: u32) -> u32 {
+    match term.sink.kitty.get_image(image_id) {
+        .Some(idx) => term.sink.kitty.images[idx].current_frame,
+        .None => 0u32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kmt_idle_zero_alloc(mut term: vt.Terminal) -> bool {
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let cache: MediaCache = MediaCache.new()
+    let tr: KittyAnimTracker = KittyAnimTracker.new()
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    let no_glyphs: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let m: CellMetrics = kmt_metrics(10.0, 20.0, 1.0)
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 10u64, 40u64, m, mut snap)
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops)
+    let (changed, dl): (bool, Option<u64>) = tr.step(mut term, 1_000_000u64)
+    snap.draws.len() == 0u64
+        && !snap.needs_sync
+        && ops.len() == 0u64
+        && cache.len() == 0u64
+        && cache.has_all_kitty(snap)
+        && !changed
+        && dl is .None
+        && tr.next_deadline_ns() is .None
+}
+
+test "empty snapshot cache and anim tracker stay zero-alloc and idle" {
+    assert KM_MAX_KITTY_SLOTS == 176u64
+    assert KM_MAX_GLYPH_SLOTS == 48u64
+    assert KM_MAX_PNG_CACHE_BYTES == 16u64 * 1024u64 * 1024u64
+    assert KM_MAX_IMAGE_PIXELS == 16u64 * 1024u64 * 1024u64
+    assert KITTY_PLACEHOLDER_CP == 0x10EEEEu32
+
+    let term: vt.Terminal = vt.Terminal.new(10u64, 40u64)
+    assert kmt_idle_zero_alloc(mut term)
+}
+
+test "decode_kitty_frame_rgba decodes RGBA, RGB alpha-255, PNG, extra frames, and rejects invalid" {
+    let term: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+
+    // 2x1 RGBA (image 1).
+    let rgba_raw: Vec<u8> = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+    kmt_feed_kitty_raw(mut term, "a=t,i=1,f=32,s=2,v=1,q=2", rgba_raw.view_of())
+    let f2_raw: Vec<u8> = [99u8, 88u8, 77u8, 66u8, 55u8, 44u8, 33u8, 22u8]
+    kmt_feed_kitty_raw(mut term, "a=f,i=1,f=32,s=2,v=1,z=50,q=2", f2_raw.view_of())
+
+    // 2x1 RGB (image 2).
+    let rgb_raw: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    kmt_feed_kitty_raw(mut term, "a=t,i=2,f=24,s=2,v=1,q=2", rgb_raw.view_of())
+
+    // 2x2 PNG (image 3).
+    let png_px: Vec<u8> = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 128u8,
+        0u8, 0u8, 255u8, 64u8,
+        12u8, 34u8, 56u8, 200u8,
+    ]
+    let png_bytes: Vec<u8> = kmt_encode_png(2u32, 2u32, move png_px)
+    kmt_feed_kitty_raw(mut term, "a=t,i=3,f=100,q=2", png_bytes.view_of())
+
+    let d1: Option<(u32, u32, Vec<u8>)> = decode_kitty_frame_rgba(term, 1u32, 1u32)
+    match move d1 {
+        .Some(tup) => {
+            let (w, h, px): (u32, u32, Vec<u8>) = move tup
+            assert w == 2u32 && h == 1u32
+            assert std.bytes.eq(px.view_of(), [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8])
+        },
+        .None => assert false,
+    }
+
+    let d1_f2: Option<(u32, u32, Vec<u8>)> = decode_kitty_frame_rgba(term, 1u32, 2u32)
+    match move d1_f2 {
+        .Some(tup) => {
+            let (w, h, px): (u32, u32, Vec<u8>) = move tup
+            assert w == 2u32 && h == 1u32
+            assert std.bytes.eq(px.view_of(), [99u8, 88u8, 77u8, 66u8, 55u8, 44u8, 33u8, 22u8])
+        },
+        .None => assert false,
+    }
+
+    let d2: Option<(u32, u32, Vec<u8>)> = decode_kitty_frame_rgba(term, 2u32, 1u32)
+    match move d2 {
+        .Some(tup) => {
+            let (w, h, px): (u32, u32, Vec<u8>) = move tup
+            assert w == 2u32 && h == 1u32
+            assert std.bytes.eq(px.view_of(), [1u8, 2u8, 3u8, 255u8, 4u8, 5u8, 6u8, 255u8])
+        },
+        .None => assert false,
+    }
+
+    let d3: Option<(u32, u32, Vec<u8>)> = decode_kitty_frame_rgba(term, 3u32, 1u32)
+    match move d3 {
+        .Some(tup) => {
+            let (w, h, px): (u32, u32, Vec<u8>) = move tup
+            assert w == 2u32 && h == 2u32
+            assert std.bytes.eq(px.view_of(), [
+                255u8, 0u8, 0u8, 255u8,
+                0u8, 255u8, 0u8, 128u8,
+                0u8, 0u8, 255u8, 64u8,
+                12u8, 34u8, 56u8, 200u8,
+            ])
+        },
+        .None => assert false,
+    }
+
+    assert decode_kitty_frame_rgba(term, 999u32, 1u32) is .None
+    assert decode_kitty_frame_rgba(term, 1u32, 0u32) is .None
+    assert decode_kitty_frame_rgba(term, 1u32, 3u32) is .None
+    assert decode_kitty_frame_rgba(term, 2u32, 2u32) is .None
+}
+
+test "crop_rgba_rect handles full image, sub-rect, clamped bounds, and invalid dims" {
+    let buf: Vec<u8> = Vec.with_capacity_u8(4u64 * 3u64 * 4u64)
+    let y: u8 = 0u8
+    while y < 3u8 {
+        let x: u8 = 0u8
+        while x < 4u8 {
+            buf.push_byte(x)
+            buf.push_byte(y)
+            buf.push_byte(x + y)
+            buf.push_byte(200u8)
+            x += 1u8
+        }
+        y += 1u8
+    }
+
+    let full: Option<Vec<u8>> = crop_rgba_rect(buf.view_of(), 4u32, 3u32, 0u32, 0u32, 4u32, 3u32)
+    match move full {
+        .Some(px) => assert std.bytes.eq(px.view_of(), buf.view_of()),
+        .None => assert false,
+    }
+
+    let sub: Option<Vec<u8>> = crop_rgba_rect(buf.view_of(), 4u32, 3u32, 1u32, 1u32, 2u32, 2u32)
+    match move sub {
+        .Some(px) => assert std.bytes.eq(px.view_of(), [
+            1u8, 1u8, 2u8, 200u8,
+            2u8, 1u8, 3u8, 200u8,
+            1u8, 2u8, 3u8, 200u8,
+            2u8, 2u8, 4u8, 200u8,
+        ]),
+        .None => assert false,
+    }
+
+    let clamped: Option<Vec<u8>> = crop_rgba_rect(buf.view_of(), 4u32, 3u32, 2u32, 1u32, 10u32, 10u32)
+    match move clamped {
+        .Some(px) => assert std.bytes.eq(px.view_of(), [
+            2u8, 1u8, 3u8, 200u8,
+            3u8, 1u8, 4u8, 200u8,
+            2u8, 2u8, 4u8, 200u8,
+            3u8, 2u8, 5u8, 200u8,
+        ]),
+        .None => assert false,
+    }
+
+    assert crop_rgba_rect(buf.view_of(), 4u32, 3u32, 4u32, 0u32, 1u32, 1u32) is .None
+    assert crop_rgba_rect(buf.view_of(), 4u32, 3u32, 0u32, 3u32, 1u32, 1u32) is .None
+    assert crop_rgba_rect(buf.view_of(), 4u32, 3u32, 0u32, 0u32, 0u32, 1u32) is .None
+    assert crop_rgba_rect(buf.view_of(), 4u32, 3u32, 0u32, 0u32, 1u32, 0u32) is .None
+    assert crop_rgba_rect(buf.view_of(), 0u32, 3u32, 0u32, 0u32, 1u32, 1u32) is .None
+    assert crop_rgba_rect(buf.view_of(), 4u32, 0u32, 0u32, 0u32, 1u32, 1u32) is .None
+    assert crop_rgba_rect(buf.view_of()[0u64..10u64], 4u32, 3u32, 0u32, 0u32, 1u32, 1u32) is .None
+}
+
+test "resolve_kitty_snapshot clips scrollback, drops off-screen, and isolates alt screen" {
+    let term: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    let m: CellMetrics = kmt_metrics(10.0, 20.0, 1.0)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+
+    // Move cursor to row 0, col 2 (1-based: 1;3) and place a 4x4 image spanning 2x4 cells.
+    term.feed_str("\x1b[1;3H")
+    let px4: Vec<u8> = kmt_solid_rgba(16u64, 200u8, 100u8, 50u8, 255u8)
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,f=32,s=4,v=4,c=2,r=4,C=1,q=2", px4.view_of())
+
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 6u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 1u64
+    assert kmt_approx(snap.draws[0u64].x_pt, 20.0)
+    assert kmt_approx(snap.draws[0u64].y_pt, 0.0)
+    assert kmt_approx(snap.draws[0u64].w_pt, 20.0)
+    assert kmt_approx(snap.draws[0u64].h_pt, 80.0)
+    assert snap.draws[0u64].tex_key.sx == 0u32 && snap.draws[0u64].tex_key.sy == 0u32
+    assert snap.draws[0u64].tex_key.sw == 4u32 && snap.draws[0u64].tex_key.sh == 4u32
+
+    // Scroll 2 rows into scrollback (half of 4-row image clipped off top).
+    resolve_kitty_snapshot(term, false, 0u64, 2u64, 0u64, 6u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 1u64
+    assert kmt_approx(snap.draws[0u64].y_pt, 0.0)
+    assert kmt_approx(snap.draws[0u64].h_pt, 40.0)
+    assert snap.draws[0u64].tex_key.sy == 2u32 && snap.draws[0u64].tex_key.sh == 2u32
+
+    // Scroll 4 rows into scrollback (completely off top -> dropped).
+    resolve_kitty_snapshot(term, false, 0u64, 4u64, 0u64, 6u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 0u64
+
+    // Scroll viewport back up by 4 rows -> full image visible again.
+    resolve_kitty_snapshot(term, false, 0u64, 4u64, 4u64, 6u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 1u64
+    assert kmt_approx(snap.draws[0u64].y_pt, 0.0)
+    assert kmt_approx(snap.draws[0u64].h_pt, 80.0)
+    assert snap.draws[0u64].tex_key.sy == 0u32 && snap.draws[0u64].tex_key.sh == 4u32
+
+    // Switch to alt screen and place image 2 there; screens stay isolated.
+    term.feed_str("\x1b[?1049h\x1b[1;1H")
+    let px1: Vec<u8> = kmt_solid_rgba(1u64, 10u8, 20u8, 30u8, 255u8)
+    kmt_feed_kitty_raw(mut term, "a=T,i=2,f=32,s=1,v=1,c=1,r=1,C=1,q=2", px1.view_of())
+
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 6u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 1u64
+    assert snap.draws[0u64].tex_key.id == 1u32
+
+    resolve_kitty_snapshot(term, true, 0u64, 0u64, 0u64, 6u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 1u64
+    assert snap.draws[0u64].tex_key.id == 2u32
+}
+
+test "resolve_kitty_snapshot sorts z_index, chains relative placements, scales DPI, preserves aspect" {
+    let term: vt.Terminal = vt.Terminal.new(10u64, 20u64)
+    let m: CellMetrics = kmt_metrics(10.0, 20.0, 1.0)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let px1: Vec<u8> = kmt_solid_rgba(1u64, 255u8, 255u8, 255u8, 255u8)
+
+    // z-index sorting: z < 0 before z == 0 before z > 0, tie-break by image_id (key_a).
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,p=1,f=32,s=1,v=1,c=1,r=1,z=5,C=1,q=2", px1.view_of())
+    kmt_feed_kitty_raw(mut term, "a=T,i=4,p=1,f=32,s=1,v=1,c=1,r=1,z=-10,C=1,q=2", px1.view_of())
+    kmt_feed_kitty_raw(mut term, "a=T,i=3,p=1,f=32,s=1,v=1,c=1,r=1,z=0,C=1,q=2", px1.view_of())
+    kmt_feed_kitty_raw(mut term, "a=T,i=2,p=1,f=32,s=1,v=1,c=1,r=1,z=-10,C=1,q=2", px1.view_of())
+
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 10u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 4u64
+    assert snap.draws[0u64].key_a == 2u32
+    assert snap.draws[1u64].key_a == 4u32
+    assert snap.draws[2u64].key_a == 3u32
+    assert snap.draws[3u64].key_a == 1u32
+
+    // Relative chaining: parent (row 1, col 2) -> child (+3, +1) -> grandchild (-1, +2).
+    let tr: vt.Terminal = vt.Terminal.new(10u64, 20u64)
+    tr.feed_str("\x1b[2;3H")
+    kmt_feed_kitty_raw(mut tr, "a=T,i=10,p=1,f=32,s=1,v=1,c=1,r=1,C=1,q=2", px1.view_of())
+    kmt_feed_kitty_ctrl(mut tr, "a=p,i=10,p=2,P=10,Q=1,H=3,V=1,c=1,r=1,q=2")
+    kmt_feed_kitty_ctrl(mut tr, "a=p,i=10,p=3,P=10,Q=2,H=-1,V=2,c=1,r=1,q=2")
+    resolve_kitty_snapshot(tr, false, 0u64, 0u64, 0u64, 10u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 3u64
+    let i1: u64 = kmt_unwrap_u64(kmt_find_draw_by_placement(snap, 10u32, 1u32))
+    let i2: u64 = kmt_unwrap_u64(kmt_find_draw_by_placement(snap, 10u32, 2u32))
+    let i3: u64 = kmt_unwrap_u64(kmt_find_draw_by_placement(snap, 10u32, 3u32))
+    assert kmt_approx(snap.draws[i1].x_pt, 20.0) && kmt_approx(snap.draws[i1].y_pt, 20.0)
+    assert kmt_approx(snap.draws[i2].x_pt, 50.0) && kmt_approx(snap.draws[i2].y_pt, 40.0)
+    assert kmt_approx(snap.draws[i3].x_pt, 40.0) && kmt_approx(snap.draws[i3].y_pt, 80.0)
+
+    // DPI scaling (scale_factor = 2.0) and cell_x_off / cell_y_off.
+    let td: vt.Terminal = vt.Terminal.new(10u64, 20u64)
+    let px8x6: Vec<u8> = kmt_solid_rgba(48u64, 1u8, 2u8, 3u8, 255u8)
+    kmt_feed_kitty_raw(mut td, "a=T,i=1,f=32,s=8,v=6,X=4,Y=6,C=1,q=2", px8x6.view_of())
+    resolve_kitty_snapshot(td, false, 0u64, 0u64, 0u64, 10u64, 20u64, kmt_metrics(10.0, 20.0, 2.0), mut snap)
+    assert snap.draws.len() == 1u64
+    assert kmt_approx(snap.draws[0u64].x_pt, 2.0) && kmt_approx(snap.draws[0u64].y_pt, 3.0)
+    assert kmt_approx(snap.draws[0u64].w_pt, 4.0) && kmt_approx(snap.draws[0u64].h_pt, 3.0)
+
+    // Aspect preservation for 8x4 (2:1) image when only cols or only rows is given.
+    let ta: vt.Terminal = vt.Terminal.new(10u64, 20u64)
+    let px8x4: Vec<u8> = kmt_solid_rgba(32u64, 9u8, 9u8, 9u8, 255u8)
+    kmt_feed_kitty_raw(mut ta, "a=t,i=1,f=32,s=8,v=4,q=2", px8x4.view_of())
+    kmt_feed_kitty_ctrl(mut ta, "a=p,i=1,p=1,c=4,C=1,q=2")
+    kmt_feed_kitty_ctrl(mut ta, "a=p,i=1,p=2,r=2,C=1,q=2")
+    resolve_kitty_snapshot(ta, false, 0u64, 0u64, 0u64, 10u64, 20u64, kmt_metrics(10.0, 10.0, 1.0), mut snap)
+    assert snap.draws.len() == 2u64
+    let a1: u64 = kmt_unwrap_u64(kmt_find_draw_by_placement(snap, 1u32, 1u32))
+    let a2: u64 = kmt_unwrap_u64(kmt_find_draw_by_placement(snap, 1u32, 2u32))
+    assert kmt_approx(snap.draws[a1].w_pt, 40.0) && kmt_approx(snap.draws[a1].h_pt, 20.0)
+    assert kmt_approx(snap.draws[a2].w_pt, 40.0) && kmt_approx(snap.draws[a2].h_pt, 20.0)
+}
+
+test "resolve_kitty_snapshot slices U+10EEEE virtual placeholder runs and anchors relative children" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let m: CellMetrics = kmt_metrics(10.0, 20.0, 1.0)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+
+    let px8x4: Vec<u8> = kmt_solid_rgba(32u64, 50u8, 120u8, 220u8, 255u8)
+    kmt_feed_kitty_raw(mut term, "a=t,i=7,f=32,s=8,v=4,q=2", px8x4.view_of())
+    kmt_feed_kitty_ctrl(mut term, "a=p,i=7,p=3,U=1,c=4,r=2,z=-2,q=2")
+
+    // Also attach a relative child to the virtual placement at (+1, +1).
+    let px1: Vec<u8> = kmt_solid_rgba(1u64, 255u8, 0u8, 0u8, 255u8)
+    kmt_feed_kitty_raw(mut term, "a=t,i=8,f=32,s=1,v=1,q=2", px1.view_of())
+    kmt_feed_kitty_ctrl(mut term, "a=p,i=8,p=1,P=7,Q=3,H=1,V=1,c=1,r=1,z=1,q=2")
+
+    // Write 2-col placeholder run at row 0, col 2 starting at (src_row=0, src_col=1).
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("\x1b[1;3H\x1b[38;5;7m\x1b[58;5;3m")
+    let _ = buf.push_scalar(KITTY_PLACEHOLDER_CP)
+    let _ = buf.push_scalar(0x0305u32)
+    let _ = buf.push_scalar(0x030Du32)
+    let _ = buf.push_scalar(KITTY_PLACEHOLDER_CP)
+    buf.push_str("\x1b[0m")
+    term.feed(buf.view_of())
+
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    assert snap.virtual_runs.len() == 1u64
+    assert snap.has_virtual_placeholder(0u64, 2u64)
+    assert snap.has_virtual_placeholder(0u64, 3u64)
+    assert !snap.has_virtual_placeholder(0u64, 1u64)
+    assert !snap.has_virtual_placeholder(0u64, 4u64)
+    assert !snap.has_virtual_placeholder(1u64, 2u64)
+
+    assert snap.draws.len() == 2u64
+    // Virtual run draw comes first (z=-2).
+    assert snap.draws[0u64].key_a == 7u32 && snap.draws[0u64].key_b == 3u32 && snap.draws[0u64].z_index == -2i32
+    assert snap.draws[0u64].seq >= 0x8000_0000u32
+    assert kmt_approx(snap.draws[0u64].x_pt, 20.0) && kmt_approx(snap.draws[0u64].y_pt, 0.0)
+    assert kmt_approx(snap.draws[0u64].w_pt, 20.0) && kmt_approx(snap.draws[0u64].h_pt, 20.0)
+    assert snap.draws[0u64].tex_key.sx == 2u32 && snap.draws[0u64].tex_key.sw == 4u32
+    assert snap.draws[0u64].tex_key.sy == 0u32 && snap.draws[0u64].tex_key.sh == 2u32
+
+    // Relative child anchored to virtual origin (col=2-1=1, row=0-0=0) + (1, 1) => (2, 1).
+    assert snap.draws[1u64].key_a == 8u32 && snap.draws[1u64].z_index == 1i32
+    assert kmt_approx(snap.draws[1u64].x_pt, 20.0) && kmt_approx(snap.draws[1u64].y_pt, 20.0)
+}
+
+test "plan_media_sync uploads once, skips steady state, replaces in place, and avoids double-release" {
+    let term: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    let m: CellMetrics = kmt_metrics(10.0, 20.0, 1.0)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let cache: MediaCache = MediaCache.new()
+    let no_glyphs: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let next_id: u32 = 101u32
+
+    // Upload image 1 (red).
+    let red: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,f=32,s=1,v=1,c=1,r=1,C=1,q=2", red.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 6u64, 20u64, m, mut snap)
+    let k1_v1: MediaTexKey = snap.draws[0u64].tex_key
+    assert !cache.has_all_kitty(snap)
+
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops)
+    assert ops.len() == 1u64
+    let (u, r, d): (u64, u64, u64) = kmt_commit_fake(mut cache, move ops, mut next_id)
+    assert u == 1u64 && r == 0u64 && d == 0u64
+    assert cache.len() == 1u64
+    assert cache.has_all_kitty(snap)
+    assert cache.lookup(k1_v1) == .Some(ui.ImageId { raw: 101u32 })
+
+    // Repeated sync emits 0 ops.
+    let ops2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops2)
+    assert ops2.len() == 0u64
+
+    // Adding image 2 must NOT re-upload image 1.
+    let blue: Vec<u8> = [0u8, 0u8, 255u8, 255u8]
+    kmt_feed_kitty_raw(mut term, "a=T,i=2,f=32,s=1,v=1,c=1,r=1,C=1,q=2", blue.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 6u64, 20u64, m, mut snap)
+    let d1_idx: u64 = kmt_unwrap_u64(kmt_find_draw_by_image(snap, 1u32))
+    assert snap.draws[d1_idx].tex_key == k1_v1
+
+    let ops3: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops3)
+    assert ops3.len() == 1u64
+    let (u3, r3, d3): (u64, u64, u64) = kmt_commit_fake(mut cache, move ops3, mut next_id)
+    assert u3 == 1u64 && r3 == 0u64 && d3 == 0u64
+    assert cache.len() == 2u64
+
+    // Advancing image 1 to frame 2 (green) reuses ImageId(101) via Replace.
+    let green: Vec<u8> = [0u8, 255u8, 0u8, 255u8]
+    kmt_feed_kitty_raw(mut term, "a=f,i=1,f=32,s=1,v=1,z=50,q=2", green.view_of())
+    kmt_feed_kitty_ctrl(mut term, "a=a,i=1,s=3,r=1,z=50,q=2")
+    assert term.kitty_advance_frame(1u32) == .Some(2u32)
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 6u64, 20u64, m, mut snap)
+    let d1_f2_idx: u64 = kmt_unwrap_u64(kmt_find_draw_by_image(snap, 1u32))
+    let k1_f2: MediaTexKey = snap.draws[d1_f2_idx].tex_key
+    assert k1_f2.frame == 2u32
+
+    let ops4: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops4)
+    assert ops4.len() == 1u64
+    assert kmt_op_rgba_eq(ops4[0u64], [0u8, 255u8, 0u8, 255u8])
+    let reused_ok: bool = match ops4[0u64] {
+        .Replace { image_id, .. } => image_id == ui.ImageId { raw: 101u32 },
+        _ => false,
+    }
+    assert reused_ok
+    let (u4, r4, d4): (u64, u64, u64) = kmt_commit_fake(mut cache, move ops4, mut next_id)
+    assert u4 == 0u64 && r4 == 1u64 && d4 == 0u64
+    assert cache.lookup(k1_f2) == .Some(ui.ImageId { raw: 101u32 })
+    assert cache.len() == 2u64
+
+    // Re-transmitting image 1 with same 1x1 dims and different pixels (yellow) also replaces ImageId(101).
+    let yellow: Vec<u8> = [255u8, 255u8, 0u8, 255u8]
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,f=32,s=1,v=1,c=1,r=1,C=1,q=2", yellow.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 6u64, 20u64, m, mut snap)
+    let ops5: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops5)
+    assert ops5.len() == 1u64
+    assert kmt_op_rgba_eq(ops5[0u64], [255u8, 255u8, 0u8, 255u8])
+    let rep5_ok: bool = match ops5[0u64] {
+        .Replace { image_id, .. } => image_id == ui.ImageId { raw: 101u32 },
+        _ => false,
+    }
+    assert rep5_ok
+    let (u5, r5, d5): (u64, u64, u64) = kmt_commit_fake(mut cache, move ops5, mut next_id)
+    assert u5 == 0u64 && r5 == 1u64 && d5 == 0u64
+
+    // Deleting image 2 releases ImageId(102) once; repeated plan without commit does NOT double-release.
+    kmt_feed_kitty_ctrl(mut term, "a=d,d=I,i=2,q=2")
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 6u64, 20u64, m, mut snap)
+    let ops6: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops6)
+    assert ops6.len() == 1u64
+    let rel_ok: bool = match ops6[0u64] {
+        .Release { image_id } => image_id == ui.ImageId { raw: 102u32 },
+        _ => false,
+    }
+    assert rel_ok
+
+    let ops7: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops7)
+    assert ops7.len() == 0u64
+
+    // Committing ImageId.none() never inserts a slot.
+    let bogus_key: MediaTexKey = kitty_tex_key(99u32, 1u32, 0u32, 0u32, 1u32, 1u32, 42u64)
+    let bogus_res: Vec<MediaUploadResult> = [MediaUploadResult { slot_key: bogus_key, image_id: ui.ImageId.none() }]
+    commit_media_sync(mut cache, bogus_res.view_of())
+    assert cache.lookup(bogus_key) is .None
+    assert cache.len() == 1u64
+
+    // plan_release_all clears everything and emits 0 ops on repeat.
+    let rel_all: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_release_all(mut cache, mut rel_all)
+    assert rel_all.len() == 1u64
+    assert cache.len() == 0u64
+    let rel_all2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_release_all(mut cache, mut rel_all2)
+    assert rel_all2.len() == 0u64
+}
+
+test "plan_media_sync caches PNG frames across crops and deduplicates identical draws" {
+    let term: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    let m: CellMetrics = kmt_metrics(10.0, 20.0, 1.0)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let cache: MediaCache = MediaCache.new()
+    let no_glyphs: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let next_id: u32 = 1u32
+
+    let px: Vec<u8> = [
+        11u8, 22u8, 33u8, 255u8,
+        44u8, 55u8, 66u8, 255u8,
+        77u8, 88u8, 99u8, 255u8,
+        111u8, 122u8, 133u8, 255u8,
+    ]
+    let png_bytes: Vec<u8> = kmt_encode_png(2u32, 2u32, move px)
+    kmt_feed_kitty_raw(mut term, "a=t,i=1,f=100,q=2", png_bytes.view_of())
+    // Two identical placements of (0,0) and one placement of (1,1).
+    kmt_feed_kitty_ctrl(mut term, "a=p,i=1,p=1,x=0,y=0,w=1,h=1,c=1,r=1,C=1,q=2")
+    kmt_feed_kitty_ctrl(mut term, "a=p,i=1,p=2,x=0,y=0,w=1,h=1,c=1,r=1,C=1,q=2")
+    kmt_feed_kitty_ctrl(mut term, "a=p,i=1,p=3,x=1,y=1,w=1,h=1,c=1,r=1,C=1,q=2")
+
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 6u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 3u64
+
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops)
+    assert ops.len() == 2u64
+    let saw_00: bool = kmt_op_rgba_eq(ops[0u64], [11u8, 22u8, 33u8, 255u8]) || kmt_op_rgba_eq(ops[1u64], [11u8, 22u8, 33u8, 255u8])
+    let saw_11: bool = kmt_op_rgba_eq(ops[0u64], [111u8, 122u8, 133u8, 255u8]) || kmt_op_rgba_eq(ops[1u64], [111u8, 122u8, 133u8, 255u8])
+    assert saw_00 && saw_11
+    let (u, r, d): (u64, u64, u64) = kmt_commit_fake(mut cache, move ops, mut next_id)
+    assert u == 2u64 && r == 0u64 && d == 0u64
+    assert cache.has_all_kitty(snap)
+}
+
+test "plan_media_sync enforces KM_MAX_KITTY_SLOTS (176) with LRU eviction" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let m: CellMetrics = kmt_metrics(10.0, 20.0, 1.0)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let cache: MediaCache = MediaCache.new()
+    let no_glyphs: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let px: Vec<u8> = [1u8, 2u8, 3u8, 255u8]
+    let b64: str = std.enc.base64_str(px.view_of(), std.enc.Base64.Standard)
+    let cmd: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // Transmit 178 tiny 1x1 images (stored in Kitty store without placements).
+    let id: u64 = 1u64
+    while id <= 178u64 {
+        cmd.clear()
+        cmd.push_str("\x1b_Ga=t,i=")
+        cmd.push_u64(id)
+        cmd.push_str(",f=32,s=1,v=1,q=2;")
+        cmd.push_str(b64)
+        cmd.push_str("\x1b\\")
+        term.feed(cmd.view_of())
+        id += 1u64
+    }
+    assert term.kitty_image_count() == 178u64
+
+    // Place 1..=176, resolve, sync, and commit as ImageId(1..=176).
+    id = 1u64
+    while id <= 176u64 {
+        cmd.clear()
+        cmd.push_str("\x1b_Ga=p,i=")
+        cmd.push_u64(id)
+        cmd.push_str(",c=1,r=1,C=1,q=2\x1b\\")
+        term.feed(cmd.view_of())
+        id += 1u64
+    }
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 176u64
+    let k1: MediaTexKey = snap.draws[0u64].tex_key
+    let k2: MediaTexKey = snap.draws[1u64].tex_key
+
+    let next_id: u32 = 1u32
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops)
+    let (u, r, d): (u64, u64, u64) = kmt_commit_fake(mut cache, move ops, mut next_id)
+    assert u == 176u64 && r == 0u64 && d == 0u64
+    assert cache.len() == KM_MAX_KITTY_SLOTS
+
+    // Remove visible placements (keeping image data), then touch only image 1.
+    kmt_feed_kitty_ctrl(mut term, "a=d,d=a,q=2")
+    assert term.kitty_image_count() == 178u64
+    kmt_feed_kitty_ctrl(mut term, "a=p,i=1,c=1,r=1,C=1,q=2")
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    let ops_touch: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops_touch)
+    assert ops_touch.len() == 0u64
+
+    // Now place image 177: must evict image 2 (LRU), keeping image 1.
+    kmt_feed_kitty_ctrl(mut term, "a=p,i=177,c=1,r=1,C=1,q=2")
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    let i177: u64 = kmt_unwrap_u64(kmt_find_draw_by_image(snap, 177u32))
+    let k177: MediaTexKey = snap.draws[i177].tex_key
+
+    let ops_evict: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops_evict)
+    let evicted_id2: bool = false
+    let want_evict: ui.ImageId = ui.ImageId { raw: 2u32 }
+    let ei: u64 = 0u64
+    while ei < ops_evict.len() {
+        match ops_evict[ei] {
+            .Release { image_id } => {
+                if image_id == want_evict {
+                    evicted_id2 = true
+                }
+            },
+            _ => {},
+        }
+        ei += 1u64
+    }
+    assert evicted_id2
+    let (ue, re, de): (u64, u64, u64) = kmt_commit_fake(mut cache, move ops_evict, mut next_id)
+    assert ue == 1u64 && re == 0u64 && de == 1u64
+    assert cache.len() == KM_MAX_KITTY_SLOTS
+    assert cache.lookup(k1) == .Some(ui.ImageId { raw: 1u32 })
+    assert cache.lookup(k2) is .None
+    assert cache.lookup(k177) == .Some(ui.ImageId { raw: 177u32 })
+
+    // All 178 visible in a single frame on a fresh cache caps uploads at KM_MAX_KITTY_SLOTS.
+    kmt_feed_kitty_ctrl(mut term, "a=d,d=a,q=2")
+    id = 1u64
+    while id <= 178u64 {
+        cmd.clear()
+        cmd.push_str("\x1b_Ga=p,i=")
+        cmd.push_u64(id)
+        cmd.push_str(",c=1,r=1,C=1,q=2\x1b\\")
+        term.feed(cmd.view_of())
+        id += 1u64
+    }
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    let fresh: MediaCache = MediaCache.new()
+    let fresh_next: u32 = 1u32
+    let ops_all: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut fresh, term, snap, no_glyphs.view_of(), mut ops_all)
+    let (ua, ra, da): (u64, u64, u64) = kmt_commit_fake(mut fresh, move ops_all, mut fresh_next)
+    assert ua == KM_MAX_KITTY_SLOTS && ra == 0u64 && da == 0u64
+    assert fresh.len() == KM_MAX_KITTY_SLOTS
+}
+
+test "plan_media_sync enforces KM_MAX_GLYPH_SLOTS (48) with LRU eviction and releases on clear" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let cache: MediaCache = MediaCache.new()
+
+    // Register two canonical triangle glyphs in PUA.
+    let reg: std.bytes.Bytes = std.bytes.Bytes.new()
+    reg.push_str("\x1b_25a1;r;cp=e000;")
+    reg.push_str(kmt_TRIANGLE_GLYF_B64)
+    reg.push_str("\x1b\\\x1b_25a1;r;cp=e001;")
+    reg.push_str(kmt_TRIANGLE_GLYF_B64)
+    reg.push_str("\x1b\\")
+    term.feed(reg.view_of())
+
+    MediaSnapshot.clone_glyph_entries(term, mut snap)
+    assert snap.glyph_entries.len() == 2u64
+    assert snap.find_glyph(0xE000u32) is .Some(_)
+    assert snap.find_glyph(0xE001u32) is .Some(_)
+    assert snap.find_glyph(0xE002u32) is .None
+
+    let e000_gen: u64 = snap.glyph_entries[kmt_unwrap_u64(snap.find_glyph(0xE000u32))].gen
+    let want: Vec<WantGlyphTex> = Vec.with_capacity<WantGlyphTex>(48u64)
+    let i: u8 = 0u8
+    while i < 48u8 {
+        let fg: Srgb = Srgb { r: i, g: 128u8, b: 255u8 }
+        let tk: MediaTexKey = glyph_tex_key(0xE000u32, fg, 10u32, 20u32, 15.0, .Single, e000_gen)
+        want.push(WantGlyphTex {
+            cp: 0xE000u32,
+            fg,
+            box_w_pt: 10.0,
+            box_h_pt: 20.0,
+            ascent_pt: 15.0,
+            scale_factor: 1.0,
+            line_size: .Single,
+            tex_key: tk,
+        })
+        i += 1u8
+    }
+    let g0_key: MediaTexKey = want[0u64].tex_key
+    let g1_key: MediaTexKey = want[1u64].tex_key
+
+    let next_id: u32 = 1u32
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, want.view_of(), mut ops)
+    let (u, r, d): (u64, u64, u64) = kmt_commit_fake(mut cache, move ops, mut next_id)
+    assert u == 48u64 && r == 0u64 && d == 0u64
+    assert cache.len() == KM_MAX_GLYPH_SLOTS
+
+    // Touch variant 0 only.
+    let fg0: Srgb = Srgb { r: 0u8, g: 128u8, b: 255u8 }
+    let touch_one: Vec<WantGlyphTex> = [WantGlyphTex {
+        cp: want[0u64].cp,
+        fg: fg0,
+        box_w_pt: want[0u64].box_w_pt,
+        box_h_pt: want[0u64].box_h_pt,
+        ascent_pt: want[0u64].ascent_pt,
+        scale_factor: want[0u64].scale_factor,
+        line_size: want[0u64].line_size,
+        tex_key: want[0u64].tex_key,
+    }]
+    let ops_t: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, touch_one.view_of(), mut ops_t)
+    assert ops_t.len() == 0u64
+
+    // Request variant 0 and a 49th variant (r = 48): evicts variant 1, keeps variant 0.
+    let fg48: Srgb = Srgb { r: 48u8, g: 128u8, b: 255u8 }
+    let g48_key: MediaTexKey = glyph_tex_key(0xE000u32, fg48, 10u32, 20u32, 15.0, .Single, e000_gen)
+    touch_one.push(WantGlyphTex {
+        cp: 0xE000u32,
+        fg: fg48,
+        box_w_pt: 10.0,
+        box_h_pt: 20.0,
+        ascent_pt: 15.0,
+        scale_factor: 1.0,
+        line_size: .Single,
+        tex_key: g48_key,
+    })
+    let ops_e: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, touch_one.view_of(), mut ops_e)
+    let want_evict_g: ui.ImageId = ui.ImageId { raw: 2u32 }
+    let evicted_g1: bool = false
+    let gi: u64 = 0u64
+    while gi < ops_e.len() {
+        match ops_e[gi] {
+            .Release { image_id } => {
+                if image_id == want_evict_g {
+                    evicted_g1 = true
+                }
+            },
+            _ => {},
+        }
+        gi += 1u64
+    }
+    assert evicted_g1
+    let (ue, re, de): (u64, u64, u64) = kmt_commit_fake(mut cache, move ops_e, mut next_id)
+    assert ue == 1u64 && re == 0u64 && de == 1u64
+    assert cache.len() == KM_MAX_GLYPH_SLOTS
+    assert cache.lookup(g0_key) == .Some(ui.ImageId { raw: 1u32 })
+    assert cache.lookup(g1_key) is .None
+    assert cache.lookup(g48_key) == .Some(ui.ImageId { raw: 49u32 })
+
+    // Clear glossary and resync -> releases all 48 cached glyph textures.
+    kmt_feed_glyph_apc(mut term, "c")
+    MediaSnapshot.clone_glyph_entries(term, mut snap)
+    assert snap.glyph_entries.len() == 0u64
+    let no_glyphs: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let ops_c: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_glyphs.view_of(), mut ops_c)
+    assert ops_c.len() == 48u64
+    assert cache.len() == 0u64
+}
+
+test "KittyAnimTracker schedules deadlines, advances frames, parks on Loading, and cleans up" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let tr: KittyAnimTracker = KittyAnimTracker.new()
+    let px: Vec<u8> = [1u8, 2u8, 3u8, 255u8]
+
+    let (c0, d0): (bool, Option<u64>) = tr.step(mut term, 1_000_000_000u64)
+    assert !c0 && d0 is .None
+
+    kmt_feed_kitty_raw(mut term, "a=t,i=1,f=32,s=1,v=1,q=2", px.view_of())
+    kmt_feed_kitty_raw(mut term, "a=f,i=1,f=32,s=1,v=1,z=40,q=2", px.view_of())
+    kmt_feed_kitty_ctrl(mut term, "a=a,i=1,s=3,r=1,z=50,q=2")
+
+    let t0: u64 = 1_000_000_000u64
+    let (c1, d1): (bool, Option<u64>) = tr.step(mut term, t0)
+    assert !c1 && d1 == .Some(t0 + 50_000_000u64)
+    assert tr.next_deadline_ns() == .Some(t0 + 50_000_000u64)
+    assert kmt_image_frame(term, 1u32) == 1u32
+
+    let (c2, d2): (bool, Option<u64>) = tr.step(mut term, t0 + 49_999_999u64)
+    assert !c2 && d2 == .Some(t0 + 50_000_000u64)
+    assert kmt_image_frame(term, 1u32) == 1u32
+
+    let (c3, d3): (bool, Option<u64>) = tr.step(mut term, t0 + 50_000_000u64)
+    assert c3 && d3 == .Some(t0 + 90_000_000u64)
+    assert tr.next_deadline_ns() == .Some(t0 + 90_000_000u64)
+    assert kmt_image_frame(term, 1u32) == 2u32
+
+    let (c4, d4): (bool, Option<u64>) = tr.step(mut term, t0 + 90_000_000u64)
+    assert c4 && d4 == .Some(t0 + 140_000_000u64)
+    assert kmt_image_frame(term, 1u32) == 1u32
+
+    // Stop image 1 -> clears deadline.
+    kmt_feed_kitty_ctrl(mut term, "a=a,i=1,s=1,q=2")
+    let (c5, d5): (bool, Option<u64>) = tr.step(mut term, t0 + 150_000_000u64)
+    assert !c5 && d5 is .None && tr.next_deadline_ns() is .None
+
+    // Loading mode (s=2) advances to last frame then parks cleanly without busy-spinning.
+    kmt_feed_kitty_raw(mut term, "a=t,i=2,f=32,s=1,v=1,q=2", px.view_of())
+    kmt_feed_kitty_raw(mut term, "a=f,i=2,f=32,s=1,v=1,z=25,q=2", px.view_of())
+    kmt_feed_kitty_ctrl(mut term, "a=a,i=2,s=2,r=1,z=30,q=2")
+
+    let (l1, ld1): (bool, Option<u64>) = tr.step(mut term, 10_000_000u64)
+    assert !l1 && ld1 == .Some(40_000_000u64)
+    let (l2, ld2): (bool, Option<u64>) = tr.step(mut term, 40_000_000u64)
+    assert l2 && ld2 == .Some(65_000_000u64) && kmt_image_frame(term, 2u32) == 2u32
+    let (l3, ld3): (bool, Option<u64>) = tr.step(mut term, 65_000_000u64)
+    assert !l3 && ld3 is .None && kmt_image_frame(term, 2u32) == 2u32
+
+    // Appending frame 3 unparks Loading mode.
+    kmt_feed_kitty_raw(mut term, "a=f,i=2,f=32,s=1,v=1,z=20,q=2", px.view_of())
+    let (l4, ld4): (bool, Option<u64>) = tr.step(mut term, 70_000_000u64)
+    assert !l4 && ld4 == .Some(95_000_000u64)
+
+    // Deleting image 2 cleans up the tracker.
+    kmt_feed_kitty_ctrl(mut term, "a=d,d=I,i=2,q=2")
+    let (l5, ld5): (bool, Option<u64>) = tr.step(mut term, 100_000_000u64)
+    assert !l5 && ld5 is .None && tr.next_deadline_ns() is .None
+}
+
+test "plan_media_sync enforces resident and pending byte budgets and deferred glyph upgrade" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let m: CellMetrics = kmt_metrics(10.0, 20.0, 1.0)
+    // Two 2x2 RGBA images (16 B each) + one 4x4 oversized image (64 B).
+    let px2: Vec<u8> = kmt_solid_rgba(4u64, 200u8, 10u8, 20u8, 255u8)
+    let px4: Vec<u8> = kmt_solid_rgba(16u64, 10u8, 200u8, 20u8, 255u8)
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,f=32,s=2,v=2,C=1,q=2", px2.view_of())
+    kmt_feed_kitty_raw(mut term, "a=T,i=2,f=32,s=2,v=2,C=1,q=2", px2.view_of())
+    kmt_feed_kitty_raw(mut term, "a=T,i=3,f=32,s=4,v=4,C=1,q=2", px4.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    assert snap.draws.len() == 3u64
+
+    // Budget: 32 B resident, 16 B staged per sync -> image 1 first, image 2 deferred, image 3 skipped.
+    let cache: MediaCache = MediaCache.with_budget(16u64, 16u64, 32u64, 16u64)
+    let none_g: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let next_id: u32 = 1u32
+
+    let ops1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, none_g.view_of(), mut ops1)
+    assert cache.has_deferred_pending()
+    let (u1, r1, d1) = kmt_commit_fake(mut cache, move ops1, mut next_id)
+    assert u1 == 1u64 && r1 == 0u64 && d1 == 0u64
+    assert cache.resident_bytes() == 16u64
+
+    let ops2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, none_g.view_of(), mut ops2)
+    assert !cache.has_deferred_pending()
+    let (u2, r2, d2) = kmt_commit_fake(mut cache, move ops2, mut next_id)
+    assert u2 == 1u64 && r2 == 0u64 && d2 == 0u64
+    assert cache.resident_bytes() == 32u64
+
+    // Delete oversized image 3 and hide image 1 (lowercase delete placement), add image 4 (16 B).
+    kmt_feed_kitty_ctrl(mut term, "a=d,d=I,i=3,q=2")
+    kmt_feed_kitty_ctrl(mut term, "a=d,d=i,i=1,q=2")
+    kmt_feed_kitty_raw(mut term, "a=T,i=4,f=32,s=2,v=2,C=1,q=2", px2.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    let ops3: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, none_g.view_of(), mut ops3)
+    let (u3, r3, d3) = kmt_commit_fake(mut cache, move ops3, mut next_id)
+    assert u3 == 1u64 && r3 == 0u64 && d3 == 1u64
+    assert cache.resident_bytes() == 32u64
+
+    // 0 glyph slots -> memoizes fallback alpha spans and clears them on glossary clear.
+    let reg: std.bytes.Bytes = std.bytes.Bytes.new()
+    reg.push_str("\x1b_25a1;r;cp=e000;")
+    reg.push_str(kmt_TRIANGLE_GLYF_B64)
+    reg.push_str("\x1b\\")
+    term.feed(reg.view_of())
+    MediaSnapshot.clone_glyph_entries(term, mut snap)
+    let fg: Srgb = Srgb { r: 255u8, g: 255u8, b: 255u8 }
+    let (gw, gh) = glyph_raster_dims(10.0, 20.0, 1.0)
+    let gkey: MediaTexKey = glyph_tex_key(0xE000u32, fg, gw, gh, 15.0, .Single, snap.glyph_entries[kmt_unwrap_u64(snap.find_glyph(0xE000u32))].gen)
+    let want_g: Vec<WantGlyphTex> = [WantGlyphTex {
+        cp: 0xE000u32, fg, box_w_pt: 10.0, box_h_pt: 20.0, ascent_pt: 15.0, scale_factor: 1.0, line_size: .Single, tex_key: gkey,
+    }]
+    let fb_cache: MediaCache = MediaCache.with_budget(0u64, 0u64, 65536u64, 65536u64)
+    let ops_fb: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut fb_cache, term, snap, want_g.view_of(), mut ops_fb)
+    assert ops_fb.len() == 0u64
+    if fb_cache.find_fallback_glyph(gkey) is .Some(fi) {
+        assert fb_cache.fallback_spans_at(fi).len() > 0u64
+    } else {
+        assert false
+    }
+
+    // Pending-budget-deferred glyph sets deferred_pending, caches fallback, then upgrades on next sync.
+    let gbytes: u64 = gw.to_u64() * gh.to_u64() * 4u64
+    let def_cache: MediaCache = MediaCache.with_budget(4u64, 4u64, gbytes + 64u64, gbytes)
+    let ops_d1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut def_cache, term, snap, want_g.view_of(), mut ops_d1)
+    assert def_cache.has_deferred_pending()
+    assert def_cache.find_fallback_glyph(gkey) is .Some(_)
+    let _ = kmt_commit_fake(mut def_cache, move ops_d1, mut next_id)
+    let ops_d2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut def_cache, term, snap, want_g.view_of(), mut ops_d2)
+    assert ops_d2.len() == 1u64
+    // Fallback spans stay intact while the upload is in flight so a failed host upload stays visible.
+    assert def_cache.find_fallback_glyph(gkey) is .Some(_)
+    let _ = kmt_commit_fake(mut def_cache, move ops_d2, mut next_id)
+    assert def_cache.find_fallback_glyph(gkey) is .None
+    assert def_cache.lookup(gkey) is .Some(_)
+
+    // Clearing glossary clears memoized fallback glyphs too.
+    kmt_feed_glyph_apc(mut term, "c")
+    MediaSnapshot.clone_glyph_entries(term, mut snap)
+    let ops_clr: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut fb_cache, term, snap, none_g.view_of(), mut ops_clr)
+    assert fb_cache.find_fallback_glyph(gkey) is .None
+}
+
+test "failed Upload and Replace are suppressed by failed_keys until rev bump or release-all" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let m: CellMetrics = kmt_metrics(10.0, 20.0, 1.0)
+    let px: Vec<u8> = kmt_solid_rgba(4u64, 90u8, 80u8, 70u8, 255u8)
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,f=32,s=2,v=2,C=1,q=2", px.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    let k1: MediaTexKey = snap.draws[0u64].tex_key
+
+    let cache: MediaCache = MediaCache.new()
+    let none_g: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let ops1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, none_g.view_of(), mut ops1)
+    assert ops1.len() == 1u64
+
+    // Simulate failed upload via commit with ImageId.none().
+    let fail_res: Vec<MediaUploadResult> = [MediaUploadResult { slot_key: k1, image_id: ui.ImageId.none() }]
+    commit_media_sync(mut cache, fail_res.view_of())
+    assert cache.lookup(k1) is .None
+
+    // Retry is suppressed while kitty_rev is unchanged.
+    let ops2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, none_g.view_of(), mut ops2)
+    assert ops2.len() == 0u64
+
+    // plan_release_all clears failed_keys so the next sync retries.
+    let rel: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_release_all(mut cache, mut rel)
+    let ops3: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, none_g.view_of(), mut ops3)
+    assert ops3.len() == 1u64
+    let next_id: u32 = 10u32
+    let _ = kmt_commit_fake(mut cache, move ops3, mut next_id)
+    assert cache.lookup(k1) == .Some(ui.ImageId { raw: 10u32 })
+
+    // Re-transmit image 1 with updated pixels -> emits Replace; execute_media_ops on headless returns none().
+    let px2: Vec<u8> = kmt_solid_rgba(4u64, 10u8, 20u8, 30u8, 255u8)
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,f=32,s=2,v=2,C=1,q=2", px2.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    let ops4: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, none_g.view_of(), mut ops4)
+    assert ops4.len() == 1u64
+    let rep_key: MediaTexKey = match ops4[0u64] {
+        .Replace { slot_key, image_id, .. } => {
+            assert image_id == ui.ImageId { raw: 10u32 }
+            slot_key
+        },
+        _ => {
+            assert false
+            k1
+        },
+    }
+    let hres: Vec<MediaUploadResult> = [MediaUploadResult { slot_key: rep_key, image_id: ui.ImageId.none() }]
+    commit_media_sync(mut cache, hres.view_of())
+    assert cache.len() == 0u64
+
+    // Failed Replace key stays suppressed on unrelated additions (no retry storm during animations),
+    // and retries once headroom frees (deleting an image drops kitty_image_count).
+    let ops5: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, none_g.view_of(), mut ops5)
+    assert ops5.len() == 0u64
+    kmt_feed_kitty_raw(mut term, "a=t,i=99,f=32,s=1,v=1,q=2", [1u8, 2u8, 3u8, 255u8])
+    let ops5b: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, none_g.view_of(), mut ops5b)
+    assert ops5b.len() == 0u64
+    kmt_feed_kitty_ctrl(mut term, "a=d,d=I,i=99,q=2")
+    let ops6: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, none_g.view_of(), mut ops6)
+    assert ops6.len() == 1u64
+}
+
+test "glyph_tex_key separates quantized ascent_pt and clamps invalid values" {
+    let fg: Srgb = Srgb { r: 12u8, g: 34u8, b: 56u8 }
+    let a: MediaTexKey = glyph_tex_key(0xE000u32, fg, 10u32, 20u32, 12.0, .Single, 1u64)
+    let b: MediaTexKey = glyph_tex_key(0xE000u32, fg, 10u32, 20u32, 16.0, .Single, 1u64)
+    let c: MediaTexKey = glyph_tex_key(0xE000u32, fg, 10u32, 20u32, 12.0, .Single, 1u64)
+    let neg: MediaTexKey = glyph_tex_key(0xE000u32, fg, 10u32, 20u32, -5.0, .Single, 1u64)
+    let zero: MediaTexKey = glyph_tex_key(0xE000u32, fg, 10u32, 20u32, 0.0, .Single, 1u64)
+    assert a != b && a == c && neg == zero
+}
+
+test "KittyAnimTracker unparks on gap_ms edit and invalidates tex_key on in-place frame edit" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let tr: KittyAnimTracker = KittyAnimTracker.new()
+    let px1: Vec<u8> = [1u8, 0u8, 0u8, 255u8]
+    let px2: Vec<u8> = [0u8, 1u8, 0u8, 255u8]
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,f=32,s=1,v=1,C=1,q=2", px1.view_of())
+    kmt_feed_kitty_raw(mut term, "a=f,i=1,f=32,s=1,v=1,z=-1,q=2", px2.view_of())
+    kmt_feed_kitty_ctrl(mut term, "a=a,i=1,s=2,r=1,z=20,q=2")
+
+    let m: CellMetrics = kmt_metrics(10.0, 20.0, 1.0)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    let rev_before: u64 = snap.draws[0u64].tex_key.rev
+
+    // In-place edit of frame 1 bumps root_gen (O(1) key revision).
+    kmt_feed_kitty_raw(mut term, "a=f,i=1,r=1,f=32,s=1,v=1,q=2", px2.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, m, mut snap)
+    assert snap.draws[0u64].tex_key.rev != rev_before
+
+    // Step past deadline -> frame 2 is gapless, so Loading parks with no deadline.
+    let (c0, d0) = tr.step(mut term, 1_000_000u64)
+    assert !c0 && d0 == .Some(21_000_000u64)
+    let (c1, d1) = tr.step(mut term, 21_000_000u64)
+    assert !c1 && d1 is .None
+
+    // Editing frame 2 gap to 50 ms bumps anim_gen and unparks the tracker.
+    kmt_feed_kitty_ctrl(mut term, "a=a,i=1,r=2,z=50,q=2")
+    let (c2, d2) = tr.step(mut term, 30_000_000u64)
+    assert !c2 && d2 == .Some(50_000_000u64)
+}
+
+test "failed glyph raster is cached color-independently and rejected glyph upload keeps fallback" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let reg: std.bytes.Bytes = std.bytes.Bytes.new()
+    reg.push_str("\x1b_25a1;r;cp=e000;")
+    reg.push_str(kmt_TRIANGLE_GLYF_B64)
+    reg.push_str("\x1b\\")
+    term.feed(reg.view_of())
+    MediaSnapshot.clone_glyph_entries(term, mut snap)
+    let g0_gen: u64 = snap.glyph_entries[kmt_unwrap_u64(snap.find_glyph(0xE000u32))].gen
+
+    // Inject a degenerate zero-area glyph (empty outline) that rasterizes to .None.
+    snap.glyph_entries.push(vt.GlyphEntry {
+        cp: 0xE002u32,
+        format: .Glyf,
+        upm: 1000u32,
+        advance_width: 1000u32,
+        line_height: 1000u32,
+        cell_width: 1u8,
+        size: .Height,
+        align_x: .Center,
+        align_y: .Center,
+        pad: vt.GlyphPad { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
+        outline: vt.GlyphOutline {
+            x_min: 0i16, y_min: 0i16, x_max: 0i16, y_max: 0i16,
+            contour_ends: Vec.new<u16>(), points: Vec.new<vt.GlyphPoint>(),
+        },
+        gen: 99u64,
+    })
+    let (gw, gh) = glyph_raster_dims(10.0, 20.0, 1.0)
+    let bad_red: MediaTexKey = glyph_tex_key(0xE002u32, Srgb { r: 255u8, g: 0u8, b: 0u8 }, gw, gh, 15.0, .Single, 99u64)
+    let bad_blue: MediaTexKey = glyph_tex_key(0xE002u32, Srgb { r: 0u8, g: 0u8, b: 255u8 }, gw, gh, 15.0, .Single, 99u64)
+    let good_fg: Srgb = Srgb { r: 200u8, g: 200u8, b: 200u8 }
+    let good_key: MediaTexKey = glyph_tex_key(0xE000u32, good_fg, gw, gh, 15.0, .Single, g0_gen)
+    let want: Vec<WantGlyphTex> = [
+        WantGlyphTex { cp: 0xE002u32, fg: Srgb { r: 255u8, g: 0u8, b: 0u8 }, box_w_pt: 10.0, box_h_pt: 20.0, ascent_pt: 15.0, scale_factor: 1.0, line_size: .Single, tex_key: bad_red },
+        WantGlyphTex { cp: 0xE000u32, fg: good_fg, box_w_pt: 10.0, box_h_pt: 20.0, ascent_pt: 15.0, scale_factor: 1.0, line_size: .Single, tex_key: good_key },
+    ]
+    let cache: MediaCache = MediaCache.new()
+    let ops1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, want.view_of(), mut ops1)
+    assert cache.is_glyph_raster_failed(bad_red)
+    assert cache.is_glyph_raster_failed(bad_blue)
+    assert ops1.len() == 1u64
+
+    // Host rejects upload of good_key -> commit schedules deferred fallback pass; next plan memoizes spans.
+    let fail_g: Vec<MediaUploadResult> = [MediaUploadResult { slot_key: good_key, image_id: ui.ImageId.none() }]
+    commit_media_sync(mut cache, fail_g.view_of())
+    assert cache.has_deferred_pending()
+    let ops2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, want.view_of(), mut ops2)
+    assert ops2.len() == 0u64
+    assert !cache.has_deferred_pending()
+    assert cache.find_fallback_glyph(good_key) is .Some(_)
+
+    // plan_release_all clears both failed_keys and failed_decode even with 0 GPU slots.
+    let rel: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_release_all(mut cache, mut rel)
+    assert rel.len() == 0u64
+    assert !cache.is_glyph_raster_failed(bad_red)
+    assert cache.find_fallback_glyph(good_key) is .None
+}
+
+test "per-entry glyph gen avoids rebuilding untouched glyph textures on new registration" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let reg1: std.bytes.Bytes = std.bytes.Bytes.new()
+    reg1.push_str("\x1b_25a1;r;cp=e000;")
+    reg1.push_str(kmt_TRIANGLE_GLYF_B64)
+    reg1.push_str("\x1b\\")
+    term.feed(reg1.view_of())
+    MediaSnapshot.clone_glyph_entries(term, mut snap)
+    let g0: u64 = snap.glyph_entries[kmt_unwrap_u64(snap.find_glyph(0xE000u32))].gen
+    let fg: Srgb = Srgb { r: 255u8, g: 255u8, b: 255u8 }
+    let (gw, gh) = glyph_raster_dims(10.0, 20.0, 1.0)
+    let k0: MediaTexKey = glyph_tex_key(0xE000u32, fg, gw, gh, 15.0, .Single, g0)
+    let want: Vec<WantGlyphTex> = [WantGlyphTex {
+        cp: 0xE000u32, fg, box_w_pt: 10.0, box_h_pt: 20.0, ascent_pt: 15.0, scale_factor: 1.0, line_size: .Single, tex_key: k0,
+    }]
+    let cache: MediaCache = MediaCache.new()
+    let ops1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    let next_id: u32 = 1u32
+    plan_media_sync(mut cache, term, snap, want.view_of(), mut ops1)
+    let _ = kmt_commit_fake(mut cache, move ops1, mut next_id)
+
+    // Register unrelated U+E001 -> U+E000's gen and GPU slot stay intact (0 releases, 0 uploads).
+    let reg2: std.bytes.Bytes = std.bytes.Bytes.new()
+    reg2.push_str("\x1b_25a1;r;cp=e001;")
+    reg2.push_str(kmt_TRIANGLE_GLYF_B64)
+    reg2.push_str("\x1b\\")
+    term.feed(reg2.view_of())
+    MediaSnapshot.clone_glyph_entries(term, mut snap)
+    assert snap.glyph_entries[kmt_unwrap_u64(snap.find_glyph(0xE000u32))].gen == g0
+    let ops2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, want.view_of(), mut ops2)
+    assert ops2.len() == 0u64 && cache.lookup(k0) == .Some(ui.ImageId { raw: 1u32 })
+}
+
+test "km_resolve_positions resolves reversed relative chain and symmetric omitted virtual placeholder ID" {
+    // Reversed chain of 64 relative placements plus an absolute root at index 64.
+    let n: u64 = 64u64
+    let pls: Vec<vt.KittyPlacement> = Vec.with_capacity<vt.KittyPlacement>(n + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        pls.push(vt.KittyPlacement {
+            image_id: 1u32,
+            placement_id: (i + 1u64).to_u32(),
+            alt_screen: false,
+            anchor: .Relative { parent_image_id: 1u32, parent_placement_id: (i + 2u64).to_u32(), offset_col: 1i32, offset_row: 0i32 },
+            src_x: 0u32, src_y: 0u32, src_w: 1u32, src_h: 1u32,
+            cell_x_off: 0u32, cell_y_off: 0u32,
+            cols: 1u32, rows: 1u32, req_cols: 1u32, req_rows: 1u32, z_index: 0i32,
+        })
+        i += 1u64
+    }
+    pls.push(vt.KittyPlacement {
+        image_id: 1u32,
+        placement_id: (n + 1u64).to_u32(),
+        alt_screen: false,
+        anchor: .Absolute { abs_row: 2u64, row_id: vt.RowId.new(1u64), col: 5u32 },
+        src_x: 0u32, src_y: 0u32, src_w: 1u32, src_h: 1u32,
+        cell_x_off: 0u32, cell_y_off: 0u32,
+        cols: 1u32, rows: 1u32, req_cols: 1u32, req_rows: 1u32, z_index: 0i32,
+    })
+    let no_runs: Vec<vt.KittyVirtualRun> = Vec.new<vt.KittyVirtualRun>()
+    let pos: Vec<KmRelPos> = km_resolve_positions(pls.view_of(), no_runs.view_of(), false, 0u64)
+    assert pos[0u64].known && pos[0u64].col == 69i64 && pos[0u64].row == 2i64
+
+    // Placeholder run with omitted placement_id (0) anchors virtual placement with id 3 and child Q=3.
+    let vpls: Vec<vt.KittyPlacement> = [
+        vt.KittyPlacement {
+            image_id: 7u32, placement_id: 3u32, alt_screen: false, anchor: .Virtual,
+            src_x: 0u32, src_y: 0u32, src_w: 1u32, src_h: 1u32,
+            cell_x_off: 0u32, cell_y_off: 0u32,
+            cols: 2u32, rows: 1u32, req_cols: 2u32, req_rows: 1u32, z_index: 0i32,
+        },
+        vt.KittyPlacement {
+            image_id: 7u32, placement_id: 4u32, alt_screen: false,
+            anchor: .Relative { parent_image_id: 7u32, parent_placement_id: 3u32, offset_col: 2i32, offset_row: 1i32 },
+            src_x: 0u32, src_y: 0u32, src_w: 1u32, src_h: 1u32,
+            cell_x_off: 0u32, cell_y_off: 0u32,
+            cols: 1u32, rows: 1u32, req_cols: 1u32, req_rows: 1u32, z_index: 0i32,
+        },
+    ]
+    let vruns: Vec<vt.KittyVirtualRun> = [vt.KittyVirtualRun {
+        image_id: 7u32, placement_id: 0u32, row: 1u64, col: 3u64,
+        src_row: 0u32, src_col: 0u32, width_cols: 2u32, height_rows: 1u32,
+    }]
+    let vpos: Vec<KmRelPos> = km_resolve_positions(vpls.view_of(), vruns.view_of(), false, 0u64)
+    assert vpos[0u64].known && vpos[0u64].col == 3i64 && vpos[0u64].row == 1i64
+    assert vpos[1u64].known && vpos[1u64].col == 5i64 && vpos[1u64].row == 2i64
+}
+
+test "persistent upload rejection stops after bounded syncs and 96 empty glyphs do not strand glyph 97" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    let reg: std.bytes.Bytes = std.bytes.Bytes.new()
+    reg.push_str("\x1b_25a1;r;cp=e500;")
+    reg.push_str(kmt_TRIANGLE_GLYF_B64)
+    reg.push_str("\x1b\\")
+    term.feed(reg.view_of())
+    MediaSnapshot.clone_glyph_entries(term, mut snap)
+    let good_gen: u64 = snap.glyph_entries[kmt_unwrap_u64(snap.find_glyph(0xE500u32))].gen
+
+    // 320 distinct colored glyph keys (> 256 failed_keys FIFO) with every upload rejected must terminate.
+    let (gw, gh) = glyph_raster_dims(10.0, 20.0, 1.0)
+    let many: Vec<WantGlyphTex> = Vec.with_capacity<WantGlyphTex>(320u64)
+    let i: u64 = 0u64
+    while i < 320u64 {
+        let fg: Srgb = Srgb { r: (i & 0xFFu64).to_u8(), g: (i >> 8u64).to_u8(), b: 1u8 }
+        let tk: MediaTexKey = glyph_tex_key(0xE500u32, fg, gw, gh, 15.0, .Single, good_gen)
+        many.push(WantGlyphTex { cp: 0xE500u32, fg, box_w_pt: 10.0, box_h_pt: 20.0, ascent_pt: 15.0, scale_factor: 1.0, line_size: .Single, tex_key: tk })
+        i += 1u64
+    }
+    let cache: MediaCache = MediaCache.new()
+    let rounds: u64 = 0u64
+    let attempted: u64 = 0u64
+    while rounds < 12u64 {
+        let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+        plan_media_sync(mut cache, term, snap, many.view_of(), mut ops)
+        if ops.len() == 0u64 {
+            break
+        }
+        let fails: Vec<MediaUploadResult> = Vec.new<MediaUploadResult>()
+        for op in move ops {
+            if op is .Upload { slot_key, .. } {
+                attempted += 1u64
+                fails.push(MediaUploadResult { slot_key, image_id: ui.ImageId.none() })
+            }
+        }
+        commit_media_sync(mut cache, fails.view_of())
+        rounds += 1u64
+        if !cache.has_deferred_pending() {
+            break
+        }
+    }
+    assert attempted == 320u64 && rounds <= 8u64 && !cache.has_deferred_pending()
+
+    // 96 distinct empty-outline glyphs followed by 1 valid glyph: pass 1 defers, pass 2 uploads valid glyph.
+    let snap2: MediaSnapshot = MediaSnapshot.empty()
+    let fg_w: Srgb = Srgb { r: 255u8, g: 255u8, b: 255u8 }
+    let want2: Vec<WantGlyphTex> = Vec.with_capacity<WantGlyphTex>(97u64)
+    let j: u32 = 0u32
+    while j < 96u32 {
+        let cp: u32 = 0xE100u32 + j
+        let gen: u64 = (j + 1u32).to_u64()
+        snap2.glyph_entries.push(vt.GlyphEntry {
+            cp, format: .Glyf, upm: 1000u32, advance_width: 1000u32, line_height: 1000u32,
+            cell_width: 1u8, size: .Height, align_x: .Center, align_y: .Center,
+            pad: vt.GlyphPad { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
+            outline: vt.GlyphOutline { x_min: 0i16, y_min: 0i16, x_max: 0i16, y_max: 0i16, contour_ends: Vec.new<u16>(), points: Vec.new<vt.GlyphPoint>() },
+            gen,
+        })
+        let tk: MediaTexKey = glyph_tex_key(cp, fg_w, gw, gh, 15.0, .Single, gen)
+        want2.push(WantGlyphTex { cp, fg: fg_w, box_w_pt: 10.0, box_h_pt: 20.0, ascent_pt: 15.0, scale_factor: 1.0, line_size: .Single, tex_key: tk })
+        j += 1u32
+    }
+    snap2.glyph_entries.push(km_clone_glyph_entry(snap.glyph_entries[kmt_unwrap_u64(snap.find_glyph(0xE500u32))]))
+    let good_tk: MediaTexKey = glyph_tex_key(0xE500u32, fg_w, gw, gh, 15.0, .Single, good_gen)
+    want2.push(WantGlyphTex { cp: 0xE500u32, fg: fg_w, box_w_pt: 10.0, box_h_pt: 20.0, ascent_pt: 15.0, scale_factor: 1.0, line_size: .Single, tex_key: good_tk })
+    // Pre-fill failed_decode to its 2048 cap so FIFO replacement does not increase len().
+    let c2: MediaCache = MediaCache.new()
+    let fi: u32 = 0u32
+    while fi < 2048u32 {
+        c2.failed_decode.push(glyph_tex_key(0xF000u32 + fi, Srgb { r: 0u8, g: 0u8, b: 0u8 }, 1u32, 1u32, 1.0, .Single, 1u64))
+        fi += 1u32
+    }
+    let p1_ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut c2, term, snap2, want2.view_of(), mut p1_ops)
+    assert p1_ops.len() == 0u64 && c2.has_deferred_pending() && c2.has_progress_deferred()
+    let p2_ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut c2, term, snap2, want2.view_of(), mut p2_ops)
+    assert p2_ops.len() == 1u64 && !c2.has_deferred_pending()
+
+    // 16-byte staging budget with three 2x2 (16 B) images: rejecting first 2 still attempts and uploads 3rd.
+    let t3: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let px4: Vec<u8> = [
+        1u8, 2u8, 3u8, 255u8, 4u8, 5u8, 6u8, 255u8,
+        7u8, 8u8, 9u8, 255u8, 10u8, 11u8, 12u8, 255u8,
+    ]
+    kmt_feed_kitty_raw(mut t3, "a=T,i=1,f=32,s=2,v=2,C=1,q=2", px4.view_of())
+    kmt_feed_kitty_raw(mut t3, "a=T,i=2,f=32,s=2,v=2,C=1,q=2", px4.view_of())
+    kmt_feed_kitty_raw(mut t3, "a=T,i=3,f=32,s=2,v=2,C=1,q=2", px4.view_of())
+    let s3: MediaSnapshot = MediaSnapshot.empty()
+    resolve_kitty_snapshot(t3, false, 0u64, 0u64, 0u64, 4u64, 20u64, kmt_metrics(10.0, 20.0, 1.0), mut s3)
+    let c3: MediaCache = MediaCache.with_budget(16u64, 16u64, 64u64, 16u64)
+    let no_g: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let step_i: u64 = 0u64
+    let uploaded3: bool = false
+    while step_i < 5u64 {
+        let o3: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+        plan_media_sync(mut c3, t3, s3, no_g.view_of(), mut o3)
+        assert o3.len() == 1u64
+        let res3: Vec<MediaUploadResult> = Vec.new<MediaUploadResult>()
+        for op in move o3 {
+            if op is .Upload { slot_key, .. } {
+                if slot_key.id == 3u32 {
+                    uploaded3 = true
+                    res3.push(MediaUploadResult { slot_key, image_id: ui.ImageId { raw: 77u32 } })
+                } else {
+                    res3.push(MediaUploadResult { slot_key, image_id: ui.ImageId.none() })
+                }
+            }
+        }
+        commit_media_sync(mut c3, res3.view_of())
+        step_i += 1u64
+        if !c3.has_deferred_pending() {
+            break
+        }
+    }
+    assert step_i == 3u64 && uploaded3 && c3.len() == 1u64
+}
+
+test "corrupt PNG failure is cached once per frame across all distinct crops" {
+    // Valid 8-byte PNG signature + 25-byte IHDR for 4x4 RGBA + bogus truncated IDAT (accepted by vt header check, rejected by png_decode).
+    let bad_png: Vec<u8> = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8,
+        0x08u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0xA9u8, 0xF1u8, 0x9Eu8, 0x7Eu8,
+        0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x49u8, 0x44u8, 0x41u8, 0x54u8, 0x00u8, 0x00u8,
+    ]
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    kmt_feed_kitty_raw(mut term, "a=t,i=1,f=100,q=2", bad_png.view_of())
+    assert term.kitty_image_count() == 1u64
+    kmt_feed_kitty_ctrl(mut term, "a=p,i=1,p=1,x=0,y=0,w=2,h=2,C=1,q=2")
+    kmt_feed_kitty_ctrl(mut term, "a=p,i=1,p=2,x=2,y=0,w=2,h=2,C=1,q=2")
+    kmt_feed_kitty_ctrl(mut term, "a=p,i=1,p=3,x=0,y=2,w=2,h=2,C=1,q=2")
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, kmt_metrics(10.0, 20.0, 1.0), mut snap)
+    assert snap.draws.len() == 3u64
+    let cache: MediaCache = MediaCache.new()
+    let no_g: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_g.view_of(), mut ops)
+    assert ops.len() == 0u64
+    // Only the single crop-independent frame key is stored in failed_decode.
+    assert cache.failed_decode.len() == 1u64
+    assert cache.failed_decode[0u64] == km_kitty_frame_key(snap.draws[0u64].tex_key)
+
+    // Preflight PNG decode budget defers when remaining allowance is smaller than the next frame.
+    let tp: Option<KmPngEntry> = .None
+    let used: u64 = km_MAX_PNG_DECODE_BYTES_PER_SYNC - 1024u64
+    let pref: KmCropRes = km_get_png_crop(mut cache, snap.draws[0u64].tex_key, bad_png.view_of(), 32u32, 32u32, mut tp, mut used)
+    assert pref is KmCropRes.Deferred
+}
+
+test "unpinning a slot resets the peer cursor and freeing a fallback slot resumes skipped rejected glyph" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let reg: std.bytes.Bytes = std.bytes.Bytes.new()
+    reg.push_str("\x1b_25a1;r;cp=e600;")
+    reg.push_str(kmt_TRIANGLE_GLYF_B64)
+    reg.push_str("\x1b\\")
+    term.feed(reg.view_of())
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    MediaSnapshot.clone_glyph_entries(term, mut snap)
+    let g_gen: u64 = snap.glyph_entries[kmt_unwrap_u64(snap.find_glyph(0xE600u32))].gen
+    let (gw, gh) = glyph_raster_dims(10.0, 20.0, 1.0)
+    let g_bytes: u64 = gw.to_u64() * gh.to_u64() * 4u64
+    let g_fg: Srgb = Srgb { r: 255u8, g: 255u8, b: 255u8 }
+    let g_key: MediaTexKey = glyph_tex_key(0xE600u32, g_fg, gw, gh, 15.0, .Single, g_gen)
+    let one_g: Vec<WantGlyphTex> = [WantGlyphTex {
+        cp: 0xE600u32, fg: g_fg, box_w_pt: 10.0, box_h_pt: 20.0, ascent_pt: 15.0, scale_factor: 1.0, line_size: .Single, tex_key: g_key,
+    }]
+    let no_g: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let cache: MediaCache = MediaCache.with_budget(8u64, 8u64, g_bytes, g_bytes)
+    let nid: u32 = 1u32
+    let o0: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, one_g.view_of(), mut o0)
+    let _ = kmt_commit_fake(mut cache, move o0, mut nid)
+    assert cache.lookup(g_key) is .Some(_)
+
+    // Request both glyph (pinned, fills entire resident budget) and 1x1 Kitty image -> image skipped.
+    let px: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,f=32,s=1,v=1,C=1,q=2", px.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, kmt_metrics(10.0, 20.0, 1.0), mut snap)
+    let k_key: MediaTexKey = snap.draws[0u64].tex_key
+    let o1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, one_g.view_of(), mut o1)
+    assert o1.len() == 0u64
+
+    // Hide glyph while keeping glossary entry -> unpinned glyph reopens Kitty cursor and uploads image.
+    let o2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_g.view_of(), mut o2)
+    let (u2, _, d2) = kmt_commit_fake(mut cache, move o2, mut nid)
+    assert u2 == 1u64 && d2 == 1u64 && cache.lookup(k_key) is .Some(_)
+
+    // 1 GPU glyph slot + 33 valid glyphs: reject glyph 0 while 1..32 fill fallbacks;
+    // accepting glyph 1 frees a fallback slot and resumes glyph 0's fallback.
+    let want33: Vec<WantGlyphTex> = Vec.with_capacity<WantGlyphTex>(33u64)
+    let i: u64 = 0u64
+    while i < 33u64 {
+        let fg: Srgb = Srgb { r: (i + 1u64).to_u8(), g: 0u8, b: 0u8 }
+        let tk: MediaTexKey = glyph_tex_key(0xE600u32, fg, gw, gh, 15.0, .Single, g_gen)
+        want33.push(WantGlyphTex { cp: 0xE600u32, fg, box_w_pt: 10.0, box_h_pt: 20.0, ascent_pt: 15.0, scale_factor: 1.0, line_size: .Single, tex_key: tk })
+        i += 1u64
+    }
+    let fb_snap: MediaSnapshot = MediaSnapshot.empty()
+    MediaSnapshot.clone_glyph_entries(term, mut fb_snap)
+    let cfb: MediaCache = MediaCache.with_budget(8u64, 1u64, KM_MAX_RESIDENT_BYTES, KM_MAX_PENDING_BYTES)
+    let p1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cfb, term, fb_snap, want33.view_of(), mut p1)
+    assert p1.len() == 1u64 && cfb.find_fallback_glyph(want33[0u64].tex_key) is .None && cfb.find_fallback_glyph(want33[1u64].tex_key) is .Some(_)
+    commit_media_sync(mut cfb, [MediaUploadResult { slot_key: want33[0u64].tex_key, image_id: ui.ImageId.none() }])
+    assert cfb.has_deferred_pending()
+    let p2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cfb, term, fb_snap, want33.view_of(), mut p2)
+    assert p2.len() == 1u64
+    commit_media_sync(mut cfb, [MediaUploadResult { slot_key: want33[1u64].tex_key, image_id: ui.ImageId { raw: 55u32 } }])
+    assert cfb.has_deferred_pending()
+    let p3: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cfb, term, fb_snap, want33.view_of(), mut p3)
+    assert p3.len() == 0u64 && cfb.find_fallback_glyph(want33[0u64].tex_key) is .Some(_)
+
+    // Same 33-glyph case when glyphs 1 and 2 are swapped after rejecting glyph 0 (resets cursors
+    // so step 6b, not 6a, skips rejected glyph 0 while fallbacks are full).
+    let cfb2: MediaCache = MediaCache.with_budget(8u64, 1u64, KM_MAX_RESIDENT_BYTES, KM_MAX_PENDING_BYTES)
+    let q1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cfb2, term, fb_snap, want33.view_of(), mut q1)
+    commit_media_sync(mut cfb2, [MediaUploadResult { slot_key: want33[0u64].tex_key, image_id: ui.ImageId.none() }])
+    let k_g0: MediaTexKey = want33[0u64].tex_key
+    let k_g2: MediaTexKey = want33[2u64].tex_key
+    want33.swap(1u64, 2u64)
+    let q2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cfb2, term, fb_snap, want33.view_of(), mut q2)
+    assert q2.len() == 1u64
+    commit_media_sync(mut cfb2, [MediaUploadResult { slot_key: k_g2, image_id: ui.ImageId { raw: 56u32 } }])
+    assert cfb2.has_deferred_pending()
+    let q3: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cfb2, term, fb_snap, want33.view_of(), mut q3)
+    assert q3.len() == 0u64 && cfb2.find_fallback_glyph(k_g0) is .Some(_)
+}
+
+test "failed same-rect Kitty Replace (rejected upload or corrupt PNG) reopens cursor for skipped glyph" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let reg: std.bytes.Bytes = std.bytes.Bytes.new()
+    reg.push_str("\x1b_25a1;r;cp=e610;")
+    reg.push_str(kmt_TRIANGLE_GLYF_B64)
+    reg.push_str("\x1b\\")
+    term.feed(reg.view_of())
+    let snap: MediaSnapshot = MediaSnapshot.empty()
+    MediaSnapshot.clone_glyph_entries(term, mut snap)
+    let g_gen: u64 = snap.glyph_entries[kmt_unwrap_u64(snap.find_glyph(0xE610u32))].gen
+    let (gw, gh) = glyph_raster_dims(10.0, 20.0, 1.0)
+    let g_bytes: u64 = gw.to_u64() * gh.to_u64() * 4u64
+    let g_fg: Srgb = Srgb { r: 255u8, g: 255u8, b: 255u8 }
+    let g_key: MediaTexKey = glyph_tex_key(0xE610u32, g_fg, gw, gh, 15.0, .Single, g_gen)
+    let one_g: Vec<WantGlyphTex> = [WantGlyphTex {
+        cp: 0xE610u32, fg: g_fg, box_w_pt: 10.0, box_h_pt: 20.0, ascent_pt: 15.0, scale_factor: 1.0, line_size: .Single, tex_key: g_key,
+    }]
+    let px: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,f=32,s=1,v=1,C=1,q=2", px.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, kmt_metrics(10.0, 20.0, 1.0), mut snap)
+
+    // Budget = g_bytes: upload 4 B Kitty image first so pinned 4 B blocks the g_bytes glyph.
+    let cache: MediaCache = MediaCache.with_budget(8u64, 8u64, g_bytes, g_bytes)
+    let nid: u32 = 1u32
+    let no_g: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    let o0: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, no_g.view_of(), mut o0)
+    let _ = kmt_commit_fake(mut cache, move o0, mut nid)
+    let o1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, one_g.view_of(), mut o1)
+    assert o1.len() == 0u64
+
+    // 1. Replace image 1 at same 1x1 rect and reject the Replace upload -> next sync uploads glyph.
+    let px2: Vec<u8> = [0u8, 255u8, 0u8, 255u8]
+    kmt_feed_kitty_raw(mut term, "a=T,i=1,f=32,s=1,v=1,C=1,q=2", px2.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, kmt_metrics(10.0, 20.0, 1.0), mut snap)
+    let o2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, one_g.view_of(), mut o2)
+    assert o2.len() == 1u64
+    if o2[0u64] is .Replace { slot_key, .. } {
+        commit_media_sync(mut cache, [MediaUploadResult { slot_key, image_id: ui.ImageId.none() }])
+    } else {
+        assert false
+    }
+    assert cache.has_deferred_pending()
+    let o3: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut cache, term, snap, one_g.view_of(), mut o3)
+    assert o3.len() == 1u64
+    let _ = kmt_commit_fake(mut cache, move o3, mut nid)
+    assert cache.lookup(g_key) is .Some(_)
+
+    // 2. Same setup with a corrupt 1x1 PNG replacing image 1 -> step 5 releases stale slot and
+    //    step 6 immediately uploads the previously skipped glyph in the same pass.
+    let c2: MediaCache = MediaCache.with_budget(8u64, 8u64, g_bytes, g_bytes)
+    let r0: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut c2, term, snap, no_g.view_of(), mut r0)
+    let _ = kmt_commit_fake(mut c2, move r0, mut nid)
+    let r1: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut c2, term, snap, one_g.view_of(), mut r1)
+    assert r1.len() == 0u64
+    let bad_1x1_png: Vec<u8> = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x08u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8, 0x15u8, 0xC4u8, 0x89u8,
+        0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x49u8, 0x44u8, 0x41u8, 0x54u8, 0x00u8, 0x00u8,
+    ]
+    kmt_feed_kitty_raw(mut term, "a=t,i=1,f=100,q=2", bad_1x1_png.view_of())
+    resolve_kitty_snapshot(term, false, 0u64, 0u64, 0u64, 4u64, 20u64, kmt_metrics(10.0, 20.0, 1.0), mut snap)
+    let r2: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    plan_media_sync(mut c2, term, snap, one_g.view_of(), mut r2)
+    let (ur2, _, dr2) = kmt_commit_fake(mut c2, move r2, mut nid)
+    assert dr2 == 1u64 && ur2 == 1u64 && c2.lookup(g_key) is .Some(_)
+
+    // 3. Failed Replace clears earlier suppressed glyph failures while keeping the failed Replace suppressed.
+    let c3: MediaCache = MediaCache.with_budget(8u64, 8u64, KM_MAX_RESIDENT_BYTES, KM_MAX_PENDING_BYTES)
+    let k_ok: MediaTexKey = kitty_tex_key(1u32, 1u32, 0u32, 0u32, 1u32, 1u32, 10u64)
+    let k_rep: MediaTexKey = kitty_tex_key(1u32, 2u32, 0u32, 0u32, 1u32, 1u32, 11u64)
+    c3.failed_keys.push(g_key)
+    c3.glyph_cursor = 5u64
+    c3.replaced_kitty_keys.push(k_rep)
+    commit_media_sync(mut c3, [
+        MediaUploadResult { slot_key: k_ok, image_id: ui.ImageId { raw: 90u32 } },
+        MediaUploadResult { slot_key: k_rep, image_id: ui.ImageId.none() },
+    ])
+    assert c3.has_deferred_pending() && c3.glyph_cursor == 0u64
+    assert !km_contains_key(c3.failed_keys.view_of(), g_key)
+    assert km_contains_key(c3.failed_keys.view_of(), k_rep)
+
+    // 4. Freed fallback while fb_blocked_full re-arms deferred_pending even when both glyph cursors are 0.
+    let c4: MediaCache = MediaCache.with_budget(8u64, 1u64, KM_MAX_RESIDENT_BYTES, KM_MAX_PENDING_BYTES)
+    c4.fallback_glyphs.push(KmFallbackGlyph { key: g_key, spans: Vec.new<GlyphAlphaSpan>(), last_used: c4.tick })
+    c4.fb_blocked_full = true
+    c4.glyph_cursor = 0u64
+    c4.glyph_fb_cursor = 0u64
+    commit_media_sync(mut c4, [MediaUploadResult { slot_key: g_key, image_id: ui.ImageId { raw: 91u32 } }])
+    assert c4.has_deferred_pending()
+}
+
+test "commit_media_sync leaves failed Upload before same-batch failed Replace unsuppressed once" {
+    let cache: MediaCache = MediaCache.with_budget(8u64, 8u64, KM_MAX_RESIDENT_BYTES, KM_MAX_PENDING_BYTES)
+    let old_key: MediaTexKey = kitty_tex_key(1u32, 1u32, 0u32, 0u32, 1u32, 1u32, 1u64)
+    let u0: MediaTexKey = kitty_tex_key(2u32, 1u32, 0u32, 0u32, 1u32, 1u32, 2u64)
+    let r1: MediaTexKey = kitty_tex_key(3u32, 2u32, 0u32, 0u32, 1u32, 1u32, 3u64)
+    let u2: MediaTexKey = kitty_tex_key(4u32, 1u32, 0u32, 0u32, 1u32, 1u32, 4u64)
+
+    cache.failed_keys.push(old_key)
+    cache.kitty_cursor = 3u64
+    cache.glyph_cursor = 5u64
+    cache.glyph_fb_cursor = 2u64
+    cache.replaced_kitty_keys.push(r1)
+
+    commit_media_sync(mut cache, [
+        MediaUploadResult { slot_key: u0, image_id: ui.ImageId.none() },
+        MediaUploadResult { slot_key: r1, image_id: ui.ImageId.none() },
+        MediaUploadResult { slot_key: u2, image_id: ui.ImageId.none() },
+    ])
+
+    assert cache.has_deferred_pending()
+    assert cache.kitty_cursor == 0u64 && cache.glyph_cursor == 0u64 && cache.glyph_fb_cursor == 0u64
+    assert cache.replaced_kitty_keys.len() == 0u64
+    assert !km_contains_key(cache.failed_keys.view_of(), old_key)
+    assert !km_contains_key(cache.failed_keys.view_of(), u0)
+    assert km_contains_key(cache.failed_keys.view_of(), r1)
+    assert km_contains_key(cache.failed_keys.view_of(), u2)
+
+    // Subsequent rejection of U0 with no failed Replace records and suppresses U0.
+    commit_media_sync(mut cache, [
+        MediaUploadResult { slot_key: u0, image_id: ui.ImageId.none() },
+    ])
+    assert km_contains_key(cache.failed_keys.view_of(), u0)
+}
+
+test "km_dedup_want_glyphs preserves first-seen order across duplicates and all key fields" {
+    let base: MediaTexKey = MediaTexKey {
+        kind: .Kitty,
+        id: 1u32,
+        frame: 10u32,
+        sx: 20u32,
+        sy: 30u32,
+        sw: 40u32,
+        sh: 50u32,
+        rev: 60u64,
+    }
+    let keys: Vec<MediaTexKey> = [
+        base,
+        MediaTexKey { kind: .Glyph, ..base },
+        MediaTexKey { id: 2u32, ..base },
+        MediaTexKey { frame: 11u32, ..base },
+        MediaTexKey { sx: 21u32, ..base },
+        MediaTexKey { sy: 31u32, ..base },
+        MediaTexKey { sw: 41u32, ..base },
+        MediaTexKey { sh: 51u32, ..base },
+        MediaTexKey { rev: 61u64, ..base },
+        glyph_tex_key(0xE001u32, Srgb { r: 1u8, g: 2u8, b: 3u8 }, 4u32, 5u32, 15.0, .Single, 70u64),
+        glyph_tex_key(0xE001u32, Srgb { r: 1u8, g: 2u8, b: 4u8 }, 4u32, 5u32, 15.0, .Single, 70u64),
+        glyph_tex_key(0xE001u32, Srgb { r: 1u8, g: 2u8, b: 3u8 }, 5u32, 5u32, 15.0, .Single, 70u64),
+        glyph_tex_key(0xE001u32, Srgb { r: 1u8, g: 2u8, b: 3u8 }, 4u32, 6u32, 15.0, .Single, 70u64),
+        glyph_tex_key(0xE001u32, Srgb { r: 1u8, g: 2u8, b: 3u8 }, 4u32, 5u32, 16.0, .Single, 70u64),
+        glyph_tex_key(0xE001u32, Srgb { r: 1u8, g: 2u8, b: 3u8 }, 4u32, 5u32, 15.0, .DoubleWidth, 70u64),
+        kitty_tex_key(7u32, 10u32, 20u32, 30u32, 40u32, 50u32, 60u64),
+        kitty_tex_key(7u32, 11u32, 20u32, 30u32, 40u32, 50u32, 60u64),
+        kitty_tex_key(7u32, 10u32, 21u32, 30u32, 40u32, 50u32, 60u64),
+    ]
+    let unique_len: u64 = keys.len()
+    let dupes: [u64] = [3u64, 0u64, 11u64, 7u64, 16u64, 2u64]
+    let want: Vec<WantGlyphTex> = Vec.with_capacity<WantGlyphTex>(unique_len + dupes.len())
+    let fg: Srgb = Srgb { r: 10u8, g: 20u8, b: 30u8 }
+    let i: u64 = 0u64
+    while i < unique_len {
+        want.push(WantGlyphTex {
+            cp: (100u64 + i).to_u32(),
+            fg,
+            box_w_pt: 10.0,
+            box_h_pt: 20.0,
+            ascent_pt: 15.0,
+            scale_factor: 1.0,
+            line_size: .Single,
+            tex_key: keys[i],
+        })
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < dupes.len() {
+        want.push(WantGlyphTex {
+            cp: (100u64 + unique_len + j).to_u32(),
+            fg,
+            box_w_pt: 10.0,
+            box_h_pt: 20.0,
+            ascent_pt: 15.0,
+            scale_factor: 1.0,
+            line_size: .Single,
+            tex_key: keys[dupes[j]],
+        })
+        j += 1u64
+    }
+
+    km_dedup_want_glyphs(mut want)
+    assert want.len() == unique_len
+    let k: u64 = 0u64
+    while k < unique_len {
+        assert want[k].cp == (100u64 + k).to_u32()
+        assert want[k].tex_key == keys[k]
+        k += 1u64
+    }
+
+    let empty: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    km_dedup_want_glyphs(mut empty)
+    assert empty.len() == 0u64
+
+    let single: Vec<WantGlyphTex> = [WantGlyphTex {
+        cp: 999u32,
+        fg,
+        box_w_pt: 10.0,
+        box_h_pt: 20.0,
+        ascent_pt: 15.0,
+        scale_factor: 1.0,
+        line_size: .Single,
+        tex_key: base,
+    }]
+    km_dedup_want_glyphs(mut single)
+    assert single.len() == 1u64 && single[0u64].cp == 999u32 && single[0u64].tex_key == base
+}

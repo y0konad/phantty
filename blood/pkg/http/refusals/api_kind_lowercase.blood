@@ -1,0 +1,8 @@
+/// @derive(http.Api) must refuse a lowercase variant name for kind: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service KindLowercaseApi {
+    @http.get(path: "/s", kind: .reply)
+    fn show() -> str
+}

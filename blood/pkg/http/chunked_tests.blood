@@ -1,0 +1,407 @@
+namespace http
+
+test "only canonical unfinished chunk phases and extension states can resume" {
+    for i in 0..256 {
+        let b = i.to_u8()
+        if i < 10 {
+            let .Some(state) = chunk_ext_from_u8(b) else { assert false; return }
+            assert chunk_ext_to_u8(state) == b
+        } else { assert chunk_ext_from_u8(b) is .None }
+
+        // Include every reserved subtag, even for phases with no payload.
+        let valid = b == 0 || b == 0x10 || (b >= 0x20 && b <= 0x29) || b == 0x30
+            || b == 0x40 || b == 0x50 || b == 0x60 || b == 0x70 || b == 0x80
+            || b == 0x90 || b == 0xa0 || b == 0xa1
+        let val: u32 = match b >> 4 {
+            2 => 8 << 19, 4 => 1, 8 => 1, 9 => 2, 10 => 4, _ => 0,
+        }
+        let restored = unpack_chunk_decoder(b, val, if b == 0 { 0 } else { 16 })
+        assert (restored is .Some { .. }) == valid
+        if restored is .Some(d) { assert !d.is_done() }
+    }
+}
+
+test "chunk snapshots refuse invalid size, data and trailer payloads" {
+    assert unpack_chunk_decoder(0x10, 33 << 26, 33) is .None
+    assert unpack_chunk_decoder(0x10, 1, 0) is .None
+    assert unpack_chunk_decoder(0x20, 4097 << 19, 4098) is .None
+    assert unpack_chunk_decoder(0x40, 0, 3) is .None
+    assert unpack_chunk_decoder(0x50, 1, 4) is .None
+    assert unpack_chunk_decoder(0x60, 1, 5) is .None
+    assert unpack_chunk_decoder(0x70, 16385, 16388) is .None
+    assert unpack_chunk_decoder(0x80, 0xffff_8001, 4) is .None
+    assert unpack_chunk_decoder(0x90, 42, 4) is .None
+    assert unpack_chunk_decoder(0xa1, 16385, 16389) is .None
+}
+
+test "every suspended chunk prefix resumes in place and stops before the next message" {
+    let wire = b"5 ; foo = \"q\\\"z\" ; n=abc ; flag\r\nhello\r\n2\r\n!!\r\n0\r\nX-Trailer: ok\r\n\r\n"
+    let rx = std.bytes.Bytes.new()
+    let len: u64 = 0
+    let d = ChunkedDecoder.new()
+    for i in 0..wire.len() {
+        rx.push_byte(wire[i])
+        if i + 1 == wire.len() { rx.push_str("NEXT") }
+        let _ = d.feed_in_place(mut rx, 0, mut len, 7, wire.len())?
+        if i + 1 < wire.len() {
+            let .Some(p) = pack_chunk_decoder(d) else { assert false; return }
+            let .Some(next) = unpack_chunk_decoder(p.meta, p.val, d.offset) else { assert false; return }
+            d = next
+        }
+    }
+    assert d.is_done()
+    assert pack_chunk_decoder(d) is .None
+    assert d.offset == wire.len()
+    assert rx.view_range(0, len).eq(b"hello!!")
+    assert rx.view_range(d.offset, rx.len()).eq(b"NEXT")
+}
+
+test "split chunk-size lines keep line_off across Ext and SizeLf" {
+    let cap: u64 = 0x10_0000
+    let out = std.bytes.Bytes.new()
+    let line_off: u64 = 99
+
+    // Split inside an extension whose size exceeds the 19-bit packed Ext cap.
+    let d1 = ChunkedDecoder.new()
+    assert d1.feed_bounded_line(b"80000;a", mut out, cap, mut line_off)? == 7
+    assert line_off == 0 && d1.in_size_line()
+    line_off = 99
+    assert d1.feed_bounded_line(b"=b", mut out, cap, mut line_off)? == 2
+    assert line_off == 0 && d1.in_size_line()
+    let .Some(p1) = pack_chunk_decoder(d1) else { assert false; return }
+    assert p1.rewind_to_line && p1.meta == 0x10 && p1.val == 0
+    line_off = 99
+    assert d1.feed_bounded_line(b"\r", mut out, cap, mut line_off)? == 1
+    assert line_off == 0 && d1.in_size_line()
+
+    // Same Ext split through feed_in_place without repacking between calls.
+    let rx = std.bytes.Bytes.new()
+    let len: u64 = 0
+    let d_ip = ChunkedDecoder.new()
+    rx.push_str("80000;a")
+    assert d_ip.feed_in_place(mut rx, 0, mut len, cap, cap)? == 0
+    rx.push_str("=b")
+    assert d_ip.feed_in_place(mut rx, 0, mut len, cap, cap)? == 0
+    assert len == 0 && d_ip.in_size_line()
+
+    // Split between CR and LF (resuming directly in SizeLf).
+    let d2 = ChunkedDecoder.new()
+    line_off = 99
+    assert d2.feed_bounded_line(b"80000\r", mut out, cap, mut line_off)? == 6
+    assert line_off == 0 && d2.in_size_line()
+    line_off = 99
+    assert d2.feed_bounded_line(b"", mut out, cap, mut line_off)? == 0
+    assert line_off == 0 && d2.in_size_line()
+    line_off = 99
+    assert d2.feed_bounded_line(b"\n", mut out, cap, mut line_off)? == 1
+    assert line_off == 0 && !d2.in_size_line()
+
+    // Normal chunk split across Ext and SizeLf, plus a second chunk at offset 14.
+    let d3 = ChunkedDecoder.new()
+    line_off = 99
+    assert d3.feed_bounded_line(b"5;a", mut out, cap, mut line_off)? == 3
+    assert line_off == 0 && d3.in_size_line()
+    line_off = 99
+    assert d3.feed_bounded_line(b"=b\r", mut out, cap, mut line_off)? == 3
+    assert line_off == 0 && d3.in_size_line()
+    line_off = 99
+    assert d3.feed_bounded_line(b"\nhello\r\n80000;x", mut out, cap, mut line_off)? == 15
+    assert line_off == 14 && d3.in_size_line()
+    line_off = 99
+    assert d3.feed_bounded_line(b"=y", mut out, cap, mut line_off)? == 2
+    assert line_off == 14 && d3.in_size_line()
+    assert out.view_of().eq(b"hello")
+
+    // Snapshot round-trip in .Size reconstructs line_start across transition into .Ext.
+    let d4 = ChunkedDecoder.new()
+    assert d4.feed_bounded_line(b"80000", mut out, cap, mut line_off)? == 5
+    let .Some(p4) = pack_chunk_decoder(d4) else { assert false; return }
+    assert p4.meta == 0x10 && !p4.rewind_to_line
+    let .Some(next) = unpack_chunk_decoder(p4.meta, p4.val, d4.offset) else { assert false; return }
+    d4 = next
+    line_off = 99
+    assert d4.feed_bounded_line(b";a", mut out, cap, mut line_off)? == 2
+    assert line_off == 0 && d4.in_size_line()
+}
+
+test "in-place fast run stays overlap-safe across chunk sizes, body_at, and trailers" {
+    // Exercise every small size 1..=68 (including minimal 3-byte single-digit header overlap)
+    // plus chunks straddling the inline copy cap and a trailing run of small chunks.
+    for sz in 1..=68 {
+        let rx = std.bytes.Bytes.new()
+        let prefix = b"HDR-PREFIX-0123456789"
+        rx.push_bytes(prefix)
+        let body_at = rx.len()
+        let want = std.bytes.Bytes.new()
+        rx.push_hex(sz, 1, std.enc.Case.Lower)
+        rx.push_str("\r\n")
+        for k in 0..sz {
+            let b = ((sz * 31 + k * 17 + 5) & 0xff).to_u8()
+            rx.push_byte(b)
+            want.push_byte(b)
+        }
+        rx.push_str("\r\n0\r\n\r\n")
+        let wire_end = rx.len() - body_at
+        rx.push_str("PIPE-NEXT")
+        let saved = rx.clone()
+        let saved_hash = std.hash.fnv1a(saved.view_of())
+
+        let d = ChunkedDecoder.new()
+        let out_len: u64 = 0
+        let line_off = d.feed_in_place(mut rx, body_at, mut out_len, sz, wire_end)?
+        assert d.is_done()
+        assert out_len == sz
+        assert d.offset == wire_end
+        assert line_off == wire_end - 5
+        assert d.trailer_len == 0
+        assert rx.view_range(0, body_at).eq(prefix)
+        assert rx.view_range(body_at, body_at + out_len).eq(want.view_of())
+        assert rx.view_range(body_at + d.offset, rx.len()).eq(b"PIPE-NEXT")
+        // Original clone remains untouched despite in-place decoding via slice_mut.
+        assert std.hash.fnv1a(saved.view_of()) == saved_hash
+    }
+
+    // Multi-chunk run across small, boundary (511/512/513), large, and uppercase/leading-zero hex,
+    // both without and with a declared trailer.
+    let run_sizes: [u64; 14] = [1, 3, 4, 8, 16, 17, 31, 32, 33, 511, 512, 513, 1024, 13]
+    for with_trailer in 0..2 {
+        let rx = std.bytes.Bytes.new()
+        let prefix = b"POST /hash HTTP/1.1\r\n\r\n"
+        rx.push_bytes(prefix)
+        let body_at = rx.len()
+        let want = std.bytes.Bytes.new()
+        for idx in 0..run_sizes.len() {
+            let sz = run_sizes[idx]
+            if idx == 0 { rx.push_str("00000000000000000000000000000001") }
+            else if idx % 2 == 0 { rx.push_hex(sz, 1, std.enc.Case.Lower) }
+            else { rx.push_hex(sz, 1, std.enc.Case.Upper) }
+            rx.push_str("\r\n")
+            for k in 0..sz {
+                let b = ((idx * 53 + k * 29 + 11) & 0xff).to_u8()
+                rx.push_byte(b)
+                want.push_byte(b)
+            }
+            rx.push_str("\r\n")
+        }
+        rx.push_str("0\r\n")
+        let trailer = b"X-Chunk-Count: 14\r\n"
+        if with_trailer == 1 { rx.push_bytes(trailer) }
+        rx.push_str("\r\n")
+        let wire_end = rx.len() - body_at
+        rx.push_str("FOLLOWING")
+
+        let d = ChunkedDecoder.new()
+        let out_len: u64 = 0
+        let _ = d.feed_in_place(mut rx, body_at, mut out_len, want.len(), wire_end)?
+        assert d.is_done()
+        assert out_len == want.len()
+        assert d.offset == wire_end
+        assert rx.view_range(0, body_at).eq(prefix)
+        assert rx.view_range(body_at, body_at + out_len).eq(want.view_of())
+        assert rx.view_range(body_at + d.offset, rx.len()).eq(b"FOLLOWING")
+        if with_trailer == 1 {
+            assert d.trailer_len == trailer.len()
+            let t_off = body_at + d.offset - 2 - d.trailer_len
+            assert rx.view_range(t_off, t_off + d.trailer_len).eq(trailer)
+        } else {
+            assert d.trailer_len == 0
+        }
+    }
+}
+
+test "in-place fast run enforces body/wire limits, bad CRLF, forbidden trailers, and re-enters after split" {
+    // 1. Exact body and wire caps pass; one byte tighter fails BodyTooLarge.
+    let wire = b"4\r\nabcd\r\n5\r\nefghi\r\n0\r\n\r\n"
+    let ok_rx = std.bytes.Bytes.new()
+    ok_rx.push_bytes(wire)
+    ok_rx.push_str("TAIL")
+    let d_ok = ChunkedDecoder.new()
+    let len_ok: u64 = 0
+    let _ = d_ok.feed_in_place(mut ok_rx, 0, mut len_ok, 9, wire.len())?
+    assert d_ok.is_done() && len_ok == 9 && d_ok.offset == wire.len()
+    assert ok_rx.view_range(0, 9).eq(b"abcdefghi")
+    assert ok_rx.view_range(wire.len(), ok_rx.len()).eq(b"TAIL")
+
+    let b_rx = std.bytes.Bytes.new()
+    b_rx.push_bytes(wire)
+    let d_b = ChunkedDecoder.new()
+    let len_b: u64 = 0
+    let hit_body = try { let _ = d_b.feed_in_place(mut b_rx, 0, mut len_b, 8, wire.len())?; false } catch {
+        BodyTooLarge { len, max } => len == 9 && max == 8,
+        BadReply { .. } => false,
+    }
+    assert hit_body && len_b == 4
+
+    for wcap in 0..wire.len() {
+        let w_rx = std.bytes.Bytes.new()
+        w_rx.push_bytes(wire)
+        let d_w = ChunkedDecoder.new()
+        let len_w: u64 = 0
+        let hit_wire = try { let _ = d_w.feed_in_place(mut w_rx, 0, mut len_w, 64, wcap)?; false } catch {
+            BodyTooLarge { len, max } => max == wcap && len > max,
+            BadReply { .. } => false,
+        }
+        assert hit_wire
+    }
+
+    // 2. Forbidden trailer after a fast run fails BadReply at the exact offset matching byte-by-byte.
+    let bad_tr = b"4\r\nabcd\r\n0\r\nContent-Length: 4\r\n\r\n"
+    let tr_rx = std.bytes.Bytes.new()
+    tr_rx.push_bytes(bad_tr)
+    let d_tr = ChunkedDecoder.new()
+    let len_tr: u64 = 0
+    let tr_err = try { let _ = d_tr.feed_in_place(mut tr_rx, 0, mut len_tr, 64, bad_tr.len())?; 0 } catch {
+        BadReply { at } => at,
+        BodyTooLarge { .. } => 0,
+    }
+    assert tr_err == 26
+
+    // 3. Corrupt chunk CRLF and terminal CRLF fail BadReply at the offending byte.
+    let bad_crlf = b"3\r\nabc\r\n4\r\ndefg\rX0\r\n\r\n"
+    let c_rx = std.bytes.Bytes.new()
+    c_rx.push_bytes(bad_crlf)
+    let d_c = ChunkedDecoder.new()
+    let len_c: u64 = 0
+    let c_err = try { let _ = d_c.feed_in_place(mut c_rx, 0, mut len_c, 64, bad_crlf.len())?; 0 } catch {
+        BadReply { at } => at,
+        BodyTooLarge { .. } => 0,
+    }
+    assert c_err == 16 && len_c == 7
+
+    // 4. u64-overflow size line and >32-digit size line fail via fallback without corrupting output.
+    let ovf = b"10000000000000000\r\nx\r\n0\r\n\r\n"
+    let o_rx = std.bytes.Bytes.new()
+    o_rx.push_bytes(ovf)
+    let d_o = ChunkedDecoder.new()
+    let len_o: u64 = 0
+    let o_err = try { let _ = d_o.feed_in_place(mut o_rx, 0, mut len_o, 64, ovf.len())?; false } catch {
+        BadReply { at } => at == 16,
+        BodyTooLarge { .. } => false,
+    }
+    assert o_err
+
+    // 5. Partial size line / extension after a fast run preserves line_off and resumes cleanly.
+    let p_rx = std.bytes.Bytes.new()
+    p_rx.push_str("3\r\nabc\r\n80000;x")
+    let d_p = ChunkedDecoder.new()
+    let len_p: u64 = 0
+    assert d_p.feed_in_place(mut p_rx, 0, mut len_p, 0x10_0000, 0x10_0000)? == 8
+    assert len_p == 3 && d_p.in_size_line()
+
+    // 6. Single-split tear at every offset of a mixed stream (plain + ext + plain + trailer).
+    let mix = b"4\r\nabcd\r\n10\r\n0123456789abcdef\r\n3;k=v\r\nxyz\r\n8\r\nZYXWVUTS\r\n0\r\nX-Ok: 1\r\n\r\n"
+    let want = b"abcd0123456789abcdefxyzZYXWVUTS"
+    for cut in 0..=mix.len() {
+        let rx = std.bytes.Bytes.new()
+        rx.push_str("HDR:")
+        rx.push_bytes(mix[0..cut])
+        let d = ChunkedDecoder.new()
+        let len: u64 = 0
+        let _ = d.feed_in_place(mut rx, 4, mut len, want.len(), mix.len())?
+        if cut < mix.len() {
+            let .Some(p) = pack_chunk_decoder(d) else { assert false; return }
+            let .Some(next) = unpack_chunk_decoder(p.meta, p.val, d.offset) else { assert false; return }
+            d = next
+        }
+        rx.push_bytes(mix[cut..mix.len()])
+        rx.push_str("END")
+        let _ = d.feed_in_place(mut rx, 4, mut len, want.len(), mix.len())?
+        assert d.is_done() && len == want.len() && d.offset == mix.len()
+        assert rx.view_range(0, 4).eq(b"HDR:")
+        assert rx.view_range(4, 4 + len).eq(want)
+        assert rx.view_range(4 + mix.len(), rx.len()).eq(b"END")
+        assert d.trailer_len == 9
+    }
+}
+
+test "ChunkedDecoder.feed_bounded_line does not reserve trailing pipelined bytes" {
+    let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131072)
+    one.push_str("1\r\na\r\n0\r\n\r\n")
+    for _ in 0..100000 { one.push_byte('x') }
+    let d1 = ChunkedDecoder.new()
+    let out1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lo1: u64 = 0
+    let c1 = d1.feed_bounded_line(one.view_of(), mut out1, 1024 * 1024, mut lo1)?
+    assert d1.is_done() && c1 == 11u64 && lo1 == 6u64
+    assert out1.view_of().eq(b"a") && out1.cap() <= 64u64
+
+    let two: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131072)
+    two.push_str("1\r\na\r\n1\r\nb\r\n0\r\n\r\n")
+    for _ in 0..100000 { two.push_byte('y') }
+    let d2 = ChunkedDecoder.new()
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lo2: u64 = 0
+    let c2 = d2.feed_bounded_line(two.view_of(), mut out2, 1024 * 1024, mut lo2)?
+    assert d2.is_done() && c2 == 17u64 && lo2 == 12u64
+    assert out2.view_of().eq(b"ab") && out2.cap() <= 512u64
+}
+
+test "is_forbidden_trailer matches the RFC 9110 trailer list case-insensitively" {
+    let names: Vec<[u8]> = [
+        b"authorization", b"cache-control", b"connection", b"content-encoding",
+        b"content-language", b"content-length", b"content-location", b"content-range",
+        b"content-type", b"cookie", b"expect", b"host", b"if-match", b"if-modified-since",
+        b"if-none-match", b"if-range", b"if-unmodified-since", b"keep-alive", b"location",
+        b"max-forwards", b"proxy-authenticate", b"proxy-authorization", b"proxy-connection",
+        b"range", b"retry-after", b"set-cookie", b"te", b"transfer-encoding", b"upgrade",
+        b"vary", b"www-authenticate",
+    ]
+    assert TRAILER_FORBIDDEN.len() == 31u64 && names.len() == 31u64
+    for i in 0..TRAILER_FORBIDDEN.len() {
+        let entry: str = TRAILER_FORBIDDEN[i]
+        let raw: [u8] = entry
+        assert std.bytes.eq(raw, names[i])
+        assert is_forbidden_trailer(names[i])
+        if i + 1u64 < TRAILER_FORBIDDEN.len() {
+            assert std.text.cmp(TRAILER_FORBIDDEN[i], TRAILER_FORBIDDEN[i + 1u64]) == Ordering.Less
+        }
+    }
+
+    let variants: Vec<[u8]> = [
+        b"TE", b"Te", b"tE", b"HOST", b"Host", b"hOsT",
+        b"AUTHORIZATION", b"Authorization", b"Content-Length", b"CONTENT-LENGTH",
+        b"IF-UNMODIFIED-SINCE", b"If-Unmodified-Since", b"Proxy-Authorization",
+        b"PROXY-AUTHORIZATION", b"WWW-Authenticate", b"www-AUTHENTICATE",
+    ]
+    for name in variants { assert is_forbidden_trailer(name) }
+}
+
+test "is_forbidden_trailer rejects non-forbidden names and is_valid_host checks authorities" {
+    let bad: Vec<[u8]> = [
+        b"", b"t", b"if-unmodified-sincex", b"hos", b"hosts", b"tex",
+        b"content-lengt", b"proxy-authorizatio", b" host", b"host ", b"host:",
+    ]
+    for name in bad { assert !is_forbidden_trailer(name) }
+
+    let ok: Vec<[u8]> = [
+        b"etag", b"digest", b"grpc-status", b"grpc-message", b"x-checksum", b"server-timing",
+    ]
+    for name in ok { assert !is_forbidden_trailer(name) }
+
+    let hosts: Vec<[u8]> = [
+        b"example.com", b"example.com:8080", b"127.0.0.1", b"[::1]", b"[::1]:443",
+        b"[::ffff:192.0.2.1]:8443", b"a%20b.test", b"[1:2:3:4:5:6:7::]",
+    ]
+    for host in hosts { assert http.is_valid_host(host) }
+
+    let bad_hosts: Vec<[u8]> = [
+        b"", b":80", b"example.com:", b"example.com:0", b"example.com:65536",
+        b"user@example.com", b"[::1", b"[fe80::1%25eth0]", b"[1:2:3:4:5:6::1.2.3.4]",
+        b"[::ffff:01.02.03.04]", b"[::1::2]", b"[1:2:3:4:5:6:7:8::]", b"bad host",
+        b"example.com,other",
+    ]
+    for host in bad_hosts { assert !http.is_valid_host(host) }
+}
+
+test "is_valid_userinfo checks RFC 3986 userinfo without comma" {
+    let userinfos: Vec<[u8]> = [
+        b"", b"user", b"user:pass", b"a:b:c", b"user%20name", b"p%40ss", b"!$&'()*+;=-._~",
+    ]
+    for u in userinfos { assert http.is_valid_userinfo(u) }
+    let bad_userinfos: Vec<[u8]> = [
+        b"user,other", b"user@host", b"u/v", b"u\\v", b"u?v", b"u#v", b"u v", b"u[1",
+        b"u]1", b"u\"1", b"u<1", b"u>1", b"u{1", b"u}1", b"u|1", b"u^1", b"u`1", b"u%", b"u%2", b"u%ZZ",
+        b"u\x7f", b"u\x80", b"u\x00",
+    ]
+    for u in bad_userinfos { assert !http.is_valid_userinfo(u) }
+}

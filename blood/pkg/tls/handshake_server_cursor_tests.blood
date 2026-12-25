@@ -1,0 +1,295 @@
+/// Regression tests for deferred receive-buffer cursor compaction in server handshake loops.
+namespace tls
+
+/// Appends `body` as plaintext Handshake records of at most `max_frag` payload bytes each.
+priv fn shc_push_fragmented(body: [u8], max_frag: u64, mut out: std.bytes.Bytes) {
+    let step: u64 = if max_frag == 0u64 { 1u64 } else { max_frag }
+    loop (off: u64 = 0u64) {
+        if off >= body.len { break () }
+        let left: u64 = body.len - off
+        let n: u64 = if left > step { step } else { left }
+        push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, body[off..off + n], mut out)
+        continue(off + n)
+    }
+}
+
+/// Seals `payload` under the client handshake key in records of at most `max_frag` bytes each.
+priv fn shc_seal_fragmented(move flight: ServerFlight, payload: [u8], max_frag: u64, mut rx: std.bytes.Bytes) -> ServerHandshake {
+    let step: u64 = if max_frag == 0u64 { 1u64 } else if max_frag > RECORD_MAX_PLAIN { RECORD_MAX_PLAIN } else { max_frag }
+    let peer = HalfConn.from_secret(flight.suite, flight.client_hs_secret[0..flight.suite.hash().len()])
+    loop (off: u64 = 0u64) {
+        if off >= payload.len { break () }
+        let left: u64 = payload.len - off
+        let n: u64 = if left > step { step } else { left }
+        peer.seal(RecordKind.Handshake, payload[off..off + n], mut rx)
+        continue(off + n)
+    }
+    peer.wipe()
+    ServerHandshake { state: ServerHandshakeState.WaitClientFinished { flight } }
+}
+
+priv fn shc_fresh_server() -> ServerHandshake fails { ServerConfigError } {
+    let listener: TlsServer = sht_server()?
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    hs
+}
+
+priv fn shc_step_need_more(move hs: ServerHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ServerHandshake fails { Error } {
+    match hs.step(mut rx, mut tx)? {
+        ServerProgress.NeedMore { hs: next } => next
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+}
+
+priv fn shc_step_err(move hs: ServerHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Error {
+    try {
+        match hs.step(mut rx, mut tx)? {
+            ServerProgress.NeedMore { hs: next } => Error.Truncated { at: next.abort() }
+            ServerProgress.Established { session, .. } => {
+                session.abort()
+                Error.Truncated { at: Phase.Connected }
+            }
+        }
+    } catch {
+        err => err
+    }
+}
+
+priv fn shc_step_established(move hs: ServerHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { Error } {
+    match hs.step(mut rx, mut tx)? {
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            true
+        }
+        ServerProgress.NeedMore { hs: next } => {
+            let _ = next.abort()
+            false
+        }
+    }
+}
+
+priv fn shc_run_hello(input: [u8]) -> (Phase, Vec<u8>, Vec<u8>) fails { Error, ServerConfigError } {
+    let hs: ServerHandshake = shc_fresh_server()?
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(input)
+    let tx = std.bytes.Bytes.new()
+    let waiting: ServerHandshake = shc_step_need_more(move hs, mut rx, mut tx)?
+    let phase: Phase = waiting.abort()
+    (phase, rx.into_vec(), tx.into_vec())
+}
+
+/// Emits the deterministic `sht_client()` ClientHello record without holding a handshake open.
+priv fn shc_client_hello_record() -> Vec<u8> fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    match sht_client().step(mut rx, mut tx)? {
+        Progress.NeedMore { hs } => { let _ = hs.abort() }
+        Progress.Established { session, .. } => session.abort()
+    }
+    tx.into_vec()
+}
+
+/// Returns a server awaiting Finished along with `Finished` sealed into 1-byte records.
+priv fn shc_waiting_with_fragmented_finished() -> (ServerHandshake, Vec<u8>) fails { Error, ServerConfigError } {
+    let held: (ServerHandshake, std.bytes.Bytes) = sht_waiting()?
+    let (waiting, _sent) = held
+    let ServerHandshake { state } = waiting
+    match state {
+        ServerHandshakeState.WaitClientFinished { flight } => {
+            let payload: Vec<u8> = sht_client_finished(flight)
+            let sealed = std.bytes.Bytes.new()
+            let hs: ServerHandshake = shc_seal_fragmented(move flight, payload.view_of(), 1u64, mut sealed)
+            (hs, sealed.into_vec())
+        }
+        ServerHandshakeState.WaitClientHello { hello } => {
+            srv_end_hello(move hello)
+            fail Error.Truncated { at: Phase.ClientHello }
+        }
+    }
+}
+
+test "srv_await_hello 1-byte fragmented ClientHello matches 1-record flight byte for byte" {
+    let raw: Vec<u8> = hex(HS_B_CLIENT_HELLO)
+    let frag = std.bytes.Bytes.new()
+    shc_push_fragmented(raw.view_of()[RECORD_HEADER_LEN..raw.len()], 1u64, mut frag)
+
+    let single: (Phase, Vec<u8>, Vec<u8>) = shc_run_hello(raw.view_of())?
+    let (phase_a, rem_a, tx_a) = single
+    let split: (Phase, Vec<u8>, Vec<u8>) = shc_run_hello(frag.view_of())?
+    let (phase_b, rem_b, tx_b) = split
+
+    assert phase_a == Phase.Finished && phase_b == Phase.Finished
+    assert rem_a.len() == 0u64 && rem_b.len() == 0u64
+    assert tx_a.len() > 0u64 && tx_a.view_of().eq(tx_b.view_of())
+}
+
+test "srv_await_hello keeps partial trailing record bytes across fragmented steps" {
+    let raw: Vec<u8> = hex(HS_B_CLIENT_HELLO)
+    let baseline: (Phase, Vec<u8>, Vec<u8>) = shc_run_hello(raw.view_of())?
+    let (_base_phase, _base_rem, want_tx) = baseline
+
+    let frag = std.bytes.Bytes.new()
+    shc_push_fragmented(raw.view_of()[RECORD_HEADER_LEN..raw.len()], 1u64, mut frag)
+    let fview: [u8] = frag.view_of()
+
+    let hs: ServerHandshake = shc_fresh_server()?
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+
+    // Empty input leaves `at == 0` and consumes nothing.
+    hs = shc_step_need_more(move hs, mut rx, mut tx)?
+    let empty_ok: bool = rx.len() == 0u64 && tx.len() == 0u64
+
+    // 20 complete 1-byte records (120 bytes) plus 3 header bytes of record 21.
+    let cut_hdr: u64 = 20u64 * (RECORD_HEADER_LEN + 1u64) + 3u64
+    rx.push_bytes(fview[0u64..cut_hdr])
+    hs = shc_step_need_more(move hs, mut rx, mut tx)?
+    let hdr_ok: bool = tx.len() == 0u64 && rx.view_of().eq(fview[120u64..cut_hdr])
+
+    // Complete records 21..25 plus the full 5-byte header of record 26 (missing its 1-byte body).
+    let cut_body: u64 = 25u64 * (RECORD_HEADER_LEN + 1u64) + RECORD_HEADER_LEN
+    rx.push_bytes(fview[cut_hdr..cut_body])
+    hs = shc_step_need_more(move hs, mut rx, mut tx)?
+    let body_ok: bool = tx.len() == 0u64 && rx.view_of().eq(fview[150u64..cut_body])
+
+    // Deliver the rest of the fragmented ClientHello and transition to WaitClientFinished.
+    rx.push_bytes(fview[cut_body..fview.len])
+    hs = shc_step_need_more(move hs, mut rx, mut tx)?
+    let final_phase: Phase = hs.abort()
+
+    assert empty_ok && hdr_ok && body_ok
+    assert final_phase == Phase.Finished
+    assert rx.len() == 0u64
+    assert tx.view_of().eq(want_tx.view_of())
+}
+
+test "srv_await_hello mid-stream errors consume prior records and preserve offending tail" {
+    // Error on the very first record (`at == 0`) leaves `rx` completely intact.
+    let bad_first: [u8; 8] = [0x99u8, 0x03u8, 0x03u8, 0x00u8, 0x01u8, 0xaau8, 0xdeu8, 0xadu8]
+    let rx0 = std.bytes.Bytes.new()
+    rx0.push_bytes(bad_first)
+    let tx0 = std.bytes.Bytes.new()
+    let err0: Error = shc_step_err(shc_fresh_server()?, mut rx0, mut tx0)
+    assert err0 == Error.Protocol { rule: Rule.BadRecord, at: Phase.ClientHello }
+    assert tx0.len() > 0u64
+    assert rx0.view_of().eq(bad_first)
+
+    // Interleaved alert after 12 valid 1-byte ClientHello fragments consumes those 12 records
+    // and leaves the offending alert record plus trailing bytes untouched.
+    let raw: Vec<u8> = hex(HS_B_CLIENT_HELLO)
+    let rx1 = std.bytes.Bytes.new()
+    shc_push_fragmented(raw.view_of()[RECORD_HEADER_LEN..RECORD_HEADER_LEN + 12u64], 1u64, mut rx1)
+    let alert_tail: [u8; 10] = [0x15u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0x02u8, 0x28u8, 0xbeu8, 0xefu8, 0x42u8]
+    rx1.push_bytes(alert_tail)
+    let tx1 = std.bytes.Bytes.new()
+    let err1: Error = shc_step_err(shc_fresh_server()?, mut rx1, mut tx1)
+    assert err1 == Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.ClientHello }
+    assert tx1.len() > 0u64
+    assert rx1.view_of().eq(alert_tail)
+
+    // After a HelloRetryRequest and a dummy CCS, a clean peer alert leaves the alert and tail.
+    let hrr_listener: TlsServer = sht_server_with([], [Group.Secp256r1])?
+    let hrr_hs: ServerHandshake = hrr_listener.handshake(hex32(SHT_SERVER_SEED))
+    hrr_listener.close()
+    let rx2 = std.bytes.Bytes.new()
+    shc_push_fragmented(raw.view_of()[RECORD_HEADER_LEN..raw.len()], 1u64, mut rx2)
+    push_dummy_ccs(mut rx2)
+    rx2.push_bytes(alert_tail)
+    let tx2 = std.bytes.Bytes.new()
+    let err2: Error = shc_step_err(move hrr_hs, mut rx2, mut tx2)
+    assert err2 == Error.Alert { code: 40u8, at: Phase.ClientHello }
+    assert tx2.len() > 0u64
+    assert rx2.view_of().eq(alert_tail)
+}
+
+test "srv_await_hello flushes cursor before handing rx to srv_await_finished" {
+    let raw: Vec<u8> = hex(HS_B_CLIENT_HELLO)
+    let partial_tail: [u8; 3] = [0x17u8, 0x03u8, 0x03u8]
+
+    // Fragmented ClientHello + dummy CCS + partial next record in one buffer.
+    let rx_ok = std.bytes.Bytes.new()
+    shc_push_fragmented(raw.view_of()[RECORD_HEADER_LEN..raw.len()], 1u64, mut rx_ok)
+    push_dummy_ccs(mut rx_ok)
+    rx_ok.push_bytes(partial_tail)
+    let tx_ok = std.bytes.Bytes.new()
+    let waiting: ServerHandshake = shc_step_need_more(shc_fresh_server()?, mut rx_ok, mut tx_ok)?
+    let phase_ok: Phase = waiting.abort()
+    assert phase_ok == Phase.Finished
+    assert tx_ok.len() > 0u64
+    assert rx_ok.view_of().eq(partial_tail)
+
+    // Fragmented ClientHello + dummy CCS + invalid record handled in srv_await_finished (error unwind).
+    let bad_tail: [u8; 8] = [0x99u8, 0x03u8, 0x03u8, 0x00u8, 0x01u8, 0x55u8, 0xcau8, 0xfeu8]
+    let rx_err = std.bytes.Bytes.new()
+    shc_push_fragmented(raw.view_of()[RECORD_HEADER_LEN..raw.len()], 1u64, mut rx_err)
+    push_dummy_ccs(mut rx_err)
+    rx_err.push_bytes(bad_tail)
+    let tx_err = std.bytes.Bytes.new()
+    let err: Error = shc_step_err(shc_fresh_server()?, mut rx_err, mut tx_err)
+    assert err == Error.Protocol { rule: Rule.BadRecord, at: Phase.Finished }
+    assert rx_err.view_of().eq(bad_tail)
+
+    // Single-call transition from fragmented ClientHello straight through fragmented Finished,
+    // preserving trailing buffered bytes after the handshake completes.
+    let hello_rec: Vec<u8> = shc_client_hello_record()?
+    let prep: (ServerHandshake, Vec<u8>) = shc_waiting_with_fragmented_finished()?
+    let (prep_hs, fin_records) = prep
+    let _ = prep_hs.abort()
+    let sentinel: [u8; 7] = [0x17u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0x11u8, 0x22u8]
+    let rx_all = std.bytes.Bytes.new()
+    shc_push_fragmented(hello_rec.view_of()[RECORD_HEADER_LEN..hello_rec.len()], 1u64, mut rx_all)
+    push_dummy_ccs(mut rx_all)
+    rx_all.push_bytes(fin_records.view_of())
+    rx_all.push_bytes(sentinel)
+    let tx_all = std.bytes.Bytes.new()
+    let done: bool = shc_step_established(shc_fresh_server()?, mut rx_all, mut tx_all)?
+    assert done
+    assert rx_all.view_of().eq(sentinel)
+}
+
+test "srv_await_finished handles fragmented Finished, partials, errors, and trailing bytes" {
+    let sentinel: [u8; 7] = [0x17u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0xaau8, 0xbbu8]
+    let rec_len: u64 = RECORD_OVERHEAD + 1u64
+
+    // Empty step, then dummy CCS + 10 complete 1-byte Finished records + 4-byte partial header,
+    // then the remaining fragments plus trailing sentinel.
+    let pair1: (ServerHandshake, Vec<u8>) = shc_waiting_with_fragmented_finished()?
+    let (hs1, fin1) = pair1
+    let fview1: [u8] = fin1.view_of()
+    let rx1 = std.bytes.Bytes.new()
+    let tx1 = std.bytes.Bytes.new()
+
+    hs1 = shc_step_need_more(move hs1, mut rx1, mut tx1)?
+    let empty_ok: bool = rx1.len() == 0u64
+
+    let cut: u64 = 10u64 * rec_len + 4u64
+    push_dummy_ccs(mut rx1)
+    rx1.push_bytes(fview1[0u64..cut])
+    hs1 = shc_step_need_more(move hs1, mut rx1, mut tx1)?
+    let mid_ok: bool = rx1.view_of().eq(fview1[10u64 * rec_len..cut])
+
+    rx1.push_bytes(fview1[cut..fview1.len])
+    rx1.push_bytes(sentinel)
+    let established1: bool = shc_step_established(move hs1, mut rx1, mut tx1)?
+    assert empty_ok && mid_ok && established1
+    assert rx1.view_of().eq(sentinel)
+
+    // Mid-stream error after dummy CCS and 3 valid 1-byte Finished records consumes those records
+    // and leaves the offending record plus trailing bytes intact.
+    let pair2: (ServerHandshake, Vec<u8>) = shc_waiting_with_fragmented_finished()?
+    let (hs2, fin2) = pair2
+    let rx2 = std.bytes.Bytes.new()
+    push_dummy_ccs(mut rx2)
+    rx2.push_bytes(fin2.view_of()[0u64..3u64 * rec_len])
+    let bad_tail: [u8; 7] = [0x99u8, 0x03u8, 0x03u8, 0x00u8, 0x01u8, 0x11u8, 0x33u8]
+    rx2.push_bytes(bad_tail)
+    let tx2 = std.bytes.Bytes.new()
+    let err2: Error = shc_step_err(move hs2, mut rx2, mut tx2)
+    assert err2 == Error.Protocol { rule: Rule.BadRecord, at: Phase.Finished }
+    assert tx2.len() > 0u64
+    assert rx2.view_of().eq(bad_tail)
+}

@@ -1,0 +1,339 @@
+/// Tests for JSON error-envelope helpers, status-to-answer mapping, and `IntoResponse`.
+namespace http
+
+@derive(Copy)
+priv struct ErrTestConflict {}
+
+impl Status for ErrTestConflict {
+    fn status(_e: Self) -> u16 { 409 }
+}
+
+@derive(Copy)
+priv struct ErrTestUnprocessable {}
+
+impl Status for ErrTestUnprocessable {
+    fn status(_e: Self) -> u16 { 422 }
+}
+
+@derive(Copy)
+priv struct ErrTestRateLimited {
+    retry_after_s: u64,
+}
+
+impl IntoResponse for ErrTestRateLimited {
+    fn into_response(move value: Self) -> Response {
+        let a: Response = Response.error_json(429, "rate_limited", "too many requests; retry later")
+        a = a.with_header("Retry-After", "${value.retry_after_s}")
+        a
+    }
+}
+
+@derive(std.Json)
+priv struct ErrTestItem {
+    slug: str,
+}
+
+@derive(Route)
+priv fn post_err_items(@Route(body: true, status: 201) item: ErrTestItem) -> ErrTestItem fails { ErrTestUnprocessable, std.sys.IoError, Answered } {
+    if item.slug.len() == 0 {
+        fail ErrTestUnprocessable {}
+    } else if item.slug == "io" {
+        fail std.sys.io(std.sys.IoKind.Other { code: 5 }, "/private/secret/items.db")
+    } else if item.slug == "taken" {
+        fail Answered { answer: Response.error_json(409, "slug_taken", "slug \"taken\" exists") }
+    }
+    ErrTestItem { slug: item.slug.clone() }
+}
+
+priv fn call_err_items(body: str) -> Response {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str("POST /err/items HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.len()}\r\n\r\n${body}")
+    let scan: u64 = 0
+    let unit: () = ()
+    let raw: Response = match next_request(rx.view_of(), mut scan, 1024) {
+        Parsed.Whole { req } => Route_for_post_err_items(mut unit, Hit { index: 0, params: [], query: "" }, req, rx.view_of()),
+        _ => Response.status(500),
+    }
+    Response.into_json_error(move raw)
+}
+
+priv fn decode_envelope(body: Body) -> ErrorEnvelope {
+    try {
+        std.json.decode<ErrorEnvelope>(resp_body_text(body))?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            ErrorEnvelope { code: "", message: "" }
+        }
+    }
+}
+
+priv fn render_wire(move a: Response, mode: BodyMode) -> str {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let empty_date: [u8; 0] = []
+    write_response(mut tx, move a, empty_date, false, mode)
+    tx.to_str() ?? ""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_short_status_code_no_alloc(status: u16) -> u64 {
+    status_error_code(status).len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_plain_text_no_alloc(ct: str) -> bool {
+    is_plain_text_media_type(ct)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_trim_crlf_no_alloc(text: str) -> u64 {
+    trim_trailing_crlf_len(text)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_passthrough_no_alloc(move a: Response) -> u16 {
+    let out: Response = Response.into_json_error(move a)
+    out.status
+}
+
+test "Response.error_json sets status, application/json content-type, and escapes per RFC 8259" {
+    let simple: Response = Response.error_json(400, "invalid_input", "missing field")
+    assert simple.status == 400
+    assert simple.content_type == "application/json"
+    assert simple.headers == ""
+    assert simple.body == Body.Text("{\"code\":\"invalid_input\",\"message\":\"missing field\"}")
+
+    let tricky: Response = Response.error_json(422, "bad\"code\\1", "say \"hi\"\nline2\r\t\\end")
+    assert tricky.content_type == "application/json"
+    assert tricky.body == Body.Text("{\"code\":\"bad\\\"code\\\\1\",\"message\":\"say \\\"hi\\\"\\nline2\\r\\t\\\\end\"}")
+    let parsed: ErrorEnvelope = decode_envelope(tricky.body)
+    assert parsed.code == "bad\"code\\1"
+    assert parsed.message == "say \"hi\"\nline2\r\t\\end"
+
+    let ctrl_bytes: [u8; 5] = [0x00, 0x08, 0x0c, 0x1b, 0x1f]
+    let ctrl_msg: str = std.bytes.to_str(ctrl_bytes) ?? ""
+    assert ctrl_msg.len() == 5
+    let ctrl: Response = Response.error_json(400, "ctrl", ctrl_msg)
+    assert ctrl.body == Body.Text("{\"code\":\"ctrl\",\"message\":\"\\u0000\\b\\f\\u001b\\u001f\"}")
+    assert decode_envelope(ctrl.body).message == ctrl_msg
+
+    let utf8: Response = Response.error_json(400, "utf8", "café naïve — 日本語")
+    assert decode_envelope(utf8.body).message == "café naïve — 日本語"
+
+    let empty: Response = Response.error_json(400, "", "")
+    assert empty.body == Body.Text("{\"code\":\"\",\"message\":\"\"}")
+    assert decode_envelope(empty.body) == ErrorEnvelope { code: "", message: "" }
+
+    // Long message (> 256 bytes) exercises the heap fallback inside std.json.encode.
+    let long_msg: str = ""
+    for _: u64 in 0..40 {
+        long_msg.push("123456789\"\\")
+    }
+    let long_ans: Response = Response.error_json(413, "too_large", long_msg)
+    assert long_ans.body.len() > 256
+    assert decode_envelope(long_ans.body) == ErrorEnvelope { code: "too_large", message: long_msg.clone() }
+}
+
+priv fn assert_status_json(status: u16, want_code: str, want_message: str) {
+    let a: Response = Response.status_json(status)
+    assert a.status == status
+    assert a.content_type == "application/json"
+    assert a.headers == ""
+    assert status_error_code(status) == want_code
+    let env: ErrorEnvelope = decode_envelope(a.body)
+    assert env == ErrorEnvelope { code: want_code.clone(), message: want_message.clone() }
+}
+
+test "Response.status_json maps standard HTTP error codes and unknown statuses" {
+    assert_status_json(400, "bad_request", "Bad Request")
+    assert_status_json(401, "unauthorized", "Unauthorized")
+    assert_status_json(403, "forbidden", "Forbidden")
+    assert_status_json(404, "not_found", "Not Found")
+    assert_status_json(405, "method_not_allowed", "Method Not Allowed")
+    assert_status_json(408, "request_timeout", "Request Timeout")
+    assert_status_json(409, "conflict", "Conflict")
+    assert_status_json(410, "gone", "Gone")
+    assert_status_json(412, "precondition_failed", "Precondition Failed")
+    assert_status_json(413, "content_too_large", "Content Too Large")
+    assert_status_json(415, "unsupported_media_type", "Unsupported Media Type")
+    assert_status_json(416, "range_not_satisfiable", "Range Not Satisfiable")
+    assert_status_json(422, "unprocessable_content", "Unprocessable Content")
+    assert_status_json(429, "too_many_requests", "Too Many Requests")
+    assert_status_json(431, "request_header_fields_too_large", "Request Header Fields Too Large")
+    assert_status_json(500, "internal_server_error", "Internal Server Error")
+    assert_status_json(501, "not_implemented", "Not Implemented")
+    assert_status_json(502, "bad_gateway", "Bad Gateway")
+    assert_status_json(503, "service_unavailable", "Service Unavailable")
+    assert_status_json(504, "gateway_timeout", "Gateway Timeout")
+    assert_status_json(505, "http_version_not_supported", "HTTP Version Not Supported")
+    assert_status_json(418, "http_error", "HTTP error")
+    assert_status_json(599, "http_error", "HTTP error")
+    assert_status_json(999, "http_error", "HTTP error")
+}
+
+test "Response.wrong_method_json sets Allow header and rejects injected CRLF" {
+    let a: Response = Response.wrong_method_json("GET, POST")
+    assert a.status == 405
+    assert a.content_type == "application/json"
+    assert a.headers == "Allow: GET, POST\r\n"
+    assert a.body == Body.Text("{\"code\":\"method_not_allowed\",\"message\":\"Method Not Allowed\"}")
+
+    let bad: Response = Response.wrong_method_json("GET\r\nSet-Cookie: x=1")
+    assert bad.status == 405
+    assert bad.headers == ""
+}
+
+test "Response.status_json_of maps Status errors without leaking IoError paths" {
+    let nf: Response = Response.status_json_of(NotFound {})
+    assert nf.status == 404 && nf.body == Response.status_json(404).body
+    let mf: Response = Response.status_json_of(std.Malformed { at: 7 })
+    assert mf.status == 400 && mf.body == Response.status_json(400).body
+    let ov: Response = Response.status_json_of(std.Overflow {})
+    assert ov.status == 400 && ov.body == Response.status_json(400).body
+    let io_err: std.sys.IoError = std.sys.io(std.sys.IoKind.Other { code: 2 }, "/etc/shadow")
+    let io_ans: Response = Response.status_json_of(io_err)
+    assert io_ans.status == 500
+    assert io_ans.content_type == "application/json"
+    assert !resp_body_text(io_ans.body).contains("shadow")
+    assert io_ans.body == Response.status_json(status_of(io_err)).body
+
+    let custom: Response = Response.status_json_of(ErrTestConflict {})
+    assert custom.status == 409 && custom.body == Response.status_json(409).body
+}
+
+test "IntoResponse handles Response, Answered, and custom pure error types" {
+    let raw: Response = Response.error_json(401, "auth_required", "sign in")
+    let same: Response = IntoResponse.into_response(move raw)
+    assert same.status == 401 && same.content_type == "application/json" && same.body == Body.Text("{\"code\":\"auth_required\",\"message\":\"sign in\"}")
+
+    let wrapped: Answered = Answered { answer: Response.status_json(403) }
+    let unwrapped: Response = IntoResponse.into_response(move wrapped)
+    assert unwrapped.status == 403 && unwrapped.content_type == "application/json" && unwrapped.body == Response.status_json(403).body
+
+    let limited: Response = IntoResponse.into_response(move ErrTestRateLimited { retry_after_s: 15 })
+    assert limited.status == 429
+    assert limited.content_type == "application/json"
+    assert limited.headers == "Retry-After: 15\r\n"
+    assert limited.body == Body.Text("{\"code\":\"rate_limited\",\"message\":\"too many requests; retry later\"}")
+}
+
+test "Response.into_json_error converts plain-text errors and preserves headers, successes, and non-plain media types" {
+    let nf: Response = Response.into_json_error(move Response.status(404))
+    let want_nf: Response = Response.status_json(404)
+    assert nf.status == want_nf.status && nf.content_type == want_nf.content_type && nf.headers == "" && nf.body == want_nf.body
+
+    let wm: Response = Response.into_json_error(move Response.wrong_method("GET, DELETE"))
+    let want_wm: Response = Response.wrong_method_json("GET, DELETE")
+    assert wm.status == want_wm.status && wm.content_type == want_wm.content_type && wm.headers == want_wm.headers && wm.body == want_wm.body
+
+    let custom_text: Response = Response.into_json_error(move Response.text(400, move "line 1\nline 2\r\n\n"))
+    assert custom_text.status == 400 && custom_text.content_type == "application/json"
+    assert custom_text.body == Body.Text("{\"code\":\"bad_request\",\"message\":\"line 1\\nline 2\"}")
+
+    let empty_ct: Response = Response.into_json_error(move Response { status: 403, content_type: "", headers: "X-Id: 9\r\n", body: Body.Text("denied\n") })
+    assert empty_ct.status == 403 && empty_ct.content_type == "application/json" && empty_ct.headers == "X-Id: 9\r\n"
+    assert empty_ct.body == Body.Text("{\"code\":\"forbidden\",\"message\":\"denied\"}")
+
+    let empty_body: Response = Response.into_json_error(move Response.empty(404))
+    assert empty_body.status == 404 && empty_body.body == Response.status_json(404).body
+
+    let raw_bytes: Vec<u8> = [0xffu8, 0x00u8]
+    let bin_plain: Response = Response.into_json_error(move Response { status: 400, content_type: "text/plain", headers: "", body: Body.Bytes(raw_bytes) })
+    assert bin_plain.status == 400 && bin_plain.body == Response.status_json(400).body
+
+    let charset_ct: Response = Response.into_json_error(move Response { status: 400, content_type: "TEXT/PLAIN; charset=utf-8", headers: "", body: Body.Text("\r\n") })
+    assert charset_ct.status == 400 && charset_ct.content_type == "application/json"
+    assert charset_ct.body == Response.status_json(400).body
+
+    let unknown_empty: Response = Response.into_json_error(move Response.status(418))
+    assert unknown_empty.status == 418 && unknown_empty.body == Response.status_json(418).body
+
+    let ok_text: Response = Response.into_json_error(move Response.text(200, move "ok\n"))
+    assert ok_text.status == 200 && ok_text.content_type == "text/plain" && ok_text.body == Body.Text("ok\n")
+
+    let redir: Response = Response.into_json_error(move Response { status: 302, content_type: "text/plain", headers: "Location: /\r\n", body: Body.Empty })
+    assert redir.status == 302 && redir.content_type == "text/plain" && redir.headers == "Location: /\r\n"
+
+    let already_json: Response = Response.into_json_error(move Response.error_json(409, "dup", "exists"))
+    assert already_json.body == Body.Text("{\"code\":\"dup\",\"message\":\"exists\"}")
+
+    let problem_json: Response = Response.into_json_error(move Response { status: 422, content_type: "application/problem+json", headers: "", body: Body.Text("{\"title\":\"bad\"}") })
+    assert problem_json.content_type == "application/problem+json" && problem_json.body == Body.Text("{\"title\":\"bad\"}")
+
+    let html_err: Response = Response.into_json_error(move Response { status: 404, content_type: "text/html; charset=utf-8", headers: "", body: Body.Text("<h1>404</h1>") })
+    assert html_err.content_type == "text/html; charset=utf-8" && html_err.body == Body.Text("<h1>404</h1>")
+
+    let other_plain: Response = Response.into_json_error(move Response { status: 400, content_type: "text/plain-custom", headers: "", body: Body.Text("raw") })
+    assert other_plain.content_type == "text/plain-custom" && other_plain.body == Body.Text("raw")
+
+    // Existing plain-text helpers stay untouched.
+    assert Response.status(404).content_type == "text/plain" && Response.status(404).body == Body.Text("Not Found\n")
+    assert Response.wrong_method("GET").content_type == "text/plain"
+}
+
+test "Response.into_json_error wraps derived Route errors without altering custom Answered JSON or success" {
+    let ok: Response = call_err_items("{\"slug\":\"hello\"}")
+    assert ok.status == 201 && ok.content_type == "application/json" && ok.body == Body.Text("{\"slug\":\"hello\"}")
+
+    let unproc: Response = call_err_items("{\"slug\":\"\"}")
+    assert unproc.status == 422 && unproc.content_type == "application/json"
+    assert unproc.body == Body.Text("{\"code\":\"unprocessable_content\",\"message\":\"Unprocessable Content\"}")
+
+    let io_fail: Response = call_err_items("{\"slug\":\"io\"}")
+    assert io_fail.status == 500 && io_fail.content_type == "application/json"
+    assert !resp_body_text(io_fail.body).contains("secret")
+    assert io_fail.body == Body.Text("{\"code\":\"internal_server_error\",\"message\":\"Internal Server Error\"}")
+
+    let bad_json: Response = call_err_items("{\"slug\":")
+    assert bad_json.status == 422 && bad_json.content_type == PROBLEM_MEDIA_TYPE
+    let bad_json_text: str = resp_body_text(bad_json.body)
+    assert bad_json_text.contains("\"status\":422") && bad_json_text.contains("\"expected\":")
+
+    let custom: Response = call_err_items("{\"slug\":\"taken\"}")
+    assert custom.status == 409 && custom.content_type == "application/json"
+    assert custom.body == Body.Text("{\"code\":\"slug_taken\",\"message\":\"slug \\\"taken\\\" exists\"}")
+}
+
+test "write_response formats JSON error envelopes with Content-Type, Content-Length, HEAD, and clamped status" {
+    let full: str = render_wire(move Response.status_json(404), BodyMode.Full)
+    let want_body: str = "{\"code\":\"not_found\",\"message\":\"Not Found\"}"
+    assert full.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert full.contains("Content-Type: application/json\r\n")
+    assert full.ends_with("\r\n\r\n${want_body}")
+
+    let head: str = render_wire(move Response.status_json(404), BodyMode.HeadOnly)
+    assert head.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert head.contains("Content-Type: application/json\r\n")
+    assert head.contains("${want_body.len()}")
+    assert head.ends_with("\r\n\r\n")
+
+    let clamped: str = render_wire(move Response.status_json(999), BodyMode.Full)
+    assert clamped.starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+    assert clamped.contains("Content-Type: application/json\r\n")
+    assert clamped.ends_with("\r\n\r\n{\"code\":\"http_error\",\"message\":\"HTTP error\"}")
+}
+
+test "zero-alloc helpers allocate nothing on inline codes and pass-through answers" {
+    assert check_short_status_code_no_alloc(400) == 11
+    assert check_short_status_code_no_alloc(401) == 12
+    assert check_short_status_code_no_alloc(403) == 9
+    assert check_short_status_code_no_alloc(404) == 9
+    assert check_short_status_code_no_alloc(409) == 8
+    assert check_short_status_code_no_alloc(422) == 21
+    assert check_short_status_code_no_alloc(429) == 17
+    assert check_short_status_code_no_alloc(500) == 21
+    assert check_short_status_code_no_alloc(418) == 10
+
+    assert check_plain_text_no_alloc("")
+    assert check_plain_text_no_alloc("text/plain")
+    assert check_plain_text_no_alloc("Text/Plain; charset=utf-8")
+    assert !check_plain_text_no_alloc("application/json")
+    assert !check_plain_text_no_alloc("text/plain2")
+
+    assert check_trim_crlf_no_alloc("Not Found\r\n") == 9
+    assert check_trim_crlf_no_alloc("\n\r") == 0
+    assert check_trim_crlf_no_alloc("") == 0
+
+    assert check_passthrough_no_alloc(move Response { status: 200, content_type: "text/plain", headers: "", body: Body.Text("ok") }) == 200
+    assert check_passthrough_no_alloc(move Response { status: 400, content_type: "application/json", headers: "", body: Body.Text("{}") }) == 400
+}

@@ -1,0 +1,296 @@
+/// Test-only generic complete Renes-Costello-Batina (2016) EC point arithmetic and Fermat
+/// modular inversion helpers, kept outside production `ecdsa.blood` for `ecdsa_tests.blood`
+/// and `p256_tests.blood`.
+namespace tls
+
+/// `ec_wipe_int` for the 7-limb unreduced CIOS Montgomery accumulator in `ec_mod_mul_scratch`.
+@inline
+priv fn ec_wipe_wide(mut a: [u64; 7]) { std.mem.volatile_zero_slice(mut a) }
+
+/// Reusable caller-owned scratch for `ec_point_add_scratch`. `ec_point_mul` overwrites the same
+/// slots across every ladder step and wipes them once on exit; public callers skip the wipe.
+priv struct EcAddScratch {
+    priv wide: [u64; 7]
+    priv xx: [u64; 6]
+    priv yy: [u64; 6]
+    priv zz: [u64; 6]
+    priv xy: [u64; 6]
+    priv yz: [u64; 6]
+    priv xz: [u64; 6]
+    priv s: [u64; 6]
+    priv u: [u64; 6]
+    priv v: [u64; 6]
+    priv w: [u64; 6]
+    priv t: [u64; 6]
+    priv p0: [u64; 6]
+    priv p1: [u64; 6]
+}
+
+priv fn ec_add_scratch_new() -> EcAddScratch {
+    EcAddScratch {
+        wide: [0; 7]
+        xx: [0; 6]
+        yy: [0; 6]
+        zz: [0; 6]
+        xy: [0; 6]
+        yz: [0; 6]
+        xz: [0; 6]
+        s: [0; 6]
+        u: [0; 6]
+        v: [0; 6]
+        w: [0; 6]
+        t: [0; 6]
+        p0: [0; 6]
+        p1: [0; 6]
+    }
+}
+
+priv fn ec_wipe_add_scratch(mut sc: EcAddScratch) {
+    ec_wipe_wide(mut sc.wide)
+    ec_wipe_int(mut sc.xx)
+    ec_wipe_int(mut sc.yy)
+    ec_wipe_int(mut sc.zz)
+    ec_wipe_int(mut sc.xy)
+    ec_wipe_int(mut sc.yz)
+    ec_wipe_int(mut sc.xz)
+    ec_wipe_int(mut sc.s)
+    ec_wipe_int(mut sc.u)
+    ec_wipe_int(mut sc.v)
+    ec_wipe_int(mut sc.w)
+    ec_wipe_int(mut sc.t)
+    ec_wipe_int(mut sc.p0)
+    ec_wipe_int(mut sc.p1)
+}
+
+/// `a` carried out of Montgomery form, reusing caller scratch `t`.
+priv fn ec_mod_leave_scratch(m: EcMod, a: [u64; 6], mut t: [u64; 7]) -> [u64; 6] { ec_mod_mul_scratch(m, a, [1, 0, 0, 0, 0, 0], mut t) }
+
+/// 1/a mod m, in and out of Montgomery form, as `a^(m - 2)` (Fermat, prime `m`) via a 4-bit
+/// fixed window (returns `[0; 6]` for `a == 0`). All branches and table indices depend strictly
+/// on the public modulus `m.m`. Reuses caller scratch `t` across every step (secret callers
+/// wipe `t` once after) and wipes the precomputed power table `tab` before return.
+priv fn ec_mod_inv_scratch(m: EcMod, a: [u64; 6], mut t: [u64; 7]) -> [u64; 6] {
+    let windows: u64 = 16 * m.limbs
+    let e: [u64; 6] = ec_int_sub(m.m, [2, 0, 0, 0, 0, 0], m.limbs).limbs
+    let tab: [[u64; 6]; 16] = [[0u64; 6]; 16]
+    tab[1] = a
+    for i: u64 in 2..16 { tab[i] = ec_mod_mul_scratch(m, tab[i - 1], a, mut t) }
+    let out: [u64; 6] = m.one
+    let started: bool = false
+    for step: u64 in 0..windows {
+        if started {
+            out = ec_mod_mul_scratch(m, out, out, mut t)
+            out = ec_mod_mul_scratch(m, out, out, mut t)
+            out = ec_mod_mul_scratch(m, out, out, mut t)
+            out = ec_mod_mul_scratch(m, out, out, mut t)
+        }
+        let nib_ix: u64 = windows - 1 - step
+        let d: u64 = (e[nib_ix >> 4] >> ((nib_ix & 15) << 2)) & 0xfu64
+        if d != 0u64 {
+            out = if started { ec_mod_mul_scratch(m, out, tab[d], mut t) } else { tab[d] }
+            started = true
+        }
+    }
+    for i: u64 in 0..16 { ec_wipe_int(mut tab[i]) }
+    out
+}
+
+/// Public-input wrapper around `ec_mod_inv_scratch`; does not wipe its local accumulator.
+priv fn ec_mod_inv(m: EcMod, a: [u64; 6]) -> [u64; 6] {
+    let t: [u64; 7] = [0; 7]
+    ec_mod_inv_scratch(m, a, mut t)
+}
+
+/// a1·b2 + a2·b1 from one product and the two a caller already has, `aa` = a1·a2 and
+/// `bb` = b1·b2: it is (a1 + b1)(a2 + b2) - aa - bb, reusing caller scratch `wide`.
+@inline
+priv fn ec_mod_cross(m: EcMod, a1: [u64; 6], b1: [u64; 6], a2: [u64; 6], b2: [u64; 6], aa: [u64; 6], bb: [u64; 6], mut both: [u64; 6], mut wide: [u64; 7]) -> [u64; 6] {
+    both = ec_mod_mul_scratch(m, ec_mod_add(m, a1, b1), ec_mod_add(m, a2, b2), mut wide)
+    ec_mod_sub(m, ec_mod_sub(m, both, aa), bb)
+}
+
+/// p + q for any two points of the curve, by the complete formulas for a = -3 of Renes,
+/// Costello and Batina (2016, algorithm 4): one run of field operations with no case for equal
+/// points, opposite points or the point at infinity, so it doubles as well, and what it does
+/// tells nothing of what it adds. With xy for X1·Y2 + X2·Y1 and likewise yz and xz:
+///
+///     s = 3(xz - b·zz)          u = yy + s          v = yy - s
+///     w = 3(b·xz - 3zz - xx)    t = 3(xx - zz)
+///     X3 = xy·u - yz·w          Y3 = u·v + t·w      Z3 = yz·v + xy·t
+///
+/// Writes every intermediate into caller-owned `sc` without wiping; secret callers wipe `sc` once
+/// outside the ladder loop.
+priv fn ec_point_add_scratch(c: EcCurve, p: EcPoint, q: EcPoint, mut out: EcPoint, mut sc: EcAddScratch) {
+    let f: EcMod = c.p
+    sc.xx = ec_mod_mul_scratch(f, p.x, q.x, mut sc.wide)
+    sc.yy = ec_mod_mul_scratch(f, p.y, q.y, mut sc.wide)
+    sc.zz = ec_mod_mul_scratch(f, p.z, q.z, mut sc.wide)
+    sc.xy = ec_mod_cross(f, p.x, p.y, q.x, q.y, sc.xx, sc.yy, mut sc.p0, mut sc.wide)
+    sc.yz = ec_mod_cross(f, p.y, p.z, q.y, q.z, sc.yy, sc.zz, mut sc.p0, mut sc.wide)
+    sc.xz = ec_mod_cross(f, p.x, p.z, q.x, q.z, sc.xx, sc.zz, mut sc.p0, mut sc.wide)
+    sc.p0 = ec_mod_mul_scratch(f, c.b, sc.zz, mut sc.wide)
+    sc.s = ec_mod_triple(f, ec_mod_sub(f, sc.xz, sc.p0))
+    sc.u = ec_mod_add(f, sc.yy, sc.s)
+    sc.v = ec_mod_sub(f, sc.yy, sc.s)
+    sc.p0 = ec_mod_mul_scratch(f, c.b, sc.xz, mut sc.wide)
+    sc.w = ec_mod_triple(f, ec_mod_sub(f, ec_mod_sub(f, sc.p0, ec_mod_triple(f, sc.zz)), sc.xx))
+    sc.t = ec_mod_triple(f, ec_mod_sub(f, sc.xx, sc.zz))
+    sc.p0 = ec_mod_mul_scratch(f, sc.xy, sc.u, mut sc.wide)
+    sc.p1 = ec_mod_mul_scratch(f, sc.yz, sc.w, mut sc.wide)
+    out.x = ec_mod_sub(f, sc.p0, sc.p1)
+    sc.p0 = ec_mod_mul_scratch(f, sc.u, sc.v, mut sc.wide)
+    sc.p1 = ec_mod_mul_scratch(f, sc.t, sc.w, mut sc.wide)
+    out.y = ec_mod_add(f, sc.p0, sc.p1)
+    sc.p0 = ec_mod_mul_scratch(f, sc.yz, sc.v, mut sc.wide)
+    sc.p1 = ec_mod_mul_scratch(f, sc.xy, sc.t, mut sc.wide)
+    out.z = ec_mod_add(f, sc.p0, sc.p1)
+}
+
+/// Public-input wrapper around `ec_point_add_scratch`; does not wipe its local scratch.
+priv fn ec_point_add_into(c: EcCurve, p: EcPoint, q: EcPoint, mut out: EcPoint) {
+    let sc: EcAddScratch = ec_add_scratch_new()
+    ec_point_add_scratch(c, p, q, mut out, mut sc)
+}
+
+/// Writes `a` into `out` when `bit` is 1 and `b` when it is 0.
+priv fn ec_point_select_into(bit: u64, a: EcPoint, b: EcPoint, limbs: u64, mut out: EcPoint) {
+    out.x = ec_int_select(bit, a.x, b.x, limbs)
+    out.y = ec_int_select(bit, a.y, b.y, limbs)
+    out.z = ec_int_select(bit, a.z, b.z, limbs)
+}
+
+priv fn ec_tab_build(
+    c: EcCurve, p: EcPoint, mut tx: [[u64; 6]; 15], mut ty: [[u64; 6]; 15], mut tz: [[u64; 6]; 15],
+    mut tmp: EcPoint, mut sc: EcAddScratch,
+) {
+    tx[0] = p.x; ty[0] = p.y; tz[0] = p.z
+    let cur: EcPoint = EcPoint { guard: WipeGuard.new(), x: p.x, y: p.y, z: p.z }
+    for i: u64 in 1..15 {
+        ec_point_add_scratch(c, cur, p, mut tmp, mut sc)
+        tx[i] = tmp.x; ty[i] = tmp.y; tz[i] = tmp.z
+        cur.x = tmp.x; cur.y = tmp.y; cur.z = tmp.z
+    }
+    ec_int_wipe_point(mut cur)
+    ec_disarm_point(move cur)
+}
+
+/// Constant-time full scan selecting entry `digit - 1` (`1 <= digit <= 15`) or `(0 : one : 0)` for `0`.
+priv fn ec_tab_select15_into(
+    tx: [[u64; 6]; 15], ty: [[u64; 6]; 15], tz: [[u64; 6]; 15],
+    digit: u64, one: [u64; 6], limbs: u64, mut out: EcPoint,
+) {
+    let target: u64 = digit.black_box()
+    out.x = [0; 6]; out.y = one; out.z = [0; 6]
+    for j: u64 in 0..15 {
+        let m: u64 = std.crypto.ct_is_zero_u64(target ^ (j + 1))
+        mont_copy_if(m, mut out.x, tx[j], limbs)
+        mont_copy_if(m, mut out.y, ty[j], limbs)
+        mont_copy_if(m, mut out.z, tz[j], limbs)
+    }
+}
+
+/// k·P for a secret `k`, written over `acc`: constant-time 4-bit fixed window (`1..15 · P` table
+/// scanned unconditionally via `ct_is_zero_u64` / `mont_copy_if`) using complete RCB doubling and
+/// addition. Precomputed table, temporaries, and scratch are wiped before return; `acc` is the
+/// caller's to wipe.
+priv fn ec_point_mul(c: EcCurve, k: [u64; 6], p: EcPoint, mut acc: EcPoint) {
+    let windows: u64 = 16 * c.n.limbs
+    acc.x = [0; 6]; acc.y = c.p.one; acc.z = [0; 6]
+    let tx: [[u64; 6]; 15] = [[0; 6]; 15]
+    let ty: [[u64; 6]; 15] = [[0; 6]; 15]
+    let tz: [[u64; 6]; 15] = [[0; 6]; 15]
+    let tmp: EcPoint = ec_point_zero(c)
+    let q: EcPoint = ec_point_zero(c)
+    let sum: EcPoint = ec_point_zero(c)
+    let next: EcPoint = ec_point_zero(c)
+    let sc: EcAddScratch = ec_add_scratch_new()
+    ec_tab_build(c, p, mut tx, mut ty, mut tz, mut tmp, mut sc)
+    for step in 0..windows {
+        if step > 0 {
+            for _: u64 in 0..2 { ec_point_add_scratch(c, acc, acc, mut tmp, mut sc); ec_point_add_scratch(c, tmp, tmp, mut acc, mut sc) }
+        }
+        let nib: u64 = windows - 1 - step
+        let digit: u64 = (k[nib >> 4] >> ((nib & 15) << 2)) & 0xf
+        ec_tab_select15_into(tx, ty, tz, digit, c.p.one, c.p.limbs, mut q)
+        ec_point_add_scratch(c, acc, q, mut sum, mut sc)
+        let nz: u64 = std.crypto.ct_is_zero_u64(digit) ^ 1u64
+        ec_point_select_into(nz, sum, acc, c.p.limbs, mut next)
+        acc.x = next.x; acc.y = next.y; acc.z = next.z
+    }
+    for i: u64 in 0..15 { ec_wipe_int(mut tx[i]); ec_wipe_int(mut ty[i]); ec_wipe_int(mut tz[i]) }
+    ec_wipe_add_scratch(mut sc)
+    ec_int_wipe_point(mut tmp)
+    ec_disarm_point(move tmp)
+    ec_int_wipe_point(mut q)
+    ec_disarm_point(move q)
+    ec_int_wipe_point(mut sum)
+    ec_disarm_point(move sum)
+    ec_int_wipe_point(mut next)
+    ec_disarm_point(move next)
+}
+
+/// Public-input variable-time 4-bit add of `tab[digit - 1]` into `acc` (`1 <= digit <= 15`).
+priv fn ec_point_mul2_add(
+    c: EcCurve, tx: [[u64; 6]; 15], ty: [[u64; 6]; 15], tz: [[u64; 6]; 15],
+    digit: u64, mut started: bool, mut acc: EcPoint, mut pt: EcPoint, mut tmp: EcPoint, mut sc: EcAddScratch,
+) requires digit >= 1 && digit <= 15 {
+    let idx: u64 = digit - 1
+    if !started {
+        acc.x = tx[idx]; acc.y = ty[idx]; acc.z = tz[idx]
+        started = true
+    } else {
+        pt.x = tx[idx]; pt.y = ty[idx]; pt.z = tz[idx]
+        ec_point_add_scratch(c, acc, pt, mut tmp, mut sc)
+        acc.x = tmp.x; acc.y = tmp.y; acc.z = tmp.z
+    }
+}
+
+/// u1·G + u2·Q for the public scalars of a verification (4-bit windowed Shamir interleaving with
+/// dedicated doubling, skipping leading doublings and zero nibbles). Variable-time; public inputs only.
+priv fn ec_point_mul2(c: EcCurve, u1: [u64; 6], u2: [u64; 6], q: EcPoint) -> EcPoint {
+    let windows: u64 = 16 * c.n.limbs
+    let g: EcPoint = ec_curve_gen(c)
+    let gx: [[u64; 6]; 15] = [[0; 6]; 15]; let gy: [[u64; 6]; 15] = [[0; 6]; 15]; let gz: [[u64; 6]; 15] = [[0; 6]; 15]
+    let qx: [[u64; 6]; 15] = [[0; 6]; 15]; let qy: [[u64; 6]; 15] = [[0; 6]; 15]; let qz: [[u64; 6]; 15] = [[0; 6]; 15]
+    let acc: EcPoint = ec_point_zero(c)
+    let tmp: EcPoint = ec_point_zero(c)
+    let pt: EcPoint = ec_point_zero(c)
+    let sc: EcAddScratch = ec_add_scratch_new()
+    ec_tab_build(c, g, mut gx, mut gy, mut gz, mut tmp, mut sc)
+    ec_tab_build(c, q, mut qx, mut qy, mut qz, mut tmp, mut sc)
+    let started: bool = false
+    for step in 0..windows {
+        if started {
+            for _: u64 in 0..2 { ec_point_add_scratch(c, acc, acc, mut tmp, mut sc); ec_point_add_scratch(c, tmp, tmp, mut acc, mut sc) }
+        }
+        let nib: u64 = windows - 1 - step
+        let gd: u64 = (u1[nib >> 4] >> ((nib & 15) << 2)) & 0xf
+        if gd != 0 { ec_point_mul2_add(c, gx, gy, gz, gd, mut started, mut acc, mut pt, mut tmp, mut sc) }
+        let qd: u64 = (u2[nib >> 4] >> ((nib & 15) << 2)) & 0xf
+        if qd != 0 { ec_point_mul2_add(c, qx, qy, qz, qd, mut started, mut acc, mut pt, mut tmp, mut sc) }
+    }
+    ec_wipe_point(move g)
+    ec_wipe_point(move tmp)
+    ec_wipe_point(move pt)
+    acc
+}
+
+/// The affine coordinates of `p`, out of Montgomery form, written over `at`, reusing caller
+/// scratch `wide` across inversion and scaling (secret callers wipe `wide` on return). The point
+/// at infinity has none and answers (0, 0), which is on neither curve.
+priv fn ec_point_affine_scratch(c: EcCurve, p: EcPoint, mut at: EcAffine, mut wide: [u64; 7]) {
+    let zinv: [u64; 6] = ec_mod_inv_scratch(c.p, p.z, mut wide)
+    let px: [u64; 6] = ec_mod_mul_scratch(c.p, p.x, zinv, mut wide)
+    let py: [u64; 6] = ec_mod_mul_scratch(c.p, p.y, zinv, mut wide)
+    at.x = ec_mod_leave_scratch(c.p, px, mut wide)
+    at.y = ec_mod_leave_scratch(c.p, py, mut wide)
+    ec_wipe_int(mut px)
+    ec_wipe_int(mut py)
+    ec_wipe_int(mut zinv)
+}
+
+/// Public-input wrapper around `ec_point_affine_scratch`; does not wipe its scratch accumulator.
+priv fn ec_point_affine(c: EcCurve, p: EcPoint, mut at: EcAffine) {
+    let wide: [u64; 7] = [0; 7]
+    ec_point_affine_scratch(c, p, mut at, mut wide)
+}

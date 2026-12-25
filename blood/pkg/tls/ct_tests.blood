@@ -1,0 +1,52 @@
+namespace tls
+
+test "std.crypto ct helpers match" {
+    let a: [u8; 4] = [1, 2, 3, 4]
+    let b: [u8; 4] = [1, 2, 3, 4]
+    let c: [u8; 4] = [1, 2, 3, 5]
+    assert std.crypto.ct_eq(a, b) && !std.crypto.ct_eq(a, c) && !std.crypto.ct_eq(a, [1, 2, 3])
+    assert std.crypto.ct_carry_u64(0xffffffffffffffff, 1, 0) == 1
+    let w = std.crypto.ct_add_wide(std.u64.Wide { lo: 0xffffffffffffffff, hi: 0 }, std.u64.Wide { lo: 1, hi: 0 })
+    assert w.lo == 0 && w.hi == 1
+    assert std.crypto.ct_select_u64(1, 9, 4) == 9 && std.crypto.ct_select_u64(0, 9, 4) == 4
+}
+
+test "zeroize_bytes leaves only zeros" {
+    provide { Arena } {
+        let secret: [u8] = std.slice.new<u8>(48, 0)
+        for i: u64 in 0..48 { secret[i] = (i + 1).to_u8() }
+        zeroize_bytes(mut secret)
+        assert secret.len == 48
+        for i: u64 in 0..48 { assert secret[i] == 0 }
+    }
+}
+
+test "zeroize_buffer zeroes the bytes and keeps the block" {
+    let b = std.bytes.Bytes.with_capacity(64)
+    for _i: u64 in 0..40 { b.push_byte(0xaa) }
+    for i: u64 in 0..40 { assert b.byte(i) == 0xaa }
+    let cap: u64 = b.cap()
+    zeroize_buffer(mut b)
+    assert b.is_empty() && b.len() == 0
+    assert b.cap() == cap
+}
+
+test "zeroize_buffer wipes full backing capacity past b.len after consume" {
+    let b = std.bytes.Bytes.with_capacity(64)
+    let cap: u64 = b.cap()
+    assert cap >= 64
+    for _i: u64 in 0..48 { b.push_byte(0xaa) }
+    b.consume(48)
+    assert b.len() == 0
+    zeroize_buffer(mut b)
+    assert b.len() == 0 && b.cap() == cap
+    for _i: u64 in 0..48 { b.push_byte(0xbb) }
+    b.consume(16)
+    assert b.len() == 32
+    zeroize_buffer(mut b)
+    assert b.len() == 0 && b.cap() == cap
+    for _i: u64 in 0..48 { b.push_byte(0xcc) }
+    b.clear()
+    zeroize_buffer(mut b)
+    assert b.len() == 0 && b.cap() == cap
+}

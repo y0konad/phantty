@@ -1,0 +1,185 @@
+/// chaos: a `Transport` of in-memory peers where a `std.Tape` picks every socket answer (all of it,
+/// `EAGAIN`, one byte or a split) and, each turn, which peers wake, whether one hangs up or resets, and
+/// whether the clock jumps past a deadline: a run is a function of its tape, so `pkg/verify` shrinks it.
+///
+/// Covers [[ChaosPeer]], [[ChaosTransport]], [[chaos_net]], [[chaos_turn]], [[chaos_run]], [[chaos_replies]].
+namespace http
+
+/// The listener's descriptor; peer `i` is descriptor `CHAOS_FD + i`.
+pub const CHAOS_LISTENER: i32 = 3
+priv const CHAOS_FD: i32 = 100
+
+/// One peer: its unread bytes, all written to it and what the first write carried, whether it stopped
+/// sending or reset, and whether a fault or clock jump reached it (`hurt`: its answers may stop short).
+pub struct ChaosPeer { inbox: std.bytes.Bytes, got: std.bytes.Bytes, first: u64, eof: bool, reset: bool, hurt: bool, closed: bool }
+
+/// One turn in `faults` draws a fault (`0`: never); `misuse` counts calls on a closed descriptor. A `quiet` transport
+/// draws nothing: every connection wakes and every call moves all it can, so a drain past the marked turns replays.
+pub struct ChaosTransport { tape: std.Tape, backlog: Vec<i32>, peers: Vec<ChaosPeer>, faults: u64, misuse: u64, quiet: bool = false }
+
+pub fn chaos_net(move tape: std.Tape, n: u64, faults: u64) -> ChaosTransport {
+    let t = ChaosTransport { tape, backlog: Vec.new(), peers: Vec.new(), faults, misuse: 0 }
+    for i in 0..n {
+        t.backlog.push(CHAOS_FD + i.to_i32())
+        t.peers.push(ChaosPeer { inbox: std.bytes.Bytes.new(), got: std.bytes.Bytes.new(), first: 0, eof: false, reset: false, hurt: false, closed: false })
+    }
+    t
+}
+
+/// How many of `n > 0` waiting bytes one call moves: choice `0` all (a shrink settles there), `1` none, `2` one, `3` a split.
+priv fn ChaosTransport.take(mut t: ChaosTransport, n: u64) -> u64 {
+    if t.quiet { return n }
+    let c: u64 = t.tape.pick(4)
+    if c == 0 { n } else if c == 1 { 0 } else if c == 2 { 1 } else { 1 + t.tape.pick(n) }
+}
+
+/// Peer `fd`'s index, counting a call on it after its close.
+priv fn ChaosTransport.peer(mut t: ChaosTransport, fd: i32) -> u64 {
+    let i: u64 = (fd - CHAOS_FD).to_u64()
+    if t.peers[i].closed { t.misuse = t.misuse + 1 }
+    i
+}
+
+impl Transport for ChaosTransport {
+    fn accept(mut t: Self) -> Accepted { if t.backlog.len() == 0 { Accepted.Empty } else { Accepted.Conn { fd: t.backlog.remove(0) ?? -1 } } }
+    fn read(mut t: Self, fd: i32, mut rx: std.bytes.Bytes) -> Flow {
+        let i: u64 = t.peer(fd)
+        let n: u64 = t.peers[i].inbox.len()
+        if t.peers[i].closed || t.peers[i].reset { return Flow.Failed }
+        if n == 0 && t.peers[i].eof { return Flow.Ended }
+        let k: u64 = if n == 0 { 0 } else { t.take(n) }
+        if k == 0 { return Flow.Blocked }
+        rx.push_bytes(t.peers[i].inbox.view_of()[0..k])
+        t.peers[i].inbox.consume(k)
+        Flow.Moved { n: k }
+    }
+    fn write(mut t: Self, fd: i32, tx: std.bytes.Bytes, from: u64) -> Flow {
+        let i: u64 = t.peer(fd)
+        if t.peers[i].closed || t.peers[i].reset { return Flow.Failed }
+        if from >= tx.len() { return Flow.Ended }
+        let k: u64 = t.take(tx.len() - from)
+        if k == 0 { return Flow.Blocked }
+        if t.peers[i].got.len() == 0 { t.peers[i].first = k }
+        t.peers[i].got.push_bytes(tx.view_of()[from..from + k])
+        Flow.Moved { n: k }
+    }
+    fn shutdown_write(mut t: Self, fd: i32) { let _ = t.peer(fd) }
+    fn close(mut t: Self, fd: i32) { let i: u64 = t.peer(fd); t.peers[i].closed = true }
+}
+
+/// One turn after `ms`, returning its clock. Unless `t.quiet` (all wake), each connection wakes or not and one turn in
+/// `t.faults` hangs a peer up (`1`), resets it (`2`) or jumps past `linger_ms` (`3`), `write_ms` (`4`) or `idle_ms` (`5`).
+pub fn chaos_turn(mut r: Reactor, mut t: ChaosTransport, router: Router, ms: u64) -> u64 needs { App, std.sys.Poll } fails { std.sys.IoError } {
+    let fault: u64 = if t.quiet || t.faults == 0 { 0 } else { t.tape.pick(t.faults) }
+    let p: u64 = if fault == 1 || fault == 2 { t.tape.pick(t.peers.len()) } else { 0 }
+    if fault == 1 || fault == 2 { t.peers[p].hurt = true; if fault == 1 { t.peers[p].eof = true } else { t.peers[p].reset = true } }
+    let jump: u64 = if fault == 3 { r.cfg.linger_ms } else if fault == 4 { r.cfg.write_ms } else if fault == 5 { r.cfg.idle_ms } else { 1 }
+    if jump > 1 { for i in 0..t.peers.len() { t.peers[i].hurt = true } }
+    if t.backlog.len() > 0 { std.sys.test_poll_ready(mut r.poll, CHAOS_LISTENER, std.sys.ReadySet.of(.Readable))? }
+    for s in 0..r.slots.len() {
+        match r.slots[s].state {
+            SlotState.Open { fd } => {
+                if t.quiet || t.tape.pick(2) == 0 { std.sys.test_poll_ready(mut r.poll, fd, std.sys.ReadySet.of(.Readable).with(.Writable))? }
+            }
+            SlotState.Free => (),
+        }
+    }
+    r.wait(ms + jump)?
+    r.dispatch_service(mut t, router, Now { ms: ms + jump, date: date_header(std.time.Timestamp { ns: 1793661304000000000 + (ms + jump).to_i64() * 1000000 }) })?
+    ms + jump
+}
+
+/// One trial: `planned` turns, each marked on the tape against slot `0` (the step count `pkg/verify`
+/// draws), then every peer stops sending and up to 256 quiet turns, drawing nothing, run: whether no connection is left.
+pub fn chaos_run(mut r: Reactor, mut t: ChaosTransport, router: Router, planned: u64) -> bool needs { App, std.sys.Poll } fails { std.sys.IoError } {
+    let ms: u64 = loop (s: u64 = 0, ms: u64 = 0) {
+        if s >= planned { break ms }
+        let start: u64 = t.tape.at
+        let now: u64 = chaos_turn(mut r, mut t, router, ms)?
+        t.tape.mark(0, start)
+        continue(s + 1, now)
+    }
+    for i in 0..t.peers.len() { t.peers[i].eof = true }
+    t.quiet = true
+    loop (k: u64 = 0, now: u64 = ms) {
+        if r.open == 0 && t.backlog.len() == 0 { break true }
+        if k >= 256 { break false }
+        continue(k + 1, chaos_turn(mut r, mut t, router, now)?)
+    }
+}
+
+@derive(Copy)
+pub struct ChaosReply { status: u16, body: std.bytes.Span }
+
+/// The whole `Content-Length` replies at the front of `got`, in order, and how many bytes follow them.
+pub fn chaos_replies(got: std.bytes.Bytes) -> (Vec<ChaosReply>, u64) {
+    let out: Vec<ChaosReply> = []
+    {
+        let all: [u8] = got.view_of()
+        loop (at: u64 = 0) {
+            let used: u64 = try {
+                let h: ReplyHead = parse_reply_head(all[at..all.len], false)?
+                let len: u64 = if h.framing is BodyFraming.Sized { len } { len } else { all.len }
+                if at + h.body_start + len > all.len { 0 } else { out.push(ChaosReply { status: h.status, body: std.bytes.Span { off: (at + h.body_start).to_u32(), len: len.to_u32() } }); h.body_start + len }
+            } catch { BadReply { at: _ } => 0 }
+            if used == 0 { break (out, all.len - at) }
+            continue(at + used)
+        }
+    }
+}
+
+/// Answers `/k` with `k` and a newline.
+priv layer EchoPathLayer: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/{k}", 0u32)?
+    }
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        let k: str = req.param(0u64) ?? ""
+        let hit: Hit = Hit { index: 0, params: [Param { name: "k", value: k }], query: "" }
+        try { Response.text(200, "${path_str(hit, "k")?}\n") } catch { Answered { answer } => answer }
+    }
+}
+
+/// Each peer pipelines three requests; what broke, or `""`.
+pub fn chaos_framing(mut t: ChaosTransport, planned: u64) -> str needs { std.sys.Poll } fails { std.sys.IoError } {
+    let r: Reactor = Reactor.open(Config {}, CHAOS_LISTENER, 64)?
+    for i in 0..t.peers.len() { for k: u64 in 0..3 { t.peers[i].inbox.push_str("GET /${i * 10 + k} HTTP/1.1\r\nHost: t\r\n\r\n") } }
+    if !(provide { EchoPathLayer } { let router: Router = must_compile_app(); chaos_run(mut r, mut t, router, planned)? }) { return "a connection outlived the drain" }
+    if r.open != 0 || r.free.len() != r.slots.len() || std.sys.test_poll_count(r.poll) != 1 || r.timers.next() is Option.Some || t.misuse != 0 { return "a slot, timer or closed descriptor is still in use" }
+    for i in 0..t.peers.len() {
+        let (replies, rest) = chaos_replies(t.peers[i].got)
+        if !t.peers[i].closed || (!t.peers[i].hurt && (replies.len() != 3 || rest != 0)) { return "peer ${i} lost an answer" }
+        for k in 0..replies.len() {
+            let body: str = std.bytes.to_str(t.peers[i].got.view_span(replies[k].body)) ?? ""
+            if replies[k].status == 200 && body != "${i * 10 + k}\n" || replies[k].status != 200 && (k + 1 != replies.len() || !t.peers[i].hurt) { return "peer ${i} answer ${k} is out of order" }
+        }
+    }
+    ""
+}
+
+@derive(Copy)
+pub struct FramingJudge { peers: u64, faults: u64 }
+
+impl verify.Judge for FramingJudge {
+    fn run(j: Self, mut tr: verify.Trial) -> verify.Check {
+        let t: ChaosTransport = chaos_net(tr.take_tape(), j.peers, j.faults)
+        let why: str = provide { std.sys.Poll.Test } { try { chaos_framing(mut t, tr.planned())? } catch { std.sys.IoError { kind: _, path: _ } => "the poller failed" } }
+        tr.record_spans(t.tape.spans.view_of(), "turn")
+        tr.put_tape(std.mem.replace<std.Tape>(mut t.tape, std.tape.fresh(0)))
+        if why == "" {
+            verify.Check.Pass
+        } else {
+            verify.Check.fail("turn", verify.FailureKind.Custom("framing"), why)
+        }
+    }
+}
+
+test "chaos: split, stalled and trickled bytes over 3 interleaved peers still answer every pipelined request once, in order, and give back every slot" {
+    verify.Proof.assert_ok(verify.campaign<FramingJudge>("chaos", verify.CampaignOptions { seed: 1, trials: 120, max_steps: 12, shrink_replays: 200 }, FramingJudge { peers: 3, faults: 0 }))
+}
+
+test "chaos: hang-ups, resets and clock jumps past every deadline leave no slot, timer or closed descriptor in use" {
+    let h = verify.sweep<FramingJudge>("chaosfault", verify.CampaignOptions { seed: 9, trials: 120, max_steps: 12, shrink_replays: 200 }, verify.SweepMode.HarvestAll, FramingJudge { peers: 3, faults: 6 })
+    assert h.trials == 120 && h.reports.len() == 0 && h.internal_error() is .None
+}

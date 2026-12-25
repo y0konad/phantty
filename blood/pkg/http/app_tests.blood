@@ -1,0 +1,640 @@
+/// Tests for the HTTP v2 app spine (`pkg/http/app/app.blood`) and 10-method support (`CONNECT`, `TRACE`).
+namespace http
+
+@derive(std.Json, Eq, Show)
+priv struct AppEchoPayload {
+    name: str,
+    count: u64,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AppTodoView {
+    id: str,
+    token: str,
+    tag: str,
+}
+
+@derive(Copy)
+priv struct TodosRoutes {}
+
+@derive(Copy)
+priv struct AppTestBoom {}
+
+priv layer HelloApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/hello", 0u32)?
+        b.add(Method.Get, "/items/{id}", 1u32)?
+        b.add(Method.Post, "/echo", 2u32)?
+        b.add(Method.Get, "/orgs/{org}/repos/{repo}", 3u32)?
+        b.add(Method.Trace, "/trace", 4u32)?
+        b.add(Method.Connect, "/", 5u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) {
+            return res
+        }
+        match req.route_id() {
+            0u32 => Response.ok("hello"),
+            1u32 => {
+                let id: str = req.param(0u64) ?? "missing"
+                let out: str = "item:"
+                out.push(id)
+                Response.ok(move out)
+            },
+            2u32 => {
+                if req.body_bytes().len() == 0u64 {
+                    return Response.status(400u16)
+                }
+                try {
+                    let payload: AppEchoPayload = req.json<AppEchoPayload>()?
+                    Response.json(200u16, payload)
+                } catch {
+                    Answered { answer } => answer,
+                }
+            },
+            3u32 => {
+                let org: str = req.param(0u64) ?? ""
+                let repo: str = req.param(1u64) ?? ""
+                let none_oob: bool = req.param(2u64) is .None
+                if !none_oob {
+                    return Response.status(500u16)
+                }
+                let q: [u8] = req.query()
+                let p: [u8] = req.path()
+                let out: str = ""
+                out.push(org)
+                out.push("/")
+                out.push(repo)
+                out.push("?")
+                out.push(std.bytes.to_str(q) ?? "")
+                out.push("|")
+                out.push(std.bytes.to_str(p) ?? "")
+                Response.ok(move out)
+            },
+            4u32 => {
+                let res: Response = Response.empty(200u16)
+                if req.method() == Method.Trace {
+                    res.with_header("X-Method", "TRACE")
+                } else {
+                    Response.status(500u16)
+                }
+            },
+            5u32 => {
+                let auth: str = std.bytes.to_str(req.rx.view_span(req.head.authority)) ?? ""
+                let host: str = req.header("host") ?? ""
+                if auth == host && std.bytes.eq(req.path(), "/") {
+                    Response.ok(move auth)
+                } else {
+                    Response.status(500u16)
+                }
+            },
+            _ => Response.status(404u16),
+        }
+    }
+}
+
+priv layer CorsWrapApp(move cfg: CorsConfig): App needs { App } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        App.routes(mut b)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if cors_preflight(req.wire(), req.rx.view_of(), cfg) is .Some(pre) {
+            return pre
+        }
+        let res: Response = App.handle(mut req)
+        apply_cors(req.wire(), req.rx.view_of(), mut res, cfg)
+        res
+    }
+}
+
+priv layer ConflictApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/dup", 0u32)?
+        b.add(Method.Get, "/dup", 1u32)?
+    }
+
+    fn handle(mut _req: Request) -> Response {
+        Response.ok("never")
+    }
+}
+
+priv fn handle_todo_at(mut r: At<TodosRoutes>) -> Response {
+    if r.method() != Method.Get || r.route_id() != 1u32 {
+        return Response.status(500u16)
+    }
+    if !std.bytes.eq(r.path(), "/items/42") {
+        return Response.status(500u16)
+    }
+    let id: str = r.param(0u64) ?? ""
+    let token: str = r.bearer() ?? ""
+    let tag: str = r.header("x-tag") ?? ""
+    Response.json(200u16, AppTodoView { id, token, tag })
+}
+
+priv layer AtMountApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/items/{id}", 1u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let wire: WireRequest = req.wire()
+        let saved: Request = std.mem.replace(mut req, Request.from_wire(wire, move empty_rx))
+        let head: RequestHead = saved.head
+        let head_ok: bool = saved.head() == head
+        let cursor: At<TodosRoutes> = At.new(move saved, TodosRoutes {})
+        let at_ok: bool = head_ok && cursor.head() == head && cursor.wire() == wire
+        let res: Response = if at_ok { handle_todo_at(mut cursor) } else { Response.status(500u16) }
+        req = cursor.into_request()
+        res
+    }
+}
+
+priv service BodyCounters {
+    fn record_finish()
+    fn record_abort()
+    fn finished() -> u64
+    fn aborted() -> u64
+}
+
+priv layer BodyCountersMem: BodyCounters {
+    let fin: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let abt: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn record_finish() {
+        let _ = fin.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    }
+
+    fn record_abort() {
+        let _ = abt.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    }
+
+    fn finished() -> u64 {
+        fin.load(std.sync.Ordering.Relaxed)
+    }
+
+    fn aborted() -> u64 {
+        abt.load(std.sync.Ordering.Relaxed)
+    }
+}
+
+priv layer CountingBodyIO: BodyIO needs { BodyIO, BodyCounters } {
+    fn read(mut r: BodyReader, mut dst: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        BodyIO.read(mut r, mut dst, max_bytes)?
+    }
+
+    fn finish(move r: BodyReader) {
+        BodyCounters.record_finish()
+        BodyIO.finish(move r)
+    }
+
+    fn abort(move r: BodyReader) {
+        BodyCounters.record_abort()
+        BodyIO.abort(move r)
+    }
+}
+
+priv fn drain_body_or_fail(should_fail: bool, mut out: std.bytes.Bytes) -> u64 needs { BodyIO } fails { std.sys.IoError, AppTestBoom } {
+    let r: BodyReader = BodyReader.new()
+    errdefer BodyIO.abort(move r)
+    let total: u64 = 0u64
+    let n1: u64 = BodyIO.read(mut r, mut out, 4u64)?
+    total += n1
+    if should_fail {
+        fail AppTestBoom {}
+    }
+    loop {
+        let n: u64 = BodyIO.read(mut r, mut out, 4u64)?
+        if n == 0u64 {
+            break
+        }
+        total += n
+    }
+    BodyIO.finish(move r)
+    total
+}
+
+priv layer ZeroAllocApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/ping", 0u32)?
+        b.add(Method.Get, "/users/{id}", 1u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        match req.route_id() {
+            0u32 => {
+                let _ = req.path()
+                Response.ok("pong")
+            },
+            1u32 => {
+                let sp: std.bytes.Span = req.params[0]
+                if req.param_count == 1u8 && sp.len == 2u32 {
+                    Response.ok("ok")
+                } else {
+                    Response.empty(500u16)
+                }
+            },
+            _ => Response.empty(req.match_status),
+        }
+    }
+}
+
+priv fn reload_wire(mut req: Request, raw: str) -> bool {
+    req.rx.clear()
+    req.rx.push_str(raw)
+    let scan: u64 = 0u64
+    let parsed: Parsed = next_request(req.rx.view_of(), mut scan, req.rx.len())
+    match parsed {
+        Parsed.Whole { req: wire } => {
+            req.head = wire.head
+            req.body_span = wire.body
+            req.trailers = wire.trailers
+            true
+        },
+        _ => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dispatch_loop_no_alloc(router: Router, mut req: Request) -> u64 needs { App } {
+    let ok: u64 = 0u64
+    if reload_wire(mut req, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n") {
+        let r0: Response = dispatch(router, mut req)
+        if r0.status == 200u16 && req.route_id() == 0u32 { ok += 1u64 }
+    }
+    if reload_wire(mut req, "GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n") {
+        let r1: Response = dispatch(router, mut req)
+        if r1.status == 200u16 && req.route_id() == 1u32 { ok += 1u64 }
+    }
+    if reload_wire(mut req, "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n") {
+        let r2: Response = dispatch(router, mut req)
+        if r2.status == 404u16 && req.route_id() == NO_ROUTE && req.match_status == 404u16 { ok += 1u64 }
+    }
+    if reload_wire(mut req, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n") {
+        let r3: Response = dispatch(router, mut req)
+        if r3.status == 200u16 && req.route_id() == 0u32 { ok += 1u64 }
+    }
+    ok
+}
+
+priv fn app_parse_head(raw: str) -> HeadStep {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    buf.push_str(raw)
+    let scan: u64 = 0u64
+    next_head(buf.view_of(), mut scan)
+}
+
+test "app: CONNECT and TRACE idempotency and HTTP/1.1 head parsing" {
+    assert method_name(Method.Connect) == "CONNECT"
+    assert !Method.Connect.is_idempotent()
+    assert method_name(Method.Trace) == "TRACE"
+    assert Method.Trace.is_idempotent()
+    assert Method.count() == 10u64
+
+    // CONNECT accepts authority-form (hostname and bracketed IPv6 with port) only.
+    assert app_parse_head("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        is HeadStep.Whole { head, .. } && head.method == Method.Connect && head.authority.len == 15u32
+    assert app_parse_head("CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n")
+        is HeadStep.Whole { head, .. } && head.method == Method.Connect && head.authority.len == 10u32
+
+    // Non-authority-form or invalid CONNECT targets are rejected with 400 (RFC 9112 §3.2.3).
+    assert app_parse_head("CONNECT /tunnel HTTP/1.1\r\nHost: x\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("CONNECT / HTTP/1.1\r\nHost: x\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("CONNECT http://example.com:443/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("CONNECT https://example.com:443/x?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("CONNECT * HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("CONNECT example.com HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("CONNECT example.com:443?x=1 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("CONNECT example.com:0 HTTP/1.1\r\nHost: example.com:0\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("CONNECT example.com:65536 HTTP/1.1\r\nHost: example.com:65536\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+
+    // TRACE parses with no content (or Content-Length: 0) and rejects content/TE (RFC 9110 §9.3.8).
+    assert app_parse_head("TRACE /loop HTTP/1.1\r\nHost: x\r\n\r\n")
+        is HeadStep.Whole { head, .. } && head.method == Method.Trace
+    assert app_parse_head("TRACE /loop HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+        is HeadStep.Whole { head, .. } && head.method == Method.Trace
+    assert app_parse_head("TRACE /loop HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("TRACE /loop HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("TRACE /loop HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+    assert app_parse_head("TRACE /loop HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")
+        is HeadStep.Refused { status: 400u16, .. }
+
+    // Unknown token still yields 501.
+    assert app_parse_head("PURGE / HTTP/1.1\r\nHost: x\r\n\r\n")
+        is HeadStep.Refused { status: 501u16, at: 0u64 }
+}
+
+test "app: manual App layer handles GET, implicit HEAD, 405 Allow, 404, params, query, and JSON" {
+    provide { HelloApp } {
+        let r_get: Response = call(Method.Get, "/hello")
+        assert r_get.status == 200u16 && r_get.body == Body.Text("hello")
+
+        let r_head: Response = call(Method.Head, "/hello")
+        assert r_head.status == 200u16
+
+        let r_405: Response = call(Method.Post, "/hello")
+        assert r_405.status == 405u16 && r_405.headers.contains("Allow: GET, HEAD\r\n")
+
+        let r_404: Response = call(Method.Get, "/missing")
+        assert r_404.status == 404u16
+
+        let r_param: Response = call(Method.Get, "/items/99")
+        assert r_param.status == 200u16 && r_param.body == Body.Text("item:99")
+
+        let r_multi: Response = call(Method.Get, "/orgs/acme/repos/core?tab=code&p=2")
+        assert r_multi.status == 200u16
+            && r_multi.body == Body.Text("acme/core?tab=code&p=2|/orgs/acme/repos/core")
+
+        let r_json: Response = call(
+            Method.Post,
+            "/echo",
+            "Content-Type: application/json\r\n",
+            "{\"name\":\"kit\",\"count\":3}",
+        )
+        assert r_json.status == 200u16
+        assert std.bytes.eq(r_json.body.as_bytes(), "{\"name\":\"kit\",\"count\":3}")
+
+        let r_bad_json: Response = call(Method.Post, "/echo", "", "{bad")
+        assert r_bad_json.status == 422u16
+
+        let r_trace: Response = call(Method.Trace, "/trace")
+        assert r_trace.status == 200u16 && r_trace.headers.contains("X-Method: TRACE\r\n")
+
+        let r_conn: Response = call(Method.Connect, "example.com:443")
+        assert r_conn.status == 200u16 && r_conn.body == Body.Text("example.com:443")
+        assert call(Method.Connect, "/tunnel").status == 400u16
+    }
+}
+
+test "app: nested same-service CORS wrapper intercepts OPTIONS preflight and wraps 404 and 405" {
+    let cfg: CorsConfig = CorsConfig {
+        allow_origins: ["https://app.example"],
+        allow_methods: "GET, POST, OPTIONS",
+        allow_headers: "Authorization, Content-Type",
+    }
+    provide { HelloApp, CorsWrapApp(move cfg) } {
+        let pre: Response = call(Method.Options, "/hello", "Origin: https://app.example\r\n", "")
+        assert pre.status == 204u16
+        assert pre.headers.contains("Access-Control-Allow-Origin: https://app.example\r\n")
+        assert pre.headers.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+        assert pre.headers.contains("Vary: Origin\r\n")
+
+        let ok: Response = call(Method.Get, "/hello", "Origin: https://app.example\r\n", "")
+        assert ok.status == 200u16
+        assert ok.headers.contains("Access-Control-Allow-Origin: https://app.example\r\n")
+
+        let miss: Response = call(Method.Get, "/missing", "Origin: https://app.example\r\n", "")
+        assert miss.status == 404u16
+        assert miss.headers.contains("Access-Control-Allow-Origin: https://app.example\r\n")
+
+        let wrong: Response = call(Method.Delete, "/hello", "Origin: https://app.example\r\n", "")
+        assert wrong.status == 405u16
+        assert wrong.headers.contains("Allow: GET, HEAD\r\n")
+        assert wrong.headers.contains("Access-Control-Allow-Origin: https://app.example\r\n")
+    }
+}
+
+test "app: At mount cursor forwards mut r, reads bearer/param/header, and preserves rx" {
+    provide { AtMountApp } {
+        let router: Router = try { compile_app()? } catch { _ => { assert false; return } }
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        let cap_before: u64 = rx.cap()
+        rx.push_str("GET /items/42 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sec-7\r\nX-Tag: urgent\r\n\r\n")
+        let scan: u64 = 0u64
+        let wire: WireRequest = match next_request(rx.view_of(), mut scan, rx.len()) {
+            Parsed.Whole { req } => req,
+            _ => { assert false; return },
+        }
+        let req: Request = Request.from_wire(wire, move rx)
+        let res: Response = dispatch(router, mut req)
+        assert res.status == 200u16
+        assert std.bytes.eq(res.body.as_bytes(), "{\"id\":\"42\",\"token\":\"sec-7\",\"tag\":\"urgent\"}")
+        assert req.rx.cap() == cap_before
+        let back_rx: std.bytes.Bytes = req.into_rx()
+        assert back_rx.cap() == cap_before
+    }
+}
+
+test "app: linear BodyReader consumes via finish and errdefer abort under BodyIO layers" {
+    // Empty body reader finishes cleanly after returning 0 bytes.
+    provide { http.BodyIO.Empty } {
+        let r: BodyReader = BodyReader.from_token(12u64)
+        assert r.token() == 12u64
+        let dst: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = try { BodyIO.read(mut r, mut dst, 64u64)? } catch { std.sys.IoError { .. } => 99u64 }
+        assert n == 0u64 && dst.len() == 0u64
+        BodyIO.finish(move r)
+
+        let r2: BodyReader = BodyReader.new()
+        let failed: bool = try {
+            let _ = BodyIO.read(mut r2, mut dst, 0u64)?
+            fail AppTestBoom {}
+        } catch {
+            AppTestBoom {} => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert failed
+        BodyIO.abort(move r2)
+    }
+
+    // Buffered reader drains in chunks and runs finish on success, abort on failure.
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_str("abcdefghij")
+    provide { BodyCountersMem, http.BodyIO.Buffered(move payload), CountingBodyIO } {
+        let out_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got_ok: u64 = try {
+            drain_body_or_fail(false, mut out_ok)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+            AppTestBoom {} => 0u64,
+        }
+        assert got_ok == 10u64 && std.bytes.eq(out_ok.view_of(), "abcdefghij")
+        assert BodyCounters.finished() == 1u64 && BodyCounters.aborted() == 0u64
+
+        let out_err: std.bytes.Bytes = std.bytes.Bytes.new()
+        let aborted: bool = try {
+            let _ = drain_body_or_fail(true, mut out_err)?
+            false
+        } catch {
+            AppTestBoom {} => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert aborted && std.bytes.eq(out_err.view_of(), "abcd")
+        assert BodyCounters.finished() == 1u64 && BodyCounters.aborted() == 1u64
+    }
+}
+
+test "app: dispatch reuses pre-allocated rx buffer with zero heap allocations" {
+    provide { ZeroAllocApp } {
+        let router: Router = try { compile_app()? } catch { _ => { assert false; return } }
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        let cap_before: u64 = rx.cap()
+        rx.push_str("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+        let scan: u64 = 0u64
+        let wire: WireRequest = match next_request(rx.view_of(), mut scan, rx.len()) {
+            Parsed.Whole { req } => req,
+            _ => { assert false; return },
+        }
+        let req: Request = Request.from_wire(wire, move rx)
+        let passed: u64 = dispatch_loop_no_alloc(router, mut req)
+        assert passed == 4u64
+        assert req.rx.cap() == cap_before
+    }
+}
+
+test "app: compile_app propagates RouteConflict and call returns 500" {
+    provide { ConflictApp } {
+        let conflicted: bool = try {
+            let _ = compile_app()?
+            false
+        } catch {
+            RouteConflict.Duplicate { .. } => true,
+            RouteConflict.AmbiguousParam { .. }
+                | RouteConflict.AmbiguousAffix { .. }
+                | RouteConflict.DuplicateRouteId { .. }
+                | RouteConflict.InvalidPattern { .. }
+                | RouteConflict.BacktrackLimitExceeded { .. } => false,
+        }
+        assert conflicted
+        let res: Response = call(Method.Get, "/dup")
+        assert res.status == 500u16
+    }
+}
+
+test "app: dispatch clears allow and stale params across 405 to 200 reuse, and call validates target/CRLF" {
+    provide { HelloApp } {
+        let router: Router = try { compile_app()? } catch { _ => { assert false; return } }
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        rx.push_str("GET /items/42 HTTP/1.1\r\nHost: x\r\n\r\n")
+        let scan: u64 = 0u64
+        let wire: WireRequest = match next_request(rx.view_of(), mut scan, rx.len()) {
+            Parsed.Whole { req } => req,
+            _ => { assert false; return },
+        }
+        let req: Request = Request.from_wire(wire, move rx)
+        let r1: Response = dispatch(router, mut req)
+        assert r1.status == 200u16 && req.param_count == 1u8 && req.params[0].len == 2u32
+
+        assert reload_wire(mut req, "POST /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+        let r2: Response = dispatch(router, mut req)
+        assert r2.status == 405u16 && req.allow == "GET, HEAD" && req.param_count == 0u8 && req.params[0] == EMPTY_APP_SPAN
+
+        assert reload_wire(mut req, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+        let r3: Response = dispatch(router, mut req)
+        assert r3.status == 200u16 && req.allow == "" && req.param_count == 0u8 && req.params[0] == EMPTY_APP_SPAN
+
+        // call appends missing trailing CRLF and rejects malformed targets.
+        let no_crlf: Response = call(Method.Post, "/echo", "Host: custom.test", "{\"name\":\"a\",\"count\":1}")
+        assert no_crlf.status == 200u16
+        assert call(Method.Get, "").status == 400u16
+        assert call(Method.Get, "/bad path").status == 400u16
+        assert call(Method.Get, "/bad\rpath").status == 400u16
+        assert call(Method.Get, "/bad\npath").status == 400u16
+        assert call(Method.Get, "/hello", "X: 1\r\n\r\nX: 2", "").status == 400u16
+        assert call(Method.Get, "/hello", "\r\nX: 1", "").status == 400u16
+        assert call(Method.Get, "/hello", "\r\n", "").status == 400u16
+    }
+}
+
+test "app: BodyIO.Buffered handles token past len, max_bytes zero, and u64.MAX" {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_str("hello")
+    provide { http.BodyIO.Buffered(move payload) } {
+        let dst: std.bytes.Bytes = std.bytes.Bytes.new()
+        let past: BodyReader = BodyReader.from_token(99u64)
+        let n_past: u64 = try { BodyIO.read(mut past, mut dst, 16u64)? } catch { std.sys.IoError { .. } => 7u64 }
+        assert n_past == 0u64 && dst.len() == 0u64
+        BodyIO.finish(move past)
+
+        let r: BodyReader = BodyReader.from_token(2u64)
+        let n_zero: u64 = try { BodyIO.read(mut r, mut dst, 0u64)? } catch { std.sys.IoError { .. } => 7u64 }
+        assert n_zero == 0u64 && r.token() == 2u64 && dst.len() == 0u64
+        let n_all: u64 = try { BodyIO.read(mut r, mut dst, std.u64.MAX)? } catch { std.sys.IoError { .. } => 7u64 }
+        assert n_all == 3u64 && std.bytes.eq(dst.view_of(), "llo") && r.token() == 5u64
+        BodyIO.finish(move r)
+    }
+}
+
+priv layer PathFirstApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/users/{id}", 0u32)?
+        b.add(Method.Post, "/users/me", 1u32)?
+        b.add(Method.Get, "/items/me", 2u32)?
+        b.add(Method.Post, "/items/me", 3u32)?
+        b.add(Method.Delete, "/items/{id}", 4u32)?
+        b.add(Method.Get, "/a%2Fb", 5u32)?
+        b.add(Method.Get, "/a%2fb", 6u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) {
+            return res
+        }
+        match req.route_id() {
+            0u32 => {
+                let id: str = req.param(0u64) ?? ""
+                let out: str = "user:"
+                out.push(id)
+                Response.ok(move out)
+            },
+            1u32 => Response.ok("post-me"),
+            2u32 => Response.ok("get-item-me"),
+            3u32 => Response.ok("post-item-me"),
+            4u32 => Response.ok("del-item"),
+            _ => Response.status(404u16),
+        }
+    }
+}
+
+test "app: path-first 405 Allow and raw %2F/%2f rejection through call" {
+    provide { PathFirstApp } {
+        let post_param: Response = call(Method.Post, "/users/42")
+        assert post_param.status == 405u16 && post_param.headers == "Allow: GET, HEAD\r\n"
+
+        let post_me: Response = call(Method.Post, "/users/me")
+        assert post_me.status == 200u16 && post_me.body == Body.Text("post-me")
+
+        let get_me: Response = call(Method.Get, "/users/me")
+        assert get_me.status == 405u16 && get_me.headers == "Allow: POST\r\n"
+
+        let del_me: Response = call(Method.Delete, "/users/me")
+        assert del_me.status == 405u16 && del_me.headers == "Allow: POST\r\n"
+
+        let del_item_me: Response = call(Method.Delete, "/items/me")
+        assert del_item_me.status == 405u16 && del_item_me.headers == "Allow: GET, HEAD, POST\r\n"
+
+        assert call(Method.Get, "/missing").status == 404u16
+
+        // Raw `%2F`/`%2f` rejected in static and param path segments (404, never 405).
+        assert call(Method.Get, "/a%2Fb").status == 404u16
+        assert call(Method.Post, "/a%2Fb").status == 404u16
+        assert call(Method.Get, "/a%2fb").status == 404u16
+        assert call(Method.Get, "/users/a%2Fb").status == 404u16
+        assert call(Method.Get, "/users/a%2fb").status == 404u16
+
+        // Safe escapes in path segments and `%2F` inside `?query` still succeed.
+        let sp: Response = call(Method.Get, "/users/a%20b")
+        assert sp.status == 200u16 && sp.body == Body.Text("user:a%20b")
+        let dash: Response = call(Method.Get, "/users/a%2Db")
+        assert dash.status == 200u16 && dash.body == Body.Text("user:a%2Db")
+        let q: Response = call(Method.Get, "/users/42?next=a%2Fb")
+        assert q.status == 200u16 && q.body == Body.Text("user:42")
+    }
+}

@@ -1,0 +1,10 @@
+/// @derive(http.Api) must refuse @http.raw_body [u8] combined with @http.request mut Request: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service RawAndMutReq {
+    @http.post(path: "/hook")
+    @http.raw_body(raw)
+    @http.request(req)
+    fn hook(raw: [u8], mut req: http.Request) -> str
+}

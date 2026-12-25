@@ -1,0 +1,115 @@
+/// framing_tear_tests: `pkg/verify` draws adversarial bytes from one alphabet, and every writer that puts
+/// a value on the wire must survive them: one `data: elements ` line per frame line and no bare CR, text
+/// and attributes escaped once with no script scheme or `on*` handler, no break in a cookie line, and no
+/// body or length on a bodiless answer.
+namespace http
+
+/// Every adversarial piece, `|`-separated: line, frame, tag and scheme bytes, both directives, two URLs.
+pub const FRAGS: str = "\r|\n|\0|\t|:|\"|'|<|>|=|/|..|selector body|mode remove|javascript:alert(1)| JaVaScRiPt:alert(1)"
+
+/// One value of `0..8` pieces drawn from `t`: every choice is a draw, so a failure shrinks.
+priv fn adversarial(mut t: std.Tape) -> str {
+    let out: str = ""
+    let all: Vec<str> = FRAGS.split("|")
+    for i in 0..t.pick(9) { out.push(all[t.pick(all.len())].clone()) }
+    out
+}
+
+/// `s` escaped by the rule `html.blood` states, restated here so the test never trusts it.
+priv fn ref_escape(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if b == 38 { out.push("&amp;") } else if b == 60 { out.push("&lt;") } else if b == 62 { out.push("&gt;") } else if b == 34 { out.push("&quot;") } else if b == 39 { out.push("&#39;") } else { out.push(s[i..i + 1].clone()) }
+    }
+    out
+}
+
+priv fn as_text(b: std.bytes.Bytes) -> str {
+    std.bytes.to_str(b.view_of()) ?? ""
+}
+
+/// Whether `u`'s scheme, after the leading C0 and spaces a browser skips and with the tab, LF and
+/// CR it strips inside the scheme too, is one that runs code.
+priv fn runs_code(u: str) -> bool {
+    let at: u64 = loop (i: u64 = 0) { if i < u.len && u.byte(i) <= 32 { continue(i + 1) } else { break i } }
+    let end: u64 = loop (i: u64 = at) { if i < u.len && u.byte(i) != 58 { continue(i + 1) } else { break i } }
+    let s: str = ""
+    for i in at..end { let b = u.byte(i); if b != '\t' && b != '\n' && b != '\r' { s.push(u[i..i + 1].clone()) } }
+    end < u.len && (std.text.eq_ignore_ascii_case(s, "javascript") || std.text.eq_ignore_ascii_case(s, "data") || std.text.eq_ignore_ascii_case(s, "vbscript"))
+}
+
+/// Whether `raw` is refused as a reply head.
+priv fn reply_refused(raw: str) -> bool {
+    provide { Arena } {
+        let rx: [u8] = std.slice.new<u8>(raw.len, 0)
+        for i in 0..raw.len { rx[i] = raw.byte(i) }
+        try { let _ = parse_reply_head(rx, true)?; false } catch { BadReply { .. } => true }
+    }
+}
+
+/// Why a value drawn from `t` breaks one of the four wire rules, named, or `""`.
+priv fn wire_break(mut t: std.Tape) -> str {
+    let s: str = adversarial(mut t)
+    let text: HtmlBuf = HtmlBuf.new()
+    text.text(s)
+    if text.finish().into_str() != ref_escape(s) { return "html: text is not escaped exactly once" }
+    let attr: HtmlBuf = HtmlBuf.new()
+    if attr.attr("OnClIcK", "x") || attr.attr("onerror", "x") || !attr.attr("title", s) || attr.finish().into_str() != " title=\"${ref_escape(s)}\"" { return "html: an on* handler, or an attribute value not escaped once" }
+    let url: HtmlBuf = HtmlBuf.new()
+    if url.attr_url("href", s) {
+        if url.finish().into_str() != " href=\"${ref_escape(s)}\"" || runs_code(s) { return "html: a URL is not escaped once or runs as code" }
+    } else if url.finish().into_str() != "" { return "html: a refused URL attribute wrote bytes" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    sse_patch_elements(mut out, SafeHtml.raw_trusted(s.clone()))
+    let frame: str = as_text(out)
+    if frame.len == 0 || frame.contains("\r") { return "frame: not UTF-8, or a bare CR a proxy can read as a frame break" }
+    let lines: Vec<str> = frame.split("\n")
+    for i in 0..lines.len() {
+        let l: str = lines[i]
+        if i == 0 && l != "event: datastar-patch-elements" { return "frame: the first line is not its event" }
+        if i > 0 && l.len > 0 && !l.starts_with("data: elements ") { return "frame: line ${i} lost its data: elements key" }
+    }
+    let n: str = adversarial(mut t)
+    let v: str = adversarial(mut t)
+    let p: str = "/${adversarial(mut t)}"
+    if Cookie.format(n, v, CookieOptions { path: p }) is Option.Some(line) {
+        if line.contains("\r") || line.contains("\n") || line.contains("\0") || !line.starts_with("${n}=${v}; Path=") { return "cookie: a line break, a NUL, or a name or value out of place" }
+    }
+    for bad in ["a\rb", "a\nb", "a;b", "a\0b"] {
+        if Cookie.format(bad, "v", CookieOptions { path: "/p" }) is Option.Some(_) || Cookie.format("n", bad, CookieOptions { path: "/p" }) is Option.Some(_) || Cookie.format("n", "v", CookieOptions { path: "/${bad}" }) is Option.Some(_) { return "cookie: an unsafe name, value or path was written" }
+    }
+    let status: u16 = match t.pick(5) { 0 => 100u16, 1 => 101u16, 2 => 199u16, 3 => 204u16, _ => 304u16 }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_response(mut tx, Response { status, content_type: "text/html", headers: "", body: Body.Text("LEAK") }, [], false, BodyMode.Full)
+    let answer: str = as_text(tx)
+    if answer.len == 0 || answer.contains("Content-Length") || answer.contains("LEAK") { return "bodiless: a ${status} answer carried a body or a length" }
+    ""
+}
+
+/// Two wire tears: a coding written after `chunked` (or beside a length), and a scheme broken by a
+/// byte a browser strips but a scheme test need not.
+test "tear: a coding after chunked is refused, and a tab, LF or CR never hides a scheme" {
+    for bad in ["Transfer-Encoding: chunked, gzip", "Transfer-Encoding: notchunked", "Transfer-Encoding: chunked\r\nContent-Length: 0"] {
+        assert reply_refused("HTTP/1.1 200 OK\r\n${bad}\r\n\r\n0\r\n\r\n")
+    }
+    // A coding before `chunked` would leave compressed bytes as the body, so it is refused too.
+    assert reply_refused("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n0\r\n\r\n")
+    for bad in ["java\tscript:alert(1)", "java\nscript:alert(1)", "java\rscript:alert(1)", " JaVa\tScRiPt:alert(1)"] {
+        let b: HtmlBuf = HtmlBuf.new()
+        assert !b.attr_url("href", bad)
+    }
+}
+
+test "tear: adversarial bytes never break a Datastar frame, HTML escaping, a cookie line or a bodiless answer" {
+    let proof: verify.Proof<()> = verify.check(name: "framing", seed: 11u64, trials: 240u64, shrink_replays: 200u64) { mut t =>
+        let why: str = wire_break(mut t)
+        if why.len == 0 {
+            true
+        } else {
+            t.show("why", why)
+            false
+        }
+    }
+    proof.assert_ok()
+}

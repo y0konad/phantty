@@ -1,0 +1,180 @@
+/// Tests for Stream.write_pair single-send-syscall budget for 64 KiB HTTPS replies,
+/// EAGAIN partial-write retention without double-sealing, and fail-closed error handling.
+namespace tls.io;
+
+priv shareable service L1SendCount {
+    fn reset();
+    fn record(n: u64);
+    fn calls() -> u64;
+    fn bytes() -> u64;
+}
+
+priv layer L1SendCountState: L1SendCount {
+    let sent_chunks: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([])
+    fn reset() {
+        sent_chunks.with_mutex(|mut v: Vec<u64>| { v.clear() })
+    }
+    fn record(n: u64) {
+        sent_chunks.with_mutex(|mut v: Vec<u64>| { v.push(n) })
+    }
+    fn calls() -> u64 {
+        sent_chunks.with_mutex(|mut v: Vec<u64>| -> u64 { v.len() })
+    }
+    fn bytes() -> u64 {
+        sent_chunks.with_mutex(|mut v: Vec<u64>| -> u64 {
+            let sum: u64 = 0
+            for x in v.view_of() { sum += x }
+            sum
+        })
+    }
+}
+
+priv layer L1CountingNet: std.sys.Net needs { WireRealNet, L1SendCount } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { WireRealNet.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { WireRealNet.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { WireRealNet.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { WireRealNet.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { WireRealNet.connect(addr, timeout)? }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { WireRealNet.connect_start(addr)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { WireRealNet.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { WireRealNet.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { WireRealNet.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        L1SendCount.record(bytes.len)
+        WireRealNet.send(fd, bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = WireRealNet.send_from(fd, tx, from)?
+        L1SendCount.record(n)
+        n
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = WireRealNet.send_vectored2(fd, a, b)?
+        L1SendCount.record(n)
+        n
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        Option.None
+    }
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeSocketFd> { std.Option.None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        WireRealNet.recv_upto(fd, mut into, spare)?
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { WireRealNet.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { WireRealNet.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { WireRealNet.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        WireRealNet.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        WireRealNet.recv_from(fd, mut into, max)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { WireRealNet.close(move fd)? }
+}
+
+priv fn l1_recv_into_stream(mut s: Stream) needs { WireRealNet } {
+    let _ = WireRealNet.recv_upto(s.wire.fd, mut s.wire.rx, 65536) ?? 0
+}
+
+priv fn l1_fill_reply(head_len: u64, body_len: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let head = Vec.with_capacity<u8>(head_len)
+    for i in 0..head_len { head.push((0x41 + (i % 26)).to_u8()) }
+    let body = Vec.with_capacity<u8>(body_len)
+    for i in 0..body_len { body.push(((i * 73 + 19) % 256).to_u8()) }
+    let all = Vec.with_capacity<u8>(head_len + body_len)
+    for b in head.view_of() { all.push(b) }
+    for b in body.view_of() { all.push(b) }
+    (head, body, all)
+}
+
+test "Stream.write_pair coalesces header + 64 KiB body into one send_from syscall" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, L1SendCountState } {
+            provide { L1CountingNet } {
+                let (client, server) = connected()?
+                let (head, body, want) = l1_fill_reply(137, 65536)
+                L1SendCount.reset()
+                let (server2, flow) = server.write_pair(head.view_of(), body.view_of())
+                assert flow == Flow.Moved { n: want.len() }
+                assert !server2.wants_write()
+                // 5 TLS records (16384*4 + 137 = 65673 B + 5 * 22 B record overhead = 65783 B) sent in ONE send_from call.
+                assert L1SendCount.calls() == 1
+                assert L1SendCount.bytes() == want.len() + 5 * 22
+
+                let got = std.bytes.Bytes.with_capacity(want.len())
+                let cur_client = loop (c: Stream = client) {
+                    if got.len() >= want.len() { break c }
+                    let (next_c, rflow) = read_ready(move c, mut got)
+                    assert rflow is Flow.Moved
+                    continue(next_c)
+                }
+                assert got.view_of().eq(want.view_of())
+                server2.close()
+                cur_client.close()
+            }
+        }
+    }
+}
+
+test "Stream.write_pair retains unsent ciphertext across EAGAIN without double-sealing and fails closed on write error" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                let (client, server) = connected()?
+                let (head, body, want) = l1_fill_reply(128, 65536)
+
+                // Partial send of 19000 bytes, then EAGAIN; next write_pair attempt also hits EAGAIN on drain.
+                WireBpCtrl.plan([
+                    .Short(19000),
+                    .Error(std.os.EAGAIN),
+                    .Error(std.os.EAGAIN),
+                    .Short(25000),
+                    .Error(std.os.EAGAIN),
+                ])
+                let (server1, flow1) = server.write_pair(head.view_of(), body.view_of())
+                assert flow1 == Flow.Moved { n: want.len() }
+                assert server1.wants_write()
+                let queued_len = server1.wire.tx.len()
+                assert queued_len == want.len() + 5 * 22
+                assert server1.wire.sent == 19000
+
+                // Attempting another write_pair while wants_write() fails to drain returns Blocked
+                // without accepting or sealing the new bytes.
+                let (server2, blocked) = server1.write_pair("NO", "DOUBLE")
+                assert blocked == Flow.Blocked
+                assert server2.wire.tx.len() == queued_len
+                assert server2.wire.sent == 19000
+
+                let got = std.bytes.Bytes.with_capacity(want.len())
+                l1_recv_into_stream(mut client)
+                assert server2.flush() == Flush.Pending
+                assert server2.wire.sent == 44000
+                l1_recv_into_stream(mut client)
+                assert server2.flush() == Flush.Done
+                assert !server2.wants_write()
+                assert server2.wire.tx.len() == 0 && server2.wire.sent == 0
+
+                let client_after = loop (c: Stream = client) {
+                    if got.len() >= want.len() { break c }
+                    let (next_c, rflow) = read_ready(move c, mut got)
+                    assert rflow is Flow.Moved
+                    continue(next_c)
+                }
+                assert got.view_of().eq(want.view_of())
+
+                // A socket error during write_pair wipes session keys and clears wire buffers.
+                WireBpCtrl.plan([.Error(std.os.EPIPE)])
+                let (dead_server, failed) = server2.write_pair("HTTP/1.1 200 OK\r\n\r\n", "hello")
+                assert failed is Flow.Failed
+                assert !dead_server.session.is_alive()
+                assert !dead_server.wants_write()
+                assert dead_server.wire.tx.len() == 0 && dead_server.wire.sent == 0
+                let (dead_server2, after_dead) = dead_server.write_pair("x", "y")
+                assert after_dead == Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } }
+
+                dead_server2.close()
+                client_after.close()
+            }
+        }
+    }
+}

@@ -1,0 +1,8 @@
+/// @derive(http.Api) must refuse an operation named copy colliding with Url.copy: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service ReservedCopyApi {
+    @http.get(path: "/")
+    fn copy() -> str
+}

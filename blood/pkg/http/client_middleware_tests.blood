@@ -1,0 +1,1829 @@
+/// Deterministic offline tests for `client/retry.blood` and `client/redirect.blood` using
+/// `Client.Stub` plus in-memory virtual `Clock` layer (zero network, zero real sleep).
+namespace http
+
+priv fn mw_sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv struct MwClockState {
+    now_ns: u64,
+    oversleep_ns: u64,
+    sleeps: Vec<u64>,
+}
+
+priv fn mw_clock_state_new() -> MwClockState {
+    MwClockState { now_ns: 0u64, oversleep_ns: 0u64, sleeps: [] }
+}
+
+priv shareable service MwClockCtl {
+    fn now() -> u64;
+    fn advance(ns: u64);
+    fn set_oversleep(extra_ns: u64);
+    fn record_sleep(ns: u64);
+    fn reading() -> u64;
+    fn sleeps() -> Vec<u64>;
+}
+
+priv layer MwClockCtlMem: MwClockCtl {
+    let state: std.sync.Shared<std.sync.Mutex<MwClockState>> = std.sync.Shared.new_mutex<MwClockState>(mw_clock_state_new())
+
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex<MwClockState, u64>(state, |mut st: MwClockState| -> u64 {
+            st.now_ns
+        })
+    }
+
+    fn advance(ns: u64) {
+        std.sync.Shared.with_mutex<MwClockState, ()>(state, |mut st: MwClockState| {
+            st.now_ns = mw_sat_add_u64(st.now_ns, ns)
+        })
+    }
+
+    fn set_oversleep(extra_ns: u64) {
+        std.sync.Shared.with_mutex<MwClockState, ()>(state, |mut st: MwClockState| {
+            st.oversleep_ns = extra_ns
+        })
+    }
+
+    fn record_sleep(ns: u64) {
+        std.sync.Shared.with_mutex<MwClockState, ()>(state, |mut st: MwClockState| {
+            st.sleeps.push(ns)
+            let total: u64 = mw_sat_add_u64(ns, st.oversleep_ns)
+            st.now_ns = mw_sat_add_u64(st.now_ns, total)
+        })
+    }
+
+    fn reading() -> u64 {
+        std.sync.Shared.with_mutex<MwClockState, u64>(state, |mut st: MwClockState| -> u64 {
+            st.now_ns
+        })
+    }
+
+    fn sleeps() -> Vec<u64> {
+        std.sync.Shared.with_mutex<MwClockState, Vec<u64>>(state, |mut st: MwClockState| -> Vec<u64> {
+            st.sleeps.clone()
+        })
+    }
+}
+
+priv layer MwClock: std.sys.Clock needs { MwClockCtl } {
+    fn now() -> u64 { MwClockCtl.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { if d.ns > 0 { MwClockCtl.record_sleep(d.ns.to_u64()) } }
+}
+
+priv struct MwSeqEntry {
+    reply: StubReply,
+    advance_ns: u64,
+}
+
+priv struct MwSeqState {
+    entries: Vec<MwSeqEntry>,
+    cursor: u64,
+}
+
+priv fn mw_seq_state_new() -> MwSeqState {
+    MwSeqState { entries: [], cursor: 0u64 }
+}
+
+priv fn mw_clone_reply(r: StubReply) -> StubReply {
+    match r {
+        StubReply.Ok { status, headers, body } => StubReply.Ok {
+            status,
+            headers: headers.clone(),
+            body: body.clone(),
+        },
+        StubReply.Err { kind } => StubReply.Err { kind: kind.clone() },
+        StubReply.BodyErr { status, headers, prefix, kind } => StubReply.BodyErr {
+            status,
+            headers: headers.clone(),
+            prefix: prefix.clone(),
+            kind: kind.clone(),
+        },
+    }
+}
+
+priv shareable service MwSeqCtrl {
+    fn push(reply: StubReply, advance_ns: u64);
+    fn next() -> Option<MwSeqEntry>;
+}
+
+priv layer MwSeqCtlMem: MwSeqCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MwSeqState>> = std.sync.Shared.new_mutex<MwSeqState>(mw_seq_state_new())
+
+    fn push(reply: StubReply, advance_ns: u64) {
+        std.sync.Shared.with_mutex<MwSeqState, ()>(state, |mut st: MwSeqState| {
+            st.entries.push(MwSeqEntry { reply: mw_clone_reply(reply), advance_ns })
+        })
+    }
+
+    fn next() -> Option<MwSeqEntry> {
+        let out: Option<MwSeqEntry> = Option.None
+        std.sync.Shared.with_mutex<MwSeqState, ()>(state, |mut st: MwSeqState| {
+            if st.cursor < st.entries.len() {
+                let idx: u64 = st.cursor
+                st.cursor += 1u64
+                out = Option.Some(MwSeqEntry {
+                    reply: mw_clone_reply(st.entries[idx].reply),
+                    advance_ns: st.entries[idx].advance_ns,
+                })
+            }
+        })
+        out
+    }
+}
+
+/// Thin 1-hop test wrapper over `Client.Stub` that swaps in the next queued `StubReply` before
+/// each `Client.open` call while keeping `Client.Stub`'s recording and handle-leak accounting.
+priv layer MwSeqClient: Client needs { Client, ClientStubCtrl, MwSeqCtrl, MwClockCtl } {
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        let next_opt: Option<MwSeqEntry> = MwSeqCtrl.next()
+        match next_opt {
+            .None => (),
+            .Some(entry) => {
+                let MwSeqEntry { reply, advance_ns } = move entry
+                if advance_ns > 0u64 {
+                    MwClockCtl.advance(advance_ns)
+                }
+                ClientStubCtrl.clear_routes()
+                ClientStubCtrl.set_default_reply(Option.Some(reply))
+            },
+        }
+        Client.open(req)?
+    }
+
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<ClientResponse, ClientError>> = []
+        for req in reqs {
+            let next_opt: Option<MwSeqEntry> = MwSeqCtrl.next()
+            match next_opt {
+                .None => (),
+                .Some(entry) => {
+                    let MwSeqEntry { reply, advance_ns } = move entry
+                    if advance_ns > 0u64 {
+                        MwClockCtl.advance(advance_ns)
+                    }
+                    ClientStubCtrl.clear_routes()
+                    ClientStubCtrl.set_default_reply(Option.Some(reply))
+                },
+            }
+            let res: Result<ClientResponse, ClientError> = try {
+                .Ok(Client.execute(req)?)
+            } catch {
+                err => .Err(err)
+            }
+            out.push(res)
+        }
+        out
+    }
+}
+
+priv fn mw_u64s_eq(got: Vec<u64>, want: [u64]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mw_headers_one(name: str, value: str) -> ClientHeaders fails { InvalidHeader } {
+    let h: ClientHeaders = ClientHeaders.new()
+    h.set(name, value)?
+    h
+}
+
+priv fn mw_reply_text(status: u16, body: str) -> StubReply {
+    StubReply.Ok {
+        status,
+        headers: ClientHeaders.new(),
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn mw_reply_header(status: u16, name: str, value: str, body: str) -> StubReply fails { InvalidHeader } {
+    StubReply.Ok {
+        status,
+        headers: mw_headers_one(name, value)?,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn mw_add_url_route(
+    method: Method,
+    url: str,
+    status: u16,
+    move headers: ClientHeaders,
+    body: str,
+) needs { ClientStubCtrl } {
+    let route: StubRoute = StubRoute.ok(
+        method,
+        StubMatch.Url { url: url.clone() },
+        status,
+        move headers,
+        std.bytes.of_str(body),
+    )
+    ClientStubCtrl.add_route(route)
+}
+
+priv fn mw_add_redirect_route(method: Method, url: str, status: u16, location: str) needs { ClientStubCtrl } fails { InvalidHeader } {
+    let hdrs: ClientHeaders = mw_headers_one("Location", location)?
+    mw_add_url_route(method, url, status, move hdrs, "")
+}
+
+@derive(std.Eq, Copy)
+priv enum MwBadHop {
+    DuplicateLocation,
+    MaxRedirects,
+    Downgrade,
+    BadScheme,
+}
+
+priv fn mw_add_bad_hop(bad: MwBadHop) needs { ClientStubCtrl } fails { InvalidHeader } {
+    mw_add_redirect_route(Method.Post, "https://example.com/orders", 303u16, "/orders/7")?
+    match bad {
+        MwBadHop.DuplicateLocation => {
+            let hdrs: ClientHeaders = ClientHeaders.new()
+            hdrs.append("Location", "/a")?
+            hdrs.append("Location", "/b")?
+            ClientStubCtrl.add_route(StubRoute.ok(
+                Method.Get,
+                StubMatch.Exact { path: "/orders/7" },
+                303u16,
+                move hdrs,
+                [],
+            ))
+        },
+        MwBadHop.MaxRedirects => mw_add_redirect_route(Method.Get, "https://example.com/orders/7", 303u16, "/done")?,
+        MwBadHop.Downgrade => mw_add_redirect_route(Method.Get, "https://example.com/orders/7", 302u16, "http://example.com/plain")?,
+        MwBadHop.BadScheme => mw_add_redirect_route(Method.Get, "https://example.com/orders/7", 302u16, "ftp://example.test/bad")?,
+    }
+}
+
+priv fn mw_bad_hop_ok(err: ClientError, bad: MwBadHop) -> bool {
+    if err.is_retryable() { return false }
+    match bad {
+        MwBadHop.DuplicateLocation => err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.InvalidUrl { .. },
+        },
+        MwBadHop.MaxRedirects => err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.TooManyRedirects { max: 1u8 },
+        },
+        MwBadHop.Downgrade => err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.Downgrade { target: "http://example.com/plain" },
+        },
+        MwBadHop.BadScheme => err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.InvalidUrl { .. },
+        },
+    }
+}
+
+priv fn mw_req_err(method: Method, move kind: RequestError) -> ClientError {
+    ClientError.Request { method, url: "https://example.com/x", kind }
+}
+
+priv fn mw_resp_err(status: u16, move kind: ResponseError) -> ClientError {
+    ClientError.Response {
+        method: Method.Get,
+        url: "https://example.com/x",
+        status,
+        headers: ClientHeaders.new(),
+        body: [],
+        kind,
+    }
+}
+
+priv fn mw_retry_err(
+    req: ClientRequest,
+    move cfg: RetryConfig,
+) -> Option<ClientError> needs { http.Client, std.sys.Clock } {
+    try {
+        let _ = execute_with_retry(req, move cfg)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+priv fn mw_redirect_err(
+    req: ClientRequest,
+    cfg: RedirectConfig,
+) -> Option<ClientError> needs { http.Client } {
+    try {
+        let _ = execute_with_redirects(req, cfg)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+priv fn mw_combined_err(
+    req: ClientRequest,
+    move retry_cfg: RetryConfig,
+    redirect_cfg: RedirectConfig,
+) -> Option<ClientError> needs { http.Client, std.sys.Clock } {
+    try {
+        let _ = execute_with_retry_and_redirects(req, move retry_cfg, redirect_cfg)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+test "retry classification predicates and Retry-After parser handle strict edge cases" {
+    assert is_idempotent_method(Method.Get)
+    assert is_idempotent_method(Method.Head)
+    assert is_idempotent_method(Method.Options)
+    assert is_idempotent_method(Method.Put)
+    assert is_idempotent_method(Method.Delete)
+    assert !is_idempotent_method(Method.Post)
+    assert is_idempotent_method(Method.Trace)
+    assert !is_idempotent_method(Method.Patch)
+    assert !is_idempotent_method(Method.Connect)
+
+    assert is_retryable_status(408u16)
+    assert is_retryable_status(425u16)
+    assert is_retryable_status(429u16)
+    assert is_retryable_status(500u16)
+    assert is_retryable_status(502u16)
+    assert is_retryable_status(503u16)
+    assert is_retryable_status(504u16)
+    assert !is_retryable_status(200u16)
+    assert !is_retryable_status(400u16)
+    assert !is_retryable_status(404u16)
+    assert !is_retryable_status(422u16)
+    assert !is_retryable_status(501u16)
+
+    assert is_retryable_error(mw_req_err(Method.Get, RequestError.Connect { detail: "refused" }))
+    assert is_retryable_error(mw_req_err(Method.Get, RequestError.Dns { host: "a.test", detail: "temp" }))
+    assert is_retryable_error(mw_req_err(Method.Get, RequestError.Timeout { phase: TimeoutPhase.Header }))
+    assert is_retryable_error(mw_req_err(Method.Get, RequestError.Transport { detail: "reset" }))
+    assert is_retryable_error(mw_req_err(Method.Get, RequestError.BodyRead { detail: "eof" }))
+    assert is_retryable_error(mw_resp_err(503u16, ResponseError.Status))
+
+    assert !is_retryable_error(mw_req_err(Method.Get, RequestError.InvalidUrl { detail: "bad" }))
+    assert !is_retryable_error(mw_req_err(Method.Get, RequestError.Insecure))
+    assert !is_retryable_error(mw_req_err(Method.Get, RequestError.Downgrade { target: "http://a.test" }))
+    assert !is_retryable_error(mw_req_err(Method.Get, RequestError.BadRedirect { detail: "bad" }))
+    assert !is_retryable_error(mw_req_err(Method.Get, RequestError.TooManyRedirects { max: 5u8 }))
+    assert !is_retryable_error(mw_req_err(Method.Get, RequestError.Tls { kind: TlsErrorKind.BadCert, detail: "cert" }))
+    assert !is_retryable_error(mw_req_err(Method.Get, RequestError.Tls { kind: TlsErrorKind.Disabled, detail: "off" }))
+    assert !is_retryable_error(mw_req_err(Method.Get, RequestError.Cancelled))
+    assert !is_retryable_error(mw_resp_err(200u16, ResponseError.BodyTooLarge { seen: 10u64, max: 8u64 }))
+    assert !is_retryable_error(mw_resp_err(200u16, ResponseError.Decode { detail: "utf8" }))
+    assert !is_retryable_error(mw_resp_err(200u16, ResponseError.Malformed { detail: "bad" }))
+    assert !is_retryable_error(mw_resp_err(404u16, ResponseError.Status))
+
+    assert parse_retry_after_secs("0") == Option.Some(0u64)
+    assert parse_retry_after_secs("5") == Option.Some(5u64)
+    assert parse_retry_after_secs("  120\t") == Option.Some(120u64)
+    assert parse_retry_after_secs("18446744073709551615") == Option.Some(std.u64.MAX)
+    assert parse_retry_after_secs("") is .None
+    assert parse_retry_after_secs("   ") is .None
+    assert parse_retry_after_secs("-1") is .None
+    assert parse_retry_after_secs("+5") is .None
+    assert parse_retry_after_secs("1.5") is .None
+    assert parse_retry_after_secs("1 2") is .None
+    assert parse_retry_after_secs("Wed, 21 Oct 2015 07:28:00 GMT") is .None
+    assert parse_retry_after_secs("18446744073709551616") is .None
+    assert parse_retry_after_secs("99999999999999999999999") is .None
+}
+
+priv fn mw_resp_err_for(method: Method, status: u16, move kind: ResponseError) -> ClientError {
+    ClientError.Response {
+        method,
+        url: "https://example.com/x",
+        status,
+        headers: ClientHeaders.new(),
+        body: [],
+        kind,
+    }
+}
+
+priv fn mw_assert_retry_parity(err: ClientError, want: bool) {
+    assert err.is_retryable() == want
+    assert is_retryable_error(err) == want
+    assert is_retryable_error(err) == err.is_retryable()
+}
+
+test "is_retryable_error matches ClientError.is_retryable across all methods and variants" {
+    let methods: [Method; 9] = [
+        Method.Get,
+        Method.Head,
+        Method.Put,
+        Method.Delete,
+        Method.Options,
+        Method.Trace,
+        Method.Post,
+        Method.Patch,
+        Method.Connect,
+    ]
+    let phases: [TimeoutPhase; 4] = [
+        TimeoutPhase.Connect,
+        TimeoutPhase.Header,
+        TimeoutPhase.Idle,
+        TimeoutPhase.Total,
+    ]
+    let tls_kinds: [TlsErrorKind; 8] = [
+        TlsErrorKind.Disabled,
+        TlsErrorKind.Handshake,
+        TlsErrorKind.BadCert,
+        TlsErrorKind.UnknownCa,
+        TlsErrorKind.HostnameMismatch,
+        TlsErrorKind.Expired,
+        TlsErrorKind.Protocol,
+        TlsErrorKind.Closed,
+    ]
+    let statuses: [u16; 15] = [
+        200u16, 400u16, 401u16, 404u16, 408u16, 422u16, 425u16, 429u16,
+        499u16, 500u16, 501u16, 502u16, 503u16, 504u16, 505u16,
+    ]
+
+    for m in methods {
+        let idem: bool = m.is_idempotent()
+        assert is_idempotent_method(m) == idem
+
+        mw_assert_retry_parity(mw_req_err(m, RequestError.Connect { detail: "refused" }), true)
+        mw_assert_retry_parity(mw_req_err(m, RequestError.Dns { host: "a.test", detail: "nx" }), true)
+        mw_assert_retry_parity(mw_req_err(m, RequestError.Transport { detail: "reset" }), idem)
+        mw_assert_retry_parity(mw_req_err(m, RequestError.BodyRead { detail: "eof" }), idem)
+        mw_assert_retry_parity(mw_req_err(m, RequestError.InvalidUrl { detail: "bad" }), false)
+        mw_assert_retry_parity(mw_req_err(m, RequestError.InvalidHeader { err: InvalidHeader.EmptyName }), false)
+        mw_assert_retry_parity(mw_req_err(m, RequestError.Insecure), false)
+        mw_assert_retry_parity(mw_req_err(m, RequestError.Downgrade { target: "http://a.test" }), false)
+        mw_assert_retry_parity(mw_req_err(m, RequestError.BadRedirect { detail: "bad" }), false)
+        mw_assert_retry_parity(mw_req_err(m, RequestError.TooManyRedirects { max: 5u8 }), false)
+        mw_assert_retry_parity(mw_req_err(m, RequestError.Cancelled), false)
+
+        for phase in phases {
+            let want_to: bool = (phase is TimeoutPhase.Connect) || idem
+            mw_assert_retry_parity(mw_req_err(m, RequestError.Timeout { phase }), want_to)
+        }
+        for tk in tls_kinds {
+            mw_assert_retry_parity(mw_req_err(m, RequestError.Tls { kind: tk, detail: "tls" }), false)
+        }
+        for st in statuses {
+            let want_st: bool = st == 408u16 || st == 425u16 || st == 429u16
+                || st == 500u16 || st == 502u16 || st == 503u16 || st == 504u16
+            assert is_retryable_status(st) == want_st
+            mw_assert_retry_parity(mw_resp_err_for(m, st, ResponseError.Status), want_st)
+            mw_assert_retry_parity(mw_resp_err_for(m, st, ResponseError.BodyTooLarge { seen: 10u64, max: 8u64 }), false)
+            mw_assert_retry_parity(mw_resp_err_for(m, st, ResponseError.Decode { detail: "utf8" }), false)
+            mw_assert_retry_parity(mw_resp_err_for(m, st, ResponseError.Malformed { detail: "bad" }), false)
+        }
+    }
+
+    let code: u16 = 100u16
+    while code < 600u16 {
+        let expected: bool = code == 408u16 || code == 425u16 || code == 429u16
+            || code == 500u16 || code == 502u16 || code == 503u16 || code == 504u16
+        assert is_retryable_status(code) == expected
+        code += 1u16
+    }
+}
+
+test "execute_with_retry retries 408 425 500 and gates non-idempotent request errors" {
+    // Idempotent GET retries 408, 425, and 500 in the unified status table, then succeeds.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(408u16, "timeout"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(425u16, "early"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(500u16, "boom"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let resp: ClientResponse = execute_with_retry(
+            ClientRequest.get("https://example.com/unified"),
+            RetryConfig { schedule: schedule.recurs(4u64) },
+        )?
+        assert resp.status == 200u16 && ClientStubCtrl.request_count() == 4u64
+    }
+
+    // 501 stays non-retryable on GET.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(501u16, "unimpl"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "nope"), 0u64)
+        let resp: ClientResponse = execute_with_retry(
+            ClientRequest.get("https://example.com/unimpl"),
+            RetryConfig { schedule: schedule.recurs(3u64) },
+        )?
+        assert resp.status == 501u16 && ClientStubCtrl.request_count() == 1u64
+    }
+
+    // POST skips 408, 500, Connect (pre-wire), and Header timeout when retry_non_idempotent is false.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(408u16, "timeout"), 0u64)
+        let r1: ClientResponse = execute_with_retry(
+            ClientRequest.post("https://example.com/p").with_text_body("a"),
+            RetryConfig { schedule: schedule.recurs(3u64) },
+        )?
+        assert r1.status == 408u16
+
+        MwSeqCtrl.push(mw_reply_text(500u16, "boom"), 0u64)
+        let r2: ClientResponse = execute_with_retry(
+            ClientRequest.post("https://example.com/p").with_text_body("a"),
+            RetryConfig { schedule: schedule.recurs(3u64) },
+        )?
+        assert r2.status == 500u16
+
+        MwSeqCtrl.push(StubReply.Err { kind: RequestError.Connect { detail: "refused" } }, 0u64)
+        assert mw_retry_err(
+            ClientRequest.post("https://example.com/p").with_text_body("a"),
+            RetryConfig { schedule: schedule.recurs(3u64) },
+        ) is .Some(ClientError.Request { kind: RequestError.Connect { .. }, .. })
+
+        MwSeqCtrl.push(StubReply.Err { kind: RequestError.Timeout { phase: TimeoutPhase.Header } }, 0u64)
+        assert mw_retry_err(
+            ClientRequest.post("https://example.com/p").with_text_body("a"),
+            RetryConfig { schedule: schedule.recurs(3u64) },
+        ) is .Some(ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Header }, .. })
+        assert ClientStubCtrl.request_count() == 4u64
+    }
+
+    // POST retries in-flight transient errors (Header timeout, Transport) and 500 when
+    // retry_non_idempotent is true, while permanent errors (Tls, Cancelled) still stop immediately.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(StubReply.Err { kind: RequestError.Timeout { phase: TimeoutPhase.Header } }, 0u64)
+        MwSeqCtrl.push(StubReply.Err { kind: RequestError.Transport { detail: "reset" } }, 0u64)
+        MwSeqCtrl.push(mw_reply_text(500u16, "boom"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(201u16, "created"), 0u64)
+        let resp: ClientResponse = execute_with_retry(
+            ClientRequest.post("https://example.com/p").with_text_body("a"),
+            RetryConfig { schedule: schedule.recurs(4u64), retry_non_idempotent: true },
+        )?
+        assert resp.status == 201u16 && ClientStubCtrl.request_count() == 4u64
+
+        MwSeqCtrl.push(StubReply.Err { kind: RequestError.Tls { kind: TlsErrorKind.BadCert, detail: "bad" } }, 0u64)
+        assert mw_retry_err(
+            ClientRequest.post("https://example.com/p").with_text_body("a"),
+            RetryConfig { schedule: schedule.recurs(3u64), retry_non_idempotent: true },
+        ) is .Some(ClientError.Request { kind: RequestError.Tls { .. }, .. })
+
+        MwSeqCtrl.push(StubReply.Err { kind: RequestError.Cancelled }, 0u64)
+        assert mw_retry_err(
+            ClientRequest.post("https://example.com/p").with_text_body("a"),
+            RetryConfig { schedule: schedule.recurs(3u64), retry_non_idempotent: true },
+        ) is .Some(ClientError.Request { kind: RequestError.Cancelled, .. })
+        assert ClientStubCtrl.request_count() == 6u64
+    }
+}
+
+test "GET retries 503 twice then succeeds 200 with exact sleep delays and skips zero sleep" {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy-1"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy-2"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.exponential(schedule.ms(100u64)), 4u64)?
+        let req: ClientRequest = ClientRequest.get("https://example.com/data")
+        let resp: ClientResponse = execute_with_retry(req, RetryConfig { schedule: sched })?
+        assert resp.status == 200u16
+        assert resp.text()? == "ok"
+        assert ClientStubCtrl.request_count() == 3u64
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(100u64), schedule.ms(200u64)])
+        assert MwClockCtl.reading() == schedule.ms(300u64)
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // Zero-delay schedule retries without invoking Clock.sleep.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(StubReply.Err { kind: RequestError.Connect { detail: "drop" } }, 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "recovered"), 0u64)
+        let req: ClientRequest = ClientRequest.get("https://example.com/fast")
+        let resp: ClientResponse = execute_with_retry(req, RetryConfig { schedule: schedule.recurs(2u64) })?
+        assert resp.status == 200u16
+        assert resp.text()? == "recovered"
+        assert ClientStubCtrl.request_count() == 2u64
+        assert MwClockCtl.sleeps().len() == 0u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "POST skips 503 retry by default and retries when retry_non_idempotent is enabled" {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "should-not-run"), 0u64)
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(50u64)), 3u64)?
+        let req: ClientRequest = ClientRequest.post("https://example.com/jobs").with_text_body("go")
+        let resp: ClientResponse = execute_with_retry(req, RetryConfig { schedule: sched })?
+        assert resp.status == 503u16
+        assert ClientStubCtrl.request_count() == 1u64
+        assert MwClockCtl.sleeps().len() == 0u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(201u16, "created"), 0u64)
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(50u64)), 3u64)?
+        let req: ClientRequest = ClientRequest.post("https://example.com/jobs").with_text_body("go")
+        let cfg: RetryConfig = RetryConfig { schedule: sched, retry_non_idempotent: true }
+        let resp: ClientResponse = execute_with_retry(req, move cfg)?
+        assert resp.status == 201u16
+        assert resp.text()? == "created"
+        assert ClientStubCtrl.request_count() == 2u64
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(50u64)])
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "TRACE retries when clean and skips retry when carrying a body or sensitive headers" {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(10u64)), 2u64)?
+        let req: ClientRequest = ClientRequest.new(Method.Trace, "https://example.com/probe")
+        let resp: ClientResponse = execute_with_retry(req, RetryConfig { schedule: sched })?
+        assert resp.status == 200u16 && ClientStubCtrl.request_count() == 2u64
+    }
+    for kind in [0u8, 1u8, 2u8, 3u8] {
+        provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+            MwSeqCtrl.push(mw_reply_text(503u16, "busy"), 0u64)
+            MwSeqCtrl.push(mw_reply_text(200u16, "nope"), 0u64)
+            let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(10u64)), 2u64)?
+            let base: ClientRequest = ClientRequest.new(Method.Trace, "https://example.com/probe")
+            let req: ClientRequest = if kind == 0u8 {
+                base.with_text_body("x")
+            } else if kind == 1u8 {
+                base.with_header("Authorization", "Bearer s")?
+            } else if kind == 2u8 {
+                base.with_header("proxy-authorization", "Basic x")?
+            } else {
+                base.with_header("COOKIE", "a=1")?
+            }
+            let resp: ClientResponse = execute_with_retry(req, RetryConfig { schedule: sched, retry_non_idempotent: true })?
+            assert resp.status == 503u16 && ClientStubCtrl.request_count() == 1u64
+        }
+    }
+}
+
+test "400 404 and non-retryable TLS errors are never retried" {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock } {
+        ClientStubCtrl.on_get("/bad", 400u16, "bad")
+        ClientStubCtrl.on_get("/missing", 404u16, "missing")
+        ClientStubCtrl.on_error(Method.Get, StubMatch.Exact { path: "/tls" }, RequestError.Tls { kind: TlsErrorKind.BadCert, detail: "bad" })
+
+        let s1: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(10u64)), 3u64)?
+        let r400: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/bad"), RetryConfig { schedule: s1 })?
+        assert r400.status == 400u16
+
+        let s2: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(10u64)), 3u64)?
+        let r404: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/missing"), RetryConfig { schedule: s2 })?
+        assert r404.status == 404u16
+
+        let s3: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(10u64)), 3u64)?
+        let .Some(tls_err) = mw_retry_err(ClientRequest.get("https://example.com/tls"), RetryConfig { schedule: s3 }) else {
+            assert false
+            return
+        }
+        assert tls_err is ClientError.Request { kind: RequestError.Tls { kind: TlsErrorKind.BadCert, .. }, .. }
+        assert ClientStubCtrl.request_count() == 3u64
+        assert MwClockCtl.sleeps().len() == 0u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "429 Retry-After honors delay hint and clamps to max_retry_after_ns" {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_header(429u16, "Retry-After", "5", "slow")?, 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(100u64)), 3u64)?
+        let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/rl"), RetryConfig { schedule: sched })?
+        assert resp.status == 200u16
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.secs(5u64)])
+        assert ClientStubCtrl.request_count() == 2u64
+    }
+
+    // Clamp huge Retry-After values (including u64.MAX) without overflow.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_header(429u16, "Retry-After", "18446744073709551615", "slow")?, 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(100u64)), 3u64)?
+        let cfg: RetryConfig = RetryConfig { schedule: sched, max_retry_after_ns: schedule.secs(2u64) }
+        let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/rl"), move cfg)?
+        assert resp.status == 200u16
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.secs(2u64)])
+        assert ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "single retry deadline stops before sleeping past budget" {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock } {
+        ClientStubCtrl.on_get("/slow", 503u16, "down")
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(100u64)), 5u64)?
+        let cfg: RetryConfig = RetryConfig {
+            schedule: sched,
+            deadline_ns: Option<u64>.Some { value: schedule.ms(250u64) },
+        }
+        let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/slow"), move cfg)?
+        assert resp.status == 503u16
+        assert ClientStubCtrl.request_count() == 3u64
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(100u64), schedule.ms(100u64)])
+        assert MwClockCtl.reading() <= schedule.ms(250u64)
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // delay_ns == remaining stops immediately as well.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock } {
+        ClientStubCtrl.on_get("/exact", 503u16, "down")
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(100u64)), 5u64)?
+        let cfg: RetryConfig = RetryConfig {
+            schedule: sched,
+            deadline_ns: Option<u64>.Some { value: schedule.ms(200u64) },
+        }
+        let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/exact"), move cfg)?
+        assert resp.status == 503u16
+        assert ClientStubCtrl.request_count() == 2u64
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(100u64)])
+        assert MwClockCtl.reading() == schedule.ms(100u64)
+    }
+}
+
+priv fn mw_timeout_all(ms: u64) -> ClientTimeout {
+    ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+test "retry deadline rejects dispatch when sleep oversleeps to or past budget" {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwClockCtl.set_oversleep(schedule.ms(80u64))
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "unreachable"), 0u64)
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(40u64)), 3u64)?
+        let cfg: RetryConfig = RetryConfig {
+            schedule: sched,
+            deadline_ns: Option<u64>.Some { value: schedule.ms(100u64) },
+        }
+        let .Some(err) = mw_retry_err(ClientRequest.get("https://example.com/oversleep"), move cfg) else {
+            assert false
+            return
+        }
+        match err {
+            ClientError.Request { method, url, kind } => {
+                assert method == Method.Get
+                assert url == "https://example.com/oversleep"
+                assert kind is RequestError.Timeout { phase: TimeoutPhase.Total }
+            },
+            ClientError.Response { .. } => assert false,
+        }
+        assert ClientStubCtrl.request_count() == 1u64
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(40u64)])
+        assert MwClockCtl.reading() == schedule.ms(120u64)
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // Waking exactly at the deadline (`now == deadline`) also stops without dispatching.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwClockCtl.set_oversleep(schedule.ms(60u64))
+        MwSeqCtrl.push(StubReply.Err { kind: RequestError.Connect { detail: "drop" } }, 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "unreachable"), 0u64)
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(40u64)), 3u64)?
+        let cfg: RetryConfig = RetryConfig {
+            schedule: sched,
+            deadline_ns: Option<u64>.Some { value: schedule.ms(100u64) },
+        }
+        let .Some(err) = mw_retry_err(ClientRequest.get("https://example.com/oversleep-exact"), move cfg) else {
+            assert false
+            return
+        }
+        assert err is ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Total }, .. }
+        assert ClientStubCtrl.request_count() == 1u64
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(40u64)])
+        assert MwClockCtl.reading() == schedule.ms(100u64)
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "retry deadline caps per-attempt timeouts across retries and preserves tighter limits" {
+    // 100 ms outer budget caps 60 s default timeout on attempt 0; after 40 ms attempt + 20 ms
+    // backoff (60 ms elapsed), attempt 1 sees 40 ms without mutating the caller's request.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy"), schedule.ms(40u64))
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(20u64)), 3u64)?
+        let cfg: RetryConfig = RetryConfig {
+            schedule: sched,
+            deadline_ns: Option<u64>.Some { value: schedule.ms(100u64) },
+        }
+        let orig_to: ClientTimeout = ClientTimeout.default()
+        let req: ClientRequest = ClientRequest.get("https://example.com/cap").with_timeout(orig_to)
+        let resp: ClientResponse = execute_with_retry(req, move cfg)?
+        assert resp.status == 200u16
+        assert req.timeout == orig_to
+        let seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen.len() == 2u64
+        assert seen[0].timeout == mw_timeout_all(100u64)
+        assert seen[1].timeout == mw_timeout_all(40u64)
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // Disabled (0) request timeouts are capped to the outer deadline; tighter timeouts are kept.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock } {
+        ClientStubCtrl.on_get("/cap-cases", 200u16, "ok")
+
+        let disabled_to: ClientTimeout = mw_timeout_all(0u64)
+        let disabled_req: ClientRequest = ClientRequest.get("https://example.com/cap-cases").with_timeout(disabled_to)
+        let cfg_none: RetryConfig = RetryConfig {
+            schedule: schedule.recurs(1u64),
+            deadline_ns: Option<u64>.Some { value: schedule.ms(100u64) },
+        }
+        assert execute_with_retry(disabled_req, move cfg_none)?.status == 200u16
+        assert disabled_req.timeout == disabled_to
+
+        let small_to: ClientTimeout = mw_timeout_all(50u64)
+        let small_req: ClientRequest = ClientRequest.get("https://example.com/cap-cases").with_timeout(small_to)
+        let cfg_small: RetryConfig = RetryConfig {
+            schedule: schedule.recurs(1u64),
+            deadline_ns: Option<u64>.Some { value: schedule.ms(500u64) },
+        }
+        assert execute_with_retry(small_req, move cfg_small)?.status == 200u16
+
+        let mixed_to: ClientTimeout = ClientTimeout {
+            connect_ms: 25u64,
+            headers_ms: 0u64,
+            total_ms: 50u64,
+            idle_ms: 2_000u64,
+        }
+        let mixed_req: ClientRequest = ClientRequest.get("https://example.com/cap-cases").with_timeout(mixed_to)
+        let cfg_mixed: RetryConfig = RetryConfig {
+            schedule: schedule.recurs(1u64),
+            deadline_ns: Option<u64>.Some { value: schedule.ms(500u64) },
+        }
+        assert execute_with_retry(mixed_req, move cfg_mixed)?.status == 200u16
+
+        // No outer deadline leaves disabled (0) timeouts untouched.
+        let unbounded_req: ClientRequest = ClientRequest.get("https://example.com/cap-cases").with_timeout(disabled_to)
+        assert execute_with_retry(unbounded_req, RetryConfig { schedule: schedule.recurs(1u64) })?.status == 200u16
+
+        // Near-u64.MAX deadline rounds cleanly without overflowing ceiling division.
+        let cfg_max: RetryConfig = RetryConfig {
+            schedule: schedule.recurs(1u64),
+            deadline_ns: Option<u64>.Some { value: std.u64.MAX },
+        }
+        assert execute_with_retry(ClientRequest.get("https://example.com/cap-cases"), move cfg_max)?.status == 200u16
+
+        let seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen.len() == 5u64
+        assert seen[0].timeout == mw_timeout_all(100u64)
+        assert seen[1].timeout == small_to
+        assert seen[2].timeout == ClientTimeout {
+            connect_ms: 25u64,
+            headers_ms: 500u64,
+            total_ms: 50u64,
+            idle_ms: 500u64,
+        }
+        assert seen[3].timeout == disabled_to
+        assert seen[4].timeout == ClientTimeout.default()
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // A sub-millisecond remainder (1 ns) rounds up to 1 ms instead of 0 (disabled).
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy"), schedule.ms(99u64) + 999_999u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let cfg: RetryConfig = RetryConfig {
+            schedule: schedule.recurs(2u64),
+            deadline_ns: Option<u64>.Some { value: schedule.ms(100u64) },
+        }
+        assert execute_with_retry(ClientRequest.get("https://example.com/subms"), move cfg)?.status == 200u16
+        let seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen.len() == 2u64
+        assert seen[0].timeout == mw_timeout_all(100u64)
+        assert seen[1].timeout == mw_timeout_all(1u64)
+        assert MwClockCtl.sleeps().len() == 0u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "retry deadline zero fails with timeout without dispatching any attempt" {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock } {
+        ClientStubCtrl.on_get("/zero", 200u16, "unreachable")
+        let cfg0: RetryConfig = RetryConfig {
+            schedule: schedule.recurs(2u64),
+            deadline_ns: Option<u64>.Some { value: 0u64 },
+        }
+        let .Some(err0) = mw_retry_err(ClientRequest.get("https://example.com/zero"), move cfg0) else {
+            assert false
+            return
+        }
+        assert err0 is ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Total }, .. }
+
+        MwClockCtl.advance(schedule.secs(5u64))
+        let cfg1: RetryConfig = RetryConfig {
+            schedule: schedule.recurs(2u64),
+            deadline_ns: Option<u64>.Some { value: 0u64 },
+        }
+        let .Some(err1) = mw_retry_err(ClientRequest.get("https://example.com/zero"), move cfg1) else {
+            assert false
+            return
+        }
+        assert err1 is ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Total }, .. }
+        assert ClientStubCtrl.request_count() == 0u64
+        assert MwClockCtl.sleeps().len() == 0u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "redirects rewrite 302 POST and 303 PUT to GET while 307 POST preserves body" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.com/p302", 302u16, "/done")?
+        mw_add_url_route(Method.Get, "https://example.com/done", 200u16, ClientHeaders.new(), "ok-302")
+        let r302_a: ClientRequest = ClientRequest.post("https://example.com/p302").with_header("Content-Type", "text/plain")?
+        let r302_b: ClientRequest = r302_a.with_header("Content-Length", "7")?
+        let req302: ClientRequest = r302_b.with_text_body("payload")
+        let r302: ClientResponse = execute_with_redirects(req302, RedirectConfig {})?
+        assert r302.status == 200u16 && r302.text()? == "ok-302"
+        let seen302: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen302.len() == 2u64
+        assert seen302[1].method == Method.Get
+        assert seen302[1].body == ClientBody.Empty
+        assert !seen302[1].headers.contains("Content-Type")
+        assert !seen302[1].headers.contains("Content-Length")
+
+        ClientStubCtrl.clear_routes()
+        ClientStubCtrl.clear_requests()
+        mw_add_redirect_route(Method.Post, "https://example.com/p307", 307u16, "/keep")?
+        mw_add_url_route(Method.Post, "https://example.com/keep", 200u16, ClientHeaders.new(), "ok-307")
+        let r307_a: ClientRequest = ClientRequest.post("https://example.com/p307").with_header("Content-Type", "text/plain")?
+        let req307: ClientRequest = r307_a.with_text_body("keep-me")
+        let r307: ClientResponse = execute_with_redirects(req307, RedirectConfig {})?
+        assert r307.status == 200u16 && r307.text()? == "ok-307"
+        let seen307: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen307.len() == 2u64
+        assert seen307[1].method == Method.Post
+        assert seen307[1].body == ClientBody.Text { data: "keep-me" }
+        assert seen307[1].headers.contains("Content-Type")
+
+        ClientStubCtrl.clear_routes()
+        ClientStubCtrl.clear_requests()
+        mw_add_redirect_route(Method.Put, "https://example.com/p303", 303u16, "/see")?
+        mw_add_url_route(Method.Get, "https://example.com/see", 200u16, ClientHeaders.new(), "ok-303")
+        let req303: ClientRequest = ClientRequest.put("https://example.com/p303").with_text_body("drop-me")
+        let r303: ClientResponse = execute_with_redirects(req303, RedirectConfig {})?
+        assert r303.status == 200u16 && r303.text()? == "ok-303"
+        let seen303: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen303.len() == 2u64
+        assert seen303[1].method == Method.Get
+        assert seen303[1].body == ClientBody.Empty
+
+        // Missing or empty Location returns the redirect response as-is.
+        ClientStubCtrl.clear_routes()
+        ClientStubCtrl.clear_requests()
+        mw_add_url_route(Method.Get, "https://example.com/noloc", 302u16, ClientHeaders.new(), "no-loc")
+        mw_add_redirect_route(Method.Get, "https://example.com/emptyloc", 302u16, "")?
+        assert execute_with_redirects(ClientRequest.get("https://example.com/noloc"), RedirectConfig {})?.status == 302u16
+        assert execute_with_redirects(ClientRequest.get("https://example.com/emptyloc"), RedirectConfig {})?.status == 302u16
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "redirects keep credentials same-origin and strip them cross-origin" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Get, "https://example.com/a", 302u16, "https://EXAMPLE.COM:443/b")?
+        mw_add_url_route(Method.Get, "https://example.com/b", 200u16, ClientHeaders.new(), "same")
+        let s0: ClientRequest = ClientRequest.get("https://example.com/a").with_bearer("secret")?
+        let s1: ClientRequest = s0.with_header("Cookie", "sid=1")?
+        let s2: ClientRequest = s1.with_header("Proxy-Authorization", "Basic p")?
+        let same_req: ClientRequest = s2.with_header("X-Trace", "t1")?
+        assert execute_with_redirects(same_req, RedirectConfig {})?.status == 200u16
+        let same_seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert same_seen[1].headers.contains("Authorization")
+        assert same_seen[1].headers.contains("Cookie")
+        assert same_seen[1].headers.contains("Proxy-Authorization")
+        assert same_seen[1].headers.contains("X-Trace")
+
+        // Different host.
+        ClientStubCtrl.clear_routes()
+        ClientStubCtrl.clear_requests()
+        mw_add_redirect_route(Method.Get, "https://example.com/a", 302u16, "https://other.example/b")?
+        mw_add_url_route(Method.Get, "https://other.example/b", 200u16, ClientHeaders.new(), "host")
+        let h0: ClientRequest = ClientRequest.get("https://example.com/a").with_header("authorization", "Bearer secret")?
+        let h1: ClientRequest = h0.with_header("proxy-authorization", "Basic p")?
+        let h2: ClientRequest = h1.with_header("cookie", "sid=1")?
+        let host_req: ClientRequest = h2.with_header("X-Trace", "t2")?
+        assert execute_with_redirects(host_req, RedirectConfig {})?.status == 200u16
+        let host_seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert !host_seen[1].headers.contains("Authorization")
+        assert !host_seen[1].headers.contains("Proxy-Authorization")
+        assert !host_seen[1].headers.contains("Cookie")
+        assert host_seen[1].headers.contains("X-Trace")
+
+        // Different port.
+        ClientStubCtrl.clear_routes()
+        ClientStubCtrl.clear_requests()
+        mw_add_redirect_route(Method.Get, "https://example.com/a", 302u16, "https://example.com:8443/b")?
+        mw_add_url_route(Method.Get, "https://example.com:8443/b", 200u16, ClientHeaders.new(), "port")
+        let p0: ClientRequest = ClientRequest.get("https://example.com/a").with_bearer("secret")?
+        let port_req: ClientRequest = p0.with_header("Cookie", "sid=1")?
+        assert execute_with_redirects(port_req, RedirectConfig {})?.status == 200u16
+        let port_seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert !port_seen[1].headers.contains("Authorization")
+        assert !port_seen[1].headers.contains("Cookie")
+
+        // Scheme change http -> https.
+        ClientStubCtrl.clear_routes()
+        ClientStubCtrl.clear_requests()
+        mw_add_redirect_route(Method.Get, "http://example.com/a", 301u16, "https://example.com/b")?
+        mw_add_url_route(Method.Get, "https://example.com/b", 200u16, ClientHeaders.new(), "up")
+        let u0: ClientRequest = ClientRequest.get("http://example.com/a").with_bearer("secret")?
+        let u1: ClientRequest = u0.with_header("Proxy-Authorization", "Basic p")?
+        let up_req: ClientRequest = u1.with_header("Cookie", "sid=1")?
+        assert execute_with_redirects(up_req, RedirectConfig {})?.status == 200u16
+        let up_seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert !up_seen[1].headers.contains("Authorization")
+        assert !up_seen[1].headers.contains("Proxy-Authorization")
+        assert !up_seen[1].headers.contains("Cookie")
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "redirects reject downgrades and bad schemes and resolve relative URLs without fragments" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Get, "https://example.com/down", 302u16, "http://example.com/plain")?
+        mw_add_url_route(Method.Get, "http://example.com/plain", 200u16, ClientHeaders.new(), "plain")
+        let .Some(down_err) = mw_redirect_err(ClientRequest.get("https://example.com/down"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert down_err is ClientError.Request { kind: RequestError.Downgrade { .. }, .. }
+
+        let allow_cfg: RedirectConfig = RedirectConfig { allow_https_downgrade: true }
+        let down_req: ClientRequest = ClientRequest.get("https://example.com/down").with_bearer("secret")?
+        let down_ok: ClientResponse = execute_with_redirects(down_req, allow_cfg)?
+        assert down_ok.status == 200u16
+        let down_seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        let last_idx: u64 = down_seen.len() - 1u64
+        assert !down_seen[last_idx].headers.contains("Authorization")
+
+        mw_add_redirect_route(Method.Get, "https://example.com/file", 302u16, "file:///etc/passwd")?
+        let .Some(file_err) = mw_redirect_err(ClientRequest.get("https://example.com/file"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert file_err is ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. }
+
+        mw_add_redirect_route(Method.Get, "https://example.com/js", 302u16, "javascript:alert(1)")?
+        let .Some(js_err) = mw_redirect_err(ClientRequest.get("https://example.com/js"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert js_err is ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. }
+
+        mw_add_redirect_route(Method.Get, "https://example.com/gopher", 302u16, "gopher://evil.example/1")?
+        let .Some(gopher_err) = mw_redirect_err(ClientRequest.get("https://example.com/gopher"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert gopher_err is ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. }
+
+        // Relative /next, sub/path, ?q=1, scheme-relative //cdn.example/a, and fragment stripping.
+        mw_add_redirect_route(Method.Get, "https://example.com/dir/start", 302u16, "sub/page#frag1")?
+        mw_add_redirect_route(Method.Get, "https://example.com/dir/sub/page", 302u16, "/next?q=1#frag2")?
+        mw_add_redirect_route(Method.Get, "https://example.com/next?q=1", 302u16, "//cdn.example/a#frag3")?
+        mw_add_url_route(Method.Get, "https://cdn.example/a", 200u16, ClientHeaders.new(), "cdn")
+        let rel_resp: ClientResponse = execute_with_redirects(ClientRequest.get("https://example.com/dir/start"), RedirectConfig {})?
+        assert rel_resp.status == 200u16 && rel_resp.text()? == "cdn"
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "redirects enforce max_redirects cap" {
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Get, "https://example.com/1", 302u16, "/2")?
+        mw_add_redirect_route(Method.Get, "https://example.com/2", 302u16, "/3")?
+        mw_add_redirect_route(Method.Get, "https://example.com/3", 302u16, "/4")?
+        mw_add_url_route(Method.Get, "https://example.com/4", 200u16, ClientHeaders.new(), "end")
+
+        let .Some(err) = mw_redirect_err(ClientRequest.get("https://example.com/1"), RedirectConfig { max_redirects: 2u32 }) else {
+            assert false
+            return
+        }
+        assert err is ClientError.Request { kind: RequestError.TooManyRedirects { max: 2u8 }, .. }
+        assert ClientStubCtrl.request_count() == 3u64
+
+        let ok: ClientResponse = execute_with_redirects(ClientRequest.get("https://example.com/1"), RedirectConfig { max_redirects: 3u32 })?
+        assert ok.status == 200u16 && ok.text()? == "end"
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "execute_with_retry_and_redirects shares one single deadline across hops and retries" {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        // Hop 0: 503 -> sleep 100ms -> 302 /next.
+        // Hop 1: 503 -> sleep 100ms (total 200ms) -> 503 (remaining 50ms <= 100ms, stop!).
+        MwSeqCtrl.push(mw_reply_text(503u16, "h0-fail"), 0u64)
+        MwSeqCtrl.push(mw_reply_header(302u16, "Location", "/next", "")?, 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "h1-fail-1"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "h1-fail-2"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "unreachable"), 0u64)
+
+        let sched: schedule.Schedule = schedule.Schedule.with_recurs(schedule.spaced(schedule.ms(100u64)), 5u64)?
+        let retry_cfg: RetryConfig = RetryConfig {
+            schedule: sched,
+            deadline_ns: Option<u64>.Some { value: schedule.ms(250u64) },
+        }
+        let resp: ClientResponse = execute_with_retry_and_redirects(
+            ClientRequest.get("https://example.com/start"),
+            move retry_cfg,
+            RedirectConfig {},
+        )?
+        assert resp.status == 503u16
+        assert resp.text()? == "h1-fail-2"
+        assert ClientStubCtrl.request_count() == 4u64
+        let seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen[0].url == "https://example.com/start"
+        assert seen[1].url == "https://example.com/start"
+        assert seen[2].url == "https://example.com/next"
+        assert seen[3].url == "https://example.com/next"
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(100u64), schedule.ms(100u64)])
+        assert MwClockCtl.reading() == schedule.ms(200u64)
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // If hop 0 consumes the entire deadline before redirecting, hop 1 is never sent.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_header(302u16, "Location", "/never", "")?, schedule.ms(150u64))
+        MwSeqCtrl.push(mw_reply_text(200u16, "unreachable"), 0u64)
+        let retry_cfg: RetryConfig = RetryConfig {
+            schedule: schedule.recurs(2u64),
+            deadline_ns: Option<u64>.Some { value: schedule.ms(100u64) },
+        }
+        let .Some(err) = mw_combined_err(ClientRequest.get("https://example.com/start"), move retry_cfg, RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert err is ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Total }, .. }
+assert ClientStubCtrl.request_count() == 1u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+priv layer MwStepClock40: std.sys.Clock needs { MwClockCtl } {
+    fn now() -> u64 {
+        let cur: u64 = MwClockCtl.now()
+        MwClockCtl.advance(schedule.ms(40u64))
+        cur
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { if d.ns > 0 { MwClockCtl.record_sleep(d.ns.to_u64()) } }
+}
+
+test "retry rechecks deadline and recomputes cap after cloning request" {
+    // Advance 40 ms between the pre-clone and post-clone clock checks against a 100 ms deadline:
+    // the dispatched attempt receives the fresh 60 ms remainder instead of the stale 100 ms cap.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwStepClock40 } {
+        ClientStubCtrl.on_get("/post-clone-cap", 200u16, "ok")
+        let req: ClientRequest = ClientRequest.get("https://example.com/post-clone-cap").with_timeout(mw_timeout_all(60_000u64))
+        let resp: ClientResponse = client_execute_capped(req, Option<u64>.Some { value: schedule.ms(100u64) })?
+        assert resp.status == 200u16
+        let seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0].timeout == mw_timeout_all(60u64)
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // If cloning consumes the entire 30 ms deadline (40 ms elapsed), fail without dispatching.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwStepClock40 } {
+        ClientStubCtrl.on_get("/post-clone-expired", 200u16, "unreachable")
+        let req: ClientRequest = ClientRequest.get("https://example.com/post-clone-expired").with_timeout(mw_timeout_all(60_000u64))
+        let expired: bool = try {
+            let _ = client_execute_capped(req, Option<u64>.Some { value: schedule.ms(30u64) })?
+            false
+        } catch {
+            ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Total }, .. } => true
+            ClientError.Request { .. } => false
+            ClientError.Response { .. } => false
+        }
+        assert expired
+        assert ClientStubCtrl.request_count() == 0u64
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "client_plan_redirect drops 301/302/303 bodies and preserves 307 bodies" {
+    let r303_b: ClientRequest = ClientRequest.put("https://example.com/start").with_bytes_body(std.bytes.of_str("payload-bytes"))
+    let p303_b: ClientRequest = client_plan_redirect(303u16, "/next", move r303_b, RedirectConfig {})?
+    assert p303_b.method == Method.Get && p303_b.body == ClientBody.Empty
+
+    let r303_t: ClientRequest = ClientRequest.post("https://example.com/start").with_text_body("payload-text")
+    let p303_t: ClientRequest = client_plan_redirect(303u16, "/next", move r303_t, RedirectConfig {})?
+    assert p303_t.method == Method.Get && p303_t.body == ClientBody.Empty
+
+    let r303_j: ClientRequest = ClientRequest.post("https://example.com/start").with_json_body("{\"token\":\"secret\"}")
+    let p303_j: ClientRequest = client_plan_redirect(303u16, "/next", move r303_j, RedirectConfig {})?
+    assert p303_j.method == Method.Get && p303_j.body == ClientBody.Empty
+
+    let r301: ClientRequest = ClientRequest.post("https://example.com/start").with_text_body("payload-301")
+    let p301: ClientRequest = client_plan_redirect(301u16, "/next", move r301, RedirectConfig {})?
+    assert p301.method == Method.Get && p301.body == ClientBody.Empty
+
+    let r302: ClientRequest = ClientRequest.post("https://example.com/start").with_json_body("{\"keep\":false}")
+    let p302: ClientRequest = client_plan_redirect(302u16, "/next", move r302, RedirectConfig {})?
+    assert p302.method == Method.Get && p302.body == ClientBody.Empty
+
+    let r307_b: ClientRequest = ClientRequest.post("https://example.com/start").with_bytes_body(std.bytes.of_str("keep-bytes"))
+    let p307_b: ClientRequest = client_plan_redirect(307u16, "/next", move r307_b, RedirectConfig {})?
+    assert p307_b.method == Method.Post && p307_b.body == ClientBody.Bytes { data: std.bytes.of_str("keep-bytes") }
+
+    let r307_t: ClientRequest = ClientRequest.post("https://example.com/start").with_text_body("keep-text")
+    let p307_t: ClientRequest = client_plan_redirect(307u16, "/next", move r307_t, RedirectConfig {})?
+    assert p307_t.method == Method.Post && p307_t.body == ClientBody.Text { data: "keep-text" }
+
+    let r307_j: ClientRequest = ClientRequest.post("https://example.com/start").with_json_body("{\"keep\":true}")
+    let p307_j: ClientRequest = client_plan_redirect(307u16, "/next", move r307_j, RedirectConfig {})?
+    assert p307_j.method == Method.Post && p307_j.body == ClientBody.Json { data: "{\"keep\":true}" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_client_body_zeroize_zero_alloc(move body: ClientBody) -> bool {
+    client_body_zeroize(move body)
+    true
+}
+
+test "client_body_zeroize wipes owned heap bodies with zero allocations" {
+    assert mw_client_body_zeroize_zero_alloc(ClientBody.Bytes { data: Vec.filled<u8>(48u64, 0x41u8) })
+    assert mw_client_body_zeroize_zero_alloc(ClientBody.Text { data: std.text.repeat("t", 32u64) })
+    assert mw_client_body_zeroize_zero_alloc(ClientBody.Json { data: std.text.repeat("j", 32u64) })
+    assert mw_client_body_zeroize_zero_alloc(ClientBody.Empty)
+}
+
+priv fn mw_mk_post(url: str) -> ClientRequest {
+    let b: Vec<u8> = []
+    b.push_bytes(b"post-body-payload-exceeding-24-bytes")
+    ClientRequest { method: Method.Post, url: url.clone(), body: ClientBody.Bytes { data: move b } }
+}
+
+test "redirect_next_request and client_plan_redirect consume body cleanly on drops, non-redirects and errors" {
+    // redirect_next_request: non-redirect returns None
+    assert redirect_next_request(200u16, Scheme.Https, "example.com", 443u16, "/next", mw_mk_post("https://example.com/a"))? is .None
+    // redirect_next_request: 303/302 POST drops body to Empty
+    let r303 = redirect_next_request(303u16, Scheme.Https, "example.com", 443u16, "/next", mw_mk_post("https://example.com/a"))?
+    assert r303 is .Some(req303) && req303.method is Method.Get && req303.body.is_empty()
+    let t_req = ClientRequest { method: Method.Post, url: "https://example.com/a", body: ClientBody.Text { data: std.text.repeat("t", 40) } }
+    let r302 = redirect_next_request(302u16, Scheme.Https, "example.com", 443u16, "/next", move t_req)?
+    assert r302 is .Some(req302) && req302.method is Method.Get && req302.body.is_empty()
+    // redirect_next_request: 307 preserves body
+    let r307 = redirect_next_request(307u16, Scheme.Https, "example.com", 443u16, "/next", mw_mk_post("https://example.com/a"))?
+    assert r307 is .Some(req307) && req307.method is Method.Post && !req307.body.is_empty()
+    // redirect_next_request: error exits preserve ClientError variants
+    let e_host = try redirect_next_request(302u16, Scheme.Https, "", 443u16, "/next", mw_mk_post("https://example.com/a"))
+    assert e_host is .Err(ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. })
+    let e_bad = try redirect_next_request(302u16, Scheme.Https, "example.com", 443u16, "", mw_mk_post("https://example.com/a"))
+    assert e_bad is .Err(ClientError.Request { kind: RequestError.BadRedirect { .. }, .. })
+    let e_down = try redirect_next_request(302u16, Scheme.Https, "example.com", 443u16, "http://example.com/x", mw_mk_post("https://example.com/a"))
+    assert e_down is .Err(ClientError.Request { kind: RequestError.Downgrade { .. }, .. })
+    // client_plan_redirect: early fail exits preserve ClientError variants
+    let p_bad_url = try client_plan_redirect(302u16, "/next", mw_mk_post("not-a-url"), RedirectConfig {})
+    assert p_bad_url is .Err(ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. })
+    let p_bad_loc = try client_plan_redirect(302u16, "", mw_mk_post("https://example.com/a"), RedirectConfig {})
+    assert p_bad_loc is .Err(ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. })
+    let p_down = try client_plan_redirect(302u16, "http://example.com/x", mw_mk_post("https://example.com/a"), RedirectConfig {})
+    assert p_down is .Err(ClientError.Request { kind: RequestError.Downgrade { .. }, .. })
+    // client_body_zeroize handles static/literal strings without allocating or faulting
+    let before: u64 = std.perf.heap_allocs()
+    client_body_zeroize(ClientBody.Text { data: "static-literal-longer-than-24-bytes" })
+    client_body_zeroize(ClientBody.Json { data: "{\"static\":\"literal-longer-than-24-bytes\"}" })
+    assert std.perf.heap_allocs() == before
+}
+
+priv fn mw_mk_authed_post(url: str) -> ClientRequest fails { InvalidHeader } {
+    let tok: str = std.text.repeat("a", 40)
+    let cookie: str = std.text.repeat("c", 40)
+    let proxy: str = std.text.repeat("p", 40)
+    mw_mk_post(url)
+        .with_bearer(tok)?
+        .with_header("Cookie", "sid=$cookie")?
+        .with_header("Proxy-Authorization", "Basic $proxy")?
+        .with_header("X-Keep", "ok")?
+}
+
+test "redirect_next_request and client_plan_redirect wipe auth and cookie headers on early exits without allocating" {
+    // Non-redirect exit: returns None and zeroizes headers/body in place with zero heap allocs.
+    let r_ok: ClientRequest = mw_mk_authed_post("https://example.com/a")?
+    let a0: u64 = std.perf.heap_allocs()
+    let non_redir = redirect_next_request(200u16, Scheme.Https, "example.com", 443u16, "/next", move r_ok)?
+    assert std.perf.heap_allocs() == a0
+    assert non_redir is .None
+
+    // Empty origin host exit: fails InvalidUrl and zeroizes headers/body with zero heap allocs.
+    let r_host: ClientRequest = mw_mk_authed_post("https://example.com/a")?
+    let a1: u64 = std.perf.heap_allocs()
+    let e_host = try redirect_next_request(302u16, Scheme.Https, "", 443u16, "/next", move r_host)
+    assert std.perf.heap_allocs() == a1
+    assert e_host is .Err(ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. })
+
+    // Invalid/empty/disallowed-scheme locations map to BadRedirect in redirect_next_request.
+    let e_empty = try redirect_next_request(302u16, Scheme.Https, "example.com", 443u16, "", mw_mk_authed_post("https://example.com/a")?)
+    assert e_empty is .Err(ClientError.Request { kind: RequestError.BadRedirect { .. }, .. })
+    let e_scheme = try redirect_next_request(302u16, Scheme.Https, "example.com", 443u16, "ftp://example.com/x", mw_mk_authed_post("https://example.com/a")?)
+    assert e_scheme is .Err(ClientError.Request { kind: RequestError.BadRedirect { .. }, .. })
+
+    // HTTPS -> HTTP downgrade exit fails Downgrade.
+    let e_down = try redirect_next_request(302u16, Scheme.Https, "example.com", 443u16, "http://example.com/x", mw_mk_authed_post("https://example.com/a")?)
+    assert e_down is .Err(ClientError.Request { kind: RequestError.Downgrade { .. }, .. })
+
+    // Cross-origin redirect strips sensitive headers and keeps non-sensitive ones.
+    let .Some(cross) = redirect_next_request(307u16, Scheme.Https, "example.com", 443u16, "https://other.example/x", mw_mk_authed_post("https://example.com/a")?)? else { assert false; return }
+    assert !cross.headers.contains("Authorization")
+    assert !cross.headers.contains("Cookie")
+    assert !cross.headers.contains("Proxy-Authorization")
+    assert cross.headers.contains("X-Keep")
+
+    // client_plan_redirect keeps InvalidUrl for bad base URL and bad Location, and Downgrade for https -> http.
+    let p_bad_url = try client_plan_redirect(302u16, "/next", mw_mk_authed_post("not-a-url")?, RedirectConfig {})
+    assert p_bad_url is .Err(ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. })
+    let p_bad_loc = try client_plan_redirect(302u16, "", mw_mk_authed_post("https://example.com/a")?, RedirectConfig {})
+    assert p_bad_loc is .Err(ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. })
+    let p_down = try client_plan_redirect(302u16, "http://example.com/x", mw_mk_authed_post("https://example.com/a")?, RedirectConfig {})
+    assert p_down is .Err(ClientError.Request { kind: RequestError.Downgrade { .. }, .. })
+}
+
+test "RetryConfig.backoff counts total attempts and disables retries for 0 or 1" {
+    let default_cfg: RetryConfig = RetryConfig.backoff(BackoffOptions {})
+    assert default_cfg.seed == 0u64
+    assert !default_cfg.retry_non_idempotent
+    assert default_cfg.respect_retry_after
+    assert default_cfg.max_retry_after_ns == 60_000_000_000u64
+    assert default_cfg.deadline_ns is .None
+    assert default_cfg.schedule.uses_jitter()
+
+    for total in [0u64, 1u64] {
+        provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+            MwSeqCtrl.push(mw_reply_text(503u16, "busy-1"), 0u64)
+            MwSeqCtrl.push(mw_reply_text(200u16, "unreachable"), 0u64)
+            let cfg: RetryConfig = RetryConfig.backoff(attempts: total, base_ms: 50u64, jitter: false)
+            let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/once"), move cfg)?
+            assert resp.status == 503u16
+            assert ClientStubCtrl.request_count() == 1u64
+            assert MwClockCtl.sleeps().len() == 0u64
+            assert ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy-1"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy-2"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "busy-3"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "unreachable"), 0u64)
+        let cfg: RetryConfig = RetryConfig.backoff(attempts: 3u64, base_ms: 100u64, jitter: false)
+        let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/three"), move cfg)?
+        assert resp.status == 503u16
+        assert ClientStubCtrl.request_count() == 3u64
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(100u64), schedule.ms(200u64)])
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "RetryConfig.backoff caps exponential delays, converts deadline_ms with saturation, and handles zero cap" {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "1"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "2"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "3"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "4"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let cfg: RetryConfig = RetryConfig.backoff(
+            attempts: 5u64,
+            base_ms: 100u64,
+            max_delay_ms: 250u64,
+            jitter: false,
+        )
+        let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/cap"), move cfg)?
+        assert resp.status == 200u16
+        assert ClientStubCtrl.request_count() == 5u64
+        assert mw_u64s_eq(
+            MwClockCtl.sleeps(),
+            [schedule.ms(100u64), schedule.ms(200u64), schedule.ms(250u64), schedule.ms(250u64)],
+        )
+    }
+
+    // max_delay_ms: 0 caps backoff delays at 0 ms (no Clock.sleep calls).
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "1"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let cfg: RetryConfig = RetryConfig.backoff(attempts: 2u64, base_ms: 100u64, max_delay_ms: 0u64, jitter: false)
+        let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/zcap"), move cfg)?
+        assert resp.status == 200u16
+        assert ClientStubCtrl.request_count() == 2u64
+        assert MwClockCtl.sleeps().len() == 0u64
+    }
+
+    // deadline_ms converts cleanly and stops before sleeping past the remaining budget.
+    let cfg_budget: RetryConfig = RetryConfig.backoff(
+        attempts: 4u64,
+        base_ms: 100u64,
+        deadline_ms: .Some(150u64),
+        jitter: false,
+    )
+    assert cfg_budget.deadline_ns == Option<u64>.Some(150_000_000u64)
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "1"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "2"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "late"), 0u64)
+        let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/budget"), move cfg_budget)?
+        assert resp.status == 503u16
+        assert ClientStubCtrl.request_count() == 2u64
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(100u64)])
+    }
+
+    // Saturating conversion for u64.MAX inputs (no overflow/wrap).
+    let cfg_sat: RetryConfig = RetryConfig.backoff(
+        attempts: 2u64,
+        base_ms: std.u64.MAX,
+        max_delay_ms: std.u64.MAX,
+        deadline_ms: .Some(std.u64.MAX),
+        jitter: false,
+    )
+    assert cfg_sat.deadline_ns == Option<u64>.Some(std.u64.MAX)
+    let sat_steps: Vec<schedule.Step> = schedule.dry_run(cfg_sat.schedule, 0u64, 4u64, 0u64)
+    assert sat_steps.len() == 1u64
+    assert sat_steps[0] == schedule.Step.Continue { delay_ns: std.u64.MAX, next_at_ns: std.u64.MAX, step: 0u64 }
+}
+
+priv fn mw_run_backoff_sleeps(seed: u64, jitter: bool) -> Vec<u64> {
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "1"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "2"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "3"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(503u16, "4"), 0u64)
+        let cfg: RetryConfig = RetryConfig.backoff(
+            attempts: 4u64,
+            base_ms: 10_000u64,
+            max_delay_ms: 30_000u64,
+            seed: seed,
+            jitter: jitter,
+        )
+        let _ = try execute_with_retry(ClientRequest.get("https://example.com/jit"), move cfg)
+        MwClockCtl.sleeps()
+    }
+}
+
+test "RetryConfig.backoff jitter is deterministic per seed, bounded, and forwards policy flags" {
+    let a: Vec<u64> = mw_run_backoff_sleeps(42u64, true)
+    let b: Vec<u64> = mw_run_backoff_sleeps(42u64, true)
+    let c: Vec<u64> = mw_run_backoff_sleeps(999u64, true)
+    let det: Vec<u64> = mw_run_backoff_sleeps(42u64, false)
+    assert det.len() == 3u64
+    assert mw_u64s_eq(det, [schedule.ms(10_000u64), schedule.ms(20_000u64), schedule.ms(30_000u64)])
+    assert a.len() == 3u64 && b.len() == 3u64 && c.len() == 3u64
+    assert a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+    assert a[0] <= schedule.ms(10_000u64) && a[1] <= schedule.ms(20_000u64) && a[2] <= schedule.ms(30_000u64)
+    assert a[0] != c[0] || a[1] != c[1] || a[2] != c[2]
+
+    // POST respects retry_non_idempotent flag (false by default, retries when true).
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "1"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let r_def: ClientResponse = execute_with_retry(
+            ClientRequest.post("https://example.com/p"),
+            RetryConfig.backoff(attempts: 3u64, base_ms: 10u64, jitter: false),
+        )?
+        assert r_def.status == 503u16 && ClientStubCtrl.request_count() == 1u64
+    }
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_text(503u16, "1"), 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let r_opt: ClientResponse = execute_with_retry(
+            ClientRequest.post("https://example.com/p"),
+            RetryConfig.backoff(attempts: 3u64, base_ms: 10u64, jitter: false, retry_non_idempotent: true),
+        )?
+        assert r_opt.status == 200u16 && ClientStubCtrl.request_count() == 2u64
+    }
+
+    // Retry-After is respected outside max_delay_ms and clamped to max_retry_after_ms.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_header(429u16, "Retry-After", "2", "slow")?, 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let cfg: RetryConfig = RetryConfig.backoff(
+            attempts: 2u64,
+            base_ms: 50u64,
+            max_delay_ms: 100u64,
+            jitter: false,
+            max_retry_after_ms: 750u64,
+        )
+        let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/ra"), move cfg)?
+        assert resp.status == 200u16
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(750u64)])
+    }
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_header(429u16, "Retry-After", "2", "slow")?, 0u64)
+        MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64)
+        let cfg: RetryConfig = RetryConfig.backoff(
+            attempts: 2u64,
+            base_ms: 50u64,
+            max_delay_ms: 100u64,
+            jitter: false,
+            respect_retry_after: false,
+        )
+        let resp: ClientResponse = execute_with_retry(ClientRequest.get("https://example.com/ra-off"), move cfg)?
+        assert resp.status == 200u16
+        assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.ms(50u64)])
+    }
+}
+
+test "redirect hop errors preserve original method and demote pre-wire failures" {
+    // Hop-0 pre-wire Connect stays Connect and retryable for POST.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        ClientStubCtrl.on_error(Method.Post, StubMatch.Exact { path: "/orders" }, RequestError.Connect { detail: "refused" })
+        let .Some(err) = mw_redirect_err(ClientRequest.post("https://example.com/orders"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert err.is_retryable()
+        assert err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders",
+            kind: RequestError.Connect { detail: "refused" },
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // POST -> 303 -> GET: Connect on the rewritten GET hop demotes to Transport under POST.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.com/orders", 303u16, "/orders/7")?
+        ClientStubCtrl.on_error(Method.Get, StubMatch.Exact { path: "/orders/7" }, RequestError.Connect { detail: "refused" })
+        let .Some(err) = mw_redirect_err(ClientRequest.post("https://example.com/orders"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert !err.is_retryable()
+        assert err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.Transport { detail: "refused" },
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // POST -> 303 -> GET: Dns with a host becomes Transport carrying "host: detail".
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.com/orders", 303u16, "/orders/7")?
+        ClientStubCtrl.on_error(
+            Method.Get,
+            StubMatch.Exact { path: "/orders/7" },
+            RequestError.Dns { host: "next.test", detail: "nx" },
+        )
+        let .Some(err) = mw_redirect_err(ClientRequest.post("https://example.com/orders"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert !err.is_retryable()
+        assert err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.Transport { detail: "next.test: nx" },
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // POST -> 303 -> GET: Dns with an empty host keeps just the detail.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.com/orders", 303u16, "/orders/7")?
+        ClientStubCtrl.on_error(
+            Method.Get,
+            StubMatch.Exact { path: "/orders/7" },
+            RequestError.Dns { host: "", detail: "empty" },
+        )
+        let .Some(err) = mw_redirect_err(ClientRequest.post("https://example.com/orders"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert !err.is_retryable()
+        assert err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.Transport { detail: "empty" },
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // POST -> 303 -> GET: Timeout(Connect) demotes to Timeout(Total) under POST.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.com/orders", 303u16, "/orders/7")?
+        ClientStubCtrl.on_error(
+            Method.Get,
+            StubMatch.Exact { path: "/orders/7" },
+            RequestError.Timeout { phase: TimeoutPhase.Connect },
+        )
+        let .Some(err) = mw_redirect_err(ClientRequest.post("https://example.com/orders"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert !err.is_retryable()
+        assert err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.Timeout { phase: TimeoutPhase.Total },
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // POST -> 303 -> GET: Transport keeps its detail but reports POST and is not retryable.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.com/orders", 303u16, "/orders/7")?
+        ClientStubCtrl.on_error(
+            Method.Get,
+            StubMatch.Exact { path: "/orders/7" },
+            RequestError.Transport { detail: "reset" },
+        )
+        let .Some(err) = mw_redirect_err(ClientRequest.post("https://example.com/orders"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert !err.is_retryable()
+        assert err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.Transport { detail: "reset" },
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // POST -> 307 -> POST: preserving the hop method still demotes Connect to Transport.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Post, "https://example.com/orders", 307u16, "/orders/7")?
+        ClientStubCtrl.on_error(Method.Post, StubMatch.Exact { path: "/orders/7" }, RequestError.Connect { detail: "refused" })
+        let .Some(err) = mw_redirect_err(ClientRequest.post("https://example.com/orders"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert !err.is_retryable()
+        assert err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.Transport { detail: "refused" },
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // GET -> 302 -> GET: Transport stays retryable for an idempotent original method.
+    provide { Client.Stub(ClientStubConfig.empty()) } {
+        mw_add_redirect_route(Method.Get, "https://example.com/orders", 302u16, "/orders/7")?
+        ClientStubCtrl.on_error(Method.Get, StubMatch.Exact { path: "/orders/7" }, RequestError.Connect { detail: "refused" })
+        let .Some(err) = mw_redirect_err(ClientRequest.get("https://example.com/orders"), RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert err.is_retryable()
+        assert err is ClientError.Request {
+            method: Method.Get,
+            url: "https://example.com/orders/7",
+            kind: RequestError.Transport { detail: "refused" },
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // Combined retry+redirects still retries the rewritten GET hop, then reports POST on escape.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_header(303u16, "Location", "/orders/7", "")?, 0u64)
+        MwSeqCtrl.push(StubReply.Err { kind: RequestError.Connect { detail: "refused" } }, 0u64)
+        MwSeqCtrl.push(StubReply.Err { kind: RequestError.Connect { detail: "refused" } }, 0u64)
+        let retry_cfg: RetryConfig = RetryConfig.backoff(attempts: 2u64, base_ms: 10u64, jitter: false)
+        let .Some(err) = mw_combined_err(ClientRequest.post("https://example.com/orders"), move retry_cfg, RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert ClientStubCtrl.request_count() == 3u64
+        let seen: Vec<ClientRequest> = ClientStubCtrl.requests()
+        assert seen[0u64].method == Method.Post
+        assert seen[1u64].method == Method.Get && seen[1u64].url == "https://example.com/orders/7"
+        assert seen[2u64].method == Method.Get
+        assert !err.is_retryable()
+        assert err is ClientError.Request {
+            method: Method.Post,
+            kind: RequestError.Transport { detail: "refused" },
+            ..
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // Combined retry+redirects deadline expiry after POST -> 303 -> GET -> 303 reports POST.
+    provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, MwSeqCtlMem, MwSeqClient } {
+        MwSeqCtrl.push(mw_reply_header(303u16, "Location", "/orders/7", "")?, 0u64)
+        MwSeqCtrl.push(mw_reply_header(303u16, "Location", "/done", "")?, schedule.ms(150u64))
+        MwSeqCtrl.push(mw_reply_text(200u16, "unreachable"), 0u64)
+        let retry_cfg: RetryConfig = RetryConfig {
+            schedule: schedule.recurs(2u64),
+            deadline_ns: Option<u64>.Some { value: schedule.ms(100u64) },
+        }
+        let .Some(err) = mw_combined_err(ClientRequest.post("https://example.com/orders"), move retry_cfg, RedirectConfig {}) else {
+            assert false
+            return
+        }
+        assert ClientStubCtrl.request_count() == 2u64
+        assert !err.is_retryable()
+        assert err is ClientError.Request {
+            method: Method.Post,
+            url: "https://example.com/orders/7",
+            kind: RequestError.Timeout { phase: TimeoutPhase.Total },
+        }
+        assert ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // Direct hop-error normalization preserves response fields while replacing the method.
+    let h0: ClientHeaders = mw_headers_one("X-Test", "v")?
+    let e0: ClientError = ClientError.Response {
+        method: Method.Get,
+        url: "https://example.com/orders/7",
+        status: 404u16,
+        headers: move h0,
+        body: std.bytes.of_str("missing"),
+        kind: ResponseError.Status,
+    }
+    let same: ClientError = client_redirect_hop_error(Method.Post, 0u32, move e0)
+    assert same is ClientError.Response {
+        method: Method.Get,
+        status: 404u16,
+        kind: ResponseError.Status,
+        ..
+    }
+
+    let h1: ClientHeaders = mw_headers_one("X-Test", "v")?
+    let e1: ClientError = ClientError.Response {
+        method: Method.Get,
+        url: "https://example.com/orders/7",
+        status: 404u16,
+        headers: move h1,
+        body: std.bytes.of_str("missing"),
+        kind: ResponseError.Status,
+    }
+    let rewritten: ClientError = client_redirect_hop_error(Method.Post, 1u32, move e1)
+    match rewritten {
+        ClientError.Response { method, url, status, headers, body, kind } => {
+            assert method == Method.Post
+            assert url == "https://example.com/orders/7"
+            assert status == 404u16
+            assert headers.get("X-Test") == .Some("v")
+            assert body == std.bytes.of_str("missing")
+            assert kind is ResponseError.Status
+        },
+        ClientError.Request { .. } => assert false,
+    }
+
+    // Retryable status restores the method while preserving status, kind, and the status-only
+    // retry contract (consistent with hop-0 ClientError.Response).
+    let h2: ClientHeaders = mw_headers_one("X-Test", "v")?
+    let e2: ClientError = ClientError.Response {
+        method: Method.Get,
+        url: "https://example.com/orders/7",
+        status: 503u16,
+        headers: move h2,
+        body: std.bytes.of_str("busy"),
+        kind: ResponseError.Status,
+    }
+    let rewritten503: ClientError = client_redirect_hop_error(Method.Post, 1u32, move e2)
+    assert rewritten503 is ClientError.Response {
+        method: Method.Post,
+        url: "https://example.com/orders/7",
+        status: 503u16,
+        kind: ResponseError.Status,
+        ..
+    }
+    assert rewritten503.is_retryable()
+}
+
+test "redirect hop non-transport errors restore original method" {
+    for bad in [MwBadHop.DuplicateLocation, MwBadHop.MaxRedirects, MwBadHop.Downgrade, MwBadHop.BadScheme] {
+        let cfg: RedirectConfig = if bad is MwBadHop.MaxRedirects {
+            RedirectConfig { max_redirects: 1u32 }
+        } else {
+            RedirectConfig {}
+        }
+        provide { Client.Stub(ClientStubConfig.empty()) } {
+            mw_add_bad_hop(bad)?
+            let .Some(err) = mw_redirect_err(ClientRequest.post("https://example.com/orders"), cfg) else {
+                assert false
+                return
+            }
+            assert mw_bad_hop_ok(err, bad)
+            assert ClientStubCtrl.open_body_count() == 0u64
+        }
+        provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock } {
+            mw_add_bad_hop(bad)?
+            let retry_cfg: RetryConfig = RetryConfig { schedule: schedule.recurs(1u64) }
+            let .Some(err) = mw_combined_err(ClientRequest.post("https://example.com/orders"), move retry_cfg, cfg) else {
+                assert false
+                return
+            }
+            assert mw_bad_hop_ok(err, bad)
+            assert ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}

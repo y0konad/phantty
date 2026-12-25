@@ -1,0 +1,1325 @@
+/// `http.routes` and `@derive(http.Route)`: matching a table, reading a request's pieces,
+/// answering and docs; a real socket's request is `reactor_tests`.
+namespace http
+
+/// This file's app state: tasks as `(id, text)` pairs.
+pub struct Todos {
+    ids: Vec<u64>,
+    texts: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Task {
+    id: u64,
+    text: str,
+}
+
+@derive(std.Json)
+pub struct NewTask {
+    text: str,
+}
+
+/// The first `{id}` of a path lookup in the task list, or 1.
+pub fn todos_of() -> Todos {
+    Todos { ids: Vec.new(), texts: Vec.new() }
+}
+
+pub fn add_task(mut todos: Todos, text: str) -> Task {
+    let id: u64 = todos.ids.len() + 1
+    todos.ids.push(id)
+    todos.texts.push(text.clone())
+    Task { id, text: text.clone() }
+}
+
+/// `GET /api/tasks/{id}`: the route table's handler for one task.
+/// The lookup is inlined: the impl instantiation refuses a handler that lends its `mut`
+/// state onward, while the same body called directly checks.
+@derive(Route)
+pub fn get_api_tasks_by_id(mut todos: Todos, id: u64) -> Task fails { NotFound } {
+    let at: u64 = loop (i: u64 = 0) {
+        if i >= todos.ids.len() {
+            fail NotFound {}
+        } else if todos.ids[i] == id {
+            break i
+        } else {
+            continue(i + 1)
+        }
+    }
+    Task { id, text: todos.texts[at].clone() }
+}
+
+/// `POST /api/tasks`, `201 Created`.
+@derive(Route)
+pub fn post_api_tasks(mut todos: Todos, @Route(body: true, status: 201) new: NewTask) -> Task fails { Malformed } {
+    let text: str = new.text.trim()
+    if text.len == 0 {
+        fail Malformed { at: 0 }
+    }
+    add_task(mut todos, text)
+}
+
+/// `GET /search?q=..&limit=..`.
+@derive(Route)
+pub fn get_search(@Route(query: "q") term: str, @Route(query: "limit") limit: u64) -> str {
+    let out: str = term.clone()
+    out.push_u64(limit)
+    out
+}
+
+@derive(Route)
+pub fn post_bump(mut count: u64) fails { NotFound } {
+    if count == 0 { fail NotFound {} }
+    count += 1
+}
+
+test "a state-only route calls a unit function once and catches only its declared error" {
+    let count: u64 = 0
+    let req = request_of(.Post, 0, 0)
+    let hit = hit_at([])
+    let raw = holding("")
+    let missing = Route_for_post_bump(mut count, hit, req, raw.view_of())
+    assert missing.status == 404
+    count = 1
+    let ok = Route_for_post_bump(mut count, hit, req, raw.view_of())
+    assert ok.status == 200
+    assert count == 2
+}
+
+/// Same route deriver, with its dependencies deliberately declared in a different order.
+@deriver(derive_route, attrs: RouteAttrs, uses: [std.Option, status_of, param_bool, param_u64, cookie_str_opt, cookie_str, header_str_opt, header_str, query_str_opt, query_str, path_str, body_value, Response.json, Response.status, Response.text, WireRequest, Hit, Answered, Response])
+pub trait ReorderedRoute {
+    fn path() -> str
+}
+
+@derive(Copy)
+pub struct http.fixture.Absent { key: u64 }
+
+impl Status for http.fixture.Absent {
+    fn status(_e: Self) -> u16 { 500 }
+}
+
+@derive(ReorderedRoute)
+pub fn get_fixture_by_id(id: u64) -> str fails { http.fixture.Absent, NotFound } {
+    if id == 0 {
+        fail NotFound {}
+    } else {
+        fail http.fixture.Absent { key: id }
+    }
+}
+
+test "reordered route helpers distinguish standard and application NotFound" {
+    let unit: () = ()
+    let req = request_of(Method.Get, 0, 0)
+    let standard: Response = provide { Arena } {
+        let raw: [u8] = std.slice.new(0, 0)
+        ReorderedRoute_for_get_fixture_by_id(mut unit, hit_at([Param { name: "id", value: "0" }]), req, raw)
+    }
+    let custom: Response = provide { Arena } {
+        let raw: [u8] = std.slice.new(0, 0)
+        ReorderedRoute_for_get_fixture_by_id(mut unit, hit_at([Param { name: "id", value: "1" }]), req, raw)
+    }
+    assert standard.status == 404
+    assert custom.status == 500
+}
+
+/// `hit` naming `pairs` as path params.
+pub fn hit_at(pairs: Vec<Param>) -> Hit {
+    Hit { index: 0, params: pairs.clone(), query: "" }
+}
+
+/// A `GET`/`POST` `req` over `body` in `rx`, whose body starts at `off`.
+pub fn request_of(method: Method, off: u64, len: u64) -> WireRequest {
+    WireRequest { head: RequestHead { method, target: std.bytes.Span { off: 0, len: 0 }, path_len: 0, minor: 1, headers: std.bytes.Span { off: 0, len: 0 }, header_count: 0, content_length: len, chunked: false, keep_alive: true }, body: std.bytes.Span { off: off.to_u32(), len: len.to_u32() } }
+}
+
+/// `s`'s bytes as a `Bytes`.
+pub fn holding(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_str(s)
+    b
+}
+
+test "a path matches and fills its params" {
+    let params: Vec<Param> = Vec.new()
+    let ok: bool = get_route("/api/tasks/{id}/toggle").accepts("/api/tasks/7/toggle", mut params)
+    let n: u64 = params.len()
+    assert ok
+    assert n == 1
+    assert params[0].name == "id"
+    assert params[0].value == "7"
+    assert !get_route("/api/tasks/{id}").accepts("/api/tasks/7/toggle", mut params)
+    assert !get_route("/api/tasks").accepts("/api/tasks/", mut params)
+    assert get_route("/").accepts("/", mut params)
+}
+
+test "a path segment that decodes to a traversal fills no param and answers 404" {
+    let params: Vec<Param> = Vec.new()
+    let one: Endpoint = get_route("/api/tasks/{id}")
+    for bad in [".", "..", "%2e", "%2E", "%2e%2e", "%2E%2E", "a%2Fb", "a%2fb", "a\\b", "a%5Cb", "a%5cb", "a%00b", "%2e%2e%2fetc%2fpasswd", "%2e%2e%2Fetc%2Fpasswd"] {
+        assert !one.accepts("/api/tasks/$bad", mut params)
+    }
+    assert one.accepts("/api/tasks/7", mut params)
+    assert params.len() == 1 && params[0].value == "7"
+    assert one.accepts("/api/tasks/a.b", mut params) && params[0].value == "a.b"
+    let routes: Vec<Endpoint> = Vec.new()
+    routes.push(one)
+    let hit: Hit = Hit { index: 0, params: Vec.new(), query: "" }
+    assert resolve(routes, Method.Get, "/api/tasks/%2e%2e%2fetc%2fpasswd", "", mut hit) is Found.None
+    assert resolve(routes, Method.Get, "/api/tasks/a%2Fb", "", mut hit) is Found.None
+    assert resolve(routes, Method.Get, "/api/tasks/a\\b", "", mut hit) is Found.None
+    assert resolve(routes, Method.Get, "/api/tasks/9", "", mut hit) is Found.Some { index: 0 }
+    let traversal: Hit = hit_at([Param { name: "id", value: "%2e%2e%2fetc%2fpasswd" }])
+    let went: u16 = try { let _ = path_str(traversal, "id")?; 200 } catch { Answered { answer } => answer.status }
+    let dots: Hit = hit_at([Param { name: "id", value: "%2e%2e" }])
+    let dotted: u16 = try { let _ = path_str(dots, "id")?; 200 } catch { Answered { answer } => answer.status }
+    let plain: Hit = hit_at([Param { name: "id", value: "9" }])
+    let kept: str = path_str(plain, "id") ?? ""
+    assert went == 404
+    assert dotted == 404
+    assert kept == "9"
+}
+
+test "the table answers a hit a wrong method and nothing" {
+    let routes: Vec<Endpoint> = Vec.new()
+    routes.push(get_route("/api/tasks/{id}"))
+    routes.push(delete_route("/api/tasks/{id}"))
+    routes.push(get_route("/api/tasks"))
+    let hit: Hit = Hit { index: 9, params: Vec.new(), query: "" }
+    let one: Found = resolve(routes, Method.Get, "/api/tasks/3", "a=1", mut hit)
+    match one {
+        Found.Some { index } => {
+            assert index == 0
+            assert hit.index == 0
+            assert hit.params[0].value == "3"
+            assert hit.query == "a=1"
+        },
+        _ => {
+            assert false
+        },
+    }
+    let wrong: Found = resolve(routes, Method.Post, "/api/tasks/3", "", mut hit)
+    match wrong {
+        Found.WrongMethod { allow } => {
+            assert allow == "GET, DELETE"
+        },
+        _ => {
+            assert false
+        },
+    }
+    let none: Found = resolve(routes, Method.Get, "/api/task", "", mut hit)
+    match none {
+        Found.None => (),
+        _ => {
+            assert false
+        },
+    }
+}
+
+test "openapi writes a path per pattern and an operation per method" {
+    let routes: Vec<Endpoint> = Vec.new()
+    routes.push(post_route("/z").with_status(201))
+    routes.push(get_route("/a/{id}"))
+    routes.push(route_summary(Method.Get, "/z", "Read \"z\"\n"))
+    let expected: str = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"API\",\"version\":\"1.0.0\"},\"paths\":{\"/z\":{"
+    expected.push("\"post\":{\"operationId\":\"post_z\",\"responses\":{\"201\":{\"description\":\"Created\"}}},")
+    expected.push("\"get\":{\"operationId\":\"get_z\",\"summary\":\"Read \\\"z\\\"\\n\",\"responses\":{\"200\":{\"description\":\"OK\"}}}},")
+    expected.push("\"/a/{id}\":{\"get\":{\"operationId\":\"get_a_by_id\",\"responses\":{\"200\":{\"description\":\"OK\"}}}}}}")
+    let same: bool = try {
+        let actual = std.json.decode<std.json.Value>(openapi(routes))?
+        actual.eq(std.json.decode<std.json.Value>(expected)?)
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => false,
+    }
+    assert same
+}
+
+test "openapi writes the status its route answers, not 200 for every route" {
+    let routes: Vec<Endpoint> = Vec.new()
+    routes.push(get_route("/api/tasks"))
+    routes.push(post_route("/api/tasks").with_status(201))
+    routes.push(put_route("/api/tasks/{id}").with_status(204))
+    let doc: str = openapi(routes)
+    assert doc.contains("\"get\":{\"operationId\":\"get_api_tasks\",\"responses\":{\"200\":{\"description\":\"OK\"}}")
+    assert doc.contains("\"post\":{\"operationId\":\"post_api_tasks\",\"responses\":{\"201\":{\"description\":\"Created\"}}")
+    assert doc.contains("\"put\":{\"operationId\":\"put_api_tasks_by_id\",\"responses\":{\"204\":{\"description\":\"No Content\"}}")
+    assert !doc.contains("\"post\":{\"operationId\":\"post_api_tasks\",\"responses\":{\"200\"")
+}
+
+test "a route derived from a function decodes calls and answers" {
+    let todos: Todos = todos_of()
+    let added: Response = {
+        let raw: std.bytes.Bytes = holding("{\"text\":\"milk\"}")
+        Route_for_post_api_tasks(mut todos, hit_at(Vec.new()), request_of(Method.Post, 0, 15), raw.view_of())
+    }
+    let one: Response = {
+        let raw: std.bytes.Bytes = holding("      ")
+        let params: Vec<Param> = Vec.new()
+        params.push(Param { name: "id", value: "1" })
+        Route_for_get_api_tasks_by_id(mut todos, hit_at(params), request_of(Method.Get, 0, 0), raw.view_of())
+    }
+    let missing: Response = {
+        let raw: std.bytes.Bytes = holding("   ")
+        let params: Vec<Param> = Vec.new()
+        params.push(Param { name: "id", value: "9" })
+        Route_for_get_api_tasks_by_id(mut todos, hit_at(params), request_of(Method.Get, 0, 0), raw.view_of())
+    }
+    let bad: Response = {
+        let raw: std.bytes.Bytes = holding("{}")
+        Route_for_post_api_tasks(mut todos, hit_at(Vec.new()), request_of(Method.Post, 0, 2), raw.view_of())
+    }
+    assert added.status == 201
+    assert added.content_type == "application/json"
+    assert added.body == Body.Text("{\"id\":1,\"text\":\"milk\"}")
+    assert one.status == 200
+    assert resp_body_text(one.body).contains("\"id\":1")
+    assert missing.status == 404
+    assert bad.status == 422 && bad.content_type == PROBLEM_MEDIA_TYPE
+    assert todos.ids.len() == 1
+}
+
+test "a route reads its query values and answers a str" {
+    let hit: Hit = Hit { index: 0, params: Vec.new(), query: "q=new%20year&limit=3" }
+    let unit: () = ()
+    let answered: Response = provide { Arena } {
+        let raw: [u8] = std.slice.new(0, 0)
+        Route_for_get_search(mut unit, hit, request_of(Method.Get, 0, 0), raw)
+    }
+    assert answered.status == 200
+    assert answered.body == Body.Text("new year3")
+}
+
+test "the reply takes the first query value and leaves the hit readable" {
+    let hit = Hit { index: 0, params: [], query: "q=first+one&q=%zz" }
+    let text: str = try { query_str(hit, "q")? } catch { Answered { answer } => resp_body_text(answer.body) }
+    let reply = Response.text(200, move text)
+    assert reply.body == Body.Text("first one")
+    assert hit.query == "q=first+one&q=%zz"
+}
+
+test "a malformed escape at offset 0 answers 400" {
+    let unit: () = ()
+    let bad: Response = provide { Arena } {
+        let raw: [u8] = std.slice.new(0, 0)
+        let hit: Hit = Hit { index: 0, params: Vec.new(), query: "q=%zz&limit=3" }
+        Route_for_get_search(mut unit, hit, request_of(Method.Get, 0, 0), raw)
+    }
+    assert bad.status == 400
+}
+
+test "a missing path value answers 404 and a bad query 400" {
+    let empty: Todos = todos_of()
+    let missing: Response = provide { Arena } {
+        let raw: [u8] = std.slice.new(0, 0)
+        Route_for_get_api_tasks_by_id(mut empty, hit_at(Vec.new()), request_of(Method.Get, 0, 0), raw)
+    }
+    let unit: () = ()
+    let bad: Response = provide { Arena } {
+        let raw: [u8] = std.slice.new(0, 0)
+        let hit: Hit = Hit { index: 0, params: Vec.new(), query: "q=x&limit=plenty" }
+        Route_for_get_search(mut unit, hit, request_of(Method.Get, 0, 0), raw)
+    }
+    assert missing.status == 404
+    assert bad.status == 400
+}
+
+/// The routes the socket test serves.
+pub fn socket_routes() -> Vec<Endpoint> {
+    let routes: Vec<Endpoint> = Vec.new()
+    routes.push(get_route("/api/tasks/{id}"))
+    routes.push(get_route("/api/tasks"))
+    routes
+}
+
+/// The socket test's app: `route_id` 0 is one task, 1 is the list.
+priv layer TodosLayer: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/api/tasks/{id}", 0u32)?
+        b.add(Method.Get, "/api/tasks", 1u32)?
+    }
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        let todos: Todos = todos_of()
+        match req.route_id() {
+            0u32 => {
+                let id: str = req.param(0u64) ?? ""
+                Route_for_get_api_tasks_by_id(mut todos, Hit { index: 0, params: [Param { name: "id", value: id }], query: "" }, req.wire(), req.rx.view_of())
+            },
+            _ => Response.text(200, move "all"),
+        }
+    }
+}
+
+@derive(Copy)
+priv struct NoopShardHandler {}
+
+impl Handler for NoopShardHandler {
+    fn check_head(mut _h: Self, _head: RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut _h: Self, _req: WireRequest, _rx: [u8], _date: [u8], _close: bool, mut _tx: std.bytes.Bytes) { () }
+}
+
+/// `tx`'s bytes as text (empty when they aren't UTF-8).
+pub fn text_of(tx: std.bytes.Bytes) -> str {
+    std.bytes.to_str(tx.view_of()) ?? ""
+}
+
+/// `b`'s bytes as UTF-8 text (empty when they aren't UTF-8), for package tests.
+priv fn resp_body_text(b: Body) -> str {
+    std.bytes.to_str(b.as_bytes()) ?? ""
+}
+
+test "a whole request is answered from the table" {
+    provide { Arena, TodosLayer } {
+        let raw: std.bytes.Bytes = holding("GET /api/tasks/2 HTTP/1.1\r\nHost: x\r\n\r\n")
+        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+        let scan: u64 = 0
+        let date: [u8] = std.slice.new(0, 0)
+        let router: Router = must_compile_app()
+        let parsed: Parsed = next_request(raw.view_of(), mut scan, 1024)
+        let ok: bool = match parsed {
+            Parsed.Whole { req } => {
+                let app_req: Request = Request.from_wire(req, move raw)
+                !response_service(router, mut app_req, date, mut tx)
+            },
+            _ => false,
+        }
+        let reply: str = text_of(tx)
+        let len: u64 = tx.len()
+        assert ok
+        assert len > 0
+        assert reply.starts_with("HTTP/1.1 404 Not Found\r\n")
+        assert reply.contains("Content-Type: text/plain\r\n")
+        assert reply.contains("Not Found\n")
+        assert reply.contains("Content-Length: 10\r\n")
+    }
+}
+
+test "a wrong method over a whole request names the Allow list" {
+    provide { Arena, TodosLayer } {
+        let raw: std.bytes.Bytes = holding("POST /api/tasks HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+        let scan: u64 = 0
+        let date: [u8] = std.slice.new(0, 0)
+        let router: Router = must_compile_app()
+        let parsed: Parsed = next_request(raw.view_of(), mut scan, 1024)
+        let ok: bool = match parsed {
+            Parsed.Whole { req } => {
+                let app_req: Request = Request.from_wire(req, move raw)
+                !response_service(router, mut app_req, date, mut tx)
+            },
+            _ => false,
+        }
+        let reply: str = text_of(tx)
+        let len: u64 = tx.len()
+        assert ok
+        assert len > 0
+        assert reply.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+        assert reply.contains("Allow: GET, HEAD\r\n")
+    }
+}
+
+/// A header line is one line whatever a request put in it: a value's own CRLF and a name's are both
+/// refused, and a block that is already torn is never written.
+test "an answer's header lines are whole, or not sent" {
+    let forged: Response = Response.text(200, move "hi")
+    forged = forged.with_added_header("X-From", "/ok\r\nSet-Cookie: session=stolen")
+    assert forged.headers == ""
+    let named: Response = Response.text(200, move "hi")
+    named = named.with_added_header("X-From", "/ok")
+    assert named.headers == "X-From: /ok\r\n"
+    let bad_name: Response = Response.text(200, move "hi")
+    bad_name = bad_name.with_added_header("X-From\r\nInjected", "/ok")
+    assert bad_name.headers == ""
+    provide { Arena } {
+        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+        let date: [u8] = std.slice.new(0, 0)
+        let torn: Response = Response { status: 200, content_type: "text/plain", headers: "X-A: 1\nInjected: yes\r\n", body: Body.Text("hi") }
+        write_response(mut tx, move torn, date, false, BodyMode.Full)
+        assert !text_of(tx).contains("Injected")
+        let kept: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+        let whole: Response = Response { status: 302, content_type: "", headers: "Location: /a\r\n", body: Body.Empty }
+        write_response(mut kept, move whole, date, false, BodyMode.Full)
+        assert text_of(kept).contains("Location: /a\r\n")
+    }
+}
+
+/// One malformed line in a block a handler assembled never takes the valid lines beside it down: a
+/// 405 keeps the `Allow` RFC 9110 §15.5.6 requires while the torn line is dropped.
+test "a torn header block keeps its whole lines, so a 405 never loses its Allow" {
+    provide { Arena } {
+        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+        let date: [u8] = std.slice.new(0, 0)
+        let torn: Response = Response { status: 405, content_type: "text/plain", headers: "Allow: GET, DELETE\r\nX-Bad: 1\nInjected: yes\r\n", body: Body.Text("Method Not Allowed\n") }
+        write_response(mut tx, move torn, date, false, BodyMode.Full)
+        let reply: str = text_of(tx)
+        assert reply.contains("Allow: GET, DELETE\r\n")
+        assert !reply.contains("Injected")
+    }
+}
+
+/// A 1,000,000-byte body has a 7-digit Content-Length: `write_response` sizes the slot to the
+/// body's digits upfront and emits the exact same wire bytes as smaller bodies without moving it.
+test "write_response emits exact wire bytes for a 1,000,000-byte body with a 7-digit Content-Length" {
+    let body: str = std.text.repeat("x", 1_000_000)
+    let head: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000000\r\n\r\n"
+    let expected: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len + body.len)
+    expected.push_str(head)
+    expected.push_str(body)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let date: [u8] = []
+    write_response(mut tx, Response.text(200, move body), date, false, BodyMode.Full)
+    assert tx.len() == expected.len()
+    assert std.bytes.eq(tx.view_of(), expected.view_of())
+}
+
+/// RFC 9112 §6.3: `write_response` frames the body, so a framing line a handler wrote could only duplicate it.
+test "an answer drops a framing header a handler set, and keeps the rest" {
+    provide { Arena } {
+        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+        let date: [u8] = std.slice.new(0, 0)
+        let forged: Response = Response { status: 200, content_type: "text/plain", headers: "Content-Length: 3\r\ncontent-length: 3\r\nTransfer-Encoding: chunked\r\nX-Echo: yes\r\n", body: Body.Text("hi") }
+        write_response(mut tx, move forged, date, false, BodyMode.Full)
+        let reply: str = text_of(tx)
+        assert reply.contains("X-Echo: yes\r\n") && reply.contains("Content-Length:") && !reply.contains("Content-Length: 3") && !std.text.lower(reply).contains("transfer-encoding")
+    }
+}
+
+
+test "body_value rejects trailing non-whitespace bytes after valid JSON" {
+    {
+        let good_rx = std.bytes.Bytes.new()
+        good_rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\n42 \t\r\n")
+        let scan1: u64 = 0
+        let Parsed.Whole { req: good_req } = next_request(good_rx.view_of(), mut scan1, 1024) else { assert false; return }
+        let ok_val: u64 = body_value<u64>(good_req, good_rx.view_of()) ?? 0
+        assert ok_val == 42
+
+        let bad_rx = std.bytes.Bytes.new()
+        bad_rx.push_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\n\r\n42 junk")
+        let scan2: u64 = 0
+        let Parsed.Whole { req: bad_req } = next_request(bad_rx.view_of(), mut scan2, 1024) else { assert false; return }
+        let bad_status: u16 = try { let _: u64 = body_value<u64>(bad_req, bad_rx.view_of())?; 0 } catch { Answered { answer } => answer.status }
+        assert bad_status == 422
+    }
+}
+
+
+test "checks Response.with_added_header rejects colon in header name and HeadOnly matches Full headers" {
+    let a: Response = Response.text(200, move "hi")
+    a = a.with_added_header("Set-Cookie: admin=1", "x")
+    a = a.with_added_header("X-Colon:", "v")
+    a = a.with_added_header(":Leading", "v")
+    a = a.with_added_header("Bad Name", "v")
+    a = a.with_added_header("X-Cr\r\nY", "v")
+    a = a.with_added_header("", "v")
+    a = a.with_added_header("X-Good", "bad\r\nInjected: 1")
+    a = a.with_added_header("X-Good", "bad\0val")
+    assert a.headers.len == 0
+    a = a.with_added_header("X-Good", "ok")
+    assert a.headers == "X-Good: ok\r\n"
+
+    let full = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    let empty_date: [u8] = []
+    write_response(mut full, Response.text(200, move "abcdef"), empty_date, false, BodyMode.Full)
+    write_response(mut head, Response.text(200, move "abcdef"), empty_date, false, BodyMode.HeadOnly)
+    assert full.len() == head.len() + 6
+    assert std.bytes.eq(full.view_of()[0..head.len()], head.view_of())
+    let big: str = std.text.repeat("z", 1000005)
+    let big_head = std.bytes.Bytes.new()
+    write_response(mut big_head, Response.text(200, move big), empty_date, false, BodyMode.HeadOnly)
+    {
+        let txt: str = std.bytes.to_str(big_head.view_of()) ?? ""
+        assert txt.ends_with("Content-Length: 1000005\r\n\r\n")
+    }
+}
+
+test "malformed percent escapes cannot mask backslash, NUL, or forbidden escapes" {
+    let params: Vec<Param> = Vec.new()
+    let one: Endpoint = get_route("/api/tasks/{id}")
+    for bad in ["%0\\", "%\\0", "%0\0", "%\00", "%%2F", "%%2f", "%%5C", "%%5c", "%%00", "%0%2F", "%0%5C"] {
+        assert !one.accepts("/api/tasks/$bad", mut params)
+    }
+    assert one.accepts("/api/tasks/%252F", mut params) && params[0].value == "%252F"
+    assert one.accepts("/api/tasks/%zz", mut params) && params[0].value == "%zz"
+    let bad_hit: Hit = hit_at([Param { name: "id", value: "%zz" }])
+    let status: u16 = try { let _ = path_str(bad_hit, "id")?; 200 } catch { Answered { answer } => answer.status }
+    assert status == 400
+}
+
+/// A segment ending in a dot or a space, or carrying a decoded C0 control or DEL, fills no param:
+/// the route refuses the raw bytes and `path_str` refuses the decoded value, in lockstep.
+test "a segment ending in a dot or space, or carrying a decoded control, fills no param" {
+    let params: Vec<Param> = Vec.new()
+    let one: Endpoint = get_route("/api/tasks/{id}")
+    for bad in ["..%20", "%2e%2e%20", "%2E%2E%20", "...", "foo.", "foo%20", "a%0d%0ab", "a%01b", "a%7fb"] {
+        assert !one.accepts("/api/tasks/$bad", mut params)
+        let rejected: Hit = hit_at([Param { name: "id", value: "$bad" }])
+        let status: u16 = try { let _ = path_str(rejected, "id")?; 200 } catch { Answered { answer } => answer.status }
+        assert status == 404
+    }
+    for ok in ["a.b", ".gitignore", "a%20b%2Bc", "%252F", "a+b"] {
+        assert one.accepts("/api/tasks/$ok", mut params)
+        let kept: Hit = hit_at([Param { name: "id", value: "$ok" }])
+        assert (path_str(kept, "id") ?? "") != ""
+    }
+    assert one.accepts("/api/tasks/%zz", mut params) && params[0].value == "%zz"
+    let dotted: Hit = hit_at([Param { name: "id", value: "a.b" }])
+    assert (path_str(dotted, "id") ?? "") == "a.b"
+    let hidden: Hit = hit_at([Param { name: "id", value: ".gitignore" }])
+    assert (path_str(hidden, "id") ?? "") == ".gitignore"
+    let spaced: Hit = hit_at([Param { name: "id", value: "a%20b%2Bc" }])
+    assert (path_str(spaced, "id") ?? "") == "a b+c"
+    let escaped: Hit = hit_at([Param { name: "id", value: "%252F" }])
+    assert (path_str(escaped, "id") ?? "") == "%2F"
+}
+
+
+test "DateCache formats IMF-fixdate at 1 Hz across sub-second and negative epoch boundaries" {
+    let cache: DateCache = DateCache.new()
+    let t0 = std.time.Timestamp { ns: 1_796_252_104_000_000_000 }
+    let t0_late = std.time.Timestamp { ns: 1_796_252_104_999_999_999 }
+    let t1 = std.time.Timestamp { ns: 1_796_252_105_000_000_000 }
+    let h0: [u8; 37] = cache.header(t0)
+    let h0_again: [u8; 37] = cache.header(t0_late)
+    let h1: [u8; 37] = cache.header(t1)
+    assert std.bytes.eq(h0, date_header(t0))
+    assert std.bytes.eq(h0, h0_again)
+    assert !std.bytes.eq(h0, h1)
+    assert std.bytes.eq(h1, date_header(t1))
+
+    // Negative timestamps floor to whole UTC seconds (-1 ns is second -1; -1_000_000_001 ns is second -2).
+    let neg_a = std.time.Timestamp { ns: -1 }
+    let neg_b = std.time.Timestamp { ns: -999_999_999 }
+    let neg_c = std.time.Timestamp { ns: -1_000_000_001 }
+    let hn_a: [u8; 37] = cache.header(neg_a)
+    let hn_b: [u8; 37] = cache.header(neg_b)
+    let hn_c: [u8; 37] = cache.header(neg_c)
+    assert std.bytes.eq(hn_a, hn_b)
+    assert !std.bytes.eq(hn_a, hn_c)
+    assert std.bytes.eq(hn_c, date_header(neg_c))
+}
+
+test "zero-alloc accepts and resolve handle static routes, multi-params, HEAD stand-in, and 405 Allow" {
+    let routes: Vec<Endpoint> = [
+        Endpoint { method: Method.Get, path: "/healthz", status: 200, summary: "" },
+        Endpoint { method: Method.Post, path: "/orgs/{org}/repos/{repo}", status: 201, summary: "" },
+        Endpoint { method: Method.Get, path: "/orgs/{org}/repos/{repo}", status: 200, summary: "" },
+    ]
+    let hit = Hit { index: 0, params: Vec.new(), query: "" }
+    assert resolve(routes, Method.Get, "/healthz", "", mut hit) == Found.Some { index: 0 }
+    assert hit.index == 0 && hit.params.len() == 0 && hit.query == ""
+
+    assert resolve(routes, Method.Head, "/orgs/blood/repos/core", "full=1", mut hit) == Found.Some { index: 2 }
+    assert hit.index == 2 && hit.params.len() == 2
+    assert hit.params[0].name == "org" && hit.params[0].value == "blood"
+    assert hit.params[1].name == "repo" && hit.params[1].value == "core"
+    assert hit.query == "full=1"
+
+    assert resolve(routes, Method.Delete, "/orgs/blood/repos/core", "", mut hit) == Found.WrongMethod { allow: "POST, GET" }
+    assert resolve(routes, Method.Get, "/orgs/../repos/core", "", mut hit) == Found.None
+    assert resolve(routes, Method.Get, "/healthz/", "", mut hit) == Found.None
+}
+
+test "resolve skips wrong-method routes before an exact match and keeps Allow in table order" {
+    let routes: Vec<Endpoint> = [
+        Endpoint { method: Method.Post, path: "/a/{x}", status: 201, summary: "" },
+        Endpoint { method: Method.Delete, path: "/a/b", status: 204, summary: "" },
+        Endpoint { method: Method.Get, path: "/a/{x}", status: 200, summary: "" },
+        Endpoint { method: Method.Get, path: "/h/{x}", status: 200, summary: "" },
+        Endpoint { method: Method.Head, path: "/h/fixed", status: 200, summary: "" },
+        Endpoint { method: Method.Put, path: "/h/{x}", status: 200, summary: "" },
+        Endpoint { method: Method.Post, path: "/dup", status: 201, summary: "" },
+        Endpoint { method: Method.Get, path: "/dup", status: 200, summary: "" },
+        Endpoint { method: Method.Post, path: "/dup", status: 201, summary: "" },
+    ]
+    let hit = Hit { index: 0, params: Vec.new(), query: "" }
+    assert resolve(routes, Method.Get, "/a/b", "", mut hit) == Found.Some { index: 2 }
+    assert hit.index == 2 && hit.params.len() == 1 && hit.params[0].value == "b"
+    assert resolve(routes, Method.Post, "/a/zed", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params.len() == 1 && hit.params[0].name == "x" && hit.params[0].value == "zed"
+
+    assert resolve(routes, Method.Head, "/h/other", "", mut hit) == Found.Some { index: 3 }
+    assert hit.index == 3 && hit.params.len() == 1 && hit.params[0].value == "other"
+    assert resolve(routes, Method.Head, "/h/fixed", "", mut hit) == Found.Some { index: 4 }
+    assert hit.index == 4 && hit.params.len() == 0
+
+    assert resolve(routes, Method.Patch, "/a/b", "", mut hit) == Found.WrongMethod { allow: "POST, DELETE, GET" }
+    assert resolve(routes, Method.Patch, "/dup", "", mut hit) == Found.WrongMethod { allow: "POST, GET, POST" }
+    assert resolve(routes, Method.Delete, "/h/fixed", "", mut hit) == Found.WrongMethod { allow: "GET, HEAD, PUT" }
+    assert resolve(routes, Method.Get, "/nope", "", mut hit) == Found.None
+}
+
+test "deferred route captures clear params on failure and preserve HEAD stand-in and shared-prefix order" {
+    let params: Vec<Param> = [Param { name: "stale", value: "yes" }]
+    let r = get_route("/api/{org}/{team}/{id}/meta")
+    assert !r.accepts("/api/acme/core/42/other", mut params)
+    assert params.len() == 0
+
+    params.push(Param { name: "stale", value: "yes" })
+    assert !r.accepts("/api/acme/../42/meta", mut params)
+    assert params.len() == 0
+
+    params.push(Param { name: "stale", value: "yes" })
+    assert !r.accepts("/api/acme/core/42", mut params)
+    assert params.len() == 0
+
+    params.push(Param { name: "stale", value: "yes" })
+    assert !r.accepts("/api/acme/core/42/meta/extra", mut params)
+    assert params.len() == 0
+
+    let braced = get_route("/raw/{a}{b}/{id}")
+    assert braced.accepts("/raw/{a}{b}/7", mut params)
+    assert params.len() == 1 && params[0].name == "id" && params[0].value == "7"
+    assert !braced.accepts("/raw/xy/7", mut params)
+    assert params.len() == 0
+
+    let routes: Vec<Endpoint> = Vec.new()
+    for i in 0..8 {
+        routes.push(get_route("/api/orgs/{org}/teams/{team}/items/{id}/view-$i"))
+    }
+    routes.push(get_route("/api/orgs/{org}/teams/{team}/items/{id}/meta"))
+    routes.push(post_route("/api/orgs/{org}/teams/{team}/items/{id}/meta"))
+
+    let hit = Hit { index: 0, params: Vec.new(), query: "" }
+    assert resolve(routes, Method.Get, "/api/orgs/acme/teams/core/items/%252F/meta", "k=1", mut hit) == Found.Some { index: 8 }
+    assert hit.index == 8 && hit.params.len() == 3 && hit.query == "k=1"
+    assert hit.params[0].name == "org" && hit.params[0].value == "acme"
+    assert hit.params[1].name == "team" && hit.params[1].value == "core"
+    assert hit.params[2].name == "id" && hit.params[2].value == "%252F"
+    assert (path_str(hit, "id") ?? "") == "%2F"
+
+    assert resolve(routes, Method.Delete, "/api/orgs/acme/teams/core/items/9/meta", "", mut hit) == Found.WrongMethod { allow: "GET, POST" }
+    assert resolve(routes, Method.Get, "/api/orgs/acme/teams/core/items/9/missing", "", mut hit) == Found.None
+
+    let head_routes: Vec<Endpoint> = [
+        get_route("/p/{first}/{second}"),
+        get_route("/p/{dup_a}/{dup_b}"),
+        route(Method.Head, "/p/{only_a}/special"),
+        get_route("/s/fixed"),
+        route(Method.Head, "/s/{slug}"),
+    ]
+    assert resolve(head_routes, Method.Head, "/p/one/two", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params.len() == 2 && hit.params[0].name == "first" && hit.params[0].value == "one"
+    assert hit.params[1].name == "second" && hit.params[1].value == "two"
+
+    assert resolve(head_routes, Method.Head, "/p/one/special", "", mut hit) == Found.Some { index: 2 }
+    assert hit.params.len() == 1 && hit.params[0].name == "only_a" && hit.params[0].value == "one"
+
+    assert resolve(head_routes, Method.Head, "/s/fixed", "", mut hit) == Found.Some { index: 4 }
+    assert hit.params.len() == 1 && hit.params[0].name == "slug" && hit.params[0].value == "fixed"
+
+    let static_head: Vec<Endpoint> = [get_route("/only-get")]
+    assert resolve(static_head, Method.Head, "/only-get", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params.len() == 0
+
+    let explicit_first: Vec<Endpoint> = [
+        route(Method.Head, "/e/{h}"),
+        get_route("/e/{g}"),
+    ]
+    assert resolve(explicit_first, Method.Head, "/e/v", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params.len() == 1 && hit.params[0].name == "h" && hit.params[0].value == "v"
+}
+
+priv layer FailOpenPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "open")
+    }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } { () }
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout: Option<u64>) -> u64 fails { std.sys.IoError } { 0 }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
+}
+
+test "serve_sharded_until sets stop and returns IoError when Reactor.open fails" {
+    provide { std.sys.Net.Live, FailOpenPoll, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let neg: std.os.Fd = std.os.from_raw(-1)
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let failed: bool = try {
+            let listeners: Vec<std.os.BorrowedFd> = Vec.with_capacity(2)
+            listeners.push(neg.borrow())
+            listeners.push(neg.borrow())
+            serve_sharded_until<NoopShardHandler>(
+                listeners,
+                stop,
+                10,
+                |_sid: u64| -> NoopShardHandler { NoopShardHandler {} },
+                |move _h: NoopShardHandler| -> () { () },
+            )?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        let _ = std.os.into_raw(move neg)
+        let stopped: bool = std.sync.Atomic.into_inner<bool>(move stop)
+        assert failed && stopped
+    }
+}
+
+test "ShardSupervisor records the first error, wakes registered reactors, and rejects late wakers" {
+    provide { std.sys.Poll.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r0: Reactor = Reactor.open(Config {}, 10, 4)?
+        let r1: Reactor = Reactor.open(Config {}, 11, 4)?
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let sup: ShardSupervisor = shard_supervisor_new(2)
+        let (reg0, reg1, cancelled, w0_err, w1_err): (bool, bool, bool, Option<std.sys.IoError>, Option<std.sys.IoError>) = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let (ok0, e0): (bool, Option<std.sys.IoError>) = match (try r0.waker()) {
+                .Ok(w0) => (shard_supervisor_register(sup, stop, tok, move w0), .None),
+                .Err(err) => (false, .Some(err)),
+            }
+            shard_supervisor_trip(sup, stop, tok, std.sys.io_of(std.os.EMFILE, "first"))
+            shard_supervisor_trip(sup, stop, tok, std.sys.io_of(std.os.EIO, "second"))
+            let (ok1, e1): (bool, Option<std.sys.IoError>) = match (try r1.waker()) {
+                .Ok(w1) => (shard_supervisor_register(sup, stop, tok, move w1), .None),
+                .Err(err) => (false, .Some(err)),
+            }
+            (ok0, ok1, std.tasks.CancelToken.is_cancelled(tok), e0, e1)
+        }
+        let first_err: Option<std.sys.IoError> = shard_supervisor_close(move sup)
+        let stopped: bool = std.sync.Atomic.into_inner<bool>(move stop)
+        r0.wait_until(0, .None)?
+        r1.wait_until(0, .None)?
+        let r0_woke: bool = r0.ready.len() == 1 && r0.ready[0].token.raw == std.sys.WAKE_TOKEN.raw
+        let r1_quiet: bool = r1.ready.len() == 0
+        std.sys.Poll.close(mut r0.poll)?
+        std.sys.Poll.close(mut r1.poll)?
+        assert w0_err is .None && w1_err is .None
+        assert reg0 && !reg1
+        assert stopped && cancelled && r0_woke && r1_quiet
+        assert first_err is .Some(err) && errno_of(err) == std.os.EMFILE && err.path == "first"
+    }
+}
+
+priv fn ref_accepts_path(pattern: str, path: str, fill_params: bool, mut params: Vec<Param>) -> bool {
+    if params.len() > 0 { params.clear() }
+    let pat_bytes: [u8] = pattern
+    let path_bytes: [u8] = path
+    if std.bytes.find_byte(pat_bytes, 0, pat_bytes.len, 123) == pat_bytes.len {
+        return std.bytes.eq(pat_bytes, path_bytes)
+    }
+    if fill_params && !accepts_template_bytes(pat_bytes, path_bytes, false, mut params) {
+        return false
+    }
+    accepts_template_bytes(pat_bytes, path_bytes, fill_params, mut params)
+}
+
+priv fn ref_resolve_table(routes: Vec<Endpoint>, method: Method, path: str, query: str, mut hit: Hit) -> Found {
+    let found: Option<u64> = .None
+    let allow: str = ""
+    let params: Vec<Param> = Vec.new()
+    for i in 0..routes.len() {
+        let r_method: Method = routes[i].method
+        if r_method.eq(method) {
+            if ref_accepts_path(routes[i].path, path, true, mut params) {
+                hit = Hit { index: i, params: move params, query: if query.len == 0 { "" } else { query.clone() } }
+                return Found.Some { index: i }
+            }
+        } else if found is .None && method is Method.Head && r_method is Method.Get {
+            if ref_accepts_path(routes[i].path, path, false, mut params) {
+                found = .Some(i)
+            }
+        }
+    }
+    if found is .Some(value) {
+        let _ = ref_accepts_path(routes[value].path, path, true, mut params)
+        hit = Hit { index: value, params: move params, query: if query.len == 0 { "" } else { query.clone() } }
+        return Found.Some { index: value }
+    }
+    for i in 0..routes.len() {
+        let r_method: Method = routes[i].method
+        if r_method.eq(method) || (method is Method.Head && r_method is Method.Get) { continue }
+        if ref_accepts_path(routes[i].path, path, false, mut params) {
+            if allow.len > 0 { allow.push(", ") }
+            allow.push(method_name(r_method))
+        }
+    }
+    if allow.len > 0 { Found.WrongMethod { allow } } else { Found.None }
+}
+
+priv fn assert_params_eq(got: Vec<Param>, want: Vec<Param>) {
+    assert got.len() == want.len()
+    for i in 0..got.len() {
+        assert got[i].name == want[i].name && got[i].value == want[i].value
+    }
+}
+
+priv fn assert_resolve_matches_ref(routes: Vec<Endpoint>, method: Method, path: str, query: str) {
+    let got_hit: Hit = Hit { index: 999, params: [Param { name: "stale", value: "v" }], query: "keep" }
+    let ref_hit: Hit = Hit { index: 999, params: [Param { name: "stale", value: "v" }], query: "keep" }
+    let got: Found = resolve(routes, method, path, query, mut got_hit)
+    let want: Found = ref_resolve_table(routes, method, path, query, mut ref_hit)
+    assert got == want
+    assert got_hit.index == ref_hit.index && got_hit.query == ref_hit.query
+    assert_params_eq(got_hit.params, ref_hit.params)
+}
+
+@overflow(wrap)
+priv fn route_fuzz_next(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+test "anchor-prefiltered resolve and accepts handle braces, boundaries, overflow params, and mutations" {
+    let empty_routes: Vec<Endpoint> = Vec.new()
+    assert_resolve_matches_ref(empty_routes, Method.Get, "/", "")
+    assert_resolve_matches_ref(empty_routes, Method.Head, "", "")
+
+    // Leading static route, empty route, root, and literal match of a `{id}` placeholder.
+    assert_resolve_matches_ref([get_route("")], Method.Get, "", "q=1")
+    assert_resolve_matches_ref([get_route("")], Method.Get, "/", "")
+    assert_resolve_matches_ref([get_route("/")], Method.Get, "/", "")
+    assert_resolve_matches_ref([get_route("/")], Method.Get, "//", "")
+    assert_resolve_matches_ref([get_route("/{id}")], Method.Get, "/{id}", "")
+    assert_resolve_matches_ref([get_route("/{id}")], Method.Get, "/", "")
+
+    let patterns: Vec<str> = [
+        "", "/", "//", "a", "a/b", "/a", "/a/", "/ab", "/ba",
+        "/{}", "/{", "/}", "/{a}{b}", "/a{b}c", "/a{b}", "/{a}b",
+        "/}a{b}", "/{a}b{", "/}a/{b}", "/{a}/b}", "/a}b", "/a{b", "/a}",
+        "/{a}", "{a}", "/{a}/", "{a}/b", "/{a}//{b}", "/pre{a}", "/{a}post",
+        "/{a}/{b}", "/x/{a}/y/{b}/z", "/api/v1/{a}/meta", "/api/v1/{a}/data",
+        "/raw/{a}{b}/{id}",
+    ]
+    let inputs: Vec<str> = [
+        "", "/", "//", "///", "a", "b", "a/b", "a/c", "/a", "/a/", "/b", "/ab", "/ba", "/aa",
+        "/{}", "/{", "/}", "/{a}{b}", "/xy", "/a{b}c", "/axc", "/a{b}", "/ax", "/{a}b", "/xb",
+        "/}a{b}", "/{a}b{", "/}a/7", "/7/b}", "/a}b", "/a}xb", "/a{b", "/a}", "/b}", "/ax}",
+        "/{a}", "/7", "/7/", "/7/8", "/7//8", "/pre7", "/pre", "/7post", "/post",
+        "/x/1/y/2/z", "/x/1/y/2/w", "/api/v1/o1/meta", "/api/v1/o1/data", "/api/v1/o1/beta",
+        "/raw/{a}{b}/9", "/raw/xy/9", "/.", "/..", "/...", "/foo.", "/foo ", "/%2e", "/%2e%2e",
+        "/%2f", "/%2F", "/%5c", "/%252F", "/%zz", "/a.b", "/.hidden", "/a+b", "/7/..", "/../7",
+        "/b", "7/b", "x",
+    ]
+    for pat in patterns {
+        let ep: Endpoint = get_route(pat)
+        for inp in inputs {
+            let got_p: Vec<Param> = [Param { name: "stale", value: "x" }]
+            let ref_p: Vec<Param> = [Param { name: "stale", value: "x" }]
+            let got_ok: bool = ep.accepts(inp, mut got_p)
+            let ref_ok: bool = ref_accepts_path(pat, inp, true, mut ref_p)
+            assert got_ok == ref_ok
+            assert_params_eq(got_p, ref_p)
+            if !got_ok { assert got_p.len() == 0 }
+        }
+    }
+
+    // Overflow past the 16-param inline span buffer (20 placeholders).
+    let deep_pat: str = ""
+    let deep_ok: str = ""
+    let deep_bad_seg: str = ""
+    let deep_bad_tail: str = ""
+    for i in 0..20 {
+        deep_pat.push("/{p$i}")
+        deep_ok.push("/v$i")
+        if i == 19 {
+            deep_bad_seg.push("/..")
+            deep_bad_tail.push("/v$i")
+        } else {
+            deep_bad_seg.push("/v$i")
+            deep_bad_tail.push("/v$i")
+        }
+    }
+    deep_pat.push("/end")
+    deep_ok.push("/end")
+    deep_bad_seg.push("/end")
+    deep_bad_tail.push("/nope")
+    let deep_routes: Vec<Endpoint> = [get_route(deep_pat), post_route(deep_pat)]
+    assert_resolve_matches_ref(deep_routes, Method.Get, deep_ok, "k=20")
+    assert_resolve_matches_ref(deep_routes, Method.Head, deep_ok, "")
+    assert_resolve_matches_ref(deep_routes, Method.Delete, deep_ok, "")
+    assert_resolve_matches_ref(deep_routes, Method.Get, deep_bad_seg, "")
+    assert_resolve_matches_ref(deep_routes, Method.Get, deep_bad_tail, "")
+    let deep_params: Vec<Param> = [Param { name: "stale", value: "1" }]
+    assert !deep_routes[0].accepts(deep_bad_seg, mut deep_params) && deep_params.len() == 0
+    assert deep_routes[0].accepts(deep_ok, mut deep_params) && deep_params.len() == 20
+    assert deep_params[19].name == "p19" && deep_params[19].value == "v19"
+
+    // Mutating `Endpoint.path` after construction stays accurate (no stale per-endpoint cache).
+    let mutable_routes: Vec<Endpoint> = [get_route("/before/{id}"), get_route("/stay")]
+    mutable_routes[0].path = "/after/{id}"
+    assert_resolve_matches_ref(mutable_routes, Method.Get, "/before/1", "")
+    assert_resolve_matches_ref(mutable_routes, Method.Get, "/after/1", "")
+
+    // All-same-method table (skips 405 scan) and single wrong-method route (1-slot 405 scan).
+    let all_get: Vec<Endpoint> = [get_route("/a"), get_route("/b/{x}/c"), get_route("/d")]
+    assert_resolve_matches_ref(all_get, Method.Get, "/missing", "")
+    assert_resolve_matches_ref(all_get, Method.Head, "/missing", "")
+    assert_resolve_matches_ref(all_get, Method.Post, "/b/9/c", "")
+
+    let one_post: Vec<Endpoint> = [get_route("/a"), post_route("/hash"), get_route("/c/{x}")]
+    assert_resolve_matches_ref(one_post, Method.Get, "/hash", "")
+    assert_resolve_matches_ref(one_post, Method.Get, "/nope/123", "")
+    assert_resolve_matches_ref(one_post, Method.Head, "/hash", "")
+}
+
+test "resolve matches linear reference across randomized overlapping route tables" {
+    let methods: Vec<Method> = [Method.Get, Method.Head, Method.Post, Method.Put, Method.Delete, Method.Patch]
+    let pat_segs: Vec<str> = [
+        "", "a", "b", "meta", "data", "view-1", "view-2",
+        "{x}", "{y}", "{id}", "{a}{b}", "a{b}", "{a}b", "}", "{", "{}",
+    ]
+    let req_segs: Vec<str> = [
+        "", "a", "b", "meta", "data", "view-1", "view-2",
+        "o7", "123", "{x}", "{a}{b}", "a{b}", "{a}b", "}", "{", "{}",
+        ".", "..", "a.", "a ", "%2f", "%252F", "%zz", "a.b",
+    ]
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15
+    for _ in 0..24 {
+        let count: u64 = 1 + (route_fuzz_next(mut rng) % 36)
+        let table: Vec<Endpoint> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let m: Method = methods[route_fuzz_next(mut rng) % methods.len()]
+            let depth: u64 = route_fuzz_next(mut rng) % 5
+            let p: str = ""
+            for s in 0..depth {
+                if s > 0 || (route_fuzz_next(mut rng) & 7) != 0 { p.push("/") }
+                p.push(pat_segs[route_fuzz_next(mut rng) % pat_segs.len()])
+            }
+            if (route_fuzz_next(mut rng) & 1) == 0 {
+                table.push(route(m, p))
+            } else {
+                table.push(Endpoint { method: m, path: p, summary: "", status: 200 })
+            }
+        }
+        for q_idx in 0..48 {
+            let m: Method = methods[route_fuzz_next(mut rng) % methods.len()]
+            let depth: u64 = route_fuzz_next(mut rng) % 5
+            let p: str = ""
+            for s in 0..depth {
+                if s > 0 || (route_fuzz_next(mut rng) & 7) != 0 { p.push("/") }
+                p.push(req_segs[route_fuzz_next(mut rng) % req_segs.len()])
+            }
+            let q: str = if (q_idx & 3) == 0 { "k=1" } else { "" }
+            assert_resolve_matches_ref(table, m, p, q)
+        }
+    }
+
+    // 120-route shared-prefix table parity across hits, HEAD fallback, 405, and 404.
+    let big: Vec<Endpoint> = [
+        get_route("/plaintext"),
+        get_route("/json"),
+        get_route("/echo-id"),
+        get_route("/headers"),
+        post_route("/hash"),
+        get_route("/4k.txt"),
+        get_route("/1m.txt"),
+    ]
+    for i in 0..112 {
+        let p: str = if i % 2 == 0 { "/catalog/$i" } else { "/api/v1/orgs/{org}/teams/{team}/items/{id}/view-$i" }
+        big.push(get_route(p))
+    }
+    big.push(get_route("/api/v1/orgs/{org}/teams/{team}/items/{id}/meta"))
+    for path in [
+        "/plaintext", "/hash", "/catalog/0", "/catalog/110", "/catalog/111",
+        "/api/v1/orgs/o1/teams/t2/items/3/view-1",
+        "/api/v1/orgs/o1/teams/t2/items/3/view-111",
+        "/api/v1/orgs/o1/teams/t2/items/3/meta",
+        "/api/v1/orgs/o1/teams/../items/3/meta",
+        "/api/v1/orgs/o1/teams/t2/items/%252F/meta",
+        "/nope/123", "/nope/111", "/nope/meta",
+    ] {
+        for m in [Method.Get, Method.Head, Method.Post, Method.Delete] {
+            assert_resolve_matches_ref(big, m, path, "")
+        }
+    }
+}
+
+test "Response inherent constructors and builders chain, sanitize, and serialize" {
+    let empty_date: [u8] = []
+
+    // Literal and interpolated `str` arguments work without `move`; locals transfer with `move`.
+    let chained: Response = Response.ok("hi").with_added_header("X-A", "1").with_added_header("X-B", "2")
+    assert chained.status == 200
+    assert chained.content_type == "text/plain"
+    assert chained.headers == "X-A: 1\r\nX-B: 2\r\n"
+    assert chained.body == Body.Text("hi")
+    let chained_tx = std.bytes.Bytes.new()
+    write_response(mut chained_tx, move chained, empty_date, false, BodyMode.Full)
+    assert text_of(chained_tx) == "HTTP/1.1 200 OK\r\nX-A: 1\r\nX-B: 2\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi"
+
+    let tag: str = "world"
+    let greeted: Response = Response.text(200, "hello $tag").with_added_header("X-Service", "hello")
+    assert greeted.status == 200
+    assert greeted.content_type == "text/plain"
+    assert greeted.headers == "X-Service: hello\r\n"
+    assert greeted.body == Body.Text("hello world")
+
+    let owned: str = "created"
+    let from_owned: Response = Response.text(201, move owned)
+    assert from_owned.status == 201 && from_owned.body == Body.Text("created")
+
+    let json_resp: Response = Response.json(201, Task { id: 1, text: "ship" })
+    assert json_resp.status == 201
+    assert json_resp.content_type == "application/json"
+    assert json_resp.body == Body.Text("{\"id\":1,\"text\":\"ship\"}")
+    let json_tx = std.bytes.Bytes.new()
+    write_response(mut json_tx, move json_resp, empty_date, false, BodyMode.Full)
+    assert text_of(json_tx) == "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n{\"id\":1,\"text\":\"ship\"}"
+
+    let missing: Response = Response.status(404)
+    assert missing.status == 404
+    assert missing.content_type == "text/plain"
+    assert missing.headers == ""
+    assert missing.body == Body.Text("Not Found\n")
+
+    for mode in [BodyMode.Full, BodyMode.HeadOnly] {
+        let nc: Response = Response.no_content()
+        assert nc.status == 204 && nc.content_type == "" && nc.headers == "" && nc.body == Body.Empty
+        let nc_tx = std.bytes.Bytes.new()
+        write_response(mut nc_tx, move nc, empty_date, false, mode)
+        assert text_of(nc_tx) == "HTTP/1.1 204 No Content\r\n\r\n"
+    }
+
+    let wrong: Response = Response.wrong_method("GET, POST")
+    assert wrong.status == 405
+    assert wrong.headers == "Allow: GET, POST\r\n"
+    assert wrong.body == Body.Text("Method Not Allowed\n")
+    let wrong_tx = std.bytes.Bytes.new()
+    write_response(mut wrong_tx, move wrong, empty_date, false, BodyMode.Full)
+    assert text_of(wrong_tx) == "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, POST\r\nContent-Type: text/plain\r\nContent-Length: 19\r\n\r\nMethod Not Allowed\n"
+
+    // Invalid header names/values (CRLF, LF, NUL, colon, space, empty) are ignored mid-chain.
+    let guarded: Response = Response.ok("ok")
+        .with_added_header("X-Keep", "yes")
+        .with_added_header("X-Bad", "a\r\nSet-Cookie: s=1")
+        .with_added_header("X-Bad", "a\nb")
+        .with_added_header("X-Bad", "a\0b")
+        .with_added_header("X-Bad\r\nY", "1")
+        .with_added_header("Set-Cookie: a=1", "x")
+        .with_added_header("Bad Name", "x")
+        .with_added_header("", "x")
+        .with_added_header("X-Also", "2")
+    assert guarded.headers == "X-Keep: yes\r\nX-Also: 2\r\n"
+
+    // `with_content_type` updates on valid field values and ignores empty or control-byte values.
+    let html: Response = Response.text(200, "<b>hi</b>")
+        .with_content_type("text/html; charset=utf-8")
+        .with_content_type("text/plain\r\nX-Evil: 1")
+        .with_content_type("text/plain\nX-Evil: 1")
+        .with_content_type("text/plain\0")
+        .with_content_type("")
+    let html_with_hdr: Response = html.with_added_header("X-A", "1")
+    assert html_with_hdr.content_type == "text/html; charset=utf-8"
+    let html_tx = std.bytes.Bytes.new()
+    write_response(mut html_tx, move html_with_hdr, empty_date, false, BodyMode.Full)
+    assert text_of(html_tx) == "HTTP/1.1 200 OK\r\nX-A: 1\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 9\r\n\r\n<b>hi</b>"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_response_body_no_alloc() -> u64 {
+    let e: Response = Response.empty(204)
+    let nc: Response = Response.no_content()
+    let ok: Response = Response.ok("hello world, longer than twenty-three bytes")
+    e.body.len() + nc.body.len() + ok.body.len() + ok.body.as_bytes().len()
+}
+
+priv fn count_substr_routes(haystack: str, needle: str) -> u64 {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len() == 0 || nb.len() > hb.len() { return 0 }
+    let count: u64 = 0
+    for i in 0..=hb.len() - nb.len() {
+        if std.bytes.eq(hb[i..i + nb.len()], nb) { count += 1 }
+    }
+    count
+}
+
+test "Body variants, Response.empty, Response.bytes, and HeadOnly serialize exact bytes" {
+    let empty_date: [u8] = []
+    assert Body.Empty.len() == 0 && Body.Empty.is_empty() && Body.Empty.as_bytes().len() == 0
+
+    let short_b: Body = Body.Text("hi")
+    assert short_b.len() == 2 && !short_b.is_empty() && std.bytes.eq(short_b.as_bytes(), b"hi")
+
+    let long_lit: str = "hello world, longer than twenty-three bytes"
+    let long_b: Body = Body.Text("hello world, longer than twenty-three bytes")
+    assert long_b.len() == long_lit.len() && !long_b.is_empty() && std.bytes.eq(long_b.as_bytes(), long_lit)
+
+    let empty_304: Response = Response.empty(304)
+    assert empty_304.status == 304 && empty_304.content_type == "" && empty_304.headers == "" && empty_304.body == Body.Empty
+    let empty_200_tx = std.bytes.Bytes.new()
+    write_response(mut empty_200_tx, Response.empty(200), empty_date, false, BodyMode.Full)
+    assert text_of(empty_200_tx) == "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+
+    let raw: Vec<u8> = [0xffu8, 0x00u8, 0xfeu8]
+    let bin: Response = Response.bytes(200, move raw)
+    assert bin.status == 200 && bin.content_type == "application/octet-stream" && bin.headers == ""
+    assert bin.body.len() == 3 && !bin.body.is_empty() && std.bytes.eq(bin.body.as_bytes(), b"\xff\x00\xfe")
+
+    let full_tx = std.bytes.Bytes.new()
+    write_response(mut full_tx, move bin, empty_date, false, BodyMode.Full)
+    let want_head: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\n\r\n"
+    let want_full = std.bytes.Bytes.new()
+    want_full.push_str(want_head)
+    want_full.push_byte(0xffu8)
+    want_full.push_byte(0x00u8)
+    want_full.push_byte(0xfeu8)
+    assert std.bytes.eq(full_tx.view_of(), want_full.view_of())
+
+    let raw_head: Vec<u8> = [0xffu8, 0x00u8, 0xfeu8]
+    let head_tx = std.bytes.Bytes.new()
+    write_response(mut head_tx, Response.bytes(200, move raw_head), empty_date, false, BodyMode.HeadOnly)
+    assert text_of(head_tx) == want_head
+
+    assert check_response_body_no_alloc() == long_lit.len() * 2
+}
+
+test "write_response omits synthesized Content-Type for Response.empty and preserves explicit or empty-text types" {
+    let empty_date: [u8] = []
+    for mode in [BodyMode.Full, BodyMode.HeadOnly] {
+        for (status, line) in [
+            (200u16, "HTTP/1.1 200 OK"),
+            (202, "HTTP/1.1 202 Accepted"),
+            (403, "HTTP/1.1 403 Forbidden"),
+            (405, "HTTP/1.1 405 Method Not Allowed"),
+        ] {
+            let tx = std.bytes.Bytes.new()
+            write_response(mut tx, Response.empty(status), empty_date, false, mode)
+            let wire = text_of(tx)
+            assert wire == "$line\r\nContent-Length: 0\r\n\r\n"
+            assert !std.text.lower(wire).contains("content-type:")
+        }
+
+        let tx_204 = std.bytes.Bytes.new()
+        write_response(mut tx_204, Response.empty(204), empty_date, false, mode)
+        assert text_of(tx_204) == "HTTP/1.1 204 No Content\r\n\r\n"
+
+        let tx_304 = std.bytes.Bytes.new()
+        write_response(mut tx_304, Response.empty(304), empty_date, false, mode)
+        assert text_of(tx_304) == "HTTP/1.1 304 Not Modified\r\n\r\n"
+
+        let tx_205 = std.bytes.Bytes.new()
+        write_response(mut tx_205, Response.empty(205), empty_date, false, mode)
+        assert text_of(tx_205) == "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"
+
+        // Bodyless statuses with non-Empty bodies and empty or invalid Content-Type never synthesize a default.
+        for bad_ct in ["", "bad\r\nX-Evil: 1"] {
+            let tx_204_text = std.bytes.Bytes.new()
+            write_response(
+                mut tx_204_text,
+                Response { status: 204, content_type: bad_ct.clone(), headers: "", body: .Text("secret") },
+                empty_date,
+                false,
+                mode,
+            )
+            assert text_of(tx_204_text) == "HTTP/1.1 204 No Content\r\n\r\n"
+
+            let tx_205_text = std.bytes.Bytes.new()
+            write_response(
+                mut tx_205_text,
+                Response { status: 205, content_type: bad_ct.clone(), headers: "", body: .Text("secret") },
+                empty_date,
+                false,
+                mode,
+            )
+            assert text_of(tx_205_text) == "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"
+        }
+
+        let tx_explicit = std.bytes.Bytes.new()
+        write_response(mut tx_explicit, Response.empty(202).with_content_type("application/json"), empty_date, false, mode)
+        assert text_of(tx_explicit) == "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n"
+
+        let tx_mixed_ct = std.bytes.Bytes.new()
+        write_response(mut tx_mixed_ct, Response.empty(202).with_header("content-type", "application/json"), empty_date, false, mode)
+        assert text_of(tx_mixed_ct) == "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n"
+
+        let tx_bad_ct = std.bytes.Bytes.new()
+        write_response(
+            mut tx_bad_ct,
+            Response { status: 200, content_type: "bad\r\nX-Evil: 1", headers: "", body: .Empty },
+            empty_date,
+            false,
+            mode,
+        )
+        assert text_of(tx_bad_ct) == "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+
+        let tx_empty_text = std.bytes.Bytes.new()
+        write_response(
+            mut tx_empty_text,
+            Response { status: 200, content_type: "", headers: "", body: .Text("") },
+            empty_date,
+            false,
+            mode,
+        )
+        assert text_of(tx_empty_text) == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
+
+        let tx_text_helper = std.bytes.Bytes.new()
+        write_response(mut tx_text_helper, Response.text(200, ""), empty_date, false, mode)
+        assert text_of(tx_text_helper) == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n"
+
+        let tx_bytes_helper = std.bytes.Bytes.new()
+        write_response(mut tx_bytes_helper, Response.bytes(200, []), empty_date, false, mode)
+        assert text_of(tx_bytes_helper) == "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n"
+    }
+
+    // HEAD control with a non-empty Body.Text and empty content_type keeps the synthesized default and declared Content-Length.
+    let tx_head_text = std.bytes.Bytes.new()
+    write_response(
+        mut tx_head_text,
+        Response { status: 200, content_type: "", headers: "", body: .Text("hi") },
+        empty_date,
+        false,
+        BodyMode.HeadOnly,
+    )
+    assert text_of(tx_head_text) == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\n"
+}
+
+test "Response.with_header replaces case-insensitively, deduplicates Content-Type, and keeps invalid inputs inert" {
+    let empty_date: [u8] = []
+    let r: Response = Response.ok("ok")
+        .with_added_header("X-Keep", "1")
+        .with_added_header("X-Tag", "a")
+        .with_added_header("x-tag", "b")
+        .with_added_header("X-Other", "2")
+        .with_header("X-TAG", "c")
+    assert r.headers == "X-Keep: 1\r\nX-Other: 2\r\nX-TAG: c\r\n"
+
+    // Invalid names/values leave existing headers intact.
+    let kept: Response = r
+        .with_header("X-Tag", "bad\r\nInjected: 1")
+        .with_header("X-Tag", "bad\nline")
+        .with_header("X-Tag", "bad\0nul")
+        .with_header("Bad Name", "x")
+        .with_header("X-Tag:", "x")
+        .with_header("", "x")
+    assert kept.headers == "X-Keep: 1\r\nX-Other: 2\r\nX-TAG: c\r\n"
+
+    // Content-Type replacement updates content_type, strips prior raw lines, and ignores empty value.
+    let ct: Response = Response { status: 200, content_type: "text/plain", headers: "X-A: 1\r\ncontent-type: text/old\r\n", body: Body.Text("ok") }
+        .with_header("Content-Type", "application/json")
+        .with_header("CONTENT-TYPE", "")
+        .with_header("Content-Type", "text/html\r\nX-Evil: 1")
+    assert ct.content_type == "application/json" && ct.headers == "X-A: 1\r\n"
+    let ct_tx = std.bytes.Bytes.new()
+    write_response(mut ct_tx, move ct, empty_date, false, BodyMode.Full)
+    let ct_wire: str = text_of(ct_tx)
+    assert count_substr_routes(std.text.lower(ct_wire), "content-type:") == 1
+    assert ct_wire.contains("Content-Type: application/json\r\n")
+
+    // Response.with_added_header routes Content-Type to content_type without duplicating on the wire,
+    // while still appending repeated Set-Cookie headers.
+    let cookies: Response = Response.ok("ok")
+        .with_added_header("content-type", "text/csv")
+        .with_added_header("Set-Cookie", "a=1")
+        .with_added_header("Set-Cookie", "b=2")
+    assert cookies.content_type == "text/csv"
+    assert cookies.headers == "Set-Cookie: a=1\r\nSet-Cookie: b=2\r\n"
+    let cookies_tx = std.bytes.Bytes.new()
+    write_response(mut cookies_tx, move cookies, empty_date, false, BodyMode.Full)
+    let cookies_wire: str = text_of(cookies_tx)
+    assert count_substr_routes(std.text.lower(cookies_wire), "content-type:") == 1
+    assert count_substr_routes(cookies_wire, "Set-Cookie:") == 2
+
+    // Raw Content-Type lines in Response.headers are stripped on the wire so only one is emitted.
+    let raw_ct: Response = Response { status: 200, content_type: "text/plain", headers: "Content-Type: text/evil\r\nX-Ok: 1\r\n", body: Body.Text("ok") }
+    let raw_ct_tx = std.bytes.Bytes.new()
+    write_response(mut raw_ct_tx, move raw_ct, empty_date, false, BodyMode.Full)
+    let raw_ct_wire: str = text_of(raw_ct_tx)
+    assert count_substr_routes(std.text.lower(raw_ct_wire), "content-type:") == 1
+    assert raw_ct_wire.contains("Content-Type: text/plain\r\n") && raw_ct_wire.contains("X-Ok: 1\r\n")
+}

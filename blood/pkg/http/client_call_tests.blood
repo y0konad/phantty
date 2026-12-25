@@ -1,0 +1,397 @@
+/// Pure `needs {}` tests for [[Call]], [[Call.FromClient]], [[Call.Loopback]], and [[With]].
+namespace http
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct CallTestItem {
+    id: u64,
+    title: str,
+}
+
+@derive(Copy)
+priv struct CallTestAppState {
+    route_builds: u64 = 0u64,
+    hits: u64 = 0u64,
+}
+
+priv service CallTestAppCtrl {
+    fn route_builds() -> u64;
+    fn hits() -> u64;
+}
+
+priv layer CallTestApp: App, CallTestAppCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<CallTestAppState>> =
+        std.sync.Shared.new_mutex<CallTestAppState>(CallTestAppState {})
+
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        std.sync.Shared.with_mutex<CallTestAppState, ()>(state, |mut st: CallTestAppState| {
+            st.route_builds += 1u64
+        })
+        b.add(Method.Get, "/items/{id}", 1u32)?
+        b.add(Method.Post, "/items", 2u32)?
+        b.add(Method.Post, "/bin", 3u32)?
+        b.add(Method.Get, "/cookies", 4u32)?
+        b.add(Method.Get, "/empty", 5u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        std.sync.Shared.with_mutex<CallTestAppState, ()>(state, |mut st: CallTestAppState| {
+            st.hits += 1u64
+        })
+        if unmatched_response(req) is .Some(res) {
+            return res
+        }
+        match req.route_id() {
+            1u32 => {
+                let id_str: str = req.param(0u64) ?? "0"
+                let id: u64 = try { std.text.parse_u64(id_str)? } catch { err => {
+                    let _ = err
+                    0u64
+                } }
+                let w: With<CallTestItem> = With.ok(CallTestItem { id, title: "widget" })
+                    .with_header("ETag", "\"v1\"")
+                    .with_header("Cache-Control", "max-age=60")
+                try {
+                    With.into_response_json(move w)?
+                } catch {
+                    err => {
+                        let _ = err
+                        Response.status(500u16)
+                    },
+                }
+            },
+            2u32 => {
+                let ct: str = req.header("Content-Type") ?? ""
+                if !ct.starts_with("application/json") {
+                    return Response.status(415u16)
+                }
+                let item: CallTestItem = try {
+                    req.json<CallTestItem>()?
+                } catch {
+                    Answered { answer } => return answer,
+                }
+                Response.json(201u16, item).with_added_header("Location", "/items/99")
+            },
+            3u32 => {
+                let raw: [u8] = req.body_bytes()
+                let out: Vec<u8> = []
+                out.push_bytes(raw)
+                Response.bytes(200u16, move out)
+            },
+            4u32 => {
+                Response.status(303u16)
+                    .with_added_header("Location", "/app")
+                    .with_added_header("Set-Cookie", "sid=abc; HttpOnly; Path=/")
+                    .with_added_header("Set-Cookie", "csrf=xyz; Path=/")
+            },
+            5u32 => Response.no_content(),
+            _ => Response.status(404u16),
+        }
+    }
+
+    fn route_builds() -> u64 {
+        std.sync.Shared.with_mutex<CallTestAppState, u64>(state, |mut st: CallTestAppState| -> u64 {
+            st.route_builds
+        })
+    }
+
+    fn hits() -> u64 {
+        std.sync.Shared.with_mutex<CallTestAppState, u64>(state, |mut st: CallTestAppState| -> u64 {
+            st.hits
+        })
+    }
+}
+
+priv layer CallTestConflictApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/dup", 1u32)?
+        b.add(Method.Get, "/dup", 2u32)?
+    }
+
+    fn handle(mut _req: Request) -> Response {
+        Response.status(200u16)
+    }
+}
+
+test "Call.Loopback routes typed JSON, With headers, HEAD, cookies, 204, 404/405, and caches router" {
+    provide { CallTestApp, http.Call.Loopback } {
+        let r1: ClientResponse = Call.execute(ClientRequest.get("https://local.test/items/42"))?
+        let w1: With<CallTestItem> = With.from_client_json<CallTestItem>(move r1)?
+        assert w1.status == 200u16
+        assert w1.body == CallTestItem { id: 42u64, title: "widget" }
+        assert w1.header("etag") == .Some("\"v1\"")
+        assert w1.header("cache-control") == .Some("max-age=60")
+
+        // Automatic HEAD keeps status/headers with empty body.
+        let r_head: ClientResponse = Call.execute(ClientRequest.head("http://local.test/items/42"))?
+        assert r_head.status == 200u16
+        assert r_head.body.len() == 0u64
+        assert r_head.header("etag") == .Some("\"v1\"")
+
+        // POST JSON implies application/json Content-Type.
+        let post_req: ClientRequest = ClientRequest.post("http://local.test/items")
+            .with_json(CallTestItem { id: 99u64, title: "created" })
+        let r_post: ClientResponse = Call.execute(post_req)?
+        assert r_post.status == 201u16
+        assert r_post.header("location") == .Some("/items/99")
+        assert r_post.json<CallTestItem>()? == CallTestItem { id: 99u64, title: "created" }
+
+        // Binary payload with invalid UTF-8 bytes round-trips verbatim.
+        let payload: Vec<u8> = [0x00u8, 0xffu8, 0x80u8, 0x7fu8, 0x42u8]
+        let r_bin: ClientResponse = Call.execute(
+            ClientRequest.post("http://local.test/bin").with_bytes_body(move payload)
+        )?
+        assert r_bin.status == 200u16
+        assert r_bin.body == [0x00u8, 0xffu8, 0x80u8, 0x7fu8, 0x42u8]
+
+        // Repeated Set-Cookie headers stay distinct.
+        let r_ck: ClientResponse = Call.execute(ClientRequest.get("http://local.test/cookies"))?
+        assert r_ck.status == 303u16
+        let cookies: Vec<str> = r_ck.headers.get_all("set-cookie")
+        assert cookies.len() == 2u64
+        assert cookies[0u64] == "sid=abc; HttpOnly; Path=/"
+        assert cookies[1u64] == "csrf=xyz; Path=/"
+
+        // 204, 404, and 405 pass through real routing.
+        assert Call.execute(ClientRequest.get("http://local.test/empty"))?.status == 204u16
+        assert Call.execute(ClientRequest.get("http://local.test/missing"))?.status == 404u16
+        let r_405: ClientResponse = Call.execute(ClientRequest.delete("http://local.test/items/1"))?
+        assert r_405.status == 405u16
+        assert r_405.header("allow") is .Some(_)
+
+        // Router compiled once across all 8 requests.
+        assert CallTestAppCtrl.route_builds() == 1u64
+        assert CallTestAppCtrl.hits() == 8u64
+    }
+}
+
+test "Call.Loopback supports chunked open/read_body, max_response_bytes, invalid URLs, and route conflicts" {
+    provide { CallTestApp, http.Call.Loopback } {
+        let opened: OpenedResponse = Call.open(ClientRequest.get("http://local.test/items/7"))?
+        let (status, _hdrs, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+        defer Call.close_body_quiet(move body)
+        assert status == 200u16
+        let collected: Vec<u8> = []
+        loop {
+            let chunk: ClientBodyChunk = Call.read_body(mut body, 5u64)?
+            collected.push_bytes(chunk.data.view_of())
+            if chunk.done { break }
+        }
+        assert std.text.from_utf8_slice(collected.view_of())?.contains("\"widget\"")
+
+        let too_big: bool = try {
+            let _ = Call.execute(ClientRequest.get("http://local.test/items/7").with_max_response_bytes(4u64))?
+            false
+        } catch {
+            err => match err {
+                ClientError.Response { kind: ResponseError.BodyTooLarge { .. }, .. } => true,
+                _ => false,
+            },
+        }
+        assert too_big
+
+        let bad_url: bool = try {
+            let _ = Call.execute(ClientRequest.get("not-a-url"))?
+            false
+        } catch {
+            err => match err {
+                ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. } => true,
+                _ => false,
+            },
+        }
+        assert bad_url
+    }
+
+    provide { CallTestConflictApp, http.Call.Loopback } {
+        let conflict: bool = try {
+            let _ = Call.execute(ClientRequest.get("http://local.test/dup"))?
+            false
+        } catch {
+            err => match err {
+                ClientError.Request { kind: RequestError.Transport { detail }, .. } =>
+                    detail.contains("route conflict"),
+                _ => false,
+            },
+        }
+        assert conflict
+    }
+}
+
+test "Call.FromClient bridges shareable Client.Stub to non-shareable Call and With builders validate" {
+    let stub_cfg: ClientStubConfig = ClientStubConfig.empty()
+    provide { Client.Stub(move stub_cfg), http.Call.FromClient } {
+        ClientStubCtrl.on_get("/ping", 200u16, "pong")
+        let res: ClientResponse = Call.execute(ClientRequest.get("https://api.example.test/ping"))?
+        let w: With<str> = With.from_client_text(move res)?
+        assert w.status == 200u16
+        assert w.body == "pong"
+    }
+
+    let created: With<str> = With.created("hi")
+        .with_header("X-A", "1")
+        .with_header("X-A", "2")
+        .with_added_header("Set-Cookie", "a=1")
+        .with_added_header("Set-Cookie", "b=2")
+    assert created.status == 201u16
+    assert created.header("x-a") == .Some("2")
+    assert created.headers.get_all("set-cookie").len() == 2u64
+    let resp: Response = With.into_response_text(move created)?
+    assert resp.status == 201u16
+    assert resp.header("x-a") == .Some("2")
+
+    // Invalid obs-text header cannot be silently dropped when converting into Response.
+    let bad_hdr: With<str> = With.ok("x").with_header_bytes("X-Raw", [0x80u8])
+    let rejected: bool = try {
+        let _ = With.into_response_text(move bad_hdr)?
+        false
+    } catch {
+        err => match err {
+            InvalidHeader.BadValueByte { .. } => true,
+            _ => false,
+        },
+    }
+    assert rejected
+
+    // Empty and bytes helpers.
+    let empty_resp: Response = With.into_response_empty(With.ok(()).with_status(304u16).with_header("ETag", "\"e\""))?
+    assert empty_resp.status == 304u16
+    assert empty_resp.header("etag") == .Some("\"e\"")
+}
+
+test "Call.Loopback enforces fetch_valid_host, max_response_bytes zero, forbidden TRACE, and handle isolation" {
+    provide { CallTestApp, http.Call.Loopback } {
+        // Non-canonical IPv4 and malformed DNS names fail with InvalidUrl, matching ClientFetch.
+        for bad in ["http://0177.0.0.1/", "http://0x7f000001/", "http://127.1/", "http://-bad.test/", "http://a..b/"] {
+            let rejected: bool = try {
+                let _ = Call.execute(ClientRequest.get(bad))?
+                false
+            } catch {
+                err => match err {
+                    ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. } => true,
+                    _ => false,
+                },
+            }
+            assert rejected
+        }
+
+        // max_response_bytes == 0 accepts empty responses and rejects non-empty responses.
+        assert Call.execute(ClientRequest.get("http://local.test/empty").with_max_response_bytes(0u64))?.status == 204u16
+        let zero_reject: bool = try {
+            let _ = Call.execute(ClientRequest.get("http://local.test/items/1").with_max_response_bytes(0u64))?
+            false
+        } catch {
+            err => match err {
+                ClientError.Response { kind: ResponseError.BodyTooLarge { .. }, .. } => true,
+                _ => false,
+            },
+        }
+        assert zero_reject
+
+        // Limits above MAX_REPLY_BODY are accepted without overflow or spurious rejection.
+        assert Call.execute(ClientRequest.get("http://local.test/items/1").with_max_response_bytes(std.u64.MAX))?.status == 200u16
+
+        // Forbidden TRACE with body is rejected.
+        let trace_bad: ClientRequest = ClientRequest.new(Method.Trace, "http://local.test/items/1")
+            .with_text_body("nope")
+        let trace_reject: bool = try {
+            let _ = Call.execute(trace_bad)?
+            false
+        } catch {
+            err => match err {
+                ClientError.Request { kind: RequestError.InvalidUrl { .. }, .. } => true,
+                _ => false,
+            },
+        }
+        assert trace_reject
+
+        // Cross-provider BodyHandle is rejected cleanly without touching inner state.
+        let foreign_cap: BodyMintCap = next_client_issuer()
+        let foreign: BodyHandle = BodyHandle.mint(foreign_cap, 0u32, 1u32)
+        let foreign_reject: bool = try {
+            let _ = Call.read_body(mut foreign, 16u64)?
+            false
+        } catch {
+            err => match err {
+                ClientError.Request { kind: RequestError.BodyRead { .. }, .. } => true,
+                _ => false,
+            },
+        }
+        assert foreign_reject
+        let _ = BodyHandle.unpack(foreign_cap, move foreign)
+    }
+}
+
+test "With strips forbidden framing headers, preserves repeated Set-Cookie, and converts bytes" {
+    let raw_bytes: Vec<u8> = [1u8, 2u8, 3u8]
+    let w: With<Vec<u8>> = With.new<Vec<u8>>(200u16, move raw_bytes)
+        .with_header_bytes("X-Bin", b"first")
+        .with_header_bytes("X-Bin", b"second")
+        .with_added_header_bytes("X-List", b"a")
+        .with_added_header_bytes("X-List", b"b")
+        .with_added_header("Set-Cookie", "s1=1")
+        .with_added_header("Set-Cookie", "s2=2")
+        .with_header("Content-Length", "999")
+        .with_header("Transfer-Encoding", "chunked")
+        .with_header("Connection", "close")
+        .with_header("Upgrade", "websocket")
+        .with_header("Trailer", "X-Sig")
+        .with_header("Content-Type", "image/png")
+    assert w.header("x-bin") == .Some("second")
+    assert w.headers.get_all("x-list").len() == 2u64
+    let resp: Response = With.into_response_bytes(move w)?
+    assert resp.header("content-type") == .Some("image/png")
+    assert resp.header("content-length") is .None
+    assert resp.header("transfer-encoding") is .None
+    assert resp.header("connection") is .None
+    assert resp.header("upgrade") is .None
+    assert resp.header("trailer") is .None
+    assert resp.headers.contains("Set-Cookie: s1=1\r\n")
+    assert resp.headers.contains("Set-Cookie: s2=2\r\n")
+
+    let wb: With<Vec<u8>> = With.from_client_bytes(ClientResponse {
+        status: 206u16,
+        headers: ClientHeaders.new(),
+        body: [9u8, 8u8],
+    })
+    assert wb.status == 206u16
+    assert With.into_body(move wb) == [9u8, 8u8]
+}
+
+test "With header builder defers first InvalidHeader, clears headers, and fails on conversion" {
+    let w: With<str> = With.ok("x")
+        .with_header("X-Good", "1")
+        .with_header("X-Bad\r\n", "2")
+        .with_header("X-After", "3")
+    assert w.header("X-Good") == .None
+    assert w.header("X-After") == .None
+    assert w.headers.entries().len() == 0u64
+    let first_rejected: bool = try {
+        let _ = With.into_parts(move w)?
+        false
+    } catch {
+        err => match err {
+            InvalidHeader.BadNameByte { .. } => true,
+            _ => false,
+        },
+    }
+    assert first_rejected
+
+    let w_second: With<str> = With.ok("x")
+        .with_header("", "1")
+        .with_added_header("X-V", "a\nb")
+    let second_rejected: bool = try {
+        let _ = With.into_response_text(move w_second)?
+        false
+    } catch {
+        err => match err {
+            InvalidHeader.EmptyName => true,
+            _ => false,
+        },
+    }
+    assert second_rejected
+
+    let resp: Response = http.internal.with_text(move With.ok("x").with_header("", "1"))
+    assert resp.status == 500u16
+    assert resp.content_type == "application/problem+json"
+
+    assert http.status_of(InvalidHeader.EmptyName) == 500u16
+}

@@ -1,0 +1,248 @@
+namespace http
+
+priv fn h2_drop_headers(port: u16, path: str) -> Vec<H2Field> {
+    [
+        H2Field.new(":method", "POST"),
+        H2Field.new(":scheme", "http"),
+        H2Field.new(":authority", "127.0.0.1:${port}"),
+        H2Field.new(":path", path),
+        H2Field.new("content-type", "application/grpc+proto"),
+        H2Field.new("te", "trailers"),
+    ]
+}
+
+priv fn h2_drop_data_bytes(view: [u8], id: u32) -> u64 {
+    let total: u64 = 0
+    let at: u64 = 0
+    while at + 9 <= view.len() {
+        let len: u64 = (view[at].to_u64() << 16)
+            | (view[at + 1].to_u64() << 8)
+            | view[at + 2].to_u64()
+        let end: u64 = at + 9 + len
+        assert end <= view.len()
+        let kind: u8 = view[at + 3]
+        let sid: u32 = ((view[at + 5].to_u32() << 24)
+            | (view[at + 6].to_u32() << 16)
+            | (view[at + 7].to_u32() << 8)
+            | view[at + 8].to_u32()) & 0x7fff_ffff
+        if kind == 0u8 && sid == id { total += len }
+        at = end
+    }
+    assert at == view.len()
+    total
+}
+
+priv fn h2_drop_without_data(view: [u8], id: u32) -> std.bytes.Bytes {
+    let kept = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at + 9 <= view.len() {
+        let len: u64 = (view[at].to_u64() << 16)
+            | (view[at + 1].to_u64() << 8)
+            | view[at + 2].to_u64()
+        let end: u64 = at + 9 + len
+        assert end <= view.len()
+        let kind: u8 = view[at + 3]
+        let sid: u32 = ((view[at + 5].to_u32() << 24)
+            | (view[at + 6].to_u32() << 16)
+            | (view[at + 7].to_u32() << 8)
+            | view[at + 8].to_u32()) & 0x7fff_ffff
+        if !(kind == 0u8 && sid == id) { kept.push_bytes(view[at..end]) }
+        at = end
+    }
+    assert at == view.len()
+    kept
+}
+
+priv fn h2_drop_stream_index(sock: http.H2Socket, id: u32) -> u64 {
+    for i in 0..sock.conn.streams.len() {
+        if sock.conn.streams[i].id == id { return i }
+    }
+    assert false
+    0
+}
+
+test "HTTP/2 socket drop_queued_data refunds repeated full-window cancellations for siblings" {
+    provide { LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+        let url = http.parse_url("http://127.0.0.1:${port}/drop")?
+        let roots = tls.TrustStore.new()
+        let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+        let sock = http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)?
+        defer { http.H2Socket.close(move sock) }
+        let peer = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move peer) ?? () }
+        sock.flush(deadline)?
+        let full: str = std.text.repeat("a", 65_535)
+        let a = sock.open_stream(h2_drop_headers(port, "/a"), false)?
+        assert a == 1
+        sock.send_data(a, full, false)?
+        assert sock.queued_out(a) == 0 && sock.send_credit(a) == 0
+        sock.drop_queued_data(a)
+        sock.reset(a, .Cancel)
+        assert !sock.has_stream(a)
+        // No peer WINDOW_UPDATE arrived; the dropped full window must be available to the next sibling.
+        let b = sock.open_stream(h2_drop_headers(port, "/b"), false)?
+        assert b == 3
+        sock.send_data(b, "sibling", false)?
+        assert sock.queued_out(b) == 0 && sock.send_credit(b) == 65_535 - 7
+        sock.drop_queued_data(b)
+        sock.reset(b, .Cancel)
+        assert sock.conn.send_window == 65_535
+        let c = sock.open_stream(h2_drop_headers(port, "/c"), false)?
+        assert c == 5
+        sock.send_data(c, full, false)?
+        assert sock.queued_out(c) == 0 && sock.send_credit(c) == 0
+        sock.drop_queued_data(c)
+        sock.reset(c, .Cancel)
+        let d = sock.open_stream(h2_drop_headers(port, "/d"), false)?
+        assert d == 7
+        sock.send_data(d, "next", false)?
+        assert sock.queued_out(d) == 0 && sock.send_credit(d) == 65_535 - 4
+        sock.drop_queued_data(d)
+        assert sock.conn.send_window == 65_535
+        sock.reset(d, .Cancel)
+        assert sock.active() == 0
+    }
+}
+
+/// No DATA frame belongs to `id`: `drop_queued_data` returns before allocating a replacement
+/// buffer, so queued frames for other streams keep both their bytes and capacity.
+test "HTTP/2 socket drop_queued_data leaves output bytes and capacity untouched for another stream" {
+    provide { LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+        let url = http.parse_url("http://127.0.0.1:${port}/drop")?
+        let roots = tls.TrustStore.new()
+        let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+        let sock = http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)?
+        defer { http.H2Socket.close(move sock) }
+        let peer = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move peer) ?? () }
+        sock.flush(deadline)?
+        let a = sock.open_stream(h2_drop_headers(port, "/a"), false)?
+        assert a == 1
+        sock.send_data(a, "queued for another stream", false)?
+        sock.output.reserve(4096)
+        let before = std.bytes.Bytes.with_capacity(sock.output.len())
+        before.push_bytes(sock.output.view_of())
+        let cap_before: u64 = sock.output.cap()
+        let window_before: i64 = sock.conn.send_window
+        sock.drop_queued_data(99)
+        assert sock.output.len() == before.len()
+        assert std.bytes.eq(sock.output.view_of(), before.view_of())
+        assert sock.output.cap() == cap_before
+        assert sock.conn.send_window == window_before
+    }
+}
+
+test "HTTP/2 socket drop_queued_data preserves controls and flushed DATA, bounds refunds and resets safely" {
+    provide { LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+        let url = http.parse_url("http://127.0.0.1:${port}/drop")?
+        let roots = tls.TrustStore.new()
+        let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+        let sock = http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)?
+        defer { http.H2Socket.close(move sock) }
+        let peer = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move peer) ?? () }
+        sock.flush(deadline)?
+        let a = sock.open_stream(h2_drop_headers(port, "/a"), false)?
+        sock.send_data(a, std.text.repeat("f", 1_000), false)?
+        sock.flush(deadline)?
+        // Already flushed DATA stays debited: 65_535 - 1_000 remain.
+        assert sock.conn.send_window == 65_535 - 1_000
+        let queued: str = std.text.repeat("q", 65_535 - 1_000)
+        sock.send_data(a, queued, false)?
+        assert sock.conn.send_window == 0 && sock.send_credit(a) == 0
+        assert h2_drop_data_bytes(sock.output.view_of(), a) == 65_535 - 1_000
+        let controls_only = sock.open_stream(h2_drop_headers(port, "/c"), false)?
+        assert controls_only == 3
+        sock.reset(controls_only, .Cancel)
+        let before = std.bytes.Bytes.new()
+        before.push_bytes(sock.output.view_of())
+        let expected = h2_drop_without_data(before.view_of(), a)
+        assert expected.len() > 0 && expected.len() < before.len()
+        sock.drop_queued_data(a)
+        assert std.bytes.eq(sock.output.view_of(), expected.view_of())
+        assert sock.conn.send_window == 65_535 - 1_000
+        assert sock.send_credit(a) == 65_535 - 1_000
+        assert h2_drop_data_bytes(sock.output.view_of(), a) == 0
+        // A second drop cannot refund the same frames again.
+        sock.drop_queued_data(a)
+        assert sock.conn.send_window == 65_535 - 1_000
+        assert sock.send_credit(a) == 65_535 - 1_000
+        assert std.bytes.eq(sock.output.view_of(), expected.view_of())
+        // A sibling immediately uses the refunded connection credit.
+        let b = sock.open_stream(h2_drop_headers(port, "/b"), false)?
+        assert b == 5
+        sock.send_data(b, std.text.repeat("s", 5_000), false)?
+        assert sock.queued_out(b) == 0 && sock.conn.send_window == 65_535 - 6_000
+        assert h2_drop_data_bytes(sock.output.view_of(), b) == 5_000
+        // Reset is safe before or after cleanup and keeps the connection credit.
+        sock.reset(a, .Cancel)
+        assert !sock.has_stream(a) && sock.active() == 1
+        assert sock.conn.send_window == 65_535 - 6_000
+        sock.drop_queued_data(a)
+        assert sock.conn.send_window == 65_535 - 6_000
+        // Reset first, then cleanup: the dropped frames still refund the connection window.
+        sock.reset(b, .Cancel)
+        sock.drop_queued_data(b)
+        assert sock.conn.send_window == 65_535 - 1_000 && sock.active() == 0
+        assert h2_drop_data_bytes(sock.output.view_of(), b) == 0
+        // Near-maximum windows are clamped instead of overflowing past H2_MAX_WINDOW.
+        let max: i64 = 0x7fff_ffff
+        let n = sock.open_stream(h2_drop_headers(port, "/max"), false)?
+        assert n == 7
+        sock.send_data(n, std.text.repeat("m", 10), false)?
+        assert h2_drop_data_bytes(sock.output.view_of(), n) == 10
+        sock.conn.send_window = max - 5
+        let slot = h2_drop_stream_index(sock, n)
+        sock.conn.streams[slot].send_window = max - 3
+        sock.drop_queued_data(n)
+        assert sock.conn.send_window == max
+        assert sock.conn.streams[slot].send_window == max
+        assert sock.conn.send_window <= max && sock.conn.streams[slot].send_window <= max
+        sock.drop_queued_data(n)
+        assert sock.conn.send_window == max
+        assert sock.conn.streams[slot].send_window == max
+        sock.reset(n, .Cancel)
+        assert sock.active() == 0
+    }
+}
+
+test "HTTP/2 socket flush drains queued sibling DATA after drop_queued_data sets pending_flush" {
+    provide { LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+        let url = http.parse_url("http://127.0.0.1:${port}/flush")?
+        let roots = tls.TrustStore.new()
+        let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+        let sock = http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)?
+        defer { http.H2Socket.close(move sock) }
+        let peer = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move peer) ?? () }
+        sock.flush(deadline)?
+        let full: str = std.text.repeat("a", 65_535)
+        let a = sock.open_stream(h2_drop_headers(port, "/a"), false)?
+        sock.send_data(a, full, false)?
+        let b = sock.open_stream(h2_drop_headers(port, "/b"), false)?
+        sock.send_data(b, "sibling", false)?
+        assert sock.queued_out(b) == 7u64
+        sock.drop_queued_data(a)
+        assert sock.conn.pending_flush
+        sock.output.clear()
+        sock.flush(deadline)?
+        assert !sock.conn.pending_flush
+        assert sock.queued_out(b) == 0u64
+    }
+}

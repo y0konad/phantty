@@ -1,0 +1,300 @@
+namespace tls
+
+/// One RFC 5869 case: extract gives `prk`, and expanding that gives `okm`.
+pub fn hk_case(alg: HashAlg, ikm: str, salt: str, info: str, prk: str, okm: str) -> bool {
+    let i: Vec<u8> = hex(ikm)
+    let s: Vec<u8> = hex(salt)
+    let f: Vec<u8> = hex(info)
+    let n: u64 = hex(okm).len()
+    provide { Arena } {
+        let p: [u8] = std.slice.new<u8>(alg.len(), 0)
+        hkdf_extract(alg, s.view_of(), i.view_of(), mut p)
+        let o: [u8] = std.slice.new<u8>(n, 0)
+        hkdf_expand(alg, p, f.view_of(), mut o)
+        is_hex(p, prk) && is_hex(o, okm)
+    }
+}
+
+/// `hk_case` for an output too long to quote: `n` bytes of OKM whose SHA-256 is `okm_sha256`.
+pub fn hk_long_case(alg: HashAlg, ikm: str, salt: str, info: str, prk: str, n: u64, okm_sha256: str) -> bool {
+    let i: Vec<u8> = hex(ikm)
+    let s: Vec<u8> = hex(salt)
+    let f: Vec<u8> = hex(info)
+    provide { Arena } {
+        let p: [u8] = std.slice.new<u8>(alg.len(), 0)
+        hkdf_extract(alg, s.view_of(), i.view_of(), mut p)
+        let o: [u8] = std.slice.new<u8>(n, 0)
+        hkdf_expand(alg, p, f.view_of(), mut o)
+        let d: [u8] = std.slice.new<u8>(32, 0)
+        hash_into(HashAlg.Sha256, o, mut d)
+        is_hex(p, prk) && is_hex(d, okm_sha256)
+    }
+}
+
+/// Whether HKDF-Expand-Label(secret, label, context, the length of `want`) is `want`.
+pub fn hk_label_is(alg: HashAlg, secret: str, label: str, context: str, want: str) -> bool {
+    let s: Vec<u8> = hex(secret)
+    let c: Vec<u8> = hex(context)
+    let n: u64 = hex(want).len()
+    provide { Arena } {
+        let o: [u8] = std.slice.new<u8>(n, 0)
+        hkdf_expand_label(alg, s.view_of(), label, c.view_of(), mut o)
+        is_hex(o, want)
+    }
+}
+
+/// Whether Derive-Secret(secret, label, messages) is `want`, given Transcript-Hash(messages).
+pub fn hk_derive_is(alg: HashAlg, secret: str, label: str, transcript_hash: str, want: str) -> bool {
+    let s: Vec<u8> = hex(secret)
+    let t: Vec<u8> = hex(transcript_hash)
+    provide { Arena } {
+        let o: [u8] = std.slice.new<u8>(alg.len(), 0)
+        derive_secret(alg, s.view_of(), label, t.view_of(), mut o)
+        is_hex(o, want)
+    }
+}
+
+test "HKDF-SHA256 extract and expand (RFC 5869 §A.1 to §A.3)" {
+    // A.1: L = 42
+    assert hk_case(HashAlg.Sha256, "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "000102030405060708090a0b0c", "f0f1f2f3f4f5f6f7f8f9", "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5", "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+    // A.2: L = 82
+    assert hk_case(HashAlg.Sha256, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f", "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf", "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244", "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87")
+    // A.3: L = 42, no salt and no info
+    assert hk_case(HashAlg.Sha256, "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "", "", "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04", "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
+}
+
+test "HKDF-SHA-256 agrees with Wycheproof" {
+    // Wycheproof gives no PRK, so each is the one RFC 5869 §2.2 defines, worked out beside the vector.
+    assert hk_case(HashAlg.Sha256, "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "000102030405060708090a0b0c", "f0f1f2f3f4f5f6f7f8f9", "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5", "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865") // 1 RFC 5869
+    assert hk_case(HashAlg.Sha256, "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "", "", "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04", "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8") // 2 RFC 5869
+    assert hk_case(HashAlg.Sha256, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f", "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf", "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244", "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87") // 3 RFC 5869
+    assert hk_case(HashAlg.Sha256, "24aeff2645e3e0f5494a9a102778c43a", "", "", "17c66aa187737c202c4c2432d26f6b357597c0253e6b8739b46fb6f0d7e27a78", "d4cca5e416c3d9eb58bd562e922691daff76aa4d") // 4
+    assert hk_case(HashAlg.Sha256, "a23632e18ec76b59b1c87008da3f8a7e", "", "", "862e748703e7a603abc0f5c45e0787f4901972dfbc48cbceff6ca547a38a043c", "976d1590926ac35e28d7f1a29fe98a1f787703a71cee3cb2c10acb9cc1b56c0f21b55d5de37755a79b12") // 5
+    assert hk_case(HashAlg.Sha256, "a4748031a14d3e6aafe42aa20c568f5f", "", "", "6cc038e1e2989af58728d06924b22282b6966b672408eda763a74c5170a7e607", "03f5db41f4484ec9468648c9f2a7f73ec18386008691b0555a7eec165e2f8cc72a6e74fffafbfb1ead00a89ff80ba00a266a70fcac07364110c6f5707f5096aa") // 6
+    assert hk_case(HashAlg.Sha256, "06eb26f8ccf28580c8f28d5b4dc47a49", "", "d5f081e81e8cf9ded199f3ae43c80a2dfe3d9cf2", "812fd808290efc4358437616497fea9702f94fdfb6d675a9f6ffbd6f3ca0211b", "ae538577a14df1ab170ec01a9ceceabcebdd584f") // 7
+    assert hk_case(HashAlg.Sha256, "c181696a19ab1a32eb6e81b2925d8990", "", "d8c8de92fe5422c9825996354db1821ba43a81ac", "1f3291df18965dd8c03a991398ea44190bf1983a3f0118a5b20df69ec7e92983", "151ee737f049d18cdeb3010a0fbb606461875b22ac76487874498808248cf607e1cf7f3fc52b3a28ac64") // 8
+    assert hk_case(HashAlg.Sha256, "55fb6dcc7802354e55a45a6e41858c05", "", "dcd590e418b259c64fb9e139b3a1280d5de8400b", "d2229ff4fa37ee524342f4f0fb71d95ef8db987925f30bac428f2bc5244ab490", "6ca91e1a6c0eb286d6fea277e9936f2486104c4c5d473a92872009f04aa545a61d03d83e14aa0965ba355551b93073ef91382c88afad091c62f6f65188f789e3") // 9
+    assert hk_case(HashAlg.Sha256, "c27718560fae2515acb17a874991d357", "4487f538b65c9058625057b4bbdd93e7", "", "dbcde2b0c0e82b102a72b891394bb19b19c7e4053d38f5f52b58d24f7e443071", "19eb8ba1cc7e10498d8c3b3256f66d6ee6b2296f") // 10
+    assert hk_case(HashAlg.Sha256, "be0df9811ad0bf3b08358a3dc4a05981", "c98618bfeb59295f8bf1dd3804b1bf2c", "", "a997ae43c8b6d5579c452cafcb85ca514cffcc69b2e5d8db3a6df31fff3dc542", "669feffebbdfaabc85fc006766c596a62a04a31ff959e1608e4aecb090126738bdaeae5997c4444fc4f3") // 11
+    assert hk_case(HashAlg.Sha256, "529e91a61895f1c4ceb5b6994f48783b", "12e4ae515328983bab2d88da3cb32a95", "", "32813b0dec73cce7c0338f7004ccbc2b0348a3c883b3d65c631f3658baf40c7f", "76ced999f5f885f9df7d78a9cb0cefd09904bc90dfedd018441f30800a848140f6a4fa057170df6cf33e93aaaa10ccdb09bd114e6f4058ca45b3cb1e453804ad") // 12
+    assert hk_case(HashAlg.Sha256, "c360e16084cfd13cb44b0dc02d8665de", "685ac7df93701d6c78babd847861bb3c", "e0ddfaaaa7afb53f59a007a205c7149b5b5a72be", "0c4e5df782ba531944b381c651382ea35620e6294fa2a9e90093691f51e1901a", "506669208fcfd6d27336099b6551c683f4f2eba2") // 13
+    assert hk_case(HashAlg.Sha256, "0cbd136d66d15a4ffefde1303b430821", "2614d80275b08a1cf90bae0eb607d4d5", "ee991de21aeb6baa6a5f683dbb755e6f80db1c1d", "b89cecf12e2563ffe09c08f3d015f88bc7c5e1b41b815f8ad02c8d917f53ca69", "4d534f8c2193b375589e5223fe65b926359b285df968bf5c55d76f4a7cf9b0065687a40d58c820d7edc3") // 14
+    // 8160 bytes, the most HKDF gives (255 blocks): compared by its SHA-256.
+    assert hk_long_case(HashAlg.Sha256, "91556a70e96dccb6a2fbee28250bdbd5", "ccdc54836e6046d5c851f917c37b0baeabd225e996b8f71d452cff5036345c3e", "2b90f142b2310b23", "7be47f2c268ff9a4ec92d310868c2217ae2804400a45c433f90e3464de950a94", 8160, "a14afe5e70c25e95339abe6739f41cd27b0ab5f87480ee7e22edb5d419abaeab") // 24 maximal output size
+}
+
+test "HKDF-SHA-384 agrees with Wycheproof" {
+    // Wycheproof gives no PRK, so each is the one RFC 5869 §2.2 defines, worked out beside the vector.
+    assert hk_case(HashAlg.Sha384, "24aeff2645e3e0f5494a9a102778c43a", "", "", "23ca5d14211800725cebf82cb887f2a6c8b119063c921290045f798939571844690976e007605f29d801e9522154d2d4", "4b7045423d9156424b0b85d95a7d602fba3924b1") // 1
+    assert hk_case(HashAlg.Sha384, "a23632e18ec76b59b1c87008da3f8a7e", "", "", "4bf638ec7f2df0a950d6a30227cbcb30ae22ea24432db3926760d41fccd36706f8d3891c09e66234d40686409c7cff3f", "46cddd93b528a7b2df07a3d21e809d8980e1bf8faebfa48199779626ddbe925781ce9fc8de6b27eaeec7") // 2
+    assert hk_case(HashAlg.Sha384, "a4748031a14d3e6aafe42aa20c568f5f", "", "", "6763a5d9a158a304108a112e8cf4da5968f354b5ffc4b5c6be0044ad6fd88a26a24d307eab6cec055a3bfdb80916f5f3", "61c0d2797276f1b789397e5a4be75c961a77bdbad4cca2bd9a4160cb85fafb1b32f95d610c58766f29769d0c68b0bcfb15916d49b72e52ad2f3e7315618175d3") // 3
+    assert hk_case(HashAlg.Sha384, "06eb26f8ccf28580c8f28d5b4dc47a49", "", "d5f081e81e8cf9ded199f3ae43c80a2dfe3d9cf2", "d8a26170aa29933eab75fda6dd3c9348285057513a683c65f6dea61de6c6b1716822d460fead49b53bbca7957b0bd6c0", "ac2b3c7b3a3538d5a471a03849208437e0c2201a") // 4
+    assert hk_case(HashAlg.Sha384, "c181696a19ab1a32eb6e81b2925d8990", "", "d8c8de92fe5422c9825996354db1821ba43a81ac", "622860ae4fb89a46acec98c51a03500e69b783e6161195fdaf217a3e4666d6df54045c1b7ea89664540a9af007ea7cf7", "bd5a9b85598010069c28028bd26949d44dd8312d0fe6cb3c49b2ab968de7aef4776c492e6c502056b419") // 5
+    assert hk_case(HashAlg.Sha384, "55fb6dcc7802354e55a45a6e41858c05", "", "dcd590e418b259c64fb9e139b3a1280d5de8400b", "8004e7ec9eb51889ce639bf25ac0162028e634eb7b643851f396ea1ee69c0827708e31ff9189f2c8ac2f47cf47cf0967", "aeedc066b0ff9bd6fc13cba752a2fe8d2ffb9f013236d737e8e0031c4a5f287c67c6e7f0005d7766a2d7a4965c8c6c1e83c00f873f61002711969c709a4a0d66") // 6
+    assert hk_case(HashAlg.Sha384, "c27718560fae2515acb17a874991d357", "4487f538b65c9058625057b4bbdd93e7", "", "33d1a15e97939e38517ea92e87d8853f3118d63ce2e3e5f731863ec9bdda51ab5f4fda89348b89267ea6134925eec4ae", "836712c8a9a1c2402ca222d450c20c4101a89d80") // 7
+    assert hk_case(HashAlg.Sha384, "be0df9811ad0bf3b08358a3dc4a05981", "c98618bfeb59295f8bf1dd3804b1bf2c", "", "72aa796a2eaf31a11fc5e40f7a136658cc8dd5437e883e9fc9ad21197921e83057f32752c8a75b1e009cabcfdec78228", "8b77bcd6637ce7c4a591b27ede42f59c34a1195b661fcfce6fc3d40a0362342831dc00b32d2767c41c33") // 8
+    assert hk_case(HashAlg.Sha384, "529e91a61895f1c4ceb5b6994f48783b", "12e4ae515328983bab2d88da3cb32a95", "", "6b66d6315ad6d22f46aec87aa2cc02cfdfb325c0f3ff5c28dc754d21416b0474257b539763b2718dc2bcef00f41ff0df", "9806d5f9c7636f589a340b775b74fac64880948d12c3a4545a9a4963b5bf4b8c90c3fb51a5d39dae5213ec31b55b587decfd6e361cc856b89c07c6e93ef165f9") // 9
+    assert hk_case(HashAlg.Sha384, "c360e16084cfd13cb44b0dc02d8665de", "685ac7df93701d6c78babd847861bb3c", "e0ddfaaaa7afb53f59a007a205c7149b5b5a72be", "6c29260c4586df3239e7bdf21e10c402d25a32f6ad1ca1417e6af4418e1245ae7330bc1afc7a3756f2ab54ae5fd88515", "00aa140387a3d43aae915c35b306533179019bab") // 10
+    assert hk_case(HashAlg.Sha384, "0cbd136d66d15a4ffefde1303b430821", "2614d80275b08a1cf90bae0eb607d4d5", "ee991de21aeb6baa6a5f683dbb755e6f80db1c1d", "4854611f8f72d39cbd7d847f1f79c87ee8b3f554074da29bd09ca92de3240ef08b18c7742fbe9d0e2c80f6348e83df38", "e618b91d9f3d10c007958d025841a3347947eb41b23ec35a3d7927aad74f293c50405a56911d8158e74f") // 11
+    assert hk_case(HashAlg.Sha384, "7a00817689a3d79001825a864c69c120", "08bc01c053a6406c7c4a667c9b9b3894", "967ccd75395be6e96a67759f070487c9e2107791", "56f25eb6ff0bc91b7f53d89dcd3cbbe72fce0e0c316fd807e4684e3eb059a5c88b620b33ccab38bec4708ac4cf5da9fc", "bd02e16b6024f2c3b752d1c1d3047583697731915fbbb34418f479b0c9bf84a86bd8e715eca198da8f9b39b25a1229c311853f862340cdefe46ddf41dcf256d9") // 12
+    assert hk_case(HashAlg.Sha384, "d003dd047181bd66420b529c78aaee1b", "5a2737f637eb905ba5a480d51a721c012f3ff9701d9c4fa1424f1f5f540f", "", "97773beec3d63c49b42c50aabc1197d4c35f983f6de1823f180c6f9e000725116106f32713c9ea6d3411f9c38d29d3a5", "abb6132c52b41f901ca9c75cfd9e0befde485fbb") // 13
+    assert hk_case(HashAlg.Sha384, "75d085427d397b263fb3c6c8e0c40b6f", "e2141b0dc65348632396a25c6d7b6ffabf55686532544c351860635b7c86", "", "45f8b47c4e8a9dc09da510764124b93b06fa170748b81b4981fd0aaf3cc82052e0d1dcc8ce5626f18e7c64107b2c43d8", "7c0e2af3d94a1267bfe4473c725c1e1f356bed5a97ea9aae860d1cc033194433c54a6a8e600a54ff2086") // 14
+    // 12240 bytes, the most HKDF gives (255 blocks): compared by its SHA-256.
+    assert hk_long_case(HashAlg.Sha384, "d19f24915e80b5ba3b0a9f87b9acd21b", "be99dc17920c2da449ed11592d1a134f5d97b631ce06a8b4070113ca5f18e6aa7b129a2c8d2120b38779c6ec8ac43e08", "aecafc9c85b224c2", "55d0ff53822a1a7b053dfcf5d7008937395aa32e08665872a41600180fb7044042161ddcb3344ea4de97d3eb3ad9685e", 12240, "ab5f06d6c2745381d8ae492f43ed951d772d8146c5d9fc0a2616adc78f2bef7d") // 21 maximal output size
+}
+
+test "Derive-Secret reproduces every secret of RFC 8448 §3" {
+    // Each line is one `derive secret` step of the RFC 8448 §3 trace: PRK, label, hash, expanded.
+    assert hk_derive_is(HashAlg.Sha256, "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a", "derived", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba")
+    assert hk_derive_is(HashAlg.Sha256, "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac", "c hs traffic", "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8", "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+    assert hk_derive_is(HashAlg.Sha256, "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac", "s hs traffic", "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8", "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+    assert hk_derive_is(HashAlg.Sha256, "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac", "derived", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "43de77e0c77713859a944db9db2590b53190a65b3ee2e4f12dd7a0bb7ce254b4")
+    assert hk_derive_is(HashAlg.Sha256, "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919", "c ap traffic", "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13", "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")
+    assert hk_derive_is(HashAlg.Sha256, "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919", "s ap traffic", "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13", "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+    assert hk_derive_is(HashAlg.Sha256, "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919", "exp master", "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13", "fe22f881176eda18eb8f44529e6792c50c9a3f89452f68d8ae311b4309d3cf50")
+    assert hk_derive_is(HashAlg.Sha256, "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919", "res master", "209145a96ee8e2a122ff810047cc952684658d6049e86429426db87c54ad143d", "7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c")
+}
+
+test "HKDF-Expand-Label reproduces the keys of RFC 8448 §3" {
+    // Traffic keys (RFC 8446 §7.3) and Finished keys (§4.4.4) take an empty context.
+    // server handshake traffic secret
+    assert hk_label_is(HashAlg.Sha256, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38", "key", "", "3fce516009c21727d0f2e4e86ee403bc")
+    assert hk_label_is(HashAlg.Sha256, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38", "iv", "", "5d313eb2671276ee13000b30")
+    // client handshake traffic secret
+    assert hk_label_is(HashAlg.Sha256, "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21", "key", "", "dbfaa693d1762c5b666af5d950258d01")
+    assert hk_label_is(HashAlg.Sha256, "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21", "iv", "", "5bd3c71b836e0b76bb73265f")
+    // server application traffic secret
+    assert hk_label_is(HashAlg.Sha256, "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643", "key", "", "9f02283b6c9c07efc26bb9f2ac92e356")
+    assert hk_label_is(HashAlg.Sha256, "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643", "iv", "", "cf782b88dd83549aadf1e984")
+    // client application traffic secret
+    assert hk_label_is(HashAlg.Sha256, "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5", "key", "", "17422dda596ed5d9acd890e3c63f5051")
+    assert hk_label_is(HashAlg.Sha256, "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5", "iv", "", "5b78923dee08579033e523d9")
+    // server finished key
+    assert hk_label_is(HashAlg.Sha256, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38", "finished", "", "008d3b66f816ea559f96b537e885c31fc068bf492c652f01f288a1d8cdc19fc8")
+    // client finished key
+    assert hk_label_is(HashAlg.Sha256, "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21", "finished", "", "b80ad01015fb2f0bd65ff7d4da5d6bf83f84821d1f87fdc7d3c75b5a7b42d9c4")
+    // A context that is not a hash: the two-byte ticket nonce.
+    assert hk_label_is(HashAlg.Sha256, "7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c", "resumption", "0000", "4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3")
+}
+
+test "HKDF-Expand-Label under SHA-384" {
+    // Worked out with the HKDF that reproduces RFC 8448 above, under the AES-256-GCM suite's hash.
+    assert hk_label_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", "derived", "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b", "34fd446e6f03f4d87413097cf59bb204661d73342a2b2fb8069ace9e064c4b39cdc5fb5981c59b8b0f5181229dc3a4fe")
+    assert hk_label_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", "c hs traffic", "59e1748777448c69de6b800d7a33bbfb9ff1b463e44354c3553bcdb9c666fa90125a3c79f90397bdf5f6a13de828684f", "0fcb243da60ab35b26aff7e1b436948832ec70a27e452699a351a09b45ea2a0972c964b3a15d71e3755028e4db73d1dc")
+    assert hk_label_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", "key", "", "93e6e59ef9595a628df7aa164ccfe91dd735e9960fb065f7ef8ace064fec8110")
+    assert hk_label_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", "iv", "", "56cb24b5cf79fcc221ef63fc")
+    assert hk_label_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", "finished", "", "25c6f77d218a94c9d0afaf1dc9822877930b60cc89831e6feb4d18b9385c401047801c1bace87a3a9128516fb698fb6c")
+    assert hk_label_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", "traffic upd", "", "c11e815764ab846d271fd2aca0eef96df4fe009645b6986cb08341e1ab762fabf3834241e8597a14acbeab3fa0d46387")
+    assert hk_derive_is(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", "derived", "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b", "34fd446e6f03f4d87413097cf59bb204661d73342a2b2fb8069ace9e064c4b39cdc5fb5981c59b8b0f5181229dc3a4fe")
+}
+
+test "HKDF-Expand-Label at the limits of its lengths" {
+    // The label and the context each carry a one-byte length (RFC 8446 §7.1): the longest of each,
+    // and an output of more than one HMAC block.
+    assert hk_label_is(HashAlg.Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", "lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll", "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5", "603c2d5bf37e38fa7efb4849f24dc331e10f43cd21a1ca19bc4d8d098800e209")
+    assert hk_label_is(HashAlg.Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", "x", "", "9b")
+    assert hk_label_is(HashAlg.Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", "wide", "030a11181f262d", "4e7e56c103405887d2544383fa89c3a4fc80956dda49e73ff43c7ff31bfbb548358c21c4f4531ee821b572c7cf667368e0022f65f86b3b6a33835a272aefb33b90e93ea3e8d78f066e6a33a0aa681c96fbf83b266d164a57baca7d721eb2aa3e139a6f58")
+}
+
+test "HKDF-SHA-512 extract and expand agree with Python and OpenSSL" {
+    // OpenSSL kdf, EXTRACT_ONLY for the PRK, EXTRACT_AND_EXPAND for the OKM.
+    // L = 82: two blocks, the second partial.
+    assert hk_case(HashAlg.Sha512, "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "000102030405060708090a0b0c", "f0f1f2f3f4f5f6f7f8f9", "665799823737ded04a88e47e54a5890bb2c3d247c7a4254a8e61350723590a26c36238127d8661b88cf80ef802d57e2f7cebcf1e00e083848be19929c61b4237", "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cbcce0dff7098769cf15959867d571c1715450cb530137be3fb62f3cf32b84feba8f1eb1b563e20d97")
+    // L = 42, no salt and no info.
+    assert hk_case(HashAlg.Sha512, "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "", "", "fd200c4987ac491313bd4a2a13287121247239e11c9ef82802044b66ef357e5b194498d0682611382348572a7b1611de54764094286320578a863f36562b0df6", "f5fa02b18298a72a8c23898a8703472c6eb179dc204c03425c970e3b164bf90fff22d04836d0e2343bac")
+}
+
+test "HKDF hashes a salt longer than a block under SHA-384 and SHA-512" {
+    // The salt is 129 bytes, one past the 128-byte block HMAC keys are padded to (RFC 2104 §2),
+    // so Hmac.new digests it first; IKM is 131 and info 130 bytes, and L = 130 leaves a partial
+    // third block. PRK and OKM agree with Python hmac/hashlib and /bin/openssl kdf.
+    assert hk_case(HashAlg.Sha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91", "0104070a0d101316191c1f2225282b2e3134373a3d404346494c4f5255585b5e6164676a6d707376797c7f8285888b8e9194979a9da0a3a6a9acafb2b5b8bbbec1c4c7cacdd0d3d6d9dcdfe2e5e8ebeef1f4f7fafd000306090c0f1215181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c6f7275787b7e81", "02070c11161b20252a2f34393e43484d52575c61666b70757a7f84898e93989da2a7acb1b6bbc0c5cacfd4d9dee3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ced3d8dde2e7ecf1f6fb00050a0f14191e23282d32373c41464b50555a5f64696e73787d8287", "1cf3526b123b739e22d8eaca5914a1d5272827224490efaf06dacf91c04d9afc4bfadb6c2d1258b912d5b3b44fbaec1a", "0c9c0b725bc769347fafce829eb27d5b4846a8596c59563f0669b07f54b1159ab7c9aeadbf84a71a1678d2b8f769f3289ec6a2773050a4f0d8e410fbc438306f6019fd6ba2d781aa59a3d6a78fb91a030f700a58160796d531582c9cff8c0732202397566baf086facf1dd4618b542aedb3558c329aa80ed854cd1163849dccada7f")
+    assert hk_case(HashAlg.Sha512, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91", "0104070a0d101316191c1f2225282b2e3134373a3d404346494c4f5255585b5e6164676a6d707376797c7f8285888b8e9194979a9da0a3a6a9acafb2b5b8bbbec1c4c7cacdd0d3d6d9dcdfe2e5e8ebeef1f4f7fafd000306090c0f1215181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c6f7275787b7e81", "02070c11161b20252a2f34393e43484d52575c61666b70757a7f84898e93989da2a7acb1b6bbc0c5cacfd4d9dee3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ced3d8dde2e7ecf1f6fb00050a0f14191e23282d32373c41464b50555a5f64696e73787d8287", "1bc05a2668e05d8193a54f722c9dcc2618c83c7565a8a9f00a2c45cd82281bbe2ba313ec55dd6b789f1daed3e46854dfcea08f69c3054dc46fb3edaed5d55717", "ef489dd2bfcd51a2c243f9263a366ddf64d347fc252c4f0c732b586adbc02f562de97246e2a9d59a4895a646670fd4d13db5d01b8d61bc55999321b39cf33ea3c7ce9d51e9aa9d82b8d376ea92a9654e235f52dd0fc3505d850c5da25a552e58cf61d501e7b5fd1248fd65b5c9663e0016e046bd001056911b6da5b45733f96d178a")
+}
+
+test "HKDF-SHA-512 fills the whole 255-block output" {
+    // L = 16320 = 255 * 64, the most RFC 5869 §2.3 allows: the last T is the HMAC with the
+    // counter at 255. Compared by the SHA-256 of the whole output; okm.len is the driver.
+    assert hk_long_case(HashAlg.Sha512, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff", "05101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d18232e39444f5a65707b86919ca7b2bdc8d3dee9f4ff0a15202b36414c57626d78838e99a4afbac5d0dbe6f1fc07121d28333e49545f6a75808b96a1acb7c2cdd8e3eef9040f1a25303b46515c67727d88939ea9b4bfcad5e0ebf6010c17222d38434e59646f7a85", "0714212e3b4855626f7c8996a3b0bdcad7", "3e619c1bd86283f3f08ddd699d50f41d283d897b29e2e1e941032a38a68bbcf014c76116d7aded395853d0b0a5cca17db9566d9094e5502f46daca780ce5da31", 16320, "61c1d4f462781ffacde29a91ab5e849b65da586e02557e05a3610ab13f08f891")
+}
+
+test "the TLS 1.3 key schedule runs on SHA-384" {
+    // The shape KeySchedule.early/enter_handshake/enter_master and derive take: no PSK (salt and
+    // IKM are 48 zero bytes), a 32-byte (EC)DHE, then transcript hashes. Every step agrees with
+    // Python hmac/hashlib and /bin/openssl kdf run in EXTRACT_ONLY or EXPAND_ONLY mode.
+    let zeros: Vec<u8> = hex("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    let empty: Vec<u8> = hex("38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+    let shared: Vec<u8> = hex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc")
+    let hs_tr: Vec<u8> = hex("05101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d18232e39444f5a65707b86919ca7b2bdc8d3dee9f4ff0a")
+    let ap_tr: Vec<u8> = hex("0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f5020f1c293643505d6a")
+    provide { Arena } {
+        let early: [u8] = std.slice.new<u8>(48, 0)
+        hkdf_extract(HashAlg.Sha384, zeros.view_of(), zeros.view_of(), mut early)
+        assert is_hex(early, "7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5")
+        let derived: [u8] = std.slice.new<u8>(48, 0)
+        derive_secret(HashAlg.Sha384, early, "derived", empty.view_of(), mut derived)
+        assert is_hex(derived, "1591dac5cbbf0330a4a84de9c753330e92d01f0a88214b4464972fd668049e93e52f2b16fad922fdc0584478428f282b")
+        let hs: [u8] = std.slice.new<u8>(48, 0)
+        hkdf_extract(HashAlg.Sha384, derived, shared.view_of(), mut hs)
+        assert is_hex(hs, "a140b2db0338442997c95ce40a93c1295a1ff2127ac870c214aaf8f84c08e92bd3993669627706813f5dcd0309a4ad77")
+        let c_hs: [u8] = std.slice.new<u8>(48, 0)
+        derive_secret(HashAlg.Sha384, hs, "c hs traffic", hs_tr.view_of(), mut c_hs)
+        assert is_hex(c_hs, "1d722bcea12c557b798735ab9ed2d54b3f49e850d0f01965aa46ff5dda02c139461b14a79a4adcae264a76eb4463edfc")
+        let key: [u8] = std.slice.new<u8>(32, 0)
+        hkdf_expand_label(HashAlg.Sha384, c_hs, "key", b"", mut key)
+        assert is_hex(key, "edf7ea47587c25c65f3c1a48537daee92db064bd4faa35f9020e066e82afc59e")
+        let iv: [u8] = std.slice.new<u8>(12, 0)
+        hkdf_expand_label(HashAlg.Sha384, c_hs, "iv", b"", mut iv)
+        assert is_hex(iv, "e084603f0b98556e50df2453")
+        let finished: [u8] = std.slice.new<u8>(48, 0)
+        hkdf_expand_label(HashAlg.Sha384, c_hs, "finished", b"", mut finished)
+        assert is_hex(finished, "319c12eda1f144d0b3ad43cb1d5b55c62e7d24ceaa085d0b1c69e41c8386bf98a5bb0afe563f11b5789c601e2f472d71")
+        let d2: [u8] = std.slice.new<u8>(48, 0)
+        derive_secret(HashAlg.Sha384, hs, "derived", empty.view_of(), mut d2)
+        let master: [u8] = std.slice.new<u8>(48, 0)
+        hkdf_extract(HashAlg.Sha384, d2, zeros.view_of(), mut master)
+        assert is_hex(master, "12e9cee81af0824cab92ca7976c484d364b69c31549ee619e8e1eee2a8aafa2371b9322ab68810c5ec6f62719580d00d")
+        let c_ap: [u8] = std.slice.new<u8>(48, 0)
+        derive_secret(HashAlg.Sha384, master, "c ap traffic", ap_tr.view_of(), mut c_ap)
+        assert is_hex(c_ap, "63629a54230f69f877d08bef40e4b5cbd5f5a1295ae6cb1d035012a7bfc0ee0fa624e5bba0ff84ddcd45abfb7efebbbf")
+    }
+}
+
+test "HKDF-Expand-Label and Derive-Secret run on SHA-512" {
+    // The 64-byte secret is an arbitrary PRK-sized value; every output is checked against
+    // /bin/openssl kdf EXPAND_ONLY over the HkdfLabel RFC 8446 §7.1 builds from these fields.
+    assert hk_label_is(HashAlg.Sha512, "091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738", "c hs traffic", "0b1e3144576a7d90a3b6c9dcef0215283b4e6174879aadc0d3e6f90c1f3245586b7e91a4b7caddf00316293c4f6275889baec1d4e7fa0d203346596c7f92a5b8", "1b5589a5446b13bfe02c1ea85fa7067c500196d711f7265fbf27ef505ccf6e29fccd915f70db3b68b39d9ed6b198e0c98a314cd21145322e6a15089320c10c05739a3bd887741f15aba86df2eb7010a1eaad2e4ba0d0741bef0054b3e87e081d") // 96 bytes: a full block and half a second block
+    assert hk_label_is(HashAlg.Sha512, "091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738", "finished", "", "89c28d6a22f0885ef128998cc0b0610d6201a44989fa8d74bf0ca2736c112d6ec12210277287f3f3906a1b5898aded4779ce5779f6a32dfeb280a93aa0170a1f")
+    assert hk_derive_is(HashAlg.Sha512, "091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738", "c ap traffic", "0d243b52698097aec5dcf30a21384f667d94abc2d9f0071e354c637a91a8bfd6ed041b324960778ea5bcd3ea01182f465d748ba2b9d0e7fe152c435a71889fb6", "09fb5fb7eccccb2ba78d600453e0043d242d55109ff442ffb726887fe1da1e4435fb30acf0c341c51d36a7ec13998f21017bb77b4b15634420607c821c923ef2")
+}
+
+test "HKDF-Expand-Label and Derive-Secret use zero heap allocations and fill the 514-byte label" {
+    assert HKDF_LABEL_MAX_LEN == 514u64
+    let sec256: [u8; 32] = [0u8; 32]
+    for i: u64 in 0..32 { sec256[i] = ((i * 11 + 7) & 0xff).to_u8() }
+    let sec384: [u8; 48] = [0u8; 48]
+    for i: u64 in 0..48 { sec384[i] = ((i * 13 + 9) & 0xff).to_u8() }
+    let ctx256: [u8; 32] = [0u8; 32]
+    for i: u64 in 0..32 { ctx256[i] = ((i * 17 + 3) & 0xff).to_u8() }
+    let ctx384: [u8; 48] = [0u8; 48]
+    for i: u64 in 0..48 { ctx384[i] = ((i * 19 + 1) & 0xff).to_u8() }
+    let label256: [u8; 48] = [0u8; 48]
+    let label384: [u8; 64] = [0u8; 64]
+    let derive256: [u8; 32] = [0u8; 32]
+    let derive384: [u8; 48] = [0u8; 48]
+    let before: u64 = std.perf.heap_allocs()
+    hkdf_expand_label(HashAlg.Sha256, sec256, "c hs traffic", ctx256, mut label256)
+    hkdf_expand_label(HashAlg.Sha384, sec384, "c hs traffic", ctx384, mut label384)
+    derive_secret(HashAlg.Sha256, sec256, "derived", ctx256, mut derive256)
+    derive_secret(HashAlg.Sha384, sec384, "derived", ctx384, mut derive384)
+    assert std.perf.heap_allocs() == before
+    let derived_label256: [u8; 32] = [0u8; 32]
+    hkdf_expand_label(HashAlg.Sha256, sec256, "derived", ctx256, mut derived_label256)
+    assert std.crypto.ct_eq(derive256, derived_label256)
+    let derived_label384: [u8; 48] = [0u8; 48]
+    hkdf_expand_label(HashAlg.Sha384, sec384, "derived", ctx384, mut derived_label384)
+    assert std.crypto.ct_eq(derive384, derived_label384)
+
+    let max_label: str = "lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll"
+    let max_ctx: [u8; 255] = [0u8; 255]
+    for i: u64 in 0..255 { max_ctx[i] = ((i * 31 + 5) & 0xff).to_u8() }
+    assert max_label.len == 249u64 && max_ctx.len == 255u64
+    let got_max: [u8; 32] = [0u8; 32]
+    let a_max: u64 = std.perf.heap_allocs()
+    hkdf_expand_label(HashAlg.Sha256, sec256, max_label, max_ctx, mut got_max)
+    assert std.perf.heap_allocs() == a_max
+    // Manual 514-byte HkdfLabel: uint16 32 || uint8 255 || "tls13 " + 249-byte label ||
+    // uint8 255 || 255-byte context.
+    let info: [u8; 514] = [0; 514]
+    info[0] = 0u8
+    info[1] = 32u8
+    info[2] = 255u8
+    let prefix: str = "tls13 "
+    for i: u64 in 0..6 { info[3 + i] = prefix.byte(i) }
+    for i: u64 in 0..249 { info[9 + i] = max_label.byte(i) }
+    info[258] = 255u8
+    for i: u64 in 0..255 { info[259 + i] = max_ctx[i] }
+    let want_max: [u8; 32] = [0u8; 32]
+    hkdf_expand(HashAlg.Sha256, sec256, info, mut want_max)
+    assert std.crypto.ct_eq(got_max, want_max)
+}
+
+test "hkdf_expand_label handles 128-byte fast-path boundary and long fallback" {
+    let secret: [u8; 32] = [0x42u8; 32]
+    let ctx: [u8; 255] = [0u8; 255]
+    for i in 0u64..255u64 { ctx[i] = ((i * 37 + 5) & 0xff).to_u8() }
+    let label: str = "x"
+    // info_len = 10 + 1 + ctx_len -> 11, 127, 128 (inline), 129, 266 (long fallback)
+    for clen in [0u64, 116, 117, 118, 255] {
+        let got: [u8; 32] = [0u8; 32]
+        hkdf_expand_label(HashAlg.Sha256, secret, label, ctx[0..clen], mut got)
+        let raw_info: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw_info.push_bytes([0x00, 0x20, 0x07])
+        raw_info.push_str("tls13 x")
+        raw_info.push_byte(clen.to_u8())
+        raw_info.push_bytes(ctx[0..clen])
+        let want: [u8; 32] = [0u8; 32]
+        hkdf_expand(HashAlg.Sha256, secret, raw_info.view_of(), mut want)
+        assert got == want
+    }
+}

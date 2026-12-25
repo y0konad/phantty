@@ -1,0 +1,802 @@
+/// Strict ServerConfig loading and identity/ALPN selection tests.
+namespace tls
+
+priv const SCT_CHAIN: str = "-----BEGIN CERTIFICATE-----
+MIIBRDCB96ADAgECAhRkRfYntXqUlI88ZBMebiFElP72JTAFBgMrZXAwHjEcMBoG
+A1UEAwwTQmxvb2QgVExTIFRlc3QgUm9vdDAeFw0yNjEyMTAwNDUzMDJaFw0zNjEy
+MDcwNDUzMDJaMBcxFTATBgNVBAMMDGV4YW1wbGUudGVzdDAqMAUGAytlcAMhAJ2p
+p+nkd6XA+d2kK6CJwV48N7bZ/agb8J8aoMkEosBzo04wTDAXBgNVHREEEDAOggxl
+eGFtcGxlLnRlc3QwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0l
+BAwwCgYIKwYBBQUHAwEwBQYDK2VwA0EA0Mp46vAq/gUWRoY7JoizCgen9vLspBSV
+etpnZH0iYL6mnh674VdmHKnuc252PQM+PLm52z5YnBTI5HxUcUtTCg==
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIBPzCB8qADAgECAhRizQfUnIUrdmjv2hgFmFVhaqRgPTAFBgMrZXAwHjEcMBoG
+A1UEAwwTQmxvb2QgVExTIFRlc3QgUm9vdDAeFw0yNjEyMTAwNDUzMDJaFw0zNjEy
+MDcwNDUzMDJaMB4xHDAaBgNVBAMME0Jsb29kIFRMUyBUZXN0IFJvb3QwKjAFBgMr
+ZXADIQBYxi/aTf0FXjwuWX9NXJxjWMLrZmLNDXN4A2MwHihfmqNCMEAwHQYDVR0O
+BBYEFAdhV/0vukdB07sMwxPQfVxsQwtLMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P
+AQH/BAQDAgEGMAUGAytlcANBAJvfL1KI9XRL0yhvEnkFvtmRZJNnRjpMKPf7Z4rt
+2bz8eGpp+8/+THhlFKZrAUWxkbGeZkLjgw5X9b5Dq0RCGgw=
+-----END CERTIFICATE-----
+"
+priv const SCT_KEY: str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIP40ISRjWDQljd8E0pddmzUmcrhUbPpEDzhO7foeqcGa
+-----END PRIVATE KEY-----
+"
+priv const SCT_OTHER_KEY: str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIAKmhb2moMZ8E68a+y/k7gi/l0ZO4Cy0dSXJI3w8GWyf
+-----END PRIVATE KEY-----
+"
+priv const SCT_PKCS8_P256: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgr1t+8tcom1vXfnms\nz4MaGQruM1TGrRm4M4i/1FVunW+hRANCAAQrR25v2XkQs+56TS22wIkCX4tZNpGp\n4g/Q+jrfRW6sxDjfD/y576pAVWLxZE3hoyv2HxbRi0QU++LZxmXWq1gR\n-----END PRIVATE KEY-----\n"
+priv const SCT_PKCS8_OPENSSL: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg/QwVNc4KfxSZo//i\nT3C3u+rasOegRMjCjABuF4Pnma+hRANCAAScupDvyj0Yador7TGAzmz1JB1W7G91\n1FPf9xN76Uex+/SpWS8vLz6NyT/4bdETR7qkvebqD7d2vUwrccLWDv8m\n-----END PRIVATE KEY-----\n"
+
+priv const SCT_SEC1: str = "-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIJyfHvBhrr5aazhjwDyn0q/b/BY6TirbC93gSo8aN3OzoAoGCCqGSM49
+AwEHoUQDQgAEts4aEkSsmqQlGAigWzZV/M6aBKL8omn/darYCK3GY3CATqHPk25B
+98PKpr1QO+0GGq1q4af2TtNq0sMfr8/MOQ==
+-----END EC PRIVATE KEY-----
+"
+
+priv fn sct_key_result(pem: str) -> Result<ServerKey, ServerConfigError> {
+    try {
+        Result.Ok(ServerKey.from_pem(pem)?)
+    } catch {
+        err => Result.Err(err)
+    }
+}
+
+priv fn sct_identity_result(chain: str, key: str) -> Result<ServerIdentity, ServerConfigError> {
+    try {
+        Result.Ok(ServerIdentity.from_pem(chain, key, ["example.test"])?)
+    } catch {
+        err => Result.Err(err)
+    }
+}
+
+priv fn sct_check_key(move result: Result<ServerKey, ServerConfigError>, want: ServerConfigError) -> bool {
+    match move result {
+        Result.Err { error: err } => err == want
+        Result.Ok { value: key } => { key.wipe(); false }
+    }
+}
+
+priv fn sct_check_identity(move result: Result<ServerIdentity, ServerConfigError>, want: ServerConfigError) -> bool {
+    match move result {
+        Result.Err { error: err } => err == want
+        Result.Ok { value: identity } => { identity.wipe(); false }
+    }
+}
+
+test "strict PEM loads an Ed25519 identity and verifies its chain" {
+    let identity: ServerIdentity = ServerIdentity.from_pem(SCT_CHAIN, SCT_KEY, ["example.test"])?
+    assert identity.chain.len() == 2
+    identity.wipe()
+}
+
+test "loading rejects mismatch and encrypted keys while accepting SEC1" {
+    assert sct_check_identity(sct_identity_result(SCT_CHAIN, SCT_OTHER_KEY), ServerConfigError.KeyMismatch)
+    assert sct_check_key(sct_key_result("-----BEGIN ENCRYPTED PRIVATE KEY-----
+AA==
+-----END ENCRYPTED PRIVATE KEY-----
+"), ServerConfigError.EncryptedKey)
+    assert sct_check_key(sct_key_result("-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF
+
+AA==
+-----END EC PRIVATE KEY-----
+"), ServerConfigError.EncryptedKey)
+    let sec1: ServerKey = ServerKey.from_pem(SCT_SEC1)?
+    assert sec1.scheme() == SigScheme.EcdsaP256Sha256
+    sec1.wipe()
+    let pkcs8: ServerKey = ServerKey.from_pem(SCT_PKCS8_P256)?
+    defer pkcs8.wipe()
+    let pkcs8_sig: Vec<u8> = pkcs8.sign("RFC 5958")?
+    assert pkcs8_sig.len() > 0
+    let openssl: ServerKey = ServerKey.from_pem(SCT_PKCS8_OPENSSL)?
+    defer openssl.wipe()
+    let openssl_sig: Vec<u8> = openssl.sign("openssl genpkey")?
+    assert openssl_sig.len() > 0
+    assert sct_check_key(sct_key_result("not PEM"), ServerConfigError.BadPem)
+}
+
+test "chain validation caps encoded size and checks issuer links" {
+    let huge: Vec<Vec<u8>> = [Vec.filled(HANDSHAKE_MAX_LEN, 0)]
+    let outcome: Result<u64, ServerConfigError> = try {
+        cfg_validate_chain(huge)?
+        Result.Ok(0)
+    } catch {
+        err => Result.Err(err)
+    }
+    assert outcome == Result.Err(ServerConfigError.ChainTooLarge)
+    let root: Vec<Vec<u8>> = cfg_chain_pem(SCT_CHAIN)?
+    let reversed: Vec<Vec<u8>> = [root[1].clone(), root[0].clone()]
+    let linked: Result<u64, ServerConfigError> = try {
+        cfg_validate_chain(reversed)?
+        Result.Ok(0)
+    } catch {
+        err => Result.Err(err)
+    }
+    assert linked == Result.Err(ServerConfigError.BadChain { fault: CertError.CaAsLeaf, depth: 0 })
+}
+
+priv fn sct_config() -> ServerConfig {
+    ServerConfig {
+        identities: [
+            ServerIdentity { chain: [], key: ServerKey.ed25519([1; 32]), names: ["example.test"] },
+            ServerIdentity { chain: [], key: ServerKey.ed25519([2; 32]), names: ["*.wild.test"] },
+        ],
+        alpn: ["h2", "http/1.1"],
+    }
+}
+
+priv fn sct_sni(move cfg: ServerConfig, name: Option<str>) -> Result<u64, RuleBroken> {
+    sct_sni_schemes(move cfg, name, true, true)
+}
+
+test "SNI selects exact wildcard and fallback identities" {
+    assert sct_sni(sct_config(), Option.Some { value: "example.test" }) == Result.Ok(0)
+    assert sct_sni(sct_config(), Option.Some { value: "a.wild.test" }) == Result.Ok(1)
+    let reordered: ServerConfig = ServerConfig {
+        identities: [
+            ServerIdentity { chain: [], key: ServerKey.ed25519([1; 32]), names: ["*.example.test"] },
+            ServerIdentity { chain: [], key: ServerKey.ed25519([2; 32]), names: ["www.example.test"] },
+        ],
+    }
+    assert sct_sni(move reordered, Option.Some { value: "www.example.test" }) == Result.Ok(1)
+    assert sct_sni(sct_config(), Option.Some { value: "other.test" }) == Result.Err(RuleBroken { rule: Rule.UnrecognizedName })
+    assert sct_sni_schemes(sct_config(), Option.Some { value: "example.test" }, false, true) == Result.Err(RuleBroken { rule: Rule.NoCommonSignature })
+    assert sct_sni(sct_config(), Option.None) == Result.Ok(0)
+    let fallback: ServerConfig = sct_config()
+    fallback.fallback = Option.Some(1)
+    assert sct_sni(move fallback, Option.Some { value: "other.test" }) == Result.Ok(1)
+}
+
+priv fn sct_sni_schemes(move cfg: ServerConfig, name: Option<str>, ed: bool, p256: bool) -> Result<u64, RuleBroken> {
+    let shared: SharedServerConfig = srv_share_config(move cfg)
+    let schemes: ServerSchemes = ServerSchemes {}
+    if ed { srv_record_scheme(mut schemes, SigScheme.Ed25519) }
+    if p256 { srv_record_scheme(mut schemes, SigScheme.EcdsaP256Sha256) }
+    let result: Result<u64, RuleBroken> = try {
+        let (identity, _scheme, _sni_matched) = match name {
+            .Some(s) => srv_choose_identity_scheme(shared, s, .Some(HsReader { at: 0, end: s.len }), schemes)?
+            .None => srv_choose_identity_scheme(shared, "", .None, schemes)?
+        }
+        Result.Ok(identity)
+    } catch {
+        err => Result.Err(err)
+    }
+    srv_wipe_shared_config(move shared)
+    result
+}
+
+priv fn sct_alpn(move cfg: ServerConfig, wire: [u8]) -> Result<Option<str>, RuleBroken> {
+    let shared: SharedServerConfig = srv_share_config(move cfg)
+    let offered: Option<HsReader> = if wire.len == 0 { .None } else { .Some(HsReader { at: 0, end: wire.len }) }
+    let result: Result<Option<str>, RuleBroken> = try {
+        Result.Ok(srv_choose_alpn(shared, wire, offered)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    srv_wipe_shared_config(move shared)
+    result
+}
+
+test "empty server ALPN accepts a client offer" {
+    let cfg: ServerConfig = sct_config()
+    cfg.alpn.clear()
+    let outcome: Result<Option<str>, RuleBroken> = sct_alpn(move cfg, "\x02h2")
+    assert outcome == Result.Ok(Option.None)
+}
+
+test "ALPN uses server preference and rejects no overlap" {
+    let selected: Result<Option<str>, RuleBroken> = sct_alpn(sct_config(), "\x08http/1.1\x02h2")
+    assert selected == Result.Ok(Option.Some { value: "h2" })
+    let refused: Result<Option<str>, RuleBroken> = sct_alpn(sct_config(), "\x04mqtt")
+    assert refused == Result.Err(RuleBroken { rule: Rule.NoApplicationProtocol })
+}
+
+priv fn sct_sec1_der() -> Vec<u8> {
+    let parsed = cfg_key_pem(SCT_SEC1) ?? ([], CfgKeyFormat.Sec1)
+    parsed.0
+}
+
+priv fn sct_sec1_rejected(der: Vec<u8>, want: ServerConfigError) -> bool {
+    let armored: str = "-----BEGIN EC PRIVATE KEY-----
+"
+    std.enc.push_base64(mut armored, der.view_of(), der.len(), std.enc.Base64.Standard)
+    armored.push("
+-----END EC PRIVATE KEY-----
+")
+    sct_check_key(sct_key_result(armored), want)
+}
+
+test "SEC1 uses the parsed scalar and validates it before signing" {
+    let key: ServerKey = ServerKey.from_pem(SCT_SEC1)?
+    defer key.wipe()
+    let signature: Vec<u8> = key.sign("SEC1 regression")?
+    assert signature.len() > 0
+    let zero: Vec<u8> = sct_sec1_der()
+    for i in 7..39 { zero[i] = 0 }
+    assert sct_sec1_rejected(zero, ServerConfigError.UnsupportedKey)
+}
+
+test "SEC1 requires its curve in the right order and zero unused bits" {
+    let missing: Vec<u8> = sct_sec1_der()
+    let shortened: Vec<u8> = []
+    shortened.push_bytes(missing.view_of()[0..39])
+    shortened.push_bytes(missing.view_of()[49..missing.len()])
+    shortened[1] = (missing.len() - 10).to_u8()
+    assert sct_sec1_rejected(shortened, ServerConfigError.BadPem)
+    let reversed: Vec<u8> = sct_sec1_der()
+    reversed[39] = 0xa1
+    reversed[51] = 0xa0
+    assert sct_sec1_rejected(reversed, ServerConfigError.BadPem)
+    let padding: Vec<u8> = sct_sec1_der()
+    padding[53] = 1
+    assert sct_sec1_rejected(padding, ServerConfigError.BadPem)
+}
+
+test "configured group order and SNI name validation are enforced" {
+    let cfg: ServerConfig = sct_config()
+    cfg.groups = [Group.Secp256r1, Group.X25519]
+    let shared: SharedServerConfig = srv_share_config(move cfg)
+    let shares = ServerShares { x25519: .Some(HsReader { at: 0, end: 32 }), p256: .Some(HsReader { at: 32, end: 97 }) }
+    let chosen: (Group, Option<HsReader>) = try {
+        srv_choose_group(shared, true, true, shares)?
+    } catch {
+        err => {
+            srv_wipe_shared_config(move shared)
+            fail err
+        }
+    }
+    assert chosen.0 == Group.Secp256r1
+    srv_wipe_shared_config(move shared)
+    let invalid: Result<TlsServer, ServerConfigError> = try {
+        Result.Ok(TlsServer.from_config(ServerConfig {
+            identities: [ServerIdentity { chain: cfg_chain_pem(SCT_CHAIN)?, key: ServerKey.from_pem(SCT_KEY)?, names: ["*.com"] }],
+        })?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match invalid {
+        Result.Ok(server) => server.close()
+        Result.Err(err) => assert err == ServerConfigError.BadName
+    }
+}
+
+test "ClientHello rejects a trailing-dot SNI and unknown NameType" {
+    let trailing: Vec<u8> = [0, 16, 0, 0, 13, 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 46]
+    let outcome: Result<Option<HsReader>, RuleBroken> = try {
+        Result.Ok(srv_read_server_name(trailing.view_of(), HsReader { at: 0, end: trailing.len() })?)
+    } catch {
+        err => Result.Err(err)
+    }
+    assert outcome is .Err(RuleBroken { rule: Rule.IllegalParameter })
+    let unknown: Vec<u8> = [0, 4, 1, 0, 1, 120]
+    let refused: Result<Option<HsReader>, RuleBroken> = try {
+        Result.Ok(srv_read_server_name(unknown.view_of(), HsReader { at: 0, end: unknown.len() })?)
+    } catch {
+        err => Result.Err(err)
+    }
+    assert refused is .Err(RuleBroken { rule: Rule.IllegalParameter })
+}
+
+priv fn sct_psk(age: u8, binder_len: u8) -> Vec<u8> {
+    let body: Vec<u8> = [0, 9, 0, 3, 0x61, 0x62, 0x63, age, age, age, age, 0, binder_len + 1, binder_len]
+    for _ in 0..binder_len { body.push(0x5a) }
+    body
+}
+
+priv fn sct_psk_list(body: [u8]) -> Vec<u8> fails { RuleBroken } {
+    srv_psk_identities(body, HsReader { at: 0, end: body.len }, true)?
+}
+
+test "PSK fingerprints ignore ages and binder contents but require one full binder per identity" {
+    let a = sct_psk(1, 32)
+    let b = sct_psk(2, 32)
+    b[b.len() - 1] = 0x5b
+    let first = sct_psk_list(a.view_of())?
+    let second = sct_psk_list(b.view_of())?
+    assert first.view_of().eq(second.view_of())
+    assert first.view_of().eq([0, 3, 0x61, 0x62, 0x63, 32])
+    let short = sct_psk(1, 31)
+    assert (try sct_psk_list(short.view_of())) is .Err(RuleBroken { rule: .Decode })
+    let none: [u8; 13] = [0, 9, 0, 3, 0x61, 0x62, 0x63, 1, 1, 1, 1, 0, 0]
+    assert (try sct_psk_list(none)) is .Err(RuleBroken { rule: .Decode })
+    a[12] = 66
+    a.push_bytes(b.view_of()[13..46])
+    assert (try sct_psk_list(a.view_of())) is .Err(RuleBroken { rule: .Decode })
+}
+
+priv fn sct_psk_wire(rows: [(u8, u8)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let ids = hs_open_len(mut out, 2)
+    for r in rows {
+        push_be16(mut out, 1)
+        out.push_byte(r.0)
+        for _ in 0..4 { out.push_byte(0x11) }
+    }
+    hs_close_len(mut out, ids, 2)
+    let bs = hs_open_len(mut out, 2)
+    for r in rows {
+        out.push_byte(r.1)
+        for _ in 0..r.1.to_u64() { out.push_byte(0x5a) }
+    }
+    hs_close_len(mut out, bs, 2)
+    out.into_vec()
+}
+
+priv fn sct_psk_matches(first: [u8], rows: [(u8, u8)], hash_len: u64) -> bool fails { RuleBroken } {
+    if rows.len == 0 {
+        return srv_retry_psks_match(first, [], .None, hash_len)?
+    }
+    let wire = sct_psk_wire(rows)
+    srv_retry_psks_match(first, wire.view_of(), .Some(HsReader { at: 0, end: wire.len() }), hash_len)?
+}
+
+test "CH2 may keep or remove incompatible PSKs but may not insert, reorder or drop a compatible one" {
+    // Each row is a length-prefixed one-byte identity and the binder size.
+    let all: [u8; 12] = [0, 1, 1, 48, 0, 1, 2, 32, 0, 1, 3, 48]
+    assert sct_psk_matches(all, [(1, 48), (2, 32), (3, 48)], 32)?
+    assert sct_psk_matches(all, [(2, 32), (3, 48)], 32)?
+    assert sct_psk_matches(all, [(1, 48), (2, 32)], 32)?
+    assert sct_psk_matches(all, [(2, 32)], 32)?
+    assert sct_psk_matches(all[0..4], [], 32)?
+    assert !sct_psk_matches(all, [], 32)?
+    assert !sct_psk_matches(all, [(2, 32), (3, 48)], 48)?
+    assert !sct_psk_matches(all, [(2, 32), (1, 48)], 32)?
+    assert !sct_psk_matches(all, [(2, 32), (4, 48)], 32)?
+    assert !sct_psk_matches(all, [(2, 48)], 32)?
+    // Trailing binder byte still raises `.Decode` even when `first` is empty or mismatches early.
+    let bad_psk = sct_psk_wire([(1, 32)])
+    bad_psk[10] = 34
+    bad_psk.push_byte(0x99)
+    assert (try srv_retry_psks_match([], bad_psk.view_of(), .Some(HsReader { at: 0, end: bad_psk.len() }), 32)) is .Err(RuleBroken { rule: .Decode })
+    assert (try srv_retry_psks_match(all, bad_psk.view_of(), .Some(HsReader { at: 0, end: bad_psk.len() }), 48)) is .Err(RuleBroken { rule: .Decode })
+    // Verify streaming ClientHello fingerprint match skips key_share/padding/early_data/psk and rejects changes.
+    let ch1 = std.bytes.Bytes.new()
+    ch1.push_bytes([1, 0, 0, 0, 0x03, 0x03, 0xaa, 0xbb])
+    let e1 = hs_open_len(mut ch1, 2)
+    ch1.push_bytes([0, 0x15, 0, 2, 0, 0, 0, 0x2a, 0, 0, 0, 0x0a, 0, 4, 0, 2, 0, 0x1d, 0, 0x33, 0, 1, 0x01, 0, 0x29, 0, 1, 0x00])
+    hs_close_len(mut ch1, e1, 2)
+    let fp = srv_client_hello_fingerprint(ch1.view_of(), HsReader { at: e1, end: ch1.len() }, 8)?
+    // Blood's `Bytes` allocates at least 24 bytes, so verify exact length and no padding-sized reservation.
+    assert fp.len() == (e1 - 6) + 8 && fp.cap() < 64
+    let pad_ch = std.bytes.Bytes.with_capacity(4200)
+    pad_ch.push_bytes([1, 0, 0, 0, 0x03, 0x03, 0xaa, 0xbb])
+    let pe = hs_open_len(mut pad_ch, 2)
+    pad_ch.push_bytes([0, 0x15, 0x10, 0x00]) // 4,096-byte padding
+    for _ in 0u64..4096 { pad_ch.push_byte(0u8) }
+    pad_ch.push_bytes([0, 0x0a, 0, 4, 0, 2, 0, 0x1d])
+    hs_close_len(mut pad_ch, pe, 2)
+    let fp_pad = srv_client_hello_fingerprint(pad_ch.view_of(), HsReader { at: pe, end: pad_ch.len() }, 8)?
+    assert std.bytes.eq(fp_pad.view_of(), fp.view_of()) && fp_pad.cap() < 64
+    let pfx = srv_retry_prefix(HashAlg.Sha256, pad_ch.view_of(), [0x02u8, 0u8, 0u8, 1u8, 0x55u8])
+    let want_h: [u8; 32] = [0u8; 32]
+    hash_into(HashAlg.Sha256, pad_ch.view_of(), mut want_h)
+    assert pfx.len() == 41 && pfx.cap() < 128 && pfx[0] == HS_MESSAGE_HASH && pfx[1] == 0u8 && pfx[2] == 0u8 && pfx[3] == 32u8
+    assert std.bytes.eq(pfx.view_of()[4..36], want_h) && std.bytes.eq(pfx.view_of()[36..41], [0x02u8, 0u8, 0u8, 1u8, 0x55u8])
+    assert srv_client_hello_matches(ch1.view_of(), HsReader { at: e1, end: ch1.len() }, fp.view_of())?
+    let ch2 = std.bytes.Bytes.new()
+    ch2.push_bytes([1, 0, 0, 0, 0x03, 0x03, 0xaa, 0xbb])
+    let e2 = hs_open_len(mut ch2, 2)
+    ch2.push_bytes([0, 0x0a, 0, 4, 0, 2, 0, 0x1d, 0, 0x33, 0, 3, 0x02, 0x03, 0x04])
+    hs_close_len(mut ch2, e2, 2)
+    assert srv_client_hello_matches(ch2.view_of(), HsReader { at: e2, end: ch2.len() }, fp.view_of())?
+    assert !srv_client_hello_matches(ch2.view_of(), HsReader { at: e2, end: ch2.len() }, fp.view_of()[0..fp.len() - 1])?
+    let bad_fp = std.bytes.Bytes.new(); bad_fp.push_bytes(fp.view_of()); bad_fp.push_byte(0)
+    assert !srv_client_hello_matches(ch2.view_of(), HsReader { at: e2, end: ch2.len() }, bad_fp.view_of())?
+    let mut_pfx: Vec<u8> = ch2.clone().into_vec(); mut_pfx[6] = 0xac
+    assert !srv_client_hello_matches(mut_pfx.view_of(), HsReader { at: e2, end: mut_pfx.len() }, fp.view_of())?
+    let mut_ext: Vec<u8> = ch2.clone().into_vec(); mut_ext[17] = 0x17
+    assert !srv_client_hello_matches(mut_ext.view_of(), HsReader { at: e2, end: mut_ext.len() }, fp.view_of())?
+    let trunc: [u8; 13] = [1, 0, 0, 0, 0x03, 0x03, 0xff, 0xbb, 0, 3, 0, 0x0a, 0]
+    assert (try srv_client_hello_matches(trunc, HsReader { at: 10, end: 13 }, fp.view_of())) is .Err(RuleBroken { rule: .Decode })
+}
+
+priv fn sct_config_with_groups(move groups: Vec<Group>) -> ServerConfig {
+    let cfg: ServerConfig = sct_config()
+    cfg.groups = groups
+    cfg
+}
+
+priv fn sct_group_outcome(move cfg: ServerConfig, x: bool, p: bool, shares: ServerShares) -> Result<(Group, Option<HsReader>), RuleBroken> {
+    let shared: SharedServerConfig = srv_share_config(move cfg)
+    let result: Result<(Group, Option<HsReader>), RuleBroken> = try {
+        Result.Ok(srv_choose_group(shared, x, p, shares)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    srv_wipe_shared_config(move shared)
+    result
+}
+
+test "group selection matches values and honors config order for every share shape" {
+    let configs: Vec<Vec<Group>> = [
+        [Group.X25519],
+        [Group.Secp256r1],
+        [Group.X25519, Group.Secp256r1],
+        [Group.Secp256r1, Group.X25519],
+        [Group.X25519, Group.Secp256r1, Group.X25519],
+        [Group.Secp256r1, Group.X25519, Group.Secp256r1],
+    ]
+    let x_share = HsReader { at: 0, end: 32 }
+    let p_share = HsReader { at: 32, end: 97 }
+    for config in move configs {
+        for mode in 0..3 {
+            let x: bool = mode != 1
+            let p: bool = mode != 0
+            for shape in 0..4 {
+                let shares: ServerShares = ServerShares {
+                    x25519: if shape == 1 || shape == 3 { .Some(x_share) } else { .None },
+                    p256: if shape == 2 || shape == 3 { .Some(p_share) } else { .None },
+                }
+                let expected: Option<Group> = Option.None
+                for group in config {
+                    if expected is Option.Some { break }
+                    if group == Group.X25519 && x && shares.x25519 is Option.Some { expected = Option.Some(group) }
+                    if group == Group.Secp256r1 && p && shares.p256 is Option.Some { expected = Option.Some(group) }
+                }
+                let outcome: Result<(Group, Option<HsReader>), RuleBroken> = sct_group_outcome(sct_config_with_groups(config.clone()), x, p, shares)
+                if expected is Option.Some(group) {
+                    let .Ok((actual, share)) = outcome else { fail RuleBroken { rule: .NoCommonGroup } }
+                    let .Some(selected) = share else { fail RuleBroken { rule: .BadKeyShare } }
+                    assert actual == group && hs_left(selected) == group.share_len()
+                } else {
+                    let hrr: Option<Group> = Option.None
+                    for group in config {
+                        if hrr is Option.Some { break }
+                        if group == Group.X25519 && x { hrr = Option.Some(group) }
+                        if group == Group.Secp256r1 && p { hrr = Option.Some(group) }
+                    }
+                    if hrr is Option.Some(group) {
+                        let .Ok((actual, share)) = outcome else { fail RuleBroken { rule: .NoCommonGroup } }
+                        assert actual == group && share is .None
+                    } else {
+                        assert outcome is .Err(RuleBroken { rule: .NoCommonGroup })
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the direct and PEM server paths share the chain bound" {
+    let chain = Vec.filled(X509_MAX_DEPTH.to_u64() + 1, hex(SHT_ROOT))
+    let over = ServerConfigError.BadChain { fault: CertError.ChainTooDeep, depth: X509_MAX_DEPTH }
+    assert (try cfg_validate_chain(chain)) is .Err(err) && err == over
+    let pem: str = ""
+    for _ in 0..X509_MAX_DEPTH.to_u64() { pem.push(SCT_CHAIN) }
+    assert (try cfg_chain_pem(pem)) is .Err(reason) && reason == over
+}
+
+test "self-issued CA rollover preserves pathLen on the server too" {
+    cfg_validate_chain([hex(X509_ROLL_LEAF), hex(X509_ROLL_NEW), hex(X509_ROLL_OLD)])?
+    let sub: Vec<Vec<u8>> = [hex(X509_ROLL_SUB_LEAF), hex(X509_ROLL_SUB), hex(X509_ROLL_NEW), hex(X509_ROLL_OLD)]
+    let err = ServerConfigError.BadChain { fault: CertError.PathLenExceeded, depth: 2 }
+    assert (try cfg_validate_chain(sub)) is .Err(outcome) && outcome == err
+}
+
+test "private key PEM must be one complete block and canonical base64" {
+    let both: str = SCT_SEC1.clone()
+    both.push(SCT_KEY)
+    assert sct_check_key(sct_key_result(both), ServerConfigError.BadPem)
+    assert sct_check_key(sct_key_result("-----BEGIN PRIVATE KEY-----\nMC4CAA=!\n-----END PRIVATE KEY-----\n"), ServerConfigError.BadPem)
+}
+
+priv fn sct_pkcs8_pem(der: [u8]) -> str {
+    let armored: str = "-----BEGIN PRIVATE KEY-----\n"
+    std.enc.push_base64(mut armored, der, der.len, std.enc.Base64.Standard)
+    armored.push("\n-----END PRIVATE KEY-----\n")
+    armored
+}
+
+priv fn sct_pkcs8_rejected(der: Vec<u8>, want: ServerConfigError) -> bool {
+    sct_check_key(sct_key_result(sct_pkcs8_pem(der.view_of())), want)
+}
+
+priv fn sct_pkcs8_rewrap_der(raw: [u8], ver_body: [u8], tail: [u8]) -> Vec<u8> fails { BadDer } {
+    let top: DerReader = DerReader.new(raw)
+    let seq: DerItem = top.expect(raw, DER_SEQUENCE)?
+    let fields: DerReader = top.enter(seq)?
+    let _old_ver: DerItem = fields.expect(raw, DER_INTEGER)?
+    let alg: DerItem = fields.expect(raw, DER_SEQUENCE)?
+    let priv_key: DerItem = fields.expect(raw, DER_OCTET_STRING)?
+    let ver_tlv: Vec<u8> = sct_tlv(DER_INTEGER, ver_body)
+    let body: Vec<u8> = []
+    body.push_bytes(ver_tlv.view_of())
+    body.push_bytes(span_bytes(raw, alg.whole))
+    body.push_bytes(span_bytes(raw, priv_key.whole))
+    body.push_bytes(tail)
+    sct_tlv(DER_SEQUENCE, body.view_of())
+}
+
+priv fn sct_tlv(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len + 6)
+    xw_push(mut out, tag, body)
+    out.into_vec()
+}
+
+priv fn sct_pkcs8_with_ver(pem: str, ver_body: [u8], tail: [u8]) -> Vec<u8> fails { ServerConfigError } {
+    let parsed = cfg_key_pem(pem)?
+    defer std.crypto.Wipe.wipe_in_place(mut parsed.0)
+    try {
+        sct_pkcs8_rewrap_der(parsed.0.view_of(), ver_body, tail)?
+    } catch {
+        BadDer { .. } => fail ServerConfigError.BadPem
+    }
+}
+
+priv fn sct_pkcs8_pub_tlv(unused: u8, key_bytes: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = [unused]
+    body.push_bytes(key_bytes)
+    sct_tlv(der_context(1, false), body.view_of())
+}
+
+priv fn sct_der_uint(mag: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    if mag.len == 0 || (mag[0] & 0x80) != 0 { body.push(0) }
+    body.push_bytes(mag)
+    sct_tlv(DER_INTEGER, body.view_of())
+}
+
+priv fn sct_pkcs8_matches_sig(pem: str, want_scheme: SigScheme, want_sig: [u8]) -> bool fails { ServerConfigError, BadSignature } {
+    let key: ServerKey = ServerKey.from_pem(pem)?
+    defer key.wipe()
+    let sig: Vec<u8> = key.sign("RFC 5958 v2")?
+    key.scheme() == want_scheme && sig.view_of().eq(want_sig)
+}
+
+test "PKCS8 v1 and v2 accept optional attributes and matching publicKey" {
+    let base: ServerKey = ServerKey.from_pem(SCT_KEY)?
+    defer base.wipe()
+    let want_sig: Vec<u8> = base.sign("RFC 5958 v2")?
+
+    let ed_pub: Vec<u8> = hex("9da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073")
+    let pub_tlv: Vec<u8> = sct_pkcs8_pub_tlv(0, ed_pub.view_of())
+    let empty_attr: Vec<u8> = hex("a000")
+    // PKCS#9 localKeyId (1.2.840.113549.1.9.21) attribute containing OCTET STRING 01020304.
+    let attr_tlv: Vec<u8> = hex("a015301306092a864886f70d0109153106040401020304")
+    let both_tlv: Vec<u8> = attr_tlv.clone()
+    both_tlv.push_bytes(pub_tlv.view_of())
+
+    let v1_bare: Vec<u8> = sct_pkcs8_with_ver(SCT_KEY, [0], [])?
+    let v1_empty_attr: Vec<u8> = sct_pkcs8_with_ver(SCT_KEY, [0], empty_attr.view_of())?
+    let v1_attr: Vec<u8> = sct_pkcs8_with_ver(SCT_KEY, [0], attr_tlv.view_of())?
+    let v2_bare: Vec<u8> = sct_pkcs8_with_ver(SCT_KEY, [1], [])?
+    let v2_attr: Vec<u8> = sct_pkcs8_with_ver(SCT_KEY, [1], attr_tlv.view_of())?
+    let v2_pub: Vec<u8> = sct_pkcs8_with_ver(SCT_KEY, [1], pub_tlv.view_of())?
+    let v2_both: Vec<u8> = sct_pkcs8_with_ver(SCT_KEY, [1], both_tlv.view_of())?
+
+    assert sct_pkcs8_matches_sig(sct_pkcs8_pem(v1_bare.view_of()), SigScheme.Ed25519, want_sig.view_of())?
+    assert sct_pkcs8_matches_sig(sct_pkcs8_pem(v1_empty_attr.view_of()), SigScheme.Ed25519, want_sig.view_of())?
+    assert sct_pkcs8_matches_sig(sct_pkcs8_pem(v1_attr.view_of()), SigScheme.Ed25519, want_sig.view_of())?
+    assert sct_pkcs8_matches_sig(sct_pkcs8_pem(v2_bare.view_of()), SigScheme.Ed25519, want_sig.view_of())?
+    assert sct_pkcs8_matches_sig(sct_pkcs8_pem(v2_attr.view_of()), SigScheme.Ed25519, want_sig.view_of())?
+    assert sct_pkcs8_matches_sig(sct_pkcs8_pem(v2_pub.view_of()), SigScheme.Ed25519, want_sig.view_of())?
+    let v2_both_pem: str = sct_pkcs8_pem(v2_both.view_of())
+    assert sct_pkcs8_matches_sig(v2_both_pem, SigScheme.Ed25519, want_sig.view_of())?
+    let identity: ServerIdentity = ServerIdentity.from_pem(SCT_CHAIN, v2_both_pem, ["example.test"])?
+    identity.wipe()
+
+    // RFC 8410 §10.3 Ed25519 OneAsymmetricKey example with embedded [1] publicKey.
+    let rfc_der: Vec<u8> = hex("3051020101300506032b657004220420d4ee72dbf913584ad5b6d8f1f769f8ad3afe7c28cbf1d4fbe097a88f4475584281210019bf44096984cdfe8541bac167dc3b96c85086aa30b6b6cb0c5c38ad703166e1")
+    let rfc_expected_key: ServerKey = ServerKey.ed25519(hex32("d4ee72dbf913584ad5b6d8f1f769f8ad3afe7c28cbf1d4fbe097a88f44755842"))
+    defer rfc_expected_key.wipe()
+    let rfc_want_sig: Vec<u8> = rfc_expected_key.sign("RFC 5958 v2")?
+    assert sct_pkcs8_matches_sig(sct_pkcs8_pem(rfc_der.view_of()), SigScheme.Ed25519, rfc_want_sig.view_of())?
+}
+
+test "PKCS8 rejects invalid versions ordering tags and malformed publicKey" {
+    let ed_pub: Vec<u8> = hex("9da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073")
+    let pub_tlv: Vec<u8> = sct_pkcs8_pub_tlv(0, ed_pub.view_of())
+    let attr_tlv: Vec<u8> = hex("a000")
+
+    // Invalid and non-minimal DER integer versions.
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [2], [])?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [0xff], [])?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [0, 0], [])?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [0, 1], [])?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [], [])?, ServerConfigError.BadPem)
+
+    // v1 forbids [1] publicKey.
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [0], pub_tlv.view_of())?, ServerConfigError.BadPem)
+
+    // Duplicate [0], duplicate [1], and out-of-order [1] before [0].
+    let dup_attr: Vec<u8> = hex("a000a000")
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [0], dup_attr.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], dup_attr.view_of())?, ServerConfigError.BadPem)
+    let dup_pub: Vec<u8> = pub_tlv.clone()
+    dup_pub.push_bytes(pub_tlv.view_of())
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], dup_pub.view_of())?, ServerConfigError.BadPem)
+    let reversed: Vec<u8> = pub_tlv.clone()
+    reversed.push_bytes(attr_tlv.view_of())
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], reversed.view_of())?, ServerConfigError.BadPem)
+
+    // Unknown trailing tags, wrong constructedness, trailing garbage, and truncated TLVs.
+    let tag2_prim: Vec<u8> = hex("820100")
+    let tag2_cons: Vec<u8> = hex("a200")
+    let prim_attr: Vec<u8> = hex("8000")
+    let cons_pub: Vec<u8> = hex("a100")
+    let trunc_attr: Vec<u8> = hex("a0050500")
+    let bad_inner_attr: Vec<u8> = hex("a0020501")
+    let bad_nested_attr: Vec<u8> = hex("a003300105")
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], tag2_prim.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], tag2_cons.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], prim_attr.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], cons_pub.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], trunc_attr.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], bad_inner_attr.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], bad_nested_attr.view_of())?, ServerConfigError.BadPem)
+
+    let with_garbage: Vec<u8> = sct_pkcs8_with_ver(SCT_KEY, [1], pub_tlv.view_of())?
+    with_garbage.push(0x00)
+    assert sct_pkcs8_rejected(with_garbage, ServerConfigError.BadPem)
+    let truncated_full: Vec<u8> = sct_pkcs8_with_ver(SCT_KEY, [1], pub_tlv.view_of())?
+    let truncated: Vec<u8> = std.slice.to_vec(truncated_full.view_of()[0..truncated_full.len() - 1])
+    assert sct_pkcs8_rejected(truncated, ServerConfigError.BadPem)
+
+    // Empty [1] payload and non-zero unused bits.
+    let empty_bits: Vec<u8> = hex("8100")
+    let zero_payload: Vec<u8> = hex("810100")
+    let unused_valid_pad: Vec<u8> = hex("810201fe")
+    let unused_over7: Vec<u8> = hex("81020800")
+    let padded_ed: Vec<u8> = ed_pub.clone()
+    padded_ed[31] = padded_ed[31] & 0xfe
+    let unused_ed_tlv: Vec<u8> = sct_pkcs8_pub_tlv(1, padded_ed.view_of())
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], empty_bits.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], zero_payload.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], unused_valid_pad.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], unused_over7.view_of())?, ServerConfigError.BadPem)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], unused_ed_tlv.view_of())?, ServerConfigError.BadPem)
+
+    // Mismatched or wrong-length Ed25519 [1] publicKey.
+    let wrong_ed: Vec<u8> = ed_pub.clone()
+    wrong_ed[0] = wrong_ed[0] ^ 0x01
+    let wrong_ed_tlv: Vec<u8> = sct_pkcs8_pub_tlv(0, wrong_ed.view_of())
+    let short_ed_tlv: Vec<u8> = sct_pkcs8_pub_tlv(0, ed_pub.view_of()[0..31])
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], wrong_ed_tlv.view_of())?, ServerConfigError.KeyMismatch)
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, [1], short_ed_tlv.view_of())?, ServerConfigError.KeyMismatch)
+}
+
+test "PKCS8 v2 verifies embedded P256 and RSA publicKey values" {
+    let p256_base: ServerKey = ServerKey.from_pem(SCT_PKCS8_P256)?
+    defer p256_base.wipe()
+    let p256_sig: Vec<u8> = p256_base.sign("RFC 5958 v2")?
+    let p256_pub: Vec<u8> = hex("042b476e6fd97910b3ee7a4d2db6c089025f8b593691a9e20fd0fa3adf456eacc438df0ffcb9efaa405562f1644de1a32bf61f16d18b4414fbe2d9c665d6ab5811")
+    let p256_pub_tlv: Vec<u8> = sct_pkcs8_pub_tlv(0, p256_pub.view_of())
+    let p256_v2: Vec<u8> = sct_pkcs8_with_ver(SCT_PKCS8_P256, [1], p256_pub_tlv.view_of())?
+    assert sct_pkcs8_matches_sig(sct_pkcs8_pem(p256_v2.view_of()), SigScheme.EcdsaP256Sha256, p256_sig.view_of())?
+    let p256_bad: Vec<u8> = p256_pub.clone()
+    p256_bad[1] = p256_bad[1] ^ 0x01
+    let p256_bad_tlv: Vec<u8> = sct_pkcs8_pub_tlv(0, p256_bad.view_of())
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_PKCS8_P256, [1], p256_bad_tlv.view_of())?, ServerConfigError.KeyMismatch)
+
+    let rsa_pub_info = rsrp_rsa_pub(RSRP_RSA2048_CHAIN)?
+    let rsa_cert_der: Vec<u8> = rsa_pub_info.0
+    let rsa_n: Vec<u8> = std.slice.to_vec(span_bytes(rsa_cert_der.view_of(), rsa_pub_info.1))
+    let rsa_e: Vec<u8> = std.slice.to_vec(span_bytes(rsa_cert_der.view_of(), rsa_pub_info.2))
+    let rsa_n_tlv: Vec<u8> = sct_der_uint(rsa_n.view_of())
+    let rsa_e_tlv: Vec<u8> = sct_der_uint(rsa_e.view_of())
+    let rsa_pub_body: Vec<u8> = []
+    rsa_pub_body.push_bytes(rsa_n_tlv.view_of())
+    rsa_pub_body.push_bytes(rsa_e_tlv.view_of())
+    let rsa_pub_seq: Vec<u8> = sct_tlv(DER_SEQUENCE, rsa_pub_body.view_of())
+    let rsa_pub_tlv: Vec<u8> = sct_pkcs8_pub_tlv(0, rsa_pub_seq.view_of())
+    let rsa_v2: Vec<u8> = sct_pkcs8_with_ver(RSRP_RSA2048_KEY, [1], rsa_pub_tlv.view_of())?
+    let rsa_id: ServerIdentity = ServerIdentity.from_pem(RSRP_RSA2048_CHAIN, sct_pkcs8_pem(rsa_v2.view_of()), ["example.test"])?
+    assert rsa_id.key.scheme() == SigScheme.RsaPssRsaeSha256
+    rsa_id.wipe()
+
+    let rsa_n_bad: Vec<u8> = rsa_n.clone()
+    rsa_n_bad[rsa_n_bad.len() - 1] = rsa_n_bad[rsa_n_bad.len() - 1] ^ 0x01
+    let rsa_n_bad_tlv: Vec<u8> = sct_der_uint(rsa_n_bad.view_of())
+    let rsa_bad_body: Vec<u8> = []
+    rsa_bad_body.push_bytes(rsa_n_bad_tlv.view_of())
+    rsa_bad_body.push_bytes(rsa_e_tlv.view_of())
+    let rsa_bad_seq: Vec<u8> = sct_tlv(DER_SEQUENCE, rsa_bad_body.view_of())
+    let rsa_bad_tlv: Vec<u8> = sct_pkcs8_pub_tlv(0, rsa_bad_seq.view_of())
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(RSRP_RSA2048_KEY, [1], rsa_bad_tlv.view_of())?, ServerConfigError.KeyMismatch)
+
+    let rsa_malformed_pub: Vec<u8> = hex("8104000401aa")
+    assert sct_pkcs8_rejected(sct_pkcs8_with_ver(RSRP_RSA2048_KEY, [1], rsa_malformed_pub.view_of())?, ServerConfigError.BadPem)
+}
+
+priv fn sct_pkcs8_attr_accepted(ver_body: [u8], attr_hex: str, want_sig: [u8]) -> bool fails { ServerConfigError, BadSignature } {
+    let attr: Vec<u8> = hex(attr_hex)
+    let der: Vec<u8> = sct_pkcs8_with_ver(SCT_KEY, ver_body, attr.view_of())?
+    sct_pkcs8_matches_sig(sct_pkcs8_pem(der.view_of()), SigScheme.Ed25519, want_sig)?
+}
+
+priv fn sct_pkcs8_attr_rejected(ver_body: [u8], attr_hex: str) -> bool fails { ServerConfigError } {
+    let attr: Vec<u8> = hex(attr_hex)
+    sct_pkcs8_rejected(sct_pkcs8_with_ver(SCT_KEY, ver_body, attr.view_of())?, ServerConfigError.BadPem)
+}
+
+test "PKCS8 validates RFC 5958 Attribute SEQUENCE structure" {
+    let base: ServerKey = ServerKey.from_pem(SCT_KEY)?
+    defer base.wipe()
+    let want_sig: Vec<u8> = base.sign("RFC 5958 v2")?
+
+    // Empty SET OF Attribute (A0 00) in v1 and v2.
+    assert sct_pkcs8_attr_accepted([0], "a000", want_sig.view_of())?
+    assert sct_pkcs8_attr_accepted([1], "a000", want_sig.view_of())?
+    // Attribute with empty attrValues SET (localKeyId, SET {}).
+    assert sct_pkcs8_attr_accepted([1], "a00f300d06092a864886f70d0109153100", want_sig.view_of())?
+    // Attribute with multiple values in attrValues SET (localKeyId, SET { 0102, 0304 }).
+    assert sct_pkcs8_attr_accepted([1], "a017301506092a864886f70d01091531080402010204020304", want_sig.view_of())?
+    // Multiple Attributes: localKeyId (1.2.840.113549.1.9.21) and friendlyName (1.2.840.113549.1.9.20).
+    let multi: str = "a02c301306092a864886f70d0109153106040401020304301506092a864886f70d01091431081e06006b00650079"
+    assert sct_pkcs8_attr_accepted([0], multi, want_sig.view_of())?
+    assert sct_pkcs8_attr_accepted([1], multi, want_sig.view_of())?
+    // Nested SEQUENCEs inside attrValues up to DER_MAX_DEPTH (depth 4 + 8 = 12).
+    assert sct_pkcs8_attr_accepted([1], "a021301f06092a864886f70d01091531123010300e300c300a30083006300430020500", want_sig.view_of())?
+
+    // Non-SEQUENCE child inside [0] (INTEGER, OCTET STRING, NULL).
+    assert sct_pkcs8_attr_rejected([0], "a003020101")?
+    assert sct_pkcs8_attr_rejected([1], "a003020101")?
+    assert sct_pkcs8_attr_rejected([1], "a00404020102")?
+    assert sct_pkcs8_attr_rejected([1], "a0020500")?
+    // Empty SEQUENCE (missing attrType OID).
+    assert sct_pkcs8_attr_rejected([1], "a0023000")?
+    // Non-OID first element (INTEGER then SET).
+    assert sct_pkcs8_attr_rejected([1], "a00730050201013100")?
+    // Invalid attrType OID encodings (empty, leading 0x80 subidentifier, unterminated).
+    assert sct_pkcs8_attr_rejected([1], "a006300406003100")?
+    assert sct_pkcs8_attr_rejected([1], "a009300706032a80013100")?
+    assert sct_pkcs8_attr_rejected([1], "a008300606022a863100")?
+    // SEQUENCE missing attrValues SET (only OID).
+    assert sct_pkcs8_attr_rejected([1], "a00d300b06092a864886f70d010915")?
+    // Non-SET second element (SEQUENCE or OCTET STRING instead of SET).
+    assert sct_pkcs8_attr_rejected([1], "a00f300d06092a864886f70d0109153000")?
+    assert sct_pkcs8_attr_rejected([1], "a011300f06092a864886f70d01091504020102")?
+    // Extra trailing element after attrValues SET (NULL, INTEGER).
+    assert sct_pkcs8_attr_rejected([1], "a011300f06092a864886f70d01091531000500")?
+    assert sct_pkcs8_attr_rejected([1], "a015301306092a864886f70d0109153103040101020102")?
+    // Valid first Attribute followed by malformed second Attribute (missing attrValues).
+    assert sct_pkcs8_attr_rejected([1], "a022301306092a864886f70d0109153106040401020304300b06092a864886f70d010914")?
+    // attrValues SET containing truncated, indefinite-length, non-minimal-length, or nested truncated TLV.
+    assert sct_pkcs8_attr_rejected([1], "a013301106092a864886f70d010915310404040102")?
+    assert sct_pkcs8_attr_rejected([1], "a011300f06092a864886f70d01091531020480")?
+    assert sct_pkcs8_attr_rejected([1], "a013301106092a864886f70d010915310404810100")?
+    assert sct_pkcs8_attr_rejected([1], "a014301206092a864886f70d01091531053003040301")?
+    // Nested SEQUENCEs inside attrValues exceeding DER_MAX_DEPTH (depth 4 + 9 = 13).
+    assert sct_pkcs8_attr_rejected([1], "a023302106092a864886f70d010915311430123010300e300c300a30083006300430020500")?
+}
+
+test "srv_read_server_name validates SNI in place and ServerSchemes preserves first RSA preference" {
+    // Mixed-case valid DNS name "Ex.Test" -> returns span pointing directly at "Ex.Test".
+    let mixed: Vec<u8> = [0, 10, 0, 0, 7, 0x45, 0x78, 0x2e, 0x54, 0x65, 0x73, 0x74]
+    let ok = srv_read_server_name(mixed.view_of(), HsReader { at: 0, end: mixed.len() })?
+    match ok {
+        .Some(r) => assert r.at == 5 && r.end == 12,
+        .None => assert false,
+    }
+    assert sct_sni(sct_config(), Option.Some { value: "ExAmPlE.TeSt" }) == Result.Ok(0)
+    // IPv4 literal "1.2.3.4" and bracketed IPv6 "[::1]" are rejected as IllegalParameter.
+    let v4: Vec<u8> = [0, 10, 0, 0, 7, '1', '.', '2', '.', '3', '.', '4']
+    assert (try { let _ = srv_read_server_name(v4.view_of(), HsReader { at: 0, end: v4.len() })?; 0u8 }) is .Err(RuleBroken { rule: Rule.IllegalParameter })
+    let alias: Vec<u8> = [0, 11, 0, 0, 8, '1', '.', '0', 'x', '.', '0', 'x', '1']
+    assert (try { let _ = srv_read_server_name(alias.view_of(), HsReader { at: 0, end: alias.len() })?; 0u8 }) is .Err(RuleBroken { rule: .IllegalParameter })
+    let v6: Vec<u8> = [0, 8, 0, 0, 5, '[', ':', ':', '1', ']']
+    assert (try { let _ = srv_read_server_name(v6.view_of(), HsReader { at: 0, end: v6.len() })?; 0u8 }) is .Err(RuleBroken { rule: Rule.IllegalParameter })
+    // Wildcard "*.a.b" and over-long 254-byte SNI rejected.
+    let wild: Vec<u8> = [0, 8, 0, 0, 5, '*', '.', 'a', '.', 'b']
+    assert (try { let _ = srv_read_server_name(wild.view_of(), HsReader { at: 0, end: wild.len() })?; 0u8 }) is .Err(RuleBroken { rule: Rule.IllegalParameter })
+    let long_sni: Vec<u8> = Vec.with_capacity(259)
+    long_sni.push(1u8); long_sni.push(1u8); long_sni.push(0u8); long_sni.push(0u8); long_sni.push(254u8)
+    for i in 0u64..254u64 { long_sni.push(if i == 50 || i == 101 || i == 152 || i == 203 { '.' } else { 'a' }) }
+    assert (try { let _ = srv_read_server_name(long_sni.view_of(), HsReader { at: 0, end: long_sni.len() })?; 0u8 }) is .Err(RuleBroken { rule: Rule.IllegalParameter })
+    // Non-ASCII byte 0x80 rejected.
+    let bad: Vec<u8> = [0, 6, 0, 0, 3, 'a', 0x80, 'b']
+    assert (try { let _ = srv_read_server_name(bad.view_of(), HsReader { at: 0, end: bad.len() })?; 0u8 }) is .Err(RuleBroken { rule: Rule.IllegalParameter })
+    // ServerSchemes keeps the first matching RSA-PSS-RSAE scheme and marks `any` even for cert-only PSS.
+    let sc = ServerSchemes {}
+    srv_record_scheme(mut sc, SigScheme.RsaPssPssSha256)
+    assert sc.any && srv_pick_scheme(ServerKeyKind.Rsa, sc) is .None
+    srv_record_scheme(mut sc, SigScheme.RsaPssRsaeSha384)
+    srv_record_scheme(mut sc, SigScheme.RsaPssRsaeSha256)
+    assert srv_pick_scheme(ServerKeyKind.Rsa, sc) == .Some(SigScheme.RsaPssRsaeSha384)
+}

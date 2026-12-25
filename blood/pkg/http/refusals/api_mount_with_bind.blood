@@ -1,0 +1,18 @@
+/// @derive(http.Api) must refuse parameter binding attributes on @http.mount: derive_attr.
+namespace http.refusals
+
+@derive(Copy)
+pub struct DummyRoutes { base_id: u32 = 0u32 }
+
+impl http.ApiTable for DummyRoutes {
+    fn layout(base_id: u32, _off: u8) -> (Self, u32) { (DummyRoutes { base_id }, base_id) }
+    fn register(mut _b: http.RouterBuilder, base_id: u32) -> (Self, u32) fails { http.RouteConflict } { (DummyRoutes { base_id }, base_id) }
+    fn push_endpoints(_prefix: str, mut _out: Vec<http.EndpointContract>) {}
+}
+
+@derive(http.Api)
+pub service MountWithBind {
+    @http.mount(path: "/sub")
+    @http.headers(r: "X-Bad")
+    fn sub(mut r: http.At<DummyRoutes>) -> http.Response
+}

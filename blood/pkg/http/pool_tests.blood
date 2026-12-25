@@ -1,0 +1,1622 @@
+/// Deterministic unit tests for `http.Pool` (zero external network, zero wall-clock sleeps):
+/// origin/scheme/policy/trust-store keying, per-origin and global caps, disabled pooling,
+/// idle TTL eviction via `std.sys.Clock.Test`, SSRF/private-IP/cleartext/`max_bytes`/timeout
+/// checks, stale keep-alive retry rules, redirect policy & credential stripping, unsolicited
+/// idle-byte rejection, non-reusable responses, and `Pool.clear`/`Pool.close` handle cleanup.
+namespace http
+
+priv const PT_FD_BASE: i32 = 1001
+
+priv const PT_OK_R1: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nr1"
+priv const PT_OK_R2: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nr2"
+priv const PT_OK_R3: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nr3"
+priv const PT_OK_CLOSE: str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nr1"
+priv const PT_HEAD_OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n"
+
+priv const PT_ROOT_EC_HEX: str = "308201a83082012fa003020102020379137d300a06082a8648ce3d040303302c31183016060355040a0c0f426c6f6f6420544c532074657374733110300e06035504030c07526f6f74204543301e170d3235303130313030303030305a170d3335303130313030303030305a302c31183016060355040a0c0f426c6f6f6420544c532074657374733110300e06035504030c07526f6f742045433076301006072a8648ce3d020106052b8104002203620004979efa6f6553ec344f1b6774c8c057e60c39fffaf2acbc6ed915df2cd3b14aa68f24f338e9a4bce77826dc63e96e499aed7ff1b8faa434e79a6d52d17888f04fe0e7ce84ee165a3d7c72bf91dd13cf093e9768dd27e88b707b17ab4b1b763fc2a3233021300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d0403030367003064023025a84b8bac12ad853a7a0efd3b7763697ec284ec754189a3ee36d622d2c5c72a8df548dd3b5ea9b037bf6d0a15365af502302539e4f54cf45f1946a437a7abbafb8185bc83ae4fdf23dd348b9b57e013eebb8132d6234e45888b16312e32d321e997"
+priv const PT_ROOT_ED_HEX: str = "3082012b3081dea003020102020379326c300506032b6570302c31183016060355040a0c0f426c6f6f6420544c532074657374733110300e06035504030c07526f6f74204564301e170d3235303130313030303030305a170d3335303130313030303030305a302c31183016060355040a0c0f426c6f6f6420544c532074657374733110300e06035504030c07526f6f74204564302a300506032b657003210010f2e8a3eb980eac4631edf8cfe18beb68341615d44e49ca3a121fc231391295a3233021300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b6570034100aee52438517ae06f3e81696c3512d33780e8cbe9926c011cce6f084819b0fc5cee84a198935f866e74259c9e8bbbf3ea78a4926cb354fe372d4f643fb1794201"
+priv const PT_SEED_HEX: str = "0b3ff44bcfe2b11230c8300aea431cfe67105f51b4ba682b3bda901197e5aba6"
+priv const PT_SERVER_HS_HEX: str = "160303007a020000760303534edb0205a158071c2b174f9464e4f8b12d32e221716929370e58505f2e8e6f2012624c7e8f0a7d6ed253e1fb83bc5cd5cc2e161479562cf7aede85fcffdf6ed3130200002e002b0002030400330024001d0020f2a6497e4be8091131c2b9c8ef1446bd11a40f248cc0f9fb51660c4c4dbdb21d1403030001011703030017fbfd24002aba2c1d7e11d60e8a2ce185f8a3d960221f8c17030302281b7698e5b38e96f5366567b1b4149e477e2359a57a89cbfa9a9d85184c37cebe794ef9504aa727419f405979487d8275a11b83a1f15dac74b80f913978ce8b11d0966e213dcc1ae7d740da5b02e859940db383ae9b16bb4b856b89fb776f29fcef8b93cc200d94807bcae4ecef29ba54fb2136f19cf5db3959f04f8cae95e0a0eab74c5aa250e0b22ccef0da84b26c8188208fb9b6035a189249d54bf72fe581295b03fa0cd321f3f647a81a48e30a4d6ee5d1012e0df24c9c95a6c1f02c780a3be4254af2111bab03c8671fccfbea258c07439b12fa2d26eaeb52e18396e012a96dca7281f335901c12230e927ff776c86c3498f8cdd0c435c78aa88c5c1b384a78a85a03ff47d5bcf7e0b13eaa61e8d73f4309afede9641067ba3e6c7886a335a31359cff78428fe380a44efea4e4333a623ec89f3a26d6cb5a39c75eca152a2542fd137359dd01a5bd856e86a28c0e80fde8557b89ce43972462b329248cbd02e5bf5a75e2c9f5280e5f43c302131448ea09f6a6ea3029ff0404238e78509423f638fc3bcb764436c8c62ed3dcbbc613bd1f57e1935142e339ced8597d4b9498fed9841d435cd62a87913204d8c4d11c14ab90053f3ef67b87bc137af1caebd30fe9884c5dc992237d1a4e15f62dfcec511b1bd85b1df22a9ae51af5a7e8fd1691148e4d92196733a089026b168a8f33019df8e732b251e38239a41a282dfb283709207e0bb15985716b2cfaebd40e4111c99c6fd2c93f0ded36ef9cc3f2a8efaf37ac6bf36a8170303007fd74d9486b46eb98efdad6ed16dd730de2db2c57f381db0c3f3cb33dd762b1f52fceb4f385ab6d09a9cb300cda32c177892841cd42501e3bf8fc83b0e3b41ad6f8c278a7a49d3090c5896faa9911786701ceaacd0418352fcb4d9f59fe5f6ec165ba2af362206aece478ac482ec169e270017980e8d831ebedacdc992759c7e170303004562ea3f64a6d476a62c4f513bcfdd5b7bde31da48c19eb8a654fb932486a20d790e76aa3c24c61027b024076199c3fea59425d1f45bd9b96f60ff5c9e0fb1a665016d678af4"
+
+@derive(Copy)
+priv enum PtSend { Ok, WouldBlock, BrokenPipe, Reset, Aborted }
+
+priv enum PtRecv { Data { text: str }, Eof, Reset, Aborted }
+
+priv struct PtConn {
+    sends: Vec<PtSend> = [],
+    send_at: u64 = 0,
+    send_calls: u64 = 0,
+    blocking_waits: u64 = 0,
+    recvs: Vec<PtRecv> = [],
+    recv_at: u64 = 0,
+    readable: u64 = 0,
+    poll_ready: bool = false,
+    closed: bool = false,
+}
+
+@derive(Copy)
+priv struct PtStats {
+    opened: u64,
+    closed: u64,
+    double_closes: u64,
+    sent_count: u64,
+    blocking_waits: u64,
+}
+
+priv struct PtState {
+    conns: Vec<PtConn> = [],
+    next_dial: u64 = 0,
+    opened: u64 = 0,
+    closed: u64 = 0,
+    double_closes: u64 = 0,
+    blocking_waits: u64 = 0,
+    connect_timeout: bool = false,
+    sent: Vec<str> = [],
+}
+
+priv shareable service PtNetCtrl {
+    fn reset()
+    fn push(move conn: PtConn) -> u64
+    fn set_readable(slot: u64, bytes: u64)
+    fn set_poll_ready(slot: u64, ready: bool)
+    fn set_connect_timeout(on: bool)
+    fn conn_count() -> u64
+    fn send_calls(slot: u64) -> u64
+    fn blocking_waits(slot: u64) -> u64
+    fn stats() -> PtStats
+    fn sent_at(index: u64) -> str
+    fn on_connect() -> i32 fails { std.sys.IoError }
+    fn on_send(raw: i32, text: str) fails { std.sys.IoError }
+    fn on_recv(raw: i32) -> PtRecv
+    fn on_readable(raw: i32) -> u64
+    fn on_poll_ready(raw: i32) -> bool
+    fn on_blocking_wait(raw: i32)
+    fn on_close(raw: i32)
+}
+
+priv fn pt_slot(raw: i32) -> Option<u64> {
+    if raw < PT_FD_BASE { .None } else { .Some((raw - PT_FD_BASE).to_u64()) }
+}
+
+priv layer PtNetCtrlMem(): PtNetCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<PtState>> = std.sync.Shared.new_mutex<PtState>(PtState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| {
+            st.conns.clear()
+            st.next_dial = 0
+            st.opened = 0
+            st.closed = 0
+            st.double_closes = 0
+            st.blocking_waits = 0
+            st.connect_timeout = false
+            st.sent.clear()
+        })
+    }
+    fn push(move conn: PtConn) -> u64 {
+        std.sync.Shared.with_mutex<PtState, u64>(state, |mut st: PtState| -> u64 {
+            let id: u64 = st.conns.len()
+            st.conns.push(move conn)
+            id
+        })
+    }
+    fn set_readable(slot: u64, bytes: u64) {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| {
+            if slot < st.conns.len() { st.conns[slot].readable = bytes }
+        })
+    }
+    fn set_poll_ready(slot: u64, ready: bool) {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| {
+            if slot < st.conns.len() { st.conns[slot].poll_ready = ready }
+        })
+    }
+    fn set_connect_timeout(on: bool) {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| { st.connect_timeout = on })
+    }
+    fn conn_count() -> u64 {
+        std.sync.Shared.with_mutex<PtState, u64>(state, |mut st: PtState| -> u64 { st.conns.len() })
+    }
+    fn send_calls(slot: u64) -> u64 {
+        std.sync.Shared.with_mutex<PtState, u64>(state, |mut st: PtState| -> u64 {
+            if slot < st.conns.len() { st.conns[slot].send_calls } else { 0 }
+        })
+    }
+    fn blocking_waits(slot: u64) -> u64 {
+        std.sync.Shared.with_mutex<PtState, u64>(state, |mut st: PtState| -> u64 {
+            if slot < st.conns.len() { st.conns[slot].blocking_waits } else { 0 }
+        })
+    }
+    fn stats() -> PtStats {
+        std.sync.Shared.with_mutex<PtState, PtStats>(state, |mut st: PtState| -> PtStats {
+            PtStats {
+                opened: st.opened,
+                closed: st.closed,
+                double_closes: st.double_closes,
+                sent_count: st.sent.len(),
+                blocking_waits: st.blocking_waits,
+            }
+        })
+    }
+    fn sent_at(index: u64) -> str {
+        std.sync.Shared.with_mutex<PtState, str>(state, |mut st: PtState| -> str {
+            if index < st.sent.len() { st.sent[index].clone() } else { "" }
+        })
+    }
+    fn on_connect() -> i32 fails { std.sys.IoError } {
+        let res: Option<i32> = std.sync.Shared.with_mutex<PtState, Option<i32>>(state, |mut st: PtState| -> Option<i32> {
+            if st.connect_timeout {
+                Option<i32>.None
+            } else if st.next_dial >= st.conns.len() {
+                Option<i32>.Some(-1)
+            } else {
+                let slot: u64 = st.next_dial
+                st.next_dial += 1
+                st.opened += 1
+                Option<i32>.Some(PT_FD_BASE + slot.to_i32())
+            }
+        })
+        match res {
+            .None => fail std.sys.io_of(std.os.ETIMEDOUT, "mock connect timeout"),
+            .Some(raw) => if raw < 0 { fail std.sys.io_of(std.os.ECONNREFUSED, "no scripted conn") } else { raw },
+        }
+    }
+    fn on_send(raw: i32, text: str) fails { std.sys.IoError } {
+        let step: PtSend = std.sync.Shared.with_mutex<PtState, PtSend>(state, |mut st: PtState| -> PtSend {
+            if text.len() > 0 { st.sent.push(text.clone()) }
+            match pt_slot(raw) {
+                .None => PtSend.Ok,
+                .Some(slot) => if slot >= st.conns.len() {
+                    PtSend.Ok
+                } else {
+                    let idx: u64 = st.conns[slot].send_at
+                    st.conns[slot].send_at += 1
+                    st.conns[slot].send_calls += 1
+                    if idx < st.conns[slot].sends.len() { st.conns[slot].sends[idx] } else { PtSend.Ok }
+                },
+            }
+        })
+        match step {
+            .Ok => (),
+            .WouldBlock => fail std.sys.io(std.sys.IoKind.WouldBlock, "mock eagain"),
+            .BrokenPipe => fail std.sys.io(std.sys.IoKind.BrokenPipe, "mock epipe"),
+            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
+            .Aborted => fail std.sys.io_of(std.os.ECONNABORTED, "mock connaborted"),
+        }
+    }
+    fn on_recv(raw: i32) -> PtRecv {
+        std.sync.Shared.with_mutex<PtState, PtRecv>(state, |mut st: PtState| -> PtRecv {
+            match pt_slot(raw) {
+                .None => PtRecv.Eof,
+                .Some(slot) => if slot >= st.conns.len() {
+                    PtRecv.Eof
+                } else {
+                    let idx: u64 = st.conns[slot].recv_at
+                    st.conns[slot].recv_at += 1
+                    if idx >= st.conns[slot].recvs.len() {
+                        PtRecv.Eof
+                    } else {
+                        match st.conns[slot].recvs[idx] {
+                            .Data { text } => .Data { text: text.clone() },
+                            .Eof => .Eof,
+                            .Reset => .Reset,
+                            .Aborted => .Aborted,
+                        }
+                    }
+                },
+            }
+        })
+    }
+    fn on_readable(raw: i32) -> u64 {
+        std.sync.Shared.with_mutex<PtState, u64>(state, |mut st: PtState| -> u64 {
+            match pt_slot(raw) {
+                .None => 0,
+                .Some(slot) => if slot < st.conns.len() { st.conns[slot].readable } else { 0 },
+            }
+        })
+    }
+    fn on_poll_ready(raw: i32) -> bool {
+        std.sync.Shared.with_mutex<PtState, bool>(state, |mut st: PtState| -> bool {
+            match pt_slot(raw) {
+                .None => false,
+                .Some(slot) => if slot < st.conns.len() {
+                    st.conns[slot].poll_ready || st.conns[slot].readable > 0
+                } else {
+                    false
+                },
+            }
+        })
+    }
+    fn on_blocking_wait(raw: i32) {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| {
+            st.blocking_waits += 1
+            if pt_slot(raw) is .Some(slot) && slot < st.conns.len() {
+                st.conns[slot].blocking_waits += 1
+            }
+        })
+    }
+    fn on_close(raw: i32) {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| {
+            if pt_slot(raw) is .Some(slot) && slot < st.conns.len() {
+                if st.conns[slot].closed {
+                    st.double_closes += 1
+                } else {
+                    st.conns[slot].closed = true
+                    st.closed += 1
+                }
+            }
+        })
+    }
+}
+
+priv layer PtMockNet: std.sys.Net needs { PtNetCtrl } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(PtNetCtrl.on_connect()?)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0 }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let recorded = if bytes.len() > 0 { std.bytes.to_str(bytes) ?? "<binary>" } else { "" }
+        PtNetCtrl.on_send(fd.borrow().raw_fd(), recorded)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let recorded = if from == 0 { std.bytes.to_str(tx.view_of()) ?? "<binary>" } else { "" }
+        PtNetCtrl.on_send(fd.borrow().raw_fd(), recorded)?
+        tx.len() - from
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        let _ = spare
+        match PtNetCtrl.on_recv(fd.borrow().raw_fd()) {
+            .Data { text } => {
+                into.reserve(text.len())
+                into.push_str(text)
+                text.len()
+            },
+            .Eof => 0,
+            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
+            .Aborted => fail std.sys.io_of(std.os.ECONNABORTED, "mock connaborted"),
+        }
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        PtNetCtrl.on_readable(fd.borrow().raw_fd())
+    }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        PtNetCtrl.on_close(std.os.into_raw(move fd))
+    }
+}
+
+priv layer PtMockPoll: std.sys.Poll needs { PtNetCtrl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.open()? }
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if timeout_ns is .Some(0) {
+            let count = PtNetCtrl.conn_count()
+            for slot in 0..count {
+                let raw = PT_FD_BASE + slot.to_i32()
+                if std.sys.test_poll_interest(p, raw) is .Some && PtNetCtrl.on_poll_ready(raw) {
+                    std.sys.test_poll_ready(mut p, raw, std.sys.ReadySet.of(.Readable).with(.Hangup))?
+                }
+            }
+            return provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+        }
+        let count = PtNetCtrl.conn_count()
+        for slot in 0..count {
+            let raw = PT_FD_BASE + slot.to_i32()
+            if std.sys.test_poll_interest(p, raw) is .Some {
+                PtNetCtrl.on_blocking_wait(raw)
+            }
+        }
+        out.clear()
+        1
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+priv layer PtMockLookup: HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { FetchError } {
+        if host.eq_ignore_ascii_case("api.example.test") { ["93.184.216.34"] }
+        else if host.eq_ignore_ascii_case("cdn.example.test") { ["93.184.216.35"] }
+        else if host.eq_ignore_ascii_case("img.cdn.example.test") { ["93.184.216.36"] }
+        else if host.eq_ignore_ascii_case("other.example.test") { ["93.184.216.37"] }
+        else if host.eq_ignore_ascii_case("priv.example.test") { ["10.0.0.5"] }
+        else if host.eq_ignore_ascii_case("mixed.example.test") { ["93.184.216.34", "127.0.0.1"] }
+        else if parse_ip(host) is .Some { [host.clone()] }
+        else { fail FetchError.NoAddress { host: host.clone() } }
+    }
+}
+
+priv fn pt_push_replies(replies: [str]) -> u64 needs { PtNetCtrl } {
+    let recvs: Vec<PtRecv> = []
+    for r in replies { recvs.push(.Data { text: r.clone() }) }
+    PtNetCtrl.push(PtConn { recvs })
+}
+
+priv fn pt_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() / 2)
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let hi = std.num.digit_value(s.byte(i))
+        let lo = std.num.digit_value(s.byte(i + 1))
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn pt_make_tls_session(move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, server_hs: [u8]) -> tls.Session
+    fails { tls.Error, tls.BadServerName } {
+    let cfg = tls.ClientConfig { server_name: tls.ServerName.parse("example.test")?, roots, alpn: [] }
+    let wire = std.bytes.Bytes.new()
+    let tx_hs = std.bytes.Bytes.new()
+    let hs1 = match tls.TlsHandshake.client(move cfg, seed, now).step(mut wire, mut tx_hs)? {
+        .NeedMore { hs } => hs,
+        .Established { session, .. } => { session.abort(); fail tls.Error.Truncated { at: .ServerHello } },
+    }
+    tx_hs.clear()
+    wire.push_bytes(server_hs)
+    match hs1.step(mut wire, mut tx_hs)? {
+        .Established { session, .. } => session,
+        .NeedMore { hs } => fail tls.Error.Truncated { at: hs.abort() },
+    }
+}
+
+priv fn pt_insert_tls_link(
+    mut p: Pool,
+    peer_origin: str,
+    roots: tls.TrustStore,
+    seed: [u8; 32],
+    now: std.time.Timestamp,
+    server_hs: [u8],
+    since: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, tls.Error, tls.BadServerName } {
+    let ts = pt_make_tls_session(roots.clone(), seed, now, server_hs)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.unspecified(443), .None) catch { err => { ts.abort(); fail err } }
+    let poll = prepare_poller(fd.borrow(), std.sys.Interest.of(.Readable)) catch {
+        err => {
+            std.sys.Net.close(move fd) ?? ()
+            ts.abort()
+            fail err
+        },
+    }
+    let io = SocketIO { transport: .Tls(tls.io.Stream.from_session(tls.io.Wire.new(move fd), move ts, .None)), poll }
+    p.links.push_linear(IdleLink {
+        live: LiveLink { origin: peer_origin.clone(), allow_private_ips: false, roots_digest: roots.fingerprint(), io },
+        since,
+    })
+}
+
+priv fn pt_try_tls_reuse(mut p: Pool, roots: tls.TrustStore) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, HostLookup }
+    fails { FetchError } {
+    let req = FetchRequest { url: "https://example.test/", method: .Post }
+    try {
+        let _ = p.send(req, roots)?
+        true
+    } catch {
+        FetchError.NoAddress { .. } => false,
+        FetchError.Short {} | FetchError.Network { .. } | FetchError.Tls { .. } | FetchError.Reply { .. } => true,
+        _ => ?,
+    }
+}
+
+priv fn pt_assert_no_leaks() needs { PtNetCtrl } {
+    let st = PtNetCtrl.stats()
+    assert st.double_closes == 0
+    assert st.closed == st.opened
+}
+
+priv fn pt_body_eq(body: Vec<u8>, expected: str) -> bool {
+    let text = std.bytes.to_str(body.view_of()) ?? return false
+    text == expected
+}
+
+priv fn pt_assert_private_rejected(mut p: Pool, url: str, roots: tls.TrustStore)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, HostLookup }
+    fails { FetchError } {
+    let rejected = try {
+        let _ = p.send(FetchRequest { url: url.clone(), allow_http: true }, roots)?
+        false
+    } catch {
+        FetchError.PrivateAddress { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+priv fn pt_assert_no_retry_method(m: Method, get_req: FetchRequest, roots: tls.TrustStore)
+    needs { PtNetCtrl, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, HostLookup }
+    fails { FetchError } {
+    PtNetCtrl.reset()
+    let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: PT_OK_R1 }, .Eof] })
+    let _ = pt_push_replies([PT_OK_R2])
+    let p = Pool.new(2, 30_000)
+    errdefer p.close()
+    let _ = p.send(get_req, roots)?
+    let req = FetchRequest { url: "http://api.example.test/m", allow_http: true, method: m, body: .Text { value: "hi" } }
+    let short = try { let _ = p.send(req, roots)?; false } catch { FetchError.Short {} => true, _ => ? }
+    let dials = p.dials
+    let reuses = p.reuses
+    let idle = p.idle()
+    p.close()
+    assert short && dials == 1 && reuses == 1 && idle == 0
+    pt_assert_no_leaks()
+}
+
+test "Pool idle HTTPS reuse performs zero TrustStore clones" {
+    let root_ec_der = pt_hex(PT_ROOT_EC_HEX)
+    let seed_vec = pt_hex(PT_SEED_HEX)
+    let server_hs = pt_hex(PT_SERVER_HS_HEX)
+    let seed = tls.array32(seed_vec.view_of())
+    let now = std.time.Timestamp { ns: 1796515200i64 * 1_000_000_000i64 }
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, LiteralLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let roots = tls.TrustStore.new()
+            for _ in 0..64 { roots.insert_der(root_ec_der.view_of())? }
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Eof] })
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                pt_insert_tls_link(mut p, "https://example.test", roots, seed, now, server_hs.view_of(), 0)?
+                let before = std.perf.heap_allocs()
+                assert pt_try_tls_reuse(mut p, roots)?
+                let hit_allocs = std.perf.heap_allocs() - before
+                assert p.reuses == 1 && p.dials == 0
+                // Cloning this store would allocate for each of its 64 anchors. A pool hit must not.
+                assert hit_allocs < 64
+            }
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "Pool reuses keep-alive connection for same origin and isolates distinct origins" {
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let _ = pt_push_replies([PT_OK_R1, PT_OK_R2, PT_OK_R3])
+            let _ = pt_push_replies([PT_OK_R1])
+            let roots = tls.TrustStore.new()
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let a1 = p.send(FetchRequest { url: "http://api.example.test/one", allow_http: true }, roots)?
+                assert a1.status == 200 && pt_body_eq(a1.body, "r1")
+                assert p.dials == 1 && p.reuses == 0 && p.idle() == 1
+
+                // Case-insensitive host match and explicit default port share the same origin key.
+                let a2 = p.send(FetchRequest { url: "http://API.EXAMPLE.TEST:80/two", allow_http: true }, roots)?
+                assert pt_body_eq(a2.body, "r2")
+                assert p.dials == 1 && p.reuses == 1 && p.idle() == 1
+
+                // Different origin dials a separate socket without reusing api.example.test's link.
+                let b1 = p.send(FetchRequest { url: "http://cdn.example.test/img", allow_http: true }, roots)?
+                assert pt_body_eq(b1.body, "r1")
+                assert p.dials == 2 && p.reuses == 1 && p.idle() == 2
+
+                // Returning to the first origin reuses its still-idle socket.
+                let a3 = p.send(FetchRequest { url: "http://api.example.test/three", allow_http: true }, roots)?
+                assert pt_body_eq(a3.body, "r3")
+                assert p.dials == 2 && p.reuses == 2 && p.idle() == 2
+            }
+            assert PtNetCtrl.sent_at(0).contains("Connection: keep-alive\r\n")
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "Pool isolates pooled TLS connections by TrustStore fingerprint without evicting mismatched stores" {
+    let root_ec_der = pt_hex(PT_ROOT_EC_HEX)
+    let root_ed_der = pt_hex(PT_ROOT_ED_HEX)
+    let seed_vec = pt_hex(PT_SEED_HEX)
+    let server_hs = pt_hex(PT_SERVER_HS_HEX)
+    let seed = tls.array32(seed_vec.view_of())
+    let now = std.time.Timestamp { ns: 1796515200i64 * 1_000_000_000i64 }
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, LiteralLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let empty = tls.TrustStore.new()
+            let roots_ec = tls.TrustStore.new()
+            roots_ec.insert_der(root_ec_der.view_of())?
+            let roots_ed = tls.TrustStore.new()
+            roots_ed.insert_der(root_ed_der.view_of())?
+            let roots_both = roots_ec.clone()
+            roots_both.insert_der(root_ed_der.view_of())?
+            let roots_clone = roots_ec.clone()
+            let roots_bad = roots_ec.clone()
+            let bad_der: [u8; 5] = [0x30, 0x03, 0x01, 0x01, 0xff]
+            assert (try roots_bad.insert_der(bad_der)) is .Err(tls.CertRejected { .. })
+
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Eof] })
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Eof] })
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Eof] })
+            {
+                let p = Pool.new(4, 30_000)
+                defer p.close()
+                pt_insert_tls_link(mut p, "https://example.test", roots_ec, seed, now, server_hs.view_of(), 0)?
+
+                // Different trust stores never reuse roots_ec's socket and leave it intact in the pool.
+                assert !pt_try_tls_reuse(mut p, roots_ed)?
+                assert !pt_try_tls_reuse(mut p, roots_both)?
+                assert !pt_try_tls_reuse(mut p, empty)?
+                assert p.idle() == 1 && p.reuses == 0 && p.dials == 0
+
+                // Identical store reuses the pooled socket.
+                assert pt_try_tls_reuse(mut p, roots_ec)?
+                assert p.reuses == 1 && p.dials == 0 && p.idle() == 0
+
+                // Cloned store matches the same cached fingerprint.
+                pt_insert_tls_link(mut p, "https://example.test", roots_ec, seed, now, server_hs.view_of(), 0)?
+                assert pt_try_tls_reuse(mut p, roots_clone)?
+                assert p.reuses == 2 && p.dials == 0
+
+                // Rejected insert_der does not perturb the cached fingerprint.
+                pt_insert_tls_link(mut p, "https://example.test", roots_ec, seed, now, server_hs.view_of(), 0)?
+                assert pt_try_tls_reuse(mut p, roots_bad)?
+                assert p.reuses == 3 && p.dials == 0
+            }
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "Pool enforces max_per_origin, max_total, allow_private_ips isolation, and zero disables pooling" {
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let roots = tls.TrustStore.new()
+            let pub_req = FetchRequest { url: "http://api.example.test/a", allow_http: true, allow_private_ips: false }
+            let priv_req = FetchRequest { url: "http://api.example.test/a", allow_http: true, allow_private_ips: true }
+
+            // max_per_origin == 0 disables pooling and sends Connection: close.
+            let _ = pt_push_replies([PT_OK_R1])
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let off = Pool.new(0, 60_000)
+                defer off.close()
+                let _ = off.send(pub_req, roots)?
+                let _ = off.send(pub_req, roots)?
+                assert off.idle() == 0 && off.dials == 2 && off.reuses == 0
+            }
+            assert PtNetCtrl.sent_at(0).contains("Connection: close\r\n")
+            pt_assert_no_leaks()
+
+            // idle_ttl_ms == 0 also disables pooling.
+            PtNetCtrl.reset()
+            let _ = pt_push_replies([PT_OK_R1])
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let zero_ttl = Pool.new(4, 0)
+                defer zero_ttl.close()
+                let _ = zero_ttl.send(pub_req, roots)?
+                let _ = zero_ttl.send(pub_req, roots)?
+                assert zero_ttl.idle() == 0 && zero_ttl.dials == 2 && zero_ttl.reuses == 0
+            }
+            pt_assert_no_leaks()
+
+            // max_per_origin == 1 evicts the older link for the same origin (different SSRF policy never shares).
+            PtNetCtrl.reset()
+            let _ = pt_push_replies([PT_OK_R1, PT_OK_R2])
+            let _ = pt_push_replies([PT_OK_R1])
+            let _ = pt_push_replies([PT_OK_R3])
+            {
+                let p1 = Pool.new(1, 30_000)
+                defer p1.close()
+                let _ = p1.send(pub_req, roots)?
+                std.sys.Clock.Test.advance(std.time.nanos(1_000_000))
+                let _ = p1.send(priv_req, roots)?
+                assert p1.idle() == 1 && p1.dials == 2 && p1.reuses == 0
+                let _ = p1.send(pub_req, roots)?
+                assert p1.idle() == 1 && p1.dials == 3 && p1.reuses == 0
+            }
+            pt_assert_no_leaks()
+
+            // max_per_origin == 2 retains both policies for the same origin and reuses each without cross-sharing.
+            PtNetCtrl.reset()
+            let _ = pt_push_replies([PT_OK_R1, PT_OK_R2])
+            let _ = pt_push_replies([PT_OK_R1])
+            {
+                let p2 = Pool.new(2, 30_000)
+                defer p2.close()
+                let _ = p2.send(pub_req, roots)?
+                let _ = p2.send(priv_req, roots)?
+                assert p2.idle() == 2 && p2.dials == 2 && p2.reuses == 0
+                let r = p2.send(pub_req, roots)?
+                assert pt_body_eq(r.body, "r2") && p2.dials == 2 && p2.reuses == 1
+            }
+            pt_assert_no_leaks()
+
+            // max_total == 2 evicts the oldest connection globally across distinct origins.
+            PtNetCtrl.reset()
+            let _ = pt_push_replies([PT_OK_R1])
+            let _ = pt_push_replies([PT_OK_R1])
+            let _ = pt_push_replies([PT_OK_R1])
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let pt = Pool.with_max_total(2, 2, 30_000)
+                defer pt.close()
+                let _ = pt.send(FetchRequest { url: "http://api.example.test/", allow_http: true }, roots)?
+                std.sys.Clock.Test.advance(std.time.nanos(1_000_000))
+                let _ = pt.send(FetchRequest { url: "http://cdn.example.test/", allow_http: true }, roots)?
+                std.sys.Clock.Test.advance(std.time.nanos(1_000_000))
+                let _ = pt.send(FetchRequest { url: "http://other.example.test/", allow_http: true }, roots)?
+                assert pt.idle() == 2 && pt.dials == 3 && pt.reuses == 0
+                let r = pt.send(FetchRequest { url: "http://api.example.test/", allow_http: true }, roots)?
+                assert pt_body_eq(r.body, "r2") && pt.dials == 4 && pt.reuses == 0
+            }
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "Pool evicts idle connections once idle_ttl_ms elapses" {
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let _ = pt_push_replies([PT_OK_R1, PT_OK_R2])
+            let _ = pt_push_replies([PT_OK_R3])
+            let roots = tls.TrustStore.new()
+            let req = FetchRequest { url: "http://api.example.test/x", allow_http: true }
+            {
+                let p = Pool.new(2, 5_000)
+                defer p.close()
+                let _ = p.send(req, roots)?
+                assert p.idle() == 1 && p.dials == 1 && p.reuses == 0
+
+                // 4,999 ms is still within TTL; reuse refreshes idle timestamp.
+                std.sys.Clock.Test.advance(std.time.nanos(4_999_000_000))
+                p.prune()
+                assert p.idle() == 1
+                let _ = p.send(req, roots)?
+                assert p.idle() == 1 && p.dials == 1 && p.reuses == 1
+
+                // Advancing another 5,000 ms hits the exact TTL boundary; Pool.send auto-prunes and redials.
+                std.sys.Clock.Test.advance(std.time.nanos(5_000_000_000))
+                let r3 = p.send(req, roots)?
+                assert pt_body_eq(r3.body, "r3") && p.dials == 2 && p.reuses == 1 && p.idle() == 1
+
+                // Explicit prune closes the remaining link after TTL expires.
+                std.sys.Clock.Test.advance(std.time.nanos(5_000_000_000))
+                p.prune()
+                assert p.idle() == 0
+                assert PtNetCtrl.stats().closed == 2
+            }
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "Pool rejects cleartext, private IPs, oversized replies, and expired timeouts" {
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let roots = tls.TrustStore.new()
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+
+                // Cleartext refused by default before dialing.
+                assert (try p.send(FetchRequest { url: "http://api.example.test/" }, roots)) is .Err(.Insecure { .. })
+                assert p.dials == 0
+
+                // Literal private IPs and DNS records resolving to private IPs are refused before dialing.
+                for url in ["http://127.0.0.1/", "http://169.254.169.254/latest", "http://10.0.0.1/", "http://priv.example.test/", "http://mixed.example.test/"] {
+                    pt_assert_private_rejected(mut p, url, roots)?
+                }
+                assert p.dials == 0
+
+                // max_bytes cap fails TooLarge and does not retain the socket.
+                let _ = pt_push_replies(["HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789"])
+                assert (try p.send(FetchRequest { url: "http://api.example.test/big", allow_http: true, max_bytes: 5 }, roots)) is .Err(.TooLarge { .. })
+                assert p.idle() == 0
+
+                // timeout_ms == 0 fails Timeout immediately before dialing.
+                assert (try p.send(FetchRequest { url: "http://api.example.test/t0", allow_http: true, timeout_ms: 0 }, roots)) is .Err(.Timeout {})
+
+                // Connect timeout maps to FetchError.Timeout.
+                PtNetCtrl.set_connect_timeout(true)
+                assert (try p.send(FetchRequest { url: "http://api.example.test/to", allow_http: true, timeout_ms: 1_000 }, roots)) is .Err(.Timeout {})
+                PtNetCtrl.set_connect_timeout(false)
+            }
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "Pool retries stale pooled GET/HEAD once on pre-byte drop and never retries POST, fresh, or partial" {
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let roots = tls.TrustStore.new()
+            let get_req = FetchRequest { url: "http://api.example.test/g", allow_http: true, method: .Get }
+            let head_req = FetchRequest { url: "http://api.example.test/h", allow_http: true, method: .Head }
+
+            // 1. GET on stale pooled EOF retries once and succeeds.
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: PT_OK_R1 }, .Eof] })
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                assert pt_body_eq(p.send(get_req, roots)?.body, "r1")
+                assert pt_body_eq(p.send(get_req, roots)?.body, "r2")
+                assert p.dials == 2 && p.reuses == 1 && p.idle() == 1
+            }
+            pt_assert_no_leaks()
+
+            // 2. HEAD on stale pooled ECONNRESET retries once and succeeds.
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: PT_OK_R1 }, .Reset] })
+            let _ = pt_push_replies([PT_HEAD_OK])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(get_req, roots)?
+                assert p.send(head_req, roots)?.status == 200
+                assert p.dials == 2 && p.reuses == 1 && p.idle() == 1
+            }
+            pt_assert_no_leaks()
+
+            // 3. GET on stale pooled BrokenPipe during send retries once and succeeds.
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { sends: [.Ok, .BrokenPipe], recvs: [.Data { text: PT_OK_R1 }] })
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(get_req, roots)?
+                assert pt_body_eq(p.send(get_req, roots)?.body, "r2")
+                assert p.dials == 2 && p.reuses == 1
+            }
+            pt_assert_no_leaks()
+
+            // 4. GET stops after 1 retry when the fresh redial also drops pre-byte.
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: PT_OK_R1 }, .Eof] })
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Eof] })
+            let _ = pt_push_replies([PT_OK_R3])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(get_req, roots)?
+                assert (try p.send(get_req, roots)) is .Err(.Short {})
+                assert p.dials == 2 && p.reuses == 1
+            }
+            pt_assert_no_leaks()
+
+            // 5. POST, PUT, PATCH, DELETE never retry on stale pooled EOF.
+            for m in [Method.Post, Method.Put, Method.Patch, Method.Delete] {
+                pt_assert_no_retry_method(m, get_req, roots)?
+            }
+
+            // 6. GET on a fresh (non-pooled) socket never retries.
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Eof] })
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                assert (try p.send(get_req, roots)) is .Err(.Short {})
+                assert p.dials == 1 && p.reuses == 0
+            }
+            pt_assert_no_leaks()
+
+            // 7. GET never retries once any response byte (or interim 1xx) has arrived.
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: PT_OK_R1 }, .Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi" }, .Eof] })
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(get_req, roots)?
+                assert (try p.send(get_req, roots)) is .Err(.Short {})
+                assert p.dials == 1 && p.reuses == 1
+            }
+            pt_assert_no_leaks()
+
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: PT_OK_R1 }, .Data { text: "HTTP/1.1 103 Early Hints\r\n\r\n" }, .Eof] })
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(get_req, roots)?
+                assert (try p.send(get_req, roots)) is .Err(.Short {})
+                assert p.dials == 1 && p.reuses == 1
+            }
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "Pool and fetch_once retry ECONNABORTED on pre-byte drop and never retry fresh pool, partial, or POST" {
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let roots = tls.TrustStore.new()
+            let get_req = FetchRequest { url: "http://api.example.test/g", allow_http: true, method: .Get }
+            let head_req = FetchRequest { url: "http://api.example.test/h", allow_http: true, method: .Head }
+            let post_req = FetchRequest { url: "http://api.example.test/p", allow_http: true, method: .Post }
+
+            // 1. Pool: GET on stale pooled write-side ECONNABORTED retries once and succeeds.
+            let _ = PtNetCtrl.push(PtConn { sends: [.Ok, .Aborted], recvs: [.Data { text: PT_OK_R1 }] })
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                assert pt_body_eq(p.send(get_req, roots)?.body, "r1")
+                assert pt_body_eq(p.send(get_req, roots)?.body, "r2")
+                assert p.dials == 2 && p.reuses == 1 && p.idle() == 1
+            }
+            pt_assert_no_leaks()
+
+            // 2. Pool: HEAD on stale pooled response-head read-side ECONNABORTED retries once and succeeds.
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: PT_OK_R1 }, .Aborted] })
+            let _ = pt_push_replies([PT_HEAD_OK])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(get_req, roots)?
+                assert p.send(head_req, roots)?.status == 200
+                assert p.dials == 2 && p.reuses == 1 && p.idle() == 1
+            }
+            pt_assert_no_leaks()
+
+            // 3. Pool negative control: fresh (non-reused) socket hitting ECONNABORTED must NOT retry.
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Aborted] })
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let err_ok: bool = match (try p.send(get_req, roots)) {
+                    .Err(.Network { err: io }) => fetch_is_errno(io, std.os.ECONNABORTED),
+                    _ => false,
+                }
+                assert err_ok && p.dials == 1 && p.reuses == 0
+            }
+            pt_assert_no_leaks()
+
+            // 4. Pool negative control: partial response bytes before ECONNABORTED on reused socket must NOT retry.
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn {
+                recvs: [
+                    .Data { text: PT_OK_R1 },
+                    .Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi" },
+                    .Aborted,
+                ],
+            })
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(get_req, roots)?
+                assert (try p.send(get_req, roots)) is .Err(.Network { .. })
+                assert p.dials == 1 && p.reuses == 1
+            }
+            pt_assert_no_leaks()
+
+            // 5. Pool negative control: POST on reused socket hitting ECONNABORTED must NOT retry.
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn { sends: [.Ok, .Aborted], recvs: [.Data { text: PT_OK_R1 }] })
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(get_req, roots)?
+                assert (try p.send(post_req, roots)) is .Err(.Network { .. })
+                assert p.dials == 1 && p.reuses == 1
+            }
+            pt_assert_no_leaks()
+
+            // 6. fetch_once: pre-byte read-side ECONNABORTED on GET retries once; partial bytes before ECONNABORTED does not.
+            PtNetCtrl.reset()
+            let u: Url = parse_url("http://api.example.test/aborted")?
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Aborted] })
+            let _ = pt_push_replies([PT_OK_R2])
+            let fr: Reply = fetch_once(u, .Get, "", .Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
+            assert fr.status == 200u16 && pt_body_eq(fr.body, "r2") && PtNetCtrl.stats().opened == 2u64
+            pt_assert_no_leaks()
+
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn {
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi" }, .Aborted],
+            })
+            let _ = pt_push_replies([PT_OK_R2])
+            let partial_err: bool = match (try fetch_once(u, .Get, "", .Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)) {
+                .Err(.Network { err: io }) => fetch_is_errno(io, std.os.ECONNABORTED),
+                _ => false,
+            }
+            assert partial_err && PtNetCtrl.stats().opened == 1u64
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "Pool strips credentials on cross-origin redirects, refuses downgrade, and enforces hop limits" {
+    // HTTPS -> HTTP downgrade refused even when allow_http is true.
+    let from_https = parse_url("https://api.example.test/start")?
+    let visited: Vec<str> = [pool_visit_key(.Get, from_https)]
+    let down_rep = Reply { status: 302, headers: "Location: http://api.example.test/plain\r\n", body: [] }
+    let down_req = FetchRequest { url: "https://api.example.test/start", allow_http: true }
+    assert (try pool_step_redirect(down_req, from_https, .Get, "", .Empty, down_rep, visited)) is .Err(.Downgrade { .. })
+
+    // redirect_host_suffixes allows matching cross-origin suffix and rejects others.
+    let allow_req = FetchRequest { url: "https://api.example.test/start", redirect_host_suffixes: .Some(["cdn.example.test"]) }
+    let ok_step = pool_step_redirect(allow_req, from_https, .Get, "", .Empty, Reply { status: 302, headers: "Location: https://img.cdn.example.test/p\r\n", body: [] }, visited)?
+    assert url_text(ok_step.url) == "https://img.cdn.example.test/p"
+    assert (try pool_step_redirect(allow_req, from_https, .Get, "", .Empty, Reply { status: 302, headers: "Location: https://evil.test/p\r\n", body: [] }, visited)) is .Err(.BadRedirect { .. })
+    assert (try pool_step_redirect(allow_req, from_https, .Get, "", .Empty, Reply { status: 302, headers: "Location: https://evilcdn.example.test/p\r\n", body: [] }, visited)) is .Err(.BadRedirect { .. })
+
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let roots = tls.TrustStore.new()
+            let auth_headers = "Authorization: Bearer tok\r\nCookie: d=abc\r\nProxy-Authorization: Basic x\r\nX-Keep: 1\r\nContent-Type: application/json\r\n"
+
+            // max_redirects: 0 returns 302 verbatim.
+            let _ = pt_push_replies(["HTTP/1.1 302 Found\r\nLocation: http://cdn.example.test/next\r\nContent-Length: 0\r\n\r\n"])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let r = p.send(FetchRequest { url: "http://api.example.test/a", allow_http: true, max_redirects: 0 }, roots)?
+                assert r.status == 302
+            }
+            pt_assert_no_leaks()
+
+            // Cross-origin 302 on POST converts to GET, strips credentials and body/representation headers.
+            PtNetCtrl.reset()
+            let _ = pt_push_replies(["HTTP/1.1 302 Found\r\nLocation: http://cdn.example.test/done\r\nContent-Length: 0\r\n\r\n"])
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(4, 30_000)
+                defer p.close()
+                let req = FetchRequest {
+                    url: "http://api.example.test/post",
+                    method: .Post,
+                    headers: auth_headers.clone(),
+                    body: .Text { value: "secret-body" },
+                    allow_http: true,
+                    max_redirects: 2,
+                }
+                let r = p.send(req, roots)?
+                assert r.status == 200 && r.final_url == "http://cdn.example.test/done"
+            }
+            let hop2 = PtNetCtrl.sent_at(1)
+            assert hop2.starts_with("GET /done HTTP/1.1\r\n")
+            assert hop2.contains("X-Keep: 1\r\n")
+            assert !hop2.contains("Authorization:") && !hop2.contains("Cookie:") && !hop2.contains("Proxy-Authorization:")
+            assert !hop2.contains("Content-Type:") && !hop2.contains("secret-body")
+            pt_assert_no_leaks()
+
+            // Cross-origin 307 preserves POST and body while still stripping credentials.
+            PtNetCtrl.reset()
+            let _ = pt_push_replies(["HTTP/1.1 307 Temporary Redirect\r\nLocation: http://cdn.example.test/kept\r\nContent-Length: 0\r\n\r\n"])
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(4, 30_000)
+                defer p.close()
+                let payload: Vec<u8> = [104, 105]
+                let req = FetchRequest {
+                    url: "http://api.example.test/post",
+                    method: .Post,
+                    headers: auth_headers.clone(),
+                    body: .Bytes { value: payload },
+                    allow_http: true,
+                    max_redirects: 2,
+                }
+                let r = p.send(req, roots)?
+                assert r.status == 200 && r.final_url == "http://cdn.example.test/kept"
+            }
+            let hop307 = PtNetCtrl.sent_at(1)
+            assert hop307.starts_with("POST /kept HTTP/1.1\r\n")
+            assert hop307.contains("Content-Type: application/json\r\n") && hop307.contains("Content-Length: 2\r\n")
+            assert hop307.ends_with("\r\n\r\nhi")
+            assert !hop307.contains("Authorization:") && !hop307.contains("Cookie:") && !hop307.contains("Proxy-Authorization:")
+            pt_assert_no_leaks()
+
+            // Same-origin 302 keeps credentials and reuses the pooled connection.
+            PtNetCtrl.reset()
+            let _ = pt_push_replies(["HTTP/1.1 302 Found\r\nLocation: /same\r\nContent-Length: 0\r\n\r\n", PT_OK_R2])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let req = FetchRequest { url: "http://api.example.test/start", headers: "Authorization: Bearer tok\r\n", allow_http: true, max_redirects: 2 }
+                let r = p.send(req, roots)?
+                assert r.status == 200 && r.final_url == "http://api.example.test/same" && p.dials == 1 && p.reuses == 1
+            }
+            assert PtNetCtrl.sent_at(1).contains("Authorization: Bearer tok\r\n")
+            pt_assert_no_leaks()
+
+            // Exceeding max_redirects, redirect loop, and redirect to private IP are refused.
+            PtNetCtrl.reset()
+            let _ = pt_push_replies(["HTTP/1.1 302 Found\r\nLocation: http://cdn.example.test/2\r\nContent-Length: 0\r\n\r\n"])
+            let _ = pt_push_replies(["HTTP/1.1 302 Found\r\nLocation: http://other.example.test/3\r\nContent-Length: 0\r\n\r\n"])
+            {
+                let p = Pool.new(4, 30_000)
+                defer p.close()
+                assert (try p.send(FetchRequest { url: "http://api.example.test/1", allow_http: true, max_redirects: 1 }, roots)) is .Err(.TooManyRedirects { max: 1 })
+            }
+            pt_assert_no_leaks()
+
+            PtNetCtrl.reset()
+            let _ = pt_push_replies(["HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/secret\r\nContent-Length: 0\r\n\r\n"])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                assert (try p.send(FetchRequest { url: "http://api.example.test/ssrf", allow_http: true, max_redirects: 2 }, roots)) is .Err(.PrivateAddress { .. })
+            }
+            pt_assert_no_leaks()
+
+            PtNetCtrl.reset()
+            let _ = pt_push_replies(["HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n"])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                assert (try p.send(FetchRequest { url: "http://api.example.test/loop", allow_http: true, max_redirects: 5 }, roots)) is .Err(.BadRedirect { .. })
+            }
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "Pool discards unsolicited idle bytes, skips non-reusable responses, and closes all idle sockets" {
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let roots = tls.TrustStore.new()
+
+            // Non-reusable Connection: close (server or caller) is not pooled.
+            let _ = pt_push_replies([PT_OK_CLOSE])
+            let _ = pt_push_replies([PT_OK_R1])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(FetchRequest { url: "http://api.example.test/c", allow_http: true }, roots)?
+                let _ = p.send(FetchRequest { url: "http://api.example.test/c2", headers: "Connection: close\r\n", allow_http: true }, roots)?
+                assert p.idle() == 0
+            }
+            pt_assert_no_leaks()
+
+            // Unsolicited bytes arriving on an idle socket discard it and dial fresh.
+            PtNetCtrl.reset()
+            let slot0 = pt_push_replies([PT_OK_R1, PT_OK_R2])
+            let _ = pt_push_replies([PT_OK_R3])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(FetchRequest { url: "http://api.example.test/1", allow_http: true }, roots)?
+                PtNetCtrl.set_readable(slot0, 1)
+                let r = p.send(FetchRequest { url: "http://api.example.test/2", allow_http: true }, roots)?
+                assert pt_body_eq(r.body, "r3") && p.dials == 2 && p.reuses == 0
+            }
+            pt_assert_no_leaks()
+
+            // Pool.clear closes all retained sockets in place; Pool.close closes any added afterward.
+            PtNetCtrl.reset()
+            let _ = pt_push_replies([PT_OK_R1])
+            let _ = pt_push_replies([PT_OK_R1])
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.new(4, 30_000)
+                errdefer p.close()
+                let _ = p.send(FetchRequest { url: "http://api.example.test/a", allow_http: true }, roots)?
+                let _ = p.send(FetchRequest { url: "http://cdn.example.test/b", allow_http: true }, roots)?
+                assert p.idle() == 2 && PtNetCtrl.stats().closed == 0
+                p.clear()
+                assert p.idle() == 0 && PtNetCtrl.stats().closed == 2
+                let _ = p.send(FetchRequest { url: "http://other.example.test/c", allow_http: true }, roots)?
+                assert p.idle() == 1
+                p.close()
+            }
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "Pool discards idle link on bare FIN with readable == 0 so POST dials fresh, including real loopback" {
+    // Part A: scripted mock where readable == 0 (FIONREAD misses FIN) and poll reports ready/hangup.
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let slot0 = PtNetCtrl.push(PtConn { recvs: [.Data { text: PT_OK_R1 }, .Eof] })
+            let _ = pt_push_replies([PT_OK_R2])
+            let roots = tls.TrustStore.new()
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let _ = p.send(FetchRequest { url: "http://api.example.test/1", allow_http: true }, roots)?
+                assert p.idle() == 1 && p.dials == 1 && p.reuses == 0
+
+                // Simulate peer idle FIN: FIONREAD stays 0, readiness poll fires.
+                PtNetCtrl.set_poll_ready(slot0, true)
+                let post_req = FetchRequest {
+                    url: "http://api.example.test/2",
+                    method: .Post,
+                    body: .Text { value: "payload" },
+                    allow_http: true,
+                }
+                let r = p.send(post_req, roots)?
+                assert r.status == 200 && pt_body_eq(r.body, "r2")
+                assert p.dials == 2 && p.reuses == 0 && p.idle() == 1
+                assert PtNetCtrl.stats().closed == 1
+            }
+            pt_assert_no_leaks()
+        }
+    }
+
+    // Part B: real kernel TCP loopback + Poll.Live verifies quiet == true, then FIN with readable == 0 -> false.
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let raw_cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        let srv = std.sys.Net.accept(listener) catch {
+            err => { std.sys.Net.close(move raw_cli) ?? (); fail err },
+        }
+        defer { std.sys.Net.close(move srv) ?? () }
+        let (cli, poll) = prepare_socket_io(move raw_cli)?
+        let events: Vec<std.sys.PollEvent> = []
+        let quiet_before = pool_quiet_fd(cli.borrow(), mut poll, mut events)
+        let readable_before = std.sys.Net.readable(cli) ?? 1
+        assert quiet_before && readable_before == 0
+
+        // Send bare FIN from peer and wait until delivered on the level-triggered poller.
+        std.sys.Net.shutdown_write(srv) catch {
+            err => { fetch_close_socket(move cli, mut poll); fail err },
+        }
+        let delivered = std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000)) catch {
+            err => { fetch_close_socket(move cli, mut poll); fail err },
+        }
+        let readable_after = std.sys.Net.readable(cli) ?? 1
+        let quiet_after = pool_quiet_fd(cli.borrow(), mut poll, mut events)
+        fetch_close_socket(move cli, mut poll)
+        assert delivered >= 1 && readable_after == 0 && !quiet_after
+    }
+}
+
+test "Pool discards expired and evicted TLS links immediately without blocking TLS shutdown" {
+    let root_ec_der = pt_hex(PT_ROOT_EC_HEX)
+    let seed_vec = pt_hex(PT_SEED_HEX)
+    let server_hs = pt_hex(PT_SERVER_HS_HEX)
+    let seed = tls.array32(seed_vec.view_of())
+    let now = std.time.Timestamp { ns: 1796515200i64 * 1_000_000_000i64 }
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let roots_ec = tls.TrustStore.new()
+            roots_ec.insert_der(root_ec_der.view_of())?
+
+            // 1. Expired TLS link with WouldBlock on send must close without shutdown_write or Poll.wait.
+            let tls_slot = PtNetCtrl.push(PtConn { sends: [.WouldBlock] })
+            let _ = pt_push_replies([PT_OK_R1])
+            {
+                let p = Pool.new(2, 5_000)
+                defer p.close()
+                pt_insert_tls_link(mut p, "https://example.test", roots_ec, seed, now, server_hs.view_of(), 0)?
+                assert p.idle() == 1
+                std.sys.Clock.Test.advance(std.time.nanos(6_000_000_000))
+                let r = p.send(FetchRequest { url: "http://api.example.test/fast", allow_http: true, timeout_ms: 1 }, roots_ec)?
+                assert r.status == 200 && pt_body_eq(r.body, "r1")
+                assert PtNetCtrl.send_calls(tls_slot) == 0
+                assert PtNetCtrl.blocking_waits(tls_slot) == 0
+                assert PtNetCtrl.stats().closed == 1 && p.idle() == 1
+            }
+            pt_assert_no_leaks()
+
+            // 2. Evicting a non-expired TLS link at max_total also closes immediately without blocking shutdown.
+            PtNetCtrl.reset()
+            let tls_slot2 = PtNetCtrl.push(PtConn { sends: [.WouldBlock] })
+            let _ = pt_push_replies([PT_OK_R2])
+            {
+                let p = Pool.with_max_total(1, 1, 30_000)
+                defer p.close()
+                let t = std.sys.Clock.now()
+                pt_insert_tls_link(mut p, "https://example.test", roots_ec, seed, now, server_hs.view_of(), t)?
+                let r = p.send(FetchRequest { url: "http://api.example.test/evict", allow_http: true, timeout_ms: 1 }, roots_ec)?
+                assert r.status == 200 && pt_body_eq(r.body, "r2")
+                assert PtNetCtrl.send_calls(tls_slot2) == 0
+                assert PtNetCtrl.blocking_waits(tls_slot2) == 0
+                assert PtNetCtrl.stats().closed == 1 && p.idle() == 1
+            }
+            pt_assert_no_leaks()
+
+            // 3. Discarding a dirty (FIN-ready) TLS link on checkout also closes immediately without blocking shutdown.
+            PtNetCtrl.reset()
+            let tls_slot3 = PtNetCtrl.push(PtConn { sends: [.WouldBlock], poll_ready: true })
+            let _ = pt_push_replies([PT_OK_R3])
+            {
+                let p = Pool.new(2, 30_000)
+                defer p.close()
+                let t = std.sys.Clock.now()
+                pt_insert_tls_link(mut p, "https://example.test", roots_ec, seed, now, server_hs.view_of(), t)?
+                assert !pt_try_tls_reuse(mut p, roots_ec)?
+                assert PtNetCtrl.send_calls(tls_slot3) == 0
+                assert PtNetCtrl.blocking_waits(tls_slot3) == 0
+                assert PtNetCtrl.stats().closed == 1 && p.idle() == 0
+            }
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+priv const PT_QUIET_FD: i32 = 9001
+
+@derive(Copy)
+priv enum PtQuietStep {
+    Quiet,
+    Ready,
+    InterruptedOk,
+    InterruptedErr,
+    BadFd,
+}
+
+priv const PT_QUIET_CANCEL_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+priv struct PtQuietState {
+    steps: Vec<PtQuietStep> = [],
+    at: u64 = 0,
+    modifies: u64 = 0,
+    waits: u64 = 0,
+    cancel_on_wait: bool = false,
+    // Handshake with a forked canceler thread: 0 = idle, 1 = fire, 2 = fired, 3 = abort.
+    gate: u8 = 0u8,
+    fire_flag: std.sync.Shared<std.sync.WaitFlag>,
+    done_flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv fn pt_quiet_state_new() -> PtQuietState {
+    PtQuietState {
+        fire_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        done_flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    }
+}
+
+priv fn pt_quiet_ctrl_release(move s: std.sync.Shared<std.sync.Mutex<PtQuietState>>) {
+    std.sync.Shared.release_mutex_with<PtQuietState>(move s, |move st: PtQuietState| {
+        let PtQuietState { fire_flag, done_flag, .. } = move st
+        std.sync.Shared.release<std.sync.WaitFlag>(move fire_flag)
+        std.sync.Shared.release<std.sync.WaitFlag>(move done_flag)
+    })
+}
+
+priv fn pt_reset_flag(mut slot: std.sync.Shared<std.sync.WaitFlag>) -> std.sync.Shared<std.sync.WaitFlag> {
+    std.mem.replace<std.sync.Shared<std.sync.WaitFlag>>(
+        mut slot,
+        std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    )
+}
+
+priv fn pt_notify_flag(move f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(f, |wf: std.sync.WaitFlag| { wf.notify_all() })
+    std.sync.Shared.release<std.sync.WaitFlag>(move f)
+}
+
+priv fn pt_wait_flag(move f: std.sync.Shared<std.sync.WaitFlag>, timeout_ns: u64) -> bool {
+    let ok: bool = std.sync.Shared.with<std.sync.WaitFlag, bool>(f, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(timeout_ns) })
+    std.sync.Shared.release<std.sync.WaitFlag>(move f)
+    ok
+}
+
+priv shareable service PtQuietCtrl {
+    fn reset(steps: [PtQuietStep], cancel_on_wait: bool)
+    fn on_modify()
+    fn next_step() -> PtQuietStep
+    fn gate() -> u8
+    fn set_gate(v: u8)
+    fn wait_fire(timeout_ns: u64) -> bool
+    fn counts() -> (u64, u64)
+}
+
+priv layer PtQuietCtrlMem(): PtQuietCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<PtQuietState>> = std.sync.Shared.new_mutex<PtQuietState>(pt_quiet_state_new())
+    defer pt_quiet_ctrl_release(move state)
+
+    fn reset(steps: [PtQuietStep], cancel_on_wait: bool) {
+        let (o1, o2): (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) =
+            std.sync.Shared.with_mutex<PtQuietState, (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>)>(
+                state,
+                |mut st: PtQuietState| -> (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) {
+                    st.steps.clear()
+                    for s in steps { st.steps.push(s) }
+                    st.at = 0
+                    st.modifies = 0
+                    st.waits = 0
+                    st.cancel_on_wait = cancel_on_wait
+                    st.gate = 0u8
+                    (pt_reset_flag(mut st.fire_flag), pt_reset_flag(mut st.done_flag))
+                },
+            )
+        std.sync.Shared.release<std.sync.WaitFlag>(move o1)
+        std.sync.Shared.release<std.sync.WaitFlag>(move o2)
+    }
+    fn on_modify() {
+        std.sync.Shared.with_mutex<PtQuietState, ()>(state, |mut st: PtQuietState| {
+            st.modifies += 1
+        })
+    }
+    fn next_step() -> PtQuietStep {
+        let (step, fire_opt, done_opt) = std.sync.Shared.with_mutex<PtQuietState, (PtQuietStep, Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>)>(
+            state,
+            |mut st: PtQuietState| -> (PtQuietStep, Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+                st.waits += 1
+                let n = st.steps.len()
+                let chosen = if n == 0 {
+                    PtQuietStep.Quiet
+                } else if st.at < n {
+                    st.steps[st.at]
+                } else {
+                    st.steps[n - 1]
+                }
+                st.at += 1
+                let should_cancel = st.cancel_on_wait && st.gate == 0u8
+                if should_cancel {
+                    st.cancel_on_wait = false
+                    st.gate = 1u8
+                    (chosen, Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag)), Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag)))
+                } else {
+                    (chosen, Option.None, Option.None)
+                }
+            },
+        )
+        if move fire_opt is .Some(fg) {
+            pt_notify_flag(move fg)
+        }
+        if move done_opt is .Some(dg) {
+            if !pt_wait_flag(move dg, PT_QUIET_CANCEL_TIMEOUT_NS) {
+                let (af, ad): (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) =
+                    std.sync.Shared.with_mutex<PtQuietState, (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>)>(
+                        state,
+                        |mut st: PtQuietState| -> (std.sync.Shared<std.sync.WaitFlag>, std.sync.Shared<std.sync.WaitFlag>) {
+                            if st.gate == 1u8 { st.gate = 3u8 }
+                            (std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag), std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag))
+                        },
+                    )
+                pt_notify_flag(move af)
+                pt_notify_flag(move ad)
+            }
+        }
+        step
+    }
+    fn gate() -> u8 {
+        std.sync.Shared.with_mutex<PtQuietState, u8>(state, |mut st: PtQuietState| -> u8 { st.gate })
+    }
+    fn set_gate(v: u8) {
+        let (fg, dg): (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) =
+            std.sync.Shared.with_mutex<PtQuietState, (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>)>(
+                state,
+                |mut st: PtQuietState| -> (Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+                    let changed: bool = (v == 2u8 && st.gate == 1u8) || (v == 3u8 && (st.gate == 0u8 || st.gate == 1u8))
+                    if changed {
+                        st.gate = v
+                        (Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag)), Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag)))
+                    } else {
+                        (Option.None, Option.None)
+                    }
+                },
+            )
+        if move fg is .Some(f) { pt_notify_flag(move f) }
+        if move dg is .Some(d) { pt_notify_flag(move d) }
+    }
+    fn wait_fire(timeout_ns: u64) -> bool {
+        let (cur, fg): (u8, std.sync.Shared<std.sync.WaitFlag>) =
+            std.sync.Shared.with_mutex<PtQuietState, (u8, std.sync.Shared<std.sync.WaitFlag>)>(
+                state,
+                |mut st: PtQuietState| -> (u8, std.sync.Shared<std.sync.WaitFlag>) {
+                    (st.gate, std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag))
+                },
+            )
+        if cur != 0u8 {
+            std.sync.Shared.release<std.sync.WaitFlag>(move fg)
+            cur == 1u8
+        } else {
+            let _ = pt_wait_flag(move fg, timeout_ns)
+            let (cur2, af_opt, ad_opt): (u8, Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) =
+                std.sync.Shared.with_mutex<PtQuietState, (u8, Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>)>(
+                    state,
+                    |mut st: PtQuietState| -> (u8, Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+                        let aborted: bool = st.gate == 0u8
+                        if aborted { st.gate = 3u8 }
+                        if aborted {
+                            (st.gate, Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.fire_flag)), Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(st.done_flag)))
+                        } else {
+                            (st.gate, Option.None, Option.None)
+                        }
+                    },
+                )
+            if move af_opt is .Some(af) { pt_notify_flag(move af) }
+            if move ad_opt is .Some(ad) { pt_notify_flag(move ad) }
+            cur2 == 1u8
+        }
+    }
+    fn counts() -> (u64, u64) {
+        std.sync.Shared.with_mutex<PtQuietState, (u64, u64)>(state, |mut st: PtQuietState| -> (u64, u64) {
+            (st.modifies, st.waits)
+        })
+    }
+}
+
+priv layer PtQuietPoll: std.sys.Poll needs { PtQuietCtrl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.open()? }
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        PtQuietCtrl.on_modify()
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        match PtQuietCtrl.next_step() {
+            .Quiet => provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? },
+            .Ready => {
+                std.sys.test_poll_ready(mut p, PT_QUIET_FD, std.sys.ReadySet.of(.Readable).with(.Hangup))?
+                provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+            },
+            .InterruptedOk => {
+                out.clear()
+                std.sys.test_poll_set_interrupted(mut p, true)?
+                0
+            },
+            .InterruptedErr => {
+                out.clear()
+                std.sys.test_poll_set_interrupted(mut p, false)?
+                fail std.sys.io_of(std.os.EINTR, "mock eintr")
+            },
+            .BadFd => {
+                out.clear()
+                std.sys.test_poll_set_interrupted(mut p, false)?
+                fail std.sys.io_of(std.os.EBADF, "mock ebadf")
+            },
+        }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+priv fn pt_run_quiet_probe(steps: [PtQuietStep], cancel_on_wait: bool) -> (bool, bool, u64, u64)
+    needs { PtQuietCtrl, std.sys.Poll } fails { std.sys.IoError } {
+    PtQuietCtrl.reset(steps, cancel_on_wait)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register(mut poll, PT_QUIET_FD, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let fd = std.os.from_raw(PT_QUIET_FD)
+    let quiet = pool_quiet_fd(fd.borrow(), mut poll, mut events)
+    let _ = std.os.into_raw(move fd)
+    let was_intr = poll.was_interrupted()
+    let (modifies, waits) = PtQuietCtrl.counts()
+    (quiet, was_intr, modifies, waits)
+}
+
+priv fn pt_run_quiet_cancel_mid_wait(steps: [PtQuietStep]) -> (bool, bool, u64)
+    needs { PtQuietCtrl, std.sys.Poll, std.tasks.Tasks } {
+    PtQuietCtrl.reset(steps, true)
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let _ = PtQuietCtrl.wait_fire(PT_QUIET_CANCEL_TIMEOUT_NS)
+            if PtQuietCtrl.gate() == 1u8 {
+                tok.cancel()
+                PtQuietCtrl.set_gate(2u8)
+            }
+        }
+        let quiet: bool = try {
+            let poll = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poll) }
+            std.sys.Poll.register(mut poll, PT_QUIET_FD, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+            let fd = std.os.from_raw(PT_QUIET_FD)
+            let q = pool_quiet_fd(fd.borrow(), mut poll, mut events)
+            let _ = std.os.into_raw(move fd)
+            q
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        let fired = PtQuietCtrl.gate() == 2u8
+        PtQuietCtrl.set_gate(3u8)
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+        let (_, waits) = PtQuietCtrl.counts()
+        (quiet, fired, waits)
+    }
+}
+
+test "pool_quiet_fd retries interrupted Ok(0) and Err(EINTR) with a shared cap and fails closed on FIN or cancel" {
+    let max_waits: u64 = POOL_QUIET_EINTR_MAX.to_u64() + 1
+    provide { PtQuietCtrlMem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { PtQuietPoll } {
+            // Poll.Live-style EINTR: Ok(0) with was_interrupted() retries until clean quiet.
+            let (q1, intr1, m1, w1) = pt_run_quiet_probe([.InterruptedOk, .InterruptedOk, .Quiet], false)?
+            assert q1 && !intr1 && m1 == 1 && w1 == 3
+
+            // Interrupted Ok(0) followed by bare FIN/HUP must report false (never treat interrupted probe as quiet).
+            let (q2, intr2, m2, w2) = pt_run_quiet_probe([.InterruptedOk, .InterruptedOk, .Ready], false)?
+            assert !q2 && !intr2 && m2 == 1 && w2 == 3
+
+            // Persistent interrupted Ok(0) fails closed after POOL_QUIET_EINTR_MAX retries.
+            let (q3, intr3, m3, w3) = pt_run_quiet_probe([.InterruptedOk], false)?
+            assert !q3 && intr3 && m3 == 1 && w3 == max_waits
+
+            // Custom-layer Err(EINTR) still retries to quiet, catches FIN, and fails closed at the same bound.
+            let (q4, _, _, w4) = pt_run_quiet_probe([.InterruptedErr, .InterruptedErr, .Quiet], false)?
+            assert q4 && w4 == 3
+            let (q5, _, _, w5) = pt_run_quiet_probe([.InterruptedErr, .Ready], false)?
+            assert !q5 && w5 == 2
+            let (q6, _, _, w6) = pt_run_quiet_probe([.InterruptedErr], false)?
+            assert !q6 && w6 == max_waits
+
+            // Mixed Ok(0)-interrupted and Err(EINTR) share the same retry budget.
+            let (q7, _, _, w7) = pt_run_quiet_probe([
+                .InterruptedOk, .InterruptedErr, .InterruptedOk, .InterruptedErr, .InterruptedOk,
+                .InterruptedErr, .InterruptedOk, .InterruptedErr, .InterruptedOk, .Quiet,
+            ], false)?
+            assert !q7 && w7 == max_waits
+
+            // Non-EINTR errors fail closed immediately without retrying.
+            let (q8, _, _, w8) = pt_run_quiet_probe([.BadFd, .Quiet], false)?
+            assert !q8 && w8 == 1
+
+            // Native-only: scope_cancelled() is false under the BIR VM.
+            if std.perf.steps() == 0u64 {
+                let (qc1, mc1, wc1) = scope {
+                    let tok = std.tasks.scope_token()
+                    tok.cancel()
+                    let (q, _, m, w): (bool, bool, u64, u64) = try { pt_run_quiet_probe([.Quiet], false)? } catch {
+                        std.sys.IoError { .. } => (true, false, 99u64, 99u64),
+                    }
+                    (q, m, w)
+                }
+                assert !qc1 && mc1 == 0 && wc1 == 0
+
+                let (qc2, fired2, wc2) = pt_run_quiet_cancel_mid_wait([.InterruptedOk, .Quiet])
+                assert !qc2 && fired2 && wc2 == 1
+
+                let (qc3, fired3, wc3) = pt_run_quiet_cancel_mid_wait([.InterruptedErr, .Quiet])
+                assert !qc3 && fired3 && wc3 == 1
+            }
+        }
+    }
+}

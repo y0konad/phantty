@@ -1,0 +1,988 @@
+/// Tests for additive HTTP v2 Wave 0c surface-core additions:
+/// `Request.query_span` / `Request.route_pattern` (and `At` forwarders), `HeaderBuf`,
+/// `ProblemPolicy` / `problem`, `Endpoint.max_body`, `HeadVerdict` / `HeadGate` with
+/// `Expect: 100-continue`, and `StreamApp` (`compile_stream_app` / `Reactor.dispatch_stream_service`).
+namespace http
+
+@derive(Copy)
+priv struct V2sMarker {}
+
+priv fn v2s_must_compile() -> Router needs { App } {
+    try { compile_app()? } catch { _ => { assert false; empty_router() } }
+}
+
+priv fn v2s_must_compile_stream() -> Router needs { StreamApp } {
+    try { compile_stream_app()? } catch { _ => { assert false; empty_router() } }
+}
+
+priv fn v2s_parse_req(raw: str) -> Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match next_request(rx.view_of(), mut scan, rx.len()) {
+        Parsed.Whole { req } => Request.from_wire(req, move rx),
+        _ => {
+            assert false
+            let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sp: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+            let h: RequestHead = RequestHead {
+                method: Method.Get,
+                target: sp,
+                path_len: 0u32,
+                minor: 1u8,
+                headers: sp,
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: false,
+            }
+            Request.from_wire(WireRequest { head: h, body: sp, trailers: sp }, move empty)
+        },
+    }
+}
+
+priv fn v2s_reload(mut req: Request, raw: str) -> bool {
+    req.rx.clear()
+    req.rx.push_str(raw)
+    let scan: u64 = 0u64
+    match next_request(req.rx.view_of(), mut scan, req.rx.len()) {
+        Parsed.Whole { req: wire } => {
+            req.head = wire.head
+            req.body_span = wire.body
+            req.trailers = wire.trailers
+            true
+        },
+        _ => false,
+    }
+}
+
+priv layer V2sPatternApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/ping", 0u32)?
+        b.add(Method.Get, "/orgs/{org}/todos/{id}", 1u32)?
+        b.add(Method.Get, "/api/v1/organizations/{org}/items/{id}", 2u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let pat: str = match req.route_pattern() {
+            .Some(p) => p.to_owned(),
+            .None => "NONE",
+        }
+        Response.ok(move pat)
+    }
+}
+
+priv layer V2sZeroAllocApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/ping", 0u32)?
+        b.add(Method.Get, "/orgs/{org}/todos/{id}", 1u32)?
+        b.add(Method.Get, "/api/v1/organizations/{org}/items/{id}", 2u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        let _ = req.query_span()
+        if req.route_pattern() is .Some(_) { Response.empty(200u16) } else { Response.empty(404u16) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2s_pattern_reuse_no_alloc(router: Router, mut req: Request) -> u64 needs { App } {
+    let ok: u64 = 0u64
+    if v2s_reload(mut req, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n") {
+        let r: Response = dispatch(router, mut req)
+        if r.status == 200u16 && req.query_span().len == 0u32 { ok += 1u64 }
+    }
+    if v2s_reload(mut req, "GET /orgs/acme/todos/7?a=1&b=2 HTTP/1.1\r\nHost: x\r\n\r\n") {
+        let r: Response = dispatch(router, mut req)
+        if r.status == 200u16 && req.query_span().len == 7u32 { ok += 1u64 }
+    }
+    if v2s_reload(mut req, "GET /api/v1/organizations/acme/items/9 HTTP/1.1\r\nHost: x\r\n\r\n") {
+        let r: Response = dispatch(router, mut req)
+        if r.status == 200u16 { ok += 1u64 }
+    }
+    if v2s_reload(mut req, "GET /missing?x=1 HTTP/1.1\r\nHost: x\r\n\r\n") {
+        let r: Response = dispatch(router, mut req)
+        if r.status == 404u16 && req.route_pattern() is .None { ok += 1u64 }
+    }
+    ok
+}
+
+test "v2 surface: Request query_span, route_pattern, At forwarders, and zero-alloc reuse" {
+    let r_none: Request = v2s_parse_req("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert r_none.query_span() == std.bytes.Span { off: 0u32, len: 0u32 }
+    assert r_none.query().len() == 0u64
+    assert r_none.route_pattern() is .None
+
+    let r_empty_q: Request = v2s_parse_req("GET /ping? HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert r_empty_q.query_span().len == 0u32 && r_empty_q.query().len() == 0u64
+
+    let r_q: Request = v2s_parse_req("GET /orgs/acme/todos/42?tab=open&p=2 HTTP/1.1\r\nHost: x\r\n\r\n")
+    let qsp: std.bytes.Span = r_q.query_span()
+    assert qsp.off == 24u32 && qsp.len == 12u32
+    assert std.bytes.eq(r_q.rx.view_span(qsp), b"tab=open&p=2")
+    assert std.bytes.eq(r_q.query(), b"tab=open&p=2")
+
+    provide { V2sPatternApp } {
+        let router: Router = v2s_must_compile()
+        let res1: Response = dispatch(router, mut r_q)
+        assert res1.status == 200u16 && res1.body == Body.Text("/orgs/{org}/todos/{id}")
+        match r_q.route_pattern() { .Some(p) => assert p == "/orgs/{org}/todos/{id}", .None => assert false }
+
+        // 405 and 404 clear any stale route_pattern on reused Request.
+        assert v2s_reload(mut r_q, "DELETE /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+        let res405: Response = dispatch(router, mut r_q)
+        assert res405.status == 405u16 && r_q.route_pattern() is .None
+
+        assert v2s_reload(mut r_q, "GET /api/v1/organizations/acme/items/9?k=v HTTP/1.1\r\nHost: x\r\n\r\n")
+        let res_long: Response = dispatch(router, mut r_q)
+        assert res_long.status == 200u16 && res_long.body == Body.Text("/api/v1/organizations/{org}/items/{id}")
+
+        let at: At<V2sMarker> = At.new(move r_q, V2sMarker {})
+        assert at.query_span().len == 3u32 && std.bytes.eq(at.query(), b"k=v")
+        match at.route_pattern() { .Some(p) => assert p == "/api/v1/organizations/{org}/items/{id}", .None => assert false }
+        let _ = at.into_request()
+
+        let miss: Response = call(Method.Get, "/nope")
+        assert miss.status == 404u16
+    }
+
+    provide { V2sZeroAllocApp } {
+        let router: Router = v2s_must_compile()
+        let req: Request = v2s_parse_req("GET /api/v1/organizations/acme/items/1 HTTP/1.1\r\nHost: x\r\n\r\n")
+        // Warm the heap buffer once for the 38-byte pattern; subsequent dispatches allocate 0 bytes.
+        let _ = dispatch(router, mut req)
+        assert v2s_pattern_reuse_no_alloc(router, mut req) == 4u64
+    }
+}
+
+test "v2 surface: HeaderBuf validates at construction, deduplicates Content-Type, and keeps Set-Cookie" {
+    let h: HeaderBuf = HeaderBuf.new()
+    assert h.is_empty() && h.count() == 0u64 && h.content_type() is .None && h.as_str() == ""
+
+    // Invalid names, values, and framing/hop-by-hop headers are rejected without mutating `h`.
+    assert !h.push("", "1")
+    assert !h.push("Bad Name", "1")
+    assert !h.push("X-Colon:1", "1")
+    assert !h.push("X-Cr\r\nY", "1")
+    assert !h.push("X-NonAscii-é", "1")
+    assert !h.push("X-Ok", "bad\r\nSet-Cookie: evil=1")
+    assert !h.push("X-Ok", "bad\nline")
+    assert !h.push("X-Ok", "bad\0nul")
+    assert !h.push("X-Ok", "bad\x7fdel")
+    assert !h.push("Connection", "close")
+    assert !h.push("content-length", "0")
+    assert !h.push("Transfer-Encoding", "chunked")
+    assert !h.push("TRAILER", "X-Sig")
+    assert !h.push("Upgrade", "websocket")
+    assert !h.push("Content-Type", "")
+    assert h.is_empty() && h.count() == 0u64
+
+    // Valid headers, empty value, HTAB/OWS, repeated Set-Cookie, and deduplicated Content-Type.
+    assert h.push("Set-Cookie", "a=1; HttpOnly")
+    assert h.push("Set-Cookie", "b=2; Path=/")
+    assert h.push("X-Empty", "")
+    assert h.push("X-Pad", " \tval\t ")
+    assert h.push("Content-Type", "text/plain")
+    assert h.push("content-type", "application/json")
+    assert h.count() == 5u64
+    match h.content_type() { .Some(ct) => assert ct == "application/json", .None => assert false }
+    match h.get("CONTENT-TYPE") { .Some(ct) => assert ct == "application/json", .None => assert false }
+    match h.get("x-pad") { .Some(v) => assert v == "val", .None => assert false }
+    match h.get("x-empty") { .Some(v) => assert v == "", .None => assert false }
+    assert h.get("X-Missing") is .None
+    assert h.as_str().contains("Set-Cookie: a=1; HttpOnly\r\nSet-Cookie: b=2; Path=/\r\n")
+
+    // `set` refuses invalid input without stripping existing entries, and replaces all duplicates.
+    assert !h.set("Set-Cookie", "bad\r\n")
+    assert h.count() == 5u64
+    assert h.set("set-cookie", "only=1")
+    assert h.count() == 4u64
+    match h.get("Set-Cookie") { .Some(v) => assert v == "only=1", .None => assert false }
+
+    // `remove` decrements count cleanly.
+    assert h.remove("Content-Type") && !h.remove("Content-Type")
+    assert h.remove("x-empty") && !h.remove("x-empty")
+    assert h.count() == 2u64
+    assert h.push("Content-Type", "text/csv")
+
+    let resp: Response = Response { status: 200u16, content_type: "text/plain", headers: "Content-Type: text/old\r\n", body: Body.Text("a,b") }
+        .with_headers(move h)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_response(mut tx, move resp, b"", false, BodyMode.Full)
+    let wire: str = rs_text(tx)
+    assert wire.contains("Content-Type: text/csv\r\n")
+    assert !wire.contains("text/old")
+    assert wire.contains("set-cookie: only=1\r\n")
+    assert wire.ends_with("Content-Length: 3\r\n\r\na,b")
+
+    // Clear + bodyless 204/304/103 framing stays intact with HeaderBuf.
+    let h2: HeaderBuf = HeaderBuf.with_capacity(64u64)
+    assert h2.push("ETag", "\"v1\"")
+    let r304: Response = Response.text(304u16, "never").with_headers(move h2)
+    let tx304: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_response(mut tx304, move r304, b"", false, BodyMode.Full)
+    let w304: str = rs_text(tx304)
+    assert w304.starts_with("HTTP/1.1 304 Not Modified\r\n") && w304.contains("ETag: \"v1\"\r\n")
+    assert !w304.contains("Content-Length") && !w304.contains("never")
+
+    let h3: HeaderBuf = HeaderBuf.new()
+    assert h3.push("X-Tmp", "1")
+    h3.clear()
+    assert h3.is_empty() && h3.as_str() == "" && h3.content_type() is .None
+}
+
+test "v2 surface: ProblemPolicy redacts 5xx by default and Endpoint.max_body stays additive" {
+    let prod: ProblemPolicy = std.Default.default()
+    let dev: ProblemPolicy = ProblemPolicy.development()
+    assert prod == ProblemPolicy.production() && !prod.exposes_details()
+    assert dev.exposes_details()
+
+    let p500: Response = prod.internal("secret sqlite password")
+    assert p500.status == 500u16 && p500.content_type == PROBLEM_MEDIA_TYPE
+    assert p500.body == Body.Text("{\"title\":\"Internal Server Error\",\"status\":500}")
+
+    let d500: Response = dev.internal("disk full")
+    assert d500.status == 500u16
+    assert d500.body == Body.Text("{\"title\":\"Internal Server Error\",\"status\":500,\"detail\":\"disk full\"}")
+
+    // 4xx detail is kept under production; out-of-range codes clamp to 500 and redact.
+    let p404: Response = prod.status(404u16, "todo not found")
+    assert p404.status == 404u16 && p404.body == problem(404u16, "todo not found").body
+    let p503: Response = prod.status(503u16, "upstream 10.0.0.5 down")
+    assert p503.body == Body.Text("{\"title\":\"Service Unavailable\",\"status\":503}")
+    for bad in [0u16, 99u16, 999u16] {
+        let r: Response = prod.status(bad, "hidden")
+        assert r.status == 500u16 && r.body == Body.Text("{\"title\":\"Internal Server Error\",\"status\":500}")
+    }
+
+    let applied_500: Response = prod.apply(ProblemDetails {
+        kind: "https://example.test/db",
+        title: "Database Error",
+        status: .None,
+        detail: "stack trace",
+        instance: "/req/1",
+    })
+    assert applied_500.status == 500u16
+    let enc_a: str = std.bytes.to_str(applied_500.body.as_bytes()) ?? ""
+    assert !enc_a.contains("stack trace") && enc_a.contains("/req/1") && enc_a.contains("Database Error")
+
+    let applied_409: Response = prod.apply(ProblemDetails { status: .Some(409u16), title: "Conflict", detail: "dup" })
+    assert applied_409.body == Body.Text("{\"title\":\"Conflict\",\"status\":409,\"detail\":\"dup\"}")
+
+    // Endpoint.max_body defaults to None, compiles in legacy literals, and survives with_status.
+    let legacy: Endpoint = Endpoint { method: Method.Post, path: "/legacy", summary: "", status: 200u16 }
+    assert legacy.max_body is .None
+    let capped: Endpoint = post_route("/hooks").with_max_body(65_536u64).with_status(202u16)
+    assert capped.max_body is .Some(65_536u64) && capped.status == 202u16
+    let zero_cap: Endpoint = post_route("/empty").with_max_body(0u64)
+    assert zero_cap.max_body is .Some(0u64)
+    let _ = try { Router.compile([legacy, capped, zero_cap])? } catch { _ => { assert false; empty_router() } }
+}
+
+priv struct V2sGateCounts {
+    checks: u64 = 0u64,
+    handles: u64 = 0u64,
+    last_pattern: str = "",
+}
+
+priv layer V2sGateApp(counts: std.sync.Shared<std.sync.Mutex<V2sGateCounts>>): App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Post, "/upload/{kind}", 0u32)?
+        b.add(Method.Get, "/check", 1u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        let pat: str = match req.route_pattern() { .Some(p) => p.to_owned(), .None => "" }
+        std.sync.Shared.with_mutex(counts, |mut st: V2sGateCounts| {
+            st.handles += 1u64
+            st.last_pattern = pat.clone()
+        })
+        if unmatched_response(req) is .Some(res) { return res }
+        let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+        Response.ok(move body)
+    }
+}
+
+priv layer V2sGate(counts: std.sync.Shared<std.sync.Mutex<V2sGateCounts>>): HeadGate {
+    fn check_head(req: Request) -> HeadVerdict {
+        std.sync.Shared.with_mutex(counts, |mut st: V2sGateCounts| { st.checks += 1u64 })
+        let mode: str = req.header("X-Gate") ?? "auto"
+        if mode == "proceed" {
+            HeadVerdict.Proceed
+        } else if mode == "continue" {
+            HeadVerdict.ContinueThenProceed
+        } else if mode == "reject" {
+            HeadVerdict.Reply(Response.status(413u16))
+        } else if mode == "forbid-secret" {
+            HeadVerdict.Reply(Response.text(403u16, "secret"))
+        } else if mode == "bad-101" {
+            HeadVerdict.Reply(Response.empty(101u16))
+        } else {
+            HeadVerdict.for_head(req.head)
+        }
+    }
+}
+
+test "v2 surface: HeadVerdict and HeadGate control Expect 100-continue and early replies" {
+    let counts = std.sync.Shared.new_mutex(V2sGateCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    let now: Now = rs_now(10u64)
+    let cfg: Config = Config { max_body: 16u64 }
+
+    provide { V2sGateApp(counts), V2sGate(counts) } {
+        let router: Router = v2s_must_compile()
+
+        // 1. ContinueThenProceed + Expect: 100-continue + incomplete body -> single 100 Continue, check_head once.
+        let c1: Conn = Conn.open(cfg, 0u64)
+        c1.rx.push_str("POST /upload/img HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+        received_service_gated(mut c1, router, cfg, now)
+        assert rs_text(c1.tx) == "HTTP/1.1 100 Continue\r\n\r\n"
+        wrote(mut c1, c1.tx.len() - c1.sent, cfg, 10u64)
+        c1.rx.push_str("hel")
+        received_service_gated(mut c1, router, cfg, now)
+        assert c1.tx.len() == 0u64
+        c1.rx.push_str("lo")
+        received_service_gated(mut c1, router, cfg, now)
+        let w1: str = rs_text(c1.tx)
+        assert !w1.contains("100 Continue") && w1.ends_with("\r\n\r\nhello")
+
+        // 2. Proceed suppresses 100 Continue even when Expect: 100-continue is present.
+        let c2: Conn = Conn.open(cfg, 0u64)
+        c2.rx.push_str("POST /upload/img HTTP/1.1\r\nHost: h\r\nX-Gate: proceed\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+        received_service_gated(mut c2, router, cfg, now)
+        assert c2.tx.len() == 0u64
+        c2.rx.push_str("ok")
+        received_service_gated(mut c2, router, cfg, now)
+        assert rs_text(c2.tx).ends_with("\r\n\r\nok")
+
+        // 3. Complete body already buffered -> no 100 Continue.
+        let c3: Conn = Conn.open(cfg, 0u64)
+        c3.rx.push_str("POST /upload/img HTTP/1.1\r\nHost: h\r\nX-Gate: continue\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi")
+        received_service_gated(mut c3, router, cfg, now)
+        let w3: str = rs_text(c3.tx)
+        assert !w3.contains("100 Continue") && w3.ends_with("\r\n\r\nhi")
+
+        // 4. No Expect header -> ContinueThenProceed does not emit 100 Continue.
+        let c4: Conn = Conn.open(cfg, 0u64)
+        c4.rx.push_str("POST /upload/img HTTP/1.1\r\nHost: h\r\nX-Gate: continue\r\nContent-Length: 4\r\n\r\n")
+        received_service_gated(mut c4, router, cfg, now)
+        assert c4.tx.len() == 0u64
+
+        // 5. Reply(413) skips 100 Continue and handle, closes connection, drops rx.
+        let c5: Conn = Conn.open(cfg, 0u64)
+        c5.rx.push_str("POST /upload/img HTTP/1.1\r\nHost: h\r\nX-Gate: reject\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+        received_service_gated(mut c5, router, cfg, now)
+        let w5: str = rs_text(c5.tx)
+        assert w5.starts_with("HTTP/1.1 413 ") && !w5.contains("100 Continue") && w5.contains("Connection: close\r\n")
+        assert c5.phase() is Phase.Writing { keep: false, .. }
+
+        // 6. Content-Length > cfg.max_body refuses with 413 without 100 Continue.
+        let c6: Conn = Conn.open(cfg, 0u64)
+        c6.rx.push_str("POST /upload/img HTTP/1.1\r\nHost: h\r\nX-Gate: continue\r\nExpect: 100-continue\r\nContent-Length: 99\r\n\r\n")
+        received_service_gated(mut c6, router, cfg, now)
+        let w6: str = rs_text(c6.tx)
+        assert w6.starts_with("HTTP/1.1 413 ") && !w6.contains("100 Continue")
+
+        // 7. HEAD Reply suppresses body while keeping Content-Length; 101 Reply is dropped and closes.
+        let c7: Conn = Conn.open(cfg, 0u64)
+        c7.rx.push_str("HEAD /check HTTP/1.1\r\nHost: h\r\nX-Gate: forbid-secret\r\n\r\n")
+        received_service_gated(mut c7, router, cfg, now)
+        let w7: str = rs_text(c7.tx)
+        assert w7.starts_with("HTTP/1.1 403 ") && w7.contains("Content-Length: 6\r\n") && !w7.contains("secret")
+
+        let c8: Conn = Conn.open(cfg, 0u64)
+        c8.rx.push_str("GET /check HTTP/1.1\r\nHost: h\r\nX-Gate: bad-101\r\n\r\n")
+        received_service_gated(mut c8, router, cfg, now)
+        assert c8.tx.len() == 0u64 && c8.phase() is Phase.Closed
+
+        // 8. Ungated received_service still auto-emits 100 Continue without calling HeadGate.
+        let c9: Conn = Conn.open(cfg, 0u64)
+        c9.rx.push_str("POST /upload/img HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n")
+        received_service(mut c9, router, cfg, now)
+        assert rs_text(c9.tx) == "HTTP/1.1 100 Continue\r\n\r\n"
+
+        // 9. Reactor.dispatch_service_gated exercises the full reactor gated path.
+        provide { std.sys.Poll.Test } {
+            let t: RsNet = rs_net(1u64, 1u64 << 20)
+            let r: Reactor = Reactor.open(cfg, RS_LISTENER, 4u64)?
+            defer r.close(mut t)
+            std.sys.test_poll_ready(mut r.poll, RS_LISTENER, std.sys.ReadySet.of(.Readable))?
+            r.wait(10u64)?
+            r.dispatch_service_gated(mut t, router, now)?
+            t.peers[0].inbox.push_str("POST /upload/img HTTP/1.1\r\nHost: h\r\nX-Gate: reject\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+            std.sys.test_poll_ready(mut r.poll, 100i32, std.sys.ReadySet.of(.Readable))?
+            r.wait(20u64)?
+            r.dispatch_service_gated(mut t, router, rs_now(20u64))?
+            let wg: str = rs_text(t.peers[0].got)
+            assert wg.starts_with("HTTP/1.1 413 ") && !wg.contains("100 Continue")
+        }
+
+        let (checks, handles, pat) = std.sync.Shared.with_mutex(counts, |mut st: V2sGateCounts| -> (u64, u64, str) {
+            (st.checks, st.handles, st.last_pattern.clone())
+        })
+        assert checks == 9u64 && handles == 3u64 && pat == "/upload/{kind}"
+    }
+}
+
+priv struct V2sStreamState {
+    checks: u64 = 0u64,
+    subs: Vec<ConnId> = [],
+    closed: Vec<ClosedStream> = [],
+    detached_fds: Vec<i32> = [],
+    detached_tail: Vec<str> = [],
+}
+
+priv layer V2sStreamApp(state: std.sync.Shared<std.sync.Mutex<V2sStreamState>>): StreamApp {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/hello/{name}", 0u32)?
+        b.add_stream(Method.Get, "/events", 1u32)?
+        b.add_stream(Method.Get, "/ws", 2u32)?
+        b.add(Method.Post, "/push", 3u32)?
+    }
+
+    fn check_head(req: Request) -> HeadVerdict {
+        std.sync.Shared.with_mutex(state, |mut st: V2sStreamState| { st.checks += 1u64 })
+        if req.header("X-Deny") is .Some(_) {
+            HeadVerdict.Reply(Response.status(401u16))
+        } else {
+            HeadVerdict.for_head(req.head)
+        }
+    }
+
+    fn handle(id: ConnId, mut req: Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> StreamAction {
+        match req.route_id() {
+            0u32 => {
+                let name: str = req.param(0u64) ?? ""
+                let pat: str = match req.route_pattern() { .Some(p) => p.to_owned(), .None => "" }
+                write_response(mut tx, Response.ok(move "$name@$pat"), date, close, BodyMode.Full)
+                StreamAction.Respond
+            },
+            1u32 => {
+                std.sync.Shared.with_mutex(state, |mut st: V2sStreamState| { st.subs.push(id) })
+                StreamAction.StartSse { config: SseConfig {} }
+            },
+            2u32 => {
+                let key: str = req.header("Sec-WebSocket-Key") ?? ""
+                let _ = http.write_websocket_upgrade(mut tx, key, "", date)
+                StreamAction.UpgradeDetach
+            },
+            3u32 => {
+                let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+                write_response(mut tx, Response.ok(move body), date, close, BodyMode.Full)
+                StreamAction.Respond
+            },
+            _ => {
+                write_response(mut tx, unmatched_response(req) ?? Response.status(404u16), date, close, BodyMode.Full)
+                StreamAction.Respond
+            },
+        }
+    }
+
+    fn on_stream_close(id: ConnId, reason: StreamCloseReason) {
+        std.sync.Shared.with_mutex(state, |mut st: V2sStreamState| {
+            st.closed.push(ClosedStream { id, reason })
+        })
+    }
+
+    fn on_upgrade_detach(move detached: DetachedConn) {
+        let (_id, fd, buffered): (ConnId, i32, std.bytes.Bytes) = DetachedConn.into_raw(move detached)
+        let tail: str = rs_text(buffered)
+        std.sync.Shared.with_mutex(state, |mut st: V2sStreamState| {
+            st.detached_fds.push(fd)
+            st.detached_tail.push(move tail)
+        })
+    }
+}
+
+priv fn v2s_stream_turn(mut r: Reactor, mut t: RsNet, router: Router, fds: [i32], bits: std.sys.ReadySet, ms: u64) needs { StreamApp, std.sys.Poll } fails { std.sys.IoError } {
+    for fd in fds {
+        std.sys.test_poll_ready(mut r.poll, fd, bits)?
+    }
+    r.wait(ms)?
+    r.dispatch_stream_service(mut t, router, rs_now(ms))?
+}
+
+test "v2 surface: StreamApp handles Respond, SSE close, WebSocket UpgradeDetach, and head gating" {
+    let state = std.sync.Shared.new_mutex(V2sStreamState {})
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.Poll.Test, V2sStreamApp(state) } {
+        let router: Router = v2s_must_compile_stream()
+        let t: RsNet = rs_net(6u64, 1u64 << 20)
+        let r: Reactor = Reactor.open(Config {}, RS_LISTENER, 16u64)?
+        defer r.close(mut t)
+
+        v2s_stream_turn(mut r, mut t, router, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0u64)?
+        t.peers[0].inbox.push_str("GET /hello/kit HTTP/1.1\r\nHost: x\r\n\r\n")
+        t.peers[1].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        t.peers[2].inbox.push_str("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\nTAIL")
+        t.peers[3].inbox.push_str("POST /push HTTP/1.1\r\nHost: x\r\nX-Deny: 1\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")
+        t.peers[4].inbox.push_str("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        t.peers[5].inbox.push_str("POST /push HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")
+        v2s_stream_turn(mut r, mut t, router, [100i32, 101i32, 102i32, 103i32, 104i32, 105i32], std.sys.ReadySet.of(.Readable), 10u64)?
+
+        assert rs_text(t.peers[0].got).ends_with("\r\n\r\nkit@/hello/{name}")
+        assert rs_text(t.peers[1].got).contains("Content-Type: text/event-stream\r\n")
+        assert rs_text(t.peers[2].got).starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+        let denied: str = rs_text(t.peers[3].got)
+        assert denied.starts_with("HTTP/1.1 401 ") && !denied.contains("100 Continue")
+        assert rs_text(t.peers[4].got).starts_with("HTTP/1.1 501 ")
+        assert rs_text(t.peers[5].got) == "HTTP/1.1 100 Continue\r\n\r\n"
+
+        t.peers[5].got.clear()
+        t.peers[5].inbox.push_str("body")
+        v2s_stream_turn(mut r, mut t, router, [105i32], std.sys.ReadySet.of(.Readable), 15u64)?
+        assert rs_text(t.peers[5].got).ends_with("\r\n\r\nbody")
+
+        // Push SSE event and then close peer to verify on_stream_close callback.
+        let sub: ConnId = std.sync.Shared.with_mutex(state, |mut st: V2sStreamState| -> ConnId { st.subs[0] })
+        assert r.push_sse(mut t, sub, "msg", "1", "hi", 20u64) == SsePush.Sent
+        assert rs_text(t.peers[1].got).ends_with("event: msg\nid: 1\ndata: hi\n\n")
+        t.peers[1].gone = true
+        v2s_stream_turn(mut r, mut t, router, [101i32], std.sys.ReadySet.of(.Readable), 30u64)?
+
+        // Verify counts, SSE close notification, and UpgradeDetach FIFO handoff with trailing bytes.
+        let ok: bool = std.sync.Shared.with_mutex(state, |mut st: V2sStreamState| -> bool {
+            st.checks == 5u64
+                && st.closed.len() == 1u64
+                && st.closed[0].id == sub
+                && st.closed[0].reason == StreamCloseReason.PeerClosed
+                && st.detached_fds.len() == 1u64
+                && st.detached_fds[0] == 102i32
+                && st.detached_tail[0] == "TAIL"
+        })
+        assert ok
+    }
+}
+
+priv struct V2sWireCounts {
+    checks: u64 = 0u64,
+    handles: u64 = 0u64,
+    seen_patterns: Vec<str> = [],
+    seen_queries: Vec<str> = [],
+}
+
+priv layer V2sWireApp(counts: std.sync.Shared<std.sync.Mutex<V2sWireCounts>>): App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add_endpoint(post_route("/empty").with_max_body(0u64), 0u32)?
+        b.add_endpoint(post_route("/cap5").with_max_body(5u64), 1u32)?
+        b.add_endpoint(post_route("/cap4").with_max_body(4u64), 2u32)?
+        b.add_endpoint(post_route("/default"), 3u32)?
+        b.add_endpoint(post_route("/big").with_max_body(12u64), 4u32)?
+        b.add_endpoint(get_route("/ping"), 5u32)?
+        b.add_endpoint(get_route("/orgs/{org}/items/{id}"), 6u32)?
+        b.add(Method.Get, "/files/{path}", 7u32, RoutePolicy { encoding: ParamEncoding.Encoded })?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        let pat: str = match req.route_pattern() { .Some(p) => p.to_owned(), .None => "NONE" }
+        let qsp: std.bytes.Span = req.query_span()
+        let q: str = if qsp.len == 0u32 { "" } else { std.bytes.to_str(req.rx.view_span(qsp)) ?? "BAD" }
+        std.sync.Shared.with_mutex(counts, |mut st: V2sWireCounts| {
+            st.handles += 1u64
+            st.seen_patterns.push(pat.clone())
+            st.seen_queries.push(q.clone())
+        })
+        if unmatched_response(req) is .Some(res) { return res }
+        let rid: u32 = req.route_id()
+        if rid == 5u32 {
+            Response.ok("pong")
+        } else if rid == 6u32 {
+            let org: str = req.param(0u64) ?? ""
+            let id: str = req.param(1u64) ?? ""
+            Response.ok(move "$org/$id?$q|$pat")
+        } else if rid == 7u32 {
+            let fp: str = req.param(0u64) ?? ""
+            Response.ok(move fp)
+        } else {
+            let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+            Response.ok(move body)
+        }
+    }
+}
+
+priv layer V2sWireGate(counts: std.sync.Shared<std.sync.Mutex<V2sWireCounts>>): HeadGate {
+    fn check_head(req: Request) -> HeadVerdict {
+        std.sync.Shared.with_mutex(counts, |mut st: V2sWireCounts| { st.checks += 1u64 })
+        HeadVerdict.for_head(req.head)
+    }
+}
+
+priv fn v2s_wire_totals(counts: std.sync.Shared<std.sync.Mutex<V2sWireCounts>>) -> (u64, u64) {
+    std.sync.Shared.with_mutex(counts, |mut st: V2sWireCounts| -> (u64, u64) { (st.checks, st.handles) })
+}
+
+priv fn v2s_wire_synth_req(method: Method, target: str, auth_off: u32, auth_len: u32, keep_alive: bool) -> Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target.len())
+    rx.push_str(target)
+    let tlen: u32 = target.len().to_u32()
+    let qpos: u64 = std.bytes.find_byte(rx.view_of(), 0u64, target.len(), 63u8)
+    let empty: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let head: RequestHead = RequestHead {
+        method,
+        target: std.bytes.Span { off: 0u32, len: tlen },
+        path_len: qpos.to_u32(),
+        minor: 1u8,
+        headers: empty,
+        header_count: 0u32,
+        content_length: 0u64,
+        chunked: false,
+        keep_alive,
+        authority: std.bytes.Span { off: auth_off, len: auth_len },
+    }
+    Request.from_wire(WireRequest { head, body: empty, trailers: empty }, move rx)
+}
+
+priv layer V2sWireStreamApp(counts: std.sync.Shared<std.sync.Mutex<V2sWireCounts>>): StreamApp {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add_endpoint(get_route("/events"), 0u32, RouteKind.Sse)?
+        b.add_endpoint(post_route("/zero").with_max_body(0u64), 1u32)?
+    }
+
+    fn check_head(req: Request) -> HeadVerdict {
+        std.sync.Shared.with_mutex(counts, |mut st: V2sWireCounts| { st.checks += 1u64 })
+        HeadVerdict.for_head(req.head)
+    }
+
+    fn handle(_id: ConnId, mut req: Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> StreamAction {
+        std.sync.Shared.with_mutex(counts, |mut st: V2sWireCounts| { st.handles += 1u64 })
+        write_response(mut tx, Response.ok("ok"), date, close, BodyMode.Full)
+        let _ = req.route_id()
+        StreamAction.Respond
+    }
+
+    fn on_stream_close(_id: ConnId, _reason: StreamCloseReason) { () }
+    fn on_upgrade_detach(move detached: DetachedConn) { let _ = DetachedConn.into_raw(move detached) }
+}
+
+test "v2 wireup: Endpoint.max_body enforces Some(0), Some(n), None inherit, upward override, chunked, and ConnLimits" {
+    let counts = std.sync.Shared.new_mutex(V2sWireCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    let now: Now = rs_now(10u64)
+    let config: Config = Config { max_body: 8u64 }
+
+    provide { V2sWireApp(counts), V2sWireGate(counts) } {
+        let router: Router = v2s_must_compile()
+        assert router.policy(0u32) is .Some(PolicySummary { route_kind: RouteKind.Reply, max_body: .Some(0u64), .. })
+        assert router.policy(1u32) is .Some(PolicySummary { max_body: .Some(5u64), .. })
+        assert router.policy(3u32) is .Some(PolicySummary { max_body: .None, .. })
+        assert router.policy(4u32) is .Some(PolicySummary { max_body: .Some(12u64), .. })
+
+        // 1. max_body Some(0): accepts empty POST (CL: 0, omitted CL, and empty chunked 0\r\n\r\n).
+        let c0: Conn = Conn.open(config, 0u64)
+        c0.rx.push_str("POST /empty HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n")
+        received_service(mut c0, router, config, now)
+        assert rs_text(c0.tx).starts_with("HTTP/1.1 200 OK\r\n") && c0.phase() is Phase.Writing { keep: true, .. }
+
+        let c0_omit: Conn = Conn.open(config, 0u64)
+        c0_omit.rx.push_str("POST /empty HTTP/1.1\r\nHost: h\r\n\r\n")
+        received_service(mut c0_omit, router, config, now)
+        assert rs_text(c0_omit.tx).starts_with("HTTP/1.1 200 OK\r\n")
+
+        let c0b: Conn = Conn.open(config, 0u64)
+        c0b.rx.push_str("POST /empty HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        received_service(mut c0b, router, config, now)
+        assert rs_text(c0b.tx).starts_with("HTTP/1.1 200 OK\r\n")
+
+        // 2. max_body Some(0): rejects 1-byte POST with 413 + close, no 100 Continue, no check_head/handle.
+        let c0_rej: Conn = Conn.open(config, 0u64)
+        c0_rej.rx.push_str("POST /empty HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n")
+        received_service_gated(mut c0_rej, router, config, now)
+        let w0_rej: str = rs_text(c0_rej.tx)
+        assert w0_rej.starts_with("HTTP/1.1 413 ") && !w0_rej.contains("100 Continue") && w0_rej.contains("Connection: close\r\n")
+        assert c0_rej.phase() is Phase.Writing { keep: false, .. } && c0_rej.rx.len() == 0u64
+        assert v2s_wire_totals(counts) == (0u64, 3u64)
+
+        let c0_ungated: Conn = Conn.open(config, 0u64)
+        c0_ungated.rx.push_str("POST /empty HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nx")
+        received_service(mut c0_ungated, router, config, now)
+        assert rs_text(c0_ungated.tx).starts_with("HTTP/1.1 413 ") && c0_ungated.phase() is Phase.Writing { keep: false, .. }
+
+        // 3. max_body Some(0): rejects 1-byte chunked body (and bare size line) without 100 Continue.
+        let c0_ch: Conn = Conn.open(config, 0u64)
+        c0_ch.rx.push_str("POST /empty HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n")
+        received_service(mut c0_ch, router, config, now)
+        let w0_ch: str = rs_text(c0_ch.tx)
+        assert w0_ch.starts_with("HTTP/1.1 413 ") && !w0_ch.contains("100 Continue") && w0_ch.contains("Connection: close\r\n")
+
+        let c0_sz: Conn = Conn.open(config, 0u64)
+        c0_sz.rx.push_str("POST /empty HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n")
+        received_service(mut c0_sz, router, config, now)
+        assert rs_text(c0_sz.tx).starts_with("HTTP/1.1 413 ") && c0_sz.phase() is Phase.Writing { keep: false, .. }
+        assert v2s_wire_totals(counts) == (0u64, 3u64)
+
+        // 4. max_body Some(5): accepts 5 bytes, rejects 6 bytes (413, close, no check_head/handle).
+        let c5_ok: Conn = Conn.open(config, 0u64)
+        c5_ok.rx.push_str("POST /cap5 HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello")
+        received_service(mut c5_ok, router, config, now)
+        assert rs_text(c5_ok.tx).ends_with("\r\n\r\nhello")
+
+        let c5_bad: Conn = Conn.open(config, 0u64)
+        c5_bad.rx.push_str("POST /cap5 HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 6\r\n\r\nhello!")
+        received_service_gated(mut c5_bad, router, config, now)
+        let w5_bad: str = rs_text(c5_bad.tx)
+        assert w5_bad.starts_with("HTTP/1.1 413 ") && !w5_bad.contains("100 Continue") && w5_bad.contains("Connection: close\r\n")
+        assert c5_bad.phase() is Phase.Writing { keep: false, .. }
+        assert v2s_wire_totals(counts) == (0u64, 4u64)
+
+        // 5. max_body None: inherits Config.max_body (8 accepts, 9 rejects).
+        let cd_ok: Conn = Conn.open(config, 0u64)
+        cd_ok.rx.push_str("POST /default HTTP/1.1\r\nHost: h\r\nContent-Length: 8\r\n\r\n12345678")
+        received_service(mut cd_ok, router, config, now)
+        assert rs_text(cd_ok.tx).ends_with("\r\n\r\n12345678")
+
+        let cd_bad: Conn = Conn.open(config, 0u64)
+        cd_bad.rx.push_str("POST /default HTTP/1.1\r\nHost: h\r\nContent-Length: 9\r\n\r\n123456789")
+        received_service(mut cd_bad, router, config, now)
+        assert rs_text(cd_bad.tx).starts_with("HTTP/1.1 413 ") && cd_bad.phase() is Phase.Writing { keep: false, .. }
+        assert v2s_wire_totals(counts) == (0u64, 5u64)
+
+        // 6. max_body Some(12) overrides Config.max_body (8) upward, including across split reads.
+        let cb_ok: Conn = Conn.open(config, 0u64)
+        cb_ok.rx.push_str("POST /big HTTP/1.1\r\nHost: h\r\nContent-Length: 12\r\n\r\n0123")
+        received_service(mut cb_ok, router, config, now)
+        assert cb_ok.tx.len() == 0u64
+        cb_ok.rx.push_str("456789ab")
+        received_service(mut cb_ok, router, config, now)
+        assert rs_text(cb_ok.tx).ends_with("\r\n\r\n0123456789ab")
+
+        let cb_bad: Conn = Conn.open(config, 0u64)
+        cb_bad.rx.push_str("POST /big HTTP/1.1\r\nHost: h\r\nContent-Length: 13\r\n\r\n")
+        received_service(mut cb_bad, router, config, now)
+        assert rs_text(cb_bad.tx).starts_with("HTTP/1.1 413 ")
+
+        // 7. Chunked body on max_body Some(4): 4 bytes ok, 5 bytes across split reads rejected 413.
+        let c4_ok: Conn = Conn.open(config, 0u64)
+        c4_ok.rx.push_str("POST /cap4 HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n2\r\n!!\r\n0\r\n\r\n")
+        received_service(mut c4_ok, router, config, now)
+        assert rs_text(c4_ok.tx).ends_with("\r\n\r\nhi!!")
+
+        let c4_bad: Conn = Conn.open(config, 0u64)
+        c4_bad.rx.push_str("POST /cap4 HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n")
+        received_service(mut c4_bad, router, config, now)
+        assert c4_bad.tx.len() == 0u64
+        c4_bad.rx.push_str("3\r\n!!!\r\n0\r\n\r\n")
+        received_service(mut c4_bad, router, config, now)
+        assert rs_text(c4_bad.tx).starts_with("HTTP/1.1 413 ") && c4_bad.phase() is Phase.Writing { keep: false, .. }
+        assert v2s_wire_totals(counts) == (0u64, 7u64)
+
+        // 8. Conn.with_limits interacts cleanly without leaking or being widened by a larger route cap.
+        let cl_wide: Conn = Conn.open(config, 0u64).with_limits(ConnLimits { max_body: 100u64 })
+        cl_wide.rx.push_str("POST /cap5 HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nabcde")
+        received_service(mut cl_wide, router, config, now)
+        assert rs_text(cl_wide.tx).ends_with("\r\n\r\nabcde") && cl_wide.limits().max_body == 100u64
+        wrote(mut cl_wide, cl_wide.tx.len(), config, 10u64)
+        cl_wide.rx.push_str("POST /cap5 HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\nabcdef")
+        received_service(mut cl_wide, router, config, now)
+        assert rs_text(cl_wide.tx).starts_with("HTTP/1.1 413 ") && cl_wide.limits().max_body == 100u64
+
+        let cl_narrow: Conn = Conn.open(config, 0u64).with_limits(ConnLimits { max_body: 4u64 })
+        cl_narrow.rx.push_str("POST /big HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n12345")
+        received_service(mut cl_narrow, router, config, now)
+        assert rs_text(cl_narrow.tx).starts_with("HTTP/1.1 413 ") && cl_narrow.limits().max_body == 4u64
+
+        let cl_zero: Conn = Conn.open(config, 0u64).with_limits(ConnLimits { max_body: 100u64 })
+        cl_zero.rx.push_str("POST /empty HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\n\r\n")
+        received_service(mut cl_zero, router, config, now)
+        assert rs_text(cl_zero.tx).starts_with("HTTP/1.1 413 ") && cl_zero.limits().max_body == 100u64
+
+        // 9. Keep-alive transition never leaks a prior route's cap into subsequent requests.
+        let ck: Conn = Conn.open(config, 0u64)
+        ck.rx.push_str("POST /cap5 HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n12345POST /default HTTP/1.1\r\nHost: h\r\nContent-Length: 8\r\n\r\n12345678POST /empty HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n")
+        received_service(mut ck, router, config, now)
+        let wk: str = rs_text(ck.tx)
+        assert wk.split("HTTP/1.1 200 OK").len() == 4u64 && ck.phase() is Phase.Writing { keep: true, .. }
+        wrote(mut ck, ck.tx.len(), config, 10u64)
+        ck.rx.push_str("POST /empty HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nx")
+        received_service(mut ck, router, config, now)
+        assert rs_text(ck.tx).starts_with("HTTP/1.1 413 ") && ck.phase() is Phase.Writing { keep: false, .. }
+
+        // 10. Direct response_service enforces PolicySummary.max_body before invoking App.handle.
+        let req_over: Request = v2s_parse_req("POST /empty HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nx")
+        let tx_over: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert response_service(router, mut req_over, b"", mut tx_over)
+        assert rs_text(tx_over).starts_with("HTTP/1.1 413 ") && rs_text(tx_over).contains("Connection: close\r\n")
+        let req_zero: Request = v2s_parse_req("POST /empty HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n")
+        let tx_zero: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert !response_service(router, mut req_zero, b"", mut tx_zero)
+        assert rs_text(tx_zero).starts_with("HTTP/1.1 200 OK\r\n")
+        assert v2s_wire_totals(counts) == (0u64, 12u64)
+    }
+}
+
+test "v2 wireup: match_target_bytes handles OPTIONS *, BadTarget, absolute-form, encoded %2F, keep-alive, and StreamApp" {
+    let counts = std.sync.Shared.new_mutex(V2sWireCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    let now: Now = rs_now(20u64)
+    let config: Config = Config { max_body: 64u64 }
+
+    provide { V2sWireApp(counts), V2sWireGate(counts) } {
+        let router: Router = v2s_must_compile()
+
+        // 1. Empty router OPTIONS * replies 204 with Allow: OPTIONS, bodyless, keep-alive.
+        let empty: Router = empty_router()
+        let ce: Conn = Conn.open(config, 0u64)
+        ce.rx.push_str("OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n")
+        received_service_gated(mut ce, empty, config, now)
+        let we: str = rs_text(ce.tx)
+        assert we.starts_with("HTTP/1.1 204 No Content\r\n") && we.contains("Allow: OPTIONS\r\n")
+        assert !we.contains("Content-Length") && !we.contains("Connection: close") && we.ends_with("\r\n\r\n")
+        assert ce.phase() is Phase.Writing { keep: true, .. }
+
+        // 2. Populated router OPTIONS * returns 204 with exact Allow (registered + implicit HEAD + OPTIONS).
+        let co: Conn = Conn.open(config, 0u64)
+        co.rx.push_str("OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n")
+        received_service_gated(mut co, router, config, now)
+        let wo: str = rs_text(co.tx)
+        assert wo.starts_with("HTTP/1.1 204 No Content\r\n") && wo.contains("Allow: GET, HEAD, POST, OPTIONS\r\n")
+        assert !wo.contains("Content-Length") && !wo.contains("Connection: close") && wo.ends_with("\r\n\r\n")
+        assert co.phase() is Phase.Writing { keep: true, .. }
+
+        // 3. OPTIONS * closes on declared unread body (without 100 Continue), Connection: close, or max_requests = 1.
+        let cob: Conn = Conn.open(config, 0u64)
+        cob.rx.push_str("OPTIONS * HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n")
+        received_service_gated(mut cob, router, config, now)
+        let wob: str = rs_text(cob.tx)
+        assert wob.starts_with("HTTP/1.1 204 No Content\r\n") && wob.contains("Connection: close\r\n") && !wob.contains("100 Continue")
+        assert cob.phase() is Phase.Writing { keep: false, .. } && cob.rx.len() == 0u64
+
+        let coc: Conn = Conn.open(config, 0u64)
+        coc.rx.push_str("OPTIONS * HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n")
+        received_service_gated(mut coc, router, config, now)
+        assert rs_text(coc.tx).starts_with("HTTP/1.1 204 No Content\r\n") && rs_text(coc.tx).contains("Connection: close\r\n")
+        assert coc.phase() is Phase.Writing { keep: false, .. } && coc.rx.len() == 0u64
+
+        let cocl: Conn = Conn.open(config, 0u64)
+        cocl.rx.push_str("OPTIONS * HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+        received_service_gated(mut cocl, router, config, now)
+        assert rs_text(cocl.tx).starts_with("HTTP/1.1 204 No Content\r\n") && rs_text(cocl.tx).contains("Connection: close\r\n")
+        assert cocl.phase() is Phase.Writing { keep: false, .. }
+
+        let com: Conn = Conn.open(Config { max_requests: 1u64 }, 0u64)
+        com.rx.push_str("OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n")
+        received_service(mut com, router, Config { max_requests: 1u64 }, now)
+        assert rs_text(com.tx).contains("Connection: close\r\n") && com.phase() is Phase.Writing { keep: false, .. }
+        assert v2s_wire_totals(counts) == (0u64, 0u64)
+
+        // 4. Invalid wire targets return 400 + close without calling check_head or App.handle.
+        for bad_raw in [
+            "GET * HTTP/1.1\r\nHost: h\r\n\r\n",
+            "OPTIONS *?a=1 HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /a#frag HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /%zz HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /a%2Fb HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /orgs/a%2Fb/items/1 HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /a%2Fb HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+        ] {
+            let cb: Conn = Conn.open(config, 0u64)
+            cb.rx.push_str(bad_raw)
+            received_service_gated(mut cb, router, config, now)
+            let wb: str = rs_text(cb.tx)
+            assert wb.starts_with("HTTP/1.1 400 Bad Request\r\n") && wb.contains("Connection: close\r\n") && !wb.contains("100 Continue")
+            assert cb.phase() is Phase.Writing { keep: false, .. }
+        }
+        let ch: Conn = Conn.open(config, 0u64)
+        ch.rx.push_str("HEAD /a%2Fb HTTP/1.1\r\nHost: h\r\n\r\n")
+        received_service_gated(mut ch, router, config, now)
+        assert rs_text(ch.tx).starts_with("HTTP/1.1 400 Bad Request\r\n") && rs_text(ch.tx).ends_with("\r\n\r\n")
+        assert v2s_wire_totals(counts) == (0u64, 0u64)
+
+        // 5. Synthetic RequestHead directly into response_service verifies match_target_bytes for OPTIONS * and BadTarget.
+        let s_opt: Request = v2s_wire_synth_req(Method.Options, "*", 0u32, 0u32, true)
+        let tx_opt: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert !response_service(router, mut s_opt, b"", mut tx_opt)
+        assert rs_text(tx_opt).starts_with("HTTP/1.1 204 No Content\r\n") && rs_text(tx_opt).contains("Allow: GET, HEAD, POST, OPTIONS\r\n")
+        for (m, t, ao, al) in [
+            (Method.Get, "*", 0u32, 0u32),
+            (Method.Options, "*?a=1", 0u32, 0u32),
+            (Method.Get, "/a#frag", 0u32, 0u32),
+            (Method.Get, "/%zz", 0u32, 0u32),
+            (Method.Get, "/a%2Fb", 0u32, 0u32),
+            (Method.Options, "http://example.com*", 7u32, 11u32),
+            (Method.Get, "http://example.com?a=1#frag", 7u32, 11u32),
+        ] {
+            let sr: Request = v2s_wire_synth_req(m, t, ao, al, true)
+            let stx: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert response_service(router, mut sr, b"", mut stx)
+            assert rs_text(stx).starts_with("HTTP/1.1 400 Bad Request\r\n") && rs_text(stx).contains("Connection: close\r\n")
+        }
+        assert v2s_wire_totals(counts) == (0u64, 0u64)
+
+        // 6. Opt-in ParamEncoding.Encoded permits %2F, %2F in ?query works, and absolute-form routes cleanly.
+        let ce_ok: Conn = Conn.open(config, 0u64)
+        ce_ok.rx.push_str("GET /files/org%2Frepo HTTP/1.1\r\nHost: h\r\n\r\n")
+        received_service(mut ce_ok, router, config, now)
+        assert rs_text(ce_ok.tx).ends_with("\r\n\r\norg%2Frepo")
+
+        let cq_ok: Conn = Conn.open(config, 0u64)
+        cq_ok.rx.push_str("GET /orgs/acme/items/42?next=a%2Fb HTTP/1.1\r\nHost: h\r\n\r\n")
+        received_service(mut cq_ok, router, config, now)
+        assert rs_text(cq_ok.tx).ends_with("\r\n\r\nacme/42?next=a%2Fb|/orgs/{org}/items/{id}")
+
+        let ca_ok: Conn = Conn.open(config, 0u64)
+        ca_ok.rx.push_str("GET http://example.com/orgs/acme/items/42?k=v HTTP/1.1\r\nHost: ignored\r\n\r\n")
+        received_service(mut ca_ok, router, config, now)
+        assert rs_text(ca_ok.tx).ends_with("\r\n\r\nacme/42?k=v|/orgs/{org}/items/{id}")
+
+        let ca_root: Conn = Conn.open(config, 0u64)
+        ca_root.rx.push_str("GET http://example.com HTTP/1.1\r\nHost: ignored\r\n\r\n")
+        received_service(mut ca_root, router, config, now)
+        assert rs_text(ca_root.tx).starts_with("HTTP/1.1 404 Not Found\r\n")
+
+        let ca_q: Conn = Conn.open(config, 0u64)
+        ca_q.rx.push_str("GET http://example.com?a=1 HTTP/1.1\r\nHost: ignored\r\n\r\n")
+        received_service(mut ca_q, router, config, now)
+        assert rs_text(ca_q.tx).starts_with("HTTP/1.1 404 Not Found\r\n")
+
+        // 7. Pipelined keep-alive sequence: route_pattern and query_span stay accurate and clear across requests.
+        std.sync.Shared.with_mutex(counts, |mut st: V2sWireCounts| {
+            st.handles = 0u64
+            st.seen_patterns.clear()
+            st.seen_queries.clear()
+        })
+        let cp: Conn = Conn.open(config, 0u64)
+        cp.rx.push_str(
+            "GET /orgs/acme/items/42?tab=open&p=2 HTTP/1.1\r\nHost: h\r\n\r\nOPTIONS * HTTP/1.1\r\nHost: h\r\n\r\nGET /ping HTTP/1.1\r\nHost: h\r\n\r\nDELETE /ping HTTP/1.1\r\nHost: h\r\n\r\nGET /missing HTTP/1.1\r\nHost: h\r\n\r\nGET /orgs/beta/items/7?x=9 HTTP/1.1\r\nHost: h\r\n\r\n"
+        )
+        received_service(mut cp, router, config, now)
+        let wp: str = rs_text(cp.tx)
+        assert wp.split("HTTP/1.1 ").len() == 7u64 && cp.phase() is Phase.Writing { keep: true, .. }
+        assert wp.contains("HTTP/1.1 204 No Content\r\n")
+        assert wp.contains("HTTP/1.1 405 Method Not Allowed\r\n") && wp.contains("Allow: GET, HEAD\r\n")
+        assert wp.contains("HTTP/1.1 404 Not Found\r\n")
+        let pipe_ok: bool = std.sync.Shared.with_mutex(counts, |mut st: V2sWireCounts| -> bool {
+            st.handles == 5u64
+                && st.seen_patterns[0] == "/orgs/{org}/items/{id}" && st.seen_queries[0] == "tab=open&p=2"
+                && st.seen_patterns[1] == "/ping" && st.seen_queries[1] == ""
+                && st.seen_patterns[2] == "NONE" && st.seen_queries[2] == ""
+                && st.seen_patterns[3] == "NONE" && st.seen_queries[3] == ""
+                && st.seen_patterns[4] == "/orgs/{org}/items/{id}" && st.seen_queries[4] == "x=9"
+        })
+        assert pipe_ok
+    }
+
+    // 8. StreamApp inherits OPTIONS * (no implicit HEAD for Sse-only GET), BadTarget 400, and max_body Some(0).
+    let scounts = std.sync.Shared.new_mutex(V2sWireCounts {})
+    defer std.sync.Shared.release_mutex(move scounts)
+    provide { std.sys.Poll.Test, V2sWireStreamApp(scounts) } {
+        let srouter: Router = v2s_must_compile_stream()
+        let t: RsNet = rs_net(3u64, 1u64 << 20)
+        let r: Reactor = Reactor.open(config, RS_LISTENER, 8u64)?
+        defer r.close(mut t)
+        v2s_stream_turn(mut r, mut t, srouter, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0u64)?
+        t.peers[0].inbox.push_str("OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n")
+        t.peers[1].inbox.push_str("POST /zero HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n")
+        t.peers[2].inbox.push_str("GET /events%2F1 HTTP/1.1\r\nHost: h\r\n\r\n")
+        v2s_stream_turn(mut r, mut t, srouter, [100i32, 101i32, 102i32], std.sys.ReadySet.of(.Readable), 10u64)?
+        let so: str = rs_text(t.peers[0].got)
+        assert so.starts_with("HTTP/1.1 204 No Content\r\n") && so.contains("Allow: GET, POST, OPTIONS\r\n")
+        let sz: str = rs_text(t.peers[1].got)
+        assert sz.starts_with("HTTP/1.1 413 ") && !sz.contains("100 Continue") && sz.contains("Connection: close\r\n")
+        let sb: str = rs_text(t.peers[2].got)
+        assert sb.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        assert v2s_wire_totals(scounts) == (0u64, 0u64)
+    }
+}

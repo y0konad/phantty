@@ -1,0 +1,464 @@
+/// `http.parse_reply` over bytes, and the rules the client shares with the server. No `tls`
+/// layer here (`client_tests.blood` has those), so this file runs on Blood 2.
+namespace http
+
+test "line_end_of only counts complete CRLF pairs inside the requested range" {
+    let raw: str = "a\rb\r\nc\r\n"
+    assert line_end_of(raw, 0, 4) == 4
+    assert line_end_of(raw, 0, 5) == 3
+    assert line_end_of(raw, 4, raw.len()) == 6
+    assert line_end_of(raw, raw.len(), raw.len()) == raw.len()
+}
+
+/// `raw` parsed as a whole reply.
+priv fn reply_from(raw: str) -> http.Reply fails { http.BadReply, http.BodyTooLarge } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    http.parse_reply(rx.view_of(), false)?
+}
+
+/// What `next_request` makes of `raw`.
+priv fn request_from(raw: str) -> Parsed {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0
+    next_request(rx.view_of(), mut scan, 1024)
+}
+
+/// Whether a request and a reply carrying `Content-Length: <value>` are both refused: the
+/// request with `400`, the reply as a `BadReply`.
+priv fn length_refused(value: str) -> bool {
+    let server: bool = request_from("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${value}\r\n\r\nhello") is Parsed.Refused { status, at: _ } && status == 400
+    let client: bool = try { reply_from("HTTP/1.1 200 OK\r\nContent-Length: ${value}\r\n\r\nhello")?.status == 0 } catch { http.BadReply { .. } => true, http.BodyTooLarge { .. } => false }
+    server && client
+}
+
+/// Whether a request and a reply carrying `Content-Length: <value>` both take 5 bytes of body.
+priv fn length_is_five(value: str) -> bool {
+    let server: bool = request_from("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${value}\r\n\r\nhelloEXTRA") is Parsed.Whole { req } && req.body.len == 5
+    let client: bool = try { reply_from("HTTP/1.1 200 OK\r\nContent-Length: ${value}\r\n\r\nhelloEXTRA")?.body.len() == 5 } catch { http.BadReply { .. } => false, http.BodyTooLarge { .. } => false }
+    server && client
+}
+
+test "a Content-Length is one or more digits, to the client as to the server" {
+    assert length_refused("+5")
+    assert length_refused("")
+    assert length_refused("5 5")
+    assert length_refused("0x5")
+    assert length_refused("99999999999999999999")
+    assert length_is_five("5")
+    assert length_is_five("005")
+}
+
+/// `http.content_length` of all of `value`, or `u64.MAX` with where it stops being one.
+priv fn length_of(value: str) -> Result<u64, u64> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(value)
+    try {
+        Result<u64, u64>.Ok { value: http.content_length(rx.view_of(), 0, value.len)? }
+    } catch {
+        std.Malformed { at } => Result<u64, u64>.Err { error: at },
+        std.Overflow {} => Result<u64, u64>.Err { error: 99 },
+    }
+}
+
+test "content_length reads digits and names the first byte that is not one" {
+    assert length_of("0") == Result<u64, u64>.Ok { value: 0 }
+    assert length_of("18446744073709551615") == Result<u64, u64>.Ok { value: 18446744073709551615 }
+    assert length_of("18446744073709551616") == Result<u64, u64>.Err { error: 99 }
+    assert length_of("") == Result<u64, u64>.Err { error: 0 }
+    assert length_of("+5") == Result<u64, u64>.Err { error: 0 }
+    assert length_of("12a") == Result<u64, u64>.Err { error: 2 }
+}
+
+test "a reply's headers are found as a request's are: any case, spaces trimmed, first one wins" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 200 OK\r\nX-A:  b \r\nx-a: c\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n")
+    let lines = std.bytes.Span { off: 17, len: 52 }
+    {
+        let all: [u8] = rx.view_of()
+        assert (try { http.header_in(all, lines, "X-a")? } catch { NotFound {} => std.bytes.Span { off: 0, len: 0 } }) == std.bytes.Span { off: 23, len: 1 }
+        assert (try { http.header_in(all, lines, "missing")?.len } catch { NotFound {} => 99u32 }) == 99u32
+        assert (try { http.parse_reply(all, false)?.body.len() } catch { http.BadReply { .. } => 99u64, http.BodyTooLarge { .. } => 99u64 }) == 0
+    }
+}
+
+/// `raw`'s status, a space and its body as text, or `bad <at>` where it stops being a reply.
+priv fn reply_said(raw: str) -> str {
+    try {
+        let r: http.Reply = reply_from(raw)?
+        let body: str = try { http.body_text(r)? } catch { std.Malformed { at: _ } => "not text" }
+        "${r.status} ${body}"
+    } catch {
+        http.BadReply { at } => "bad ${at}",
+        http.BodyTooLarge { .. } => "too large",
+    }
+}
+
+test "a chunked reply is its chunks joined: sizes in hex of either case, extensions and trailers passed over" {
+    assert reply_said("HTTP/1.1 201 Created\r\nTransfer-Encoding: Chunked\r\n\r\n5;ext=1\r\nhello\r\n7\r\n, world\r\n0\r\nTrailer: x\r\n\r\n") == "201 hello, world"
+    assert reply_said("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\na\r\nabcdefghij\r\n0\r\n\r\n") == "200 0123456789abcdefghij"
+    assert reply_said("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n\r\n") == "bad 47"
+    assert reply_said("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n;x\r\n\r\n") == "bad 47"
+    assert reply_said("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1F\r\nshort\r\n0\r\n\r\n") == "bad 63"
+    assert reply_said("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\nx\r\n0\r\n\r\n") == "too large"
+    assert reply_said("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFF\r\nx\r\n0\r\n\r\n") == "bad 63"
+    assert reply_said("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5   \r\nhello\r\n0\r\n\r\n") == "bad 51"
+}
+
+test "a reply's status is three digits" {
+    assert reply_said("HTTP/1.1 204 No Content\r\n\r\n") == "204 "
+    assert reply_said("HTTP/1.1 2a4 No Content\r\n\r\n") == "bad 9"
+    assert reply_said("HTTP/1.1 2A4 No Content\r\n\r\n") == "bad 9"
+    assert reply_said("HTTP/1.1 20\r\n\r\n") == "bad 0"
+    assert reply_said("HTTP/1.1 599 \r\n\r\n") == "599 "
+    assert reply_said("HTTP/1.1 600 Big\r\n\r\n") == "600 "
+    assert reply_said("HTTP/1.1 999 Request denied\r\nContent-Length: 2\r\n\r\nno") == "999 no"
+    assert reply_said("HTTP/1.1 :00 Colon\r\n\r\n") == "bad 9"
+    assert reply_said("HTTP/1.1 1000 Long\r\n\r\n") == "bad 9"
+    assert reply_said("HTTP/1.1 099 Small\r\n\r\n") == "bad 9"
+}
+
+/// The `Host` line of a `GET` to `example.com` on `port`, over `scheme`.
+priv fn host_line(scheme: Scheme, port: u16) -> str {
+    let text: str = try {
+        http.request_text(Method.Get, http.Url { scheme, host: "example.com", port, target: "/" }, "", "")?
+    } catch {
+        http.BadUrl { url: _ } => return "bad_url",
+        http.NoTls { host: _, port: _ } => return "no_tls",
+    }
+    let from: u64 = text.find("Host: ") ?? 0
+    let to: u64 = from + (text[from..text.len].find("\r\n") ?? 0)
+    text[from..to].clone()
+}
+
+/// `parse_url` fills the same port in; it does not run on Blood 2 yet (`std.url.parse` is refused
+/// there), so this pins the rule and `request_text`'s side of it.
+test "a scheme's own port is left out of Host, and any other is written" {
+    assert http.default_port(Scheme.Https) == 443 && http.default_port(Scheme.Http) == 80
+    assert host_line(Scheme.Http, http.default_port(Scheme.Http)) == "Host: example.com"
+    assert host_line(Scheme.Https, http.default_port(Scheme.Https)) == "no_tls"
+    assert host_line(Scheme.Https, 80) == "no_tls"
+    assert host_line(Scheme.Http, 443) == "Host: example.com:443"
+}
+
+test "a reply ends where its framing says, and a CR with no LF after it is refused" {
+    let te: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert reply_said("${te}5\r\nhelloXY0\r\n\r\n") == "bad 55" && reply_said("${te}5\r\nhello\r\n0\r\n") == "bad 60"
+    assert reply_said("${te}0\r\nX: a\rb\r\n\r\n") == "bad 55" && reply_said("${te}5\rhello\r\n0\r\n\r\n") == "bad 49"
+    assert reply_said("HTTP/1.1 200 OK\r\nX-A: a\rContent-Length: 2\r\n\r\nhi") == "bad 23"
+    assert reply_said("HTTP/1.1 200 O\rK\r\n\r\nhi") == "bad 14"
+}
+
+/// Whether `request_text` refuses the `GET` that `host`, `target`, `accept` and `headers` would make.
+priv fn request_refused(host: str, target: str, accept: str, headers: str) -> bool {
+    let u = http.Url { scheme: Scheme.Http, host: host.clone(), port: 80, target: target.clone() }
+    try { let _ = http.request_text_accept(Method.Get, u, accept, headers, "")?; false } catch { http.BadUrl { url: _ } => true, http.NoTls { host: _, port: _ } => false }
+}
+
+test "request_text checks what it writes, so a hand-built Url or header cannot add a line" {
+    assert !request_refused("example.com", "/", "*/*", "X-A: b\r\n")
+    assert request_refused("example.com\r\nX-Evil: 1", "/", "*/*", "") && request_refused("example.com", "/\rX: 1", "*/*", "")
+    assert request_refused("example.com", "/", "text/html\r\nX-Evil: 1", "") && request_refused("example.com", "/", "*/*", "X-A: b")
+    assert request_refused("example.com", "/", "*/*", "X-A: b\rX-B: c\r\n")
+}
+
+test "a reply header or trailer may hold bytes that are not UTF-8" {
+    let rx = b"HTTP/1.1 200 OK\r\nX-Name: caf\xe9\r\nX-Cut: a\xc3\r\nX-Utf8: caf\xc3\xa9\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-End: \xff\r\n\r\n"
+    let span = parse_reply_head_span(rx, false)?
+    let head = parse_reply_head(rx, false)?
+    assert head.framing is .Chunked && span.framing is .Chunked && head.body_start == span.body_start
+    let reader = Reader.new(16, false)
+    assert reader_header_lines(reader).is_empty()
+    reader.plain.push_bytes(b"HTTP/1.1 103 Early Hints\r\nX-Early: 1\r\n\r\n")
+    reader.plain.push_bytes(rx)
+    reader.process()?
+    assert reader_header_lines(reader).eq(rx[span.head_start..span.head_end])
+    assert reader_header_lines(reader).starts_with(b"X-Name: caf\xe9\r\n")
+    let bare = Reader.new(16, false)
+    bare.plain.push_bytes(b"HTTP/1.1 200 OK\r\n\r\nbody")
+    bare.process()?
+    assert reader_header_lines(bare).is_empty()
+
+    let reply = parse_reply(rx, false)?
+    assert reply_header(reply, "X-Name")? == "caf\u{fffd}"
+    assert reply_header(reply, "X-Cut")? == "a\u{fffd}"
+    assert reply_header(reply, "X-Utf8")? == "caf\u{e9}"
+    assert reply.trailers == "X-End: \u{fffd}\r\n"
+    assert body_text(reply)? == "ok"
+}
+
+test "a reply header name or Connection token outside ASCII is refused" {
+    for (prefix, at) in [("X-N", 20u64), ("Connection: a", 30), ("Connection: Transfer-Encoding, ", 48)] {
+        let rx = std.bytes.Bytes.new()
+        rx.push_str("HTTP/1.1 200 OK\r\n$prefix")
+        assert rx.len() == at
+        rx.push_bytes(b"\xe9: 1\r\nContent-Length: 0\r\n\r\n")
+        assert (try parse_reply_head_span(rx.view_of(), false)) is .Err(e) && e.at == at
+    }
+}
+
+test "bytes outside ASCII do not hide a control byte in a reply header" {
+    for bad in [0x00u8, 0x08, 0x0a, 0x0b, 0x0d, 0x1f, 0x7f] {
+        let rx: Vec<u8> = []
+        rx.push_bytes(b"HTTP/1.1 200 OK\r\nX-Name: \xe9")
+        let at = rx.len()
+        rx.push(bad)
+        rx.push_bytes(b"\xe9\r\n\r\n")
+        assert (try parse_reply_head(rx.view_of(), false)) is .Err(e) && e.at == at
+        assert (try parse_reply_head_span(rx.view_of(), false)) is .Err(e) && e.at == at
+    }
+}
+
+@derive(Copy)
+priv struct ChunkBoom {}
+
+priv fn reply_write_chunked_fail(mut tx: std.bytes.Bytes) fails { ChunkBoom } {
+    let r: ResponseWriter = begin_response(mut tx, 200, b"")
+    with_chunks(mut tx, move r, |w: ChunkWriter, mut out: std.bytes.Bytes| {
+        w.write_str(mut out, "part")
+        fail ChunkBoom {}
+    })
+}
+
+priv fn reply_method_chunked_fail(mut tx: std.bytes.Bytes) fails { ChunkBoom } {
+    let r: ResponseWriter = begin_response(mut tx, 200, b"")
+    r.chunked(mut tx, |w: ChunkWriter, mut out: std.bytes.Bytes| {
+        w.write_str(mut out, "half")
+        fail ChunkBoom {}
+    })
+}
+
+test "ResponseWriter, ResponseBody, and ChunkWriter methods match free functions and abort omits terminator" {
+    // ResponseWriter.header / header_lines / begin_body_sized / ResponseBody.finish
+    let tx_m: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rm: ResponseWriter = begin_response(mut tx_m, 200, b"")
+    assert rm.header(mut tx_m, "X-One", "1")
+    assert !rm.header(mut tx_m, "Bad\r\nName", "x")
+    rm.header_lines(mut tx_m, "X-Two: 2\r\nX-Three: 3\r\n")
+    let bm: ResponseBody = rm.begin_body_sized(mut tx_m, 5)
+    tx_m.push_str("hello")
+    bm.finish(mut tx_m)
+
+    let tx_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rf: ResponseWriter = begin_response(mut tx_f, 200, b"")
+    assert push_header(mut tx_f, rf, "X-One", "1")
+    push_header_lines(mut tx_f, rf, "X-Two: 2\r\nX-Three: 3\r\n")
+    let bf: ResponseBody = begin_body_sized(mut tx_f, move rf, 5)
+    tx_f.push_str("hello")
+    end_response(mut tx_f, move bf)
+    assert std.bytes.eq(tx_m.view_of(), tx_f.view_of())
+
+    // begin_body (reserved 6-digit slot) and finish_headers
+    let tx_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rb: ResponseBody = begin_response(mut tx_b, 201, b"").begin_body(mut tx_b)
+    tx_b.push_str("ok")
+    rb.finish(mut tx_b)
+    assert tx_b.to_str()? == "HTTP/1.1 201 Created\r\nContent-Length:      2\r\n\r\nok"
+
+    let tx_h: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rh: ResponseWriter = begin_response(mut tx_h, 200, b"")
+    assert rh.header(mut tx_h, "X-Stream", "yes")
+    rh.finish_headers(mut tx_h)
+    assert tx_h.to_str()? == "HTTP/1.1 200 OK\r\nX-Stream: yes\r\n\r\n"
+
+    // ChunkWriter.write / write_str / finish
+    let tx_cm: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wm: ChunkWriter = begin_response(mut tx_cm, 200, b"").begin_chunks(mut tx_cm)
+    wm.write(mut tx_cm, b"hi")
+    wm.write_str(mut tx_cm, "!")
+    assert wm.finish(mut tx_cm, "X-Digest: ok\r\n")
+
+    let tx_cf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rfc: ResponseWriter = begin_response(mut tx_cf, 200, b"")
+    let wf: ChunkWriter = begin_chunks(mut tx_cf, move rfc)
+    write_chunk(mut tx_cf, wf, b"hi")
+    write_chunk(mut tx_cf, wf, b"!")
+    assert finish_chunks(mut tx_cf, move wf, "X-Digest: ok\r\n")
+    assert std.bytes.eq(tx_cm.view_of(), tx_cf.view_of())
+
+    // ChunkWriter.abort consumes token without emitting terminating 0\r\n\r\n.
+    let tx_ab: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wa: ChunkWriter = begin_response(mut tx_ab, 200, b"").begin_chunks(mut tx_ab)
+    wa.write_str(mut tx_ab, "partial")
+    wa.abort()
+    let aborted: str = tx_ab.to_str()?
+    assert aborted == "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\npartial\r\n"
+    assert !aborted.ends_with("0\r\n\r\n")
+}
+
+test "with_chunks and ResponseWriter.chunked terminate on success and omit terminator on error" {
+    let tx_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r_ok: ResponseWriter = begin_response(mut tx_ok, 200, b"")
+    with_chunks(mut tx_ok, move r_ok, |w: ChunkWriter, mut out: std.bytes.Bytes| {
+        w.write_str(mut out, "alpha")
+        w.write(mut out, b"beta")
+    })
+    assert tx_ok.to_str()? == "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nalpha\r\n4\r\nbeta\r\n0\r\n\r\n"
+
+    let tx_method: std.bytes.Bytes = std.bytes.Bytes.new()
+    begin_response(mut tx_method, 200, b"").chunked(mut tx_method, |w: ChunkWriter, mut out: std.bytes.Bytes| {
+        w.write_str(mut out, "one")
+    })
+    assert tx_method.to_str()? == "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n0\r\n\r\n"
+
+    let tx_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let failed: bool = try {
+        reply_write_chunked_fail(mut tx_err)?
+        false
+    } catch {
+        ChunkBoom {} => true,
+    }
+    assert failed
+    let err_wire: str = tx_err.to_str()?
+    assert err_wire == "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n"
+    assert !err_wire.ends_with("0\r\n\r\n")
+
+    let tx_merr: std.bytes.Bytes = std.bytes.Bytes.new()
+    let mfailed: bool = try {
+        reply_method_chunked_fail(mut tx_merr)?
+        false
+    } catch {
+        ChunkBoom {} => true,
+    }
+    assert mfailed
+    assert tx_merr.to_str()? == "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nhalf\r\n"
+
+    // HTTP/1.0 response writes raw close-delimited bytes without chunk framing or terminator.
+    let tx_10: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r_10: ResponseWriter = begin_response_minor(mut tx_10, 200, b"", 0)
+    with_chunks(mut tx_10, move r_10, |w: ChunkWriter, mut out: std.bytes.Bytes| {
+        w.write_str(mut out, "raw")
+    })
+    assert tx_10.to_str()? == "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nraw"
+}
+
+@derive(Eq, Show, std.Json)
+priv struct JsonFastSample {
+    priv name: str,
+    priv count: i64,
+    priv ratio: f64,
+    priv active: bool,
+    priv tags: Vec<str>,
+}
+
+@derive(Copy)
+priv struct JsonEncodeForbidden {}
+
+impl std.Json for JsonEncodeForbidden {
+    fn to_json(_x: Self, mut _out: [u8], mut _at: u64) {
+        assert false
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } { JsonEncodeForbidden {} }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } { JsonEncodeForbidden {} }
+    fn absent() -> Self fails { std.json.Bad } { JsonEncodeForbidden {} }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_writer_write_json(mut tx: std.bytes.Bytes, date: [u8], value: JsonFastSample) {
+    let r: ResponseWriter = begin_response(mut tx, 200, date)
+    let _ = r.header(mut tx, "X-Keep", "1")
+    let _ = r.header(mut tx, "Content-Type", "text/plain")
+    r.write_json(mut tx, value)
+}
+
+test "ResponseWriter.write_json writes directly into tx, strips stale headers, preserves prefix, and round-trips" {
+    let date: [u8; 37] = http.date_header(std.time.Timestamp { ns: 1793661304000000000 })
+    let sample = JsonFastSample {
+        name: "quote \"ok\"\nline\\é",
+        count: -42,
+        ratio: 1.5,
+        active: true,
+        tags: ["alpha", "beta"],
+    }
+    let want_json: str = std.json.encode(sample)
+
+    let prefix: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi"
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx.push_str(prefix)
+    let r: ResponseWriter = begin_response(mut tx, 201, date)
+    assert r.header(mut tx, "X-Trace", "abc")
+    assert r.header(mut tx, "Content-Type", "text/plain")
+    assert r.header(mut tx, "CONTENT-TYPE", "text/html")
+    tx.push_str("Content-Length: 999\r\ntransfer-encoding: chunked\r\n")
+    r.write_json(mut tx, sample)
+
+    let wire: [u8] = tx.view_of()
+    assert std.bytes.eq(wire[0..prefix.len()], prefix)
+    let tail: [u8] = wire[prefix.len()..wire.len()]
+    let tail_text: str = std.bytes.to_str(tail) ?? ""
+    assert tail_text.starts_with("HTTP/1.1 201 Created\r\nDate: Mon, 02 Nov 2026 23:15:04 GMT\r\nX-Trace: abc\r\nContent-Type: application/json\r\nContent-Length: ")
+    assert tail_text.split("Content-Type:").len() == 2
+    assert tail_text.split("Content-Length:").len() == 2
+    assert !tail_text.contains("text/plain") && !tail_text.contains("text/html")
+    assert !tail_text.contains("transfer-encoding") && !tail_text.contains("999")
+    assert tail_text.ends_with("\r\n\r\n${want_json}")
+
+    let reply: http.Reply = http.parse_reply(tail, false)?
+    assert reply.status == 201
+    let body: str = http.body_text(reply)?
+    assert body == want_json
+    assert std.json.decode<JsonFastSample>(body)? == sample
+
+    // Chained call without prior Content-Type and payload exceeding Writer.value's 256-byte scratch.
+    let big = JsonFastSample {
+        name: std.text.repeat("x", 320),
+        count: 9001,
+        ratio: -0.25,
+        active: false,
+        tags: ["one", "two", "three"],
+    }
+    let tx_big: std.bytes.Bytes = std.bytes.Bytes.new()
+    begin_response(mut tx_big, 200, b"").write_json(mut tx_big, big)
+    let big_reply: http.Reply = http.parse_reply(tx_big.view_of(), false)?
+    assert big_reply.status == 200
+    assert std.json.decode<JsonFastSample>(http.body_text(big_reply)?)? == big
+}
+
+test "ResponseWriter.write_json skips encoding and omits bodies on 1xx, 204, 205, and 304" {
+    for code in [100u16, 101, 103, 204, 304] {
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let r: ResponseWriter = begin_response(mut tx, code, b"")
+        assert r.header(mut tx, "ETag", "\"v1\"")
+        tx.push_str("Content-Length: 77\r\n")
+        r.write_json(mut tx, JsonEncodeForbidden {})
+        let out: str = tx.to_str()?
+        assert out.starts_with("HTTP/1.1 ${code} ")
+        assert out.ends_with("ETag: \"v1\"\r\n\r\n")
+        assert !out.contains("Content-Length") && !out.contains("Content-Type")
+    }
+
+    let tx205: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r205: ResponseWriter = begin_response(mut tx205, 205, b"")
+    assert r205.header(mut tx205, "X-Reset", "1")
+    r205.write_json(mut tx205, JsonEncodeForbidden {})
+    assert tx205.to_str()? == "HTTP/1.1 205 Reset Content\r\nX-Reset: 1\r\nContent-Length: 0\r\n\r\n"
+}
+
+test "ResponseWriter.write_json allocates zero heap bytes on a pre-reserved buffer" {
+    let date: [u8; 37] = http.date_header(std.time.Timestamp { ns: 1793661304000000000 })
+    let small = JsonFastSample {
+        name: "longer-than-twenty-three-bytes \"esc\"",
+        count: 7,
+        ratio: 1.5,
+        active: true,
+        tags: ["k", "v"],
+    }
+    let large = JsonFastSample {
+        name: std.text.repeat("z", 400),
+        count: 8,
+        ratio: 0.5,
+        active: false,
+        tags: ["wide-payload-tag-1", "wide-payload-tag-2"],
+    }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+    budget_writer_write_json(mut tx, date, small)
+    let r_small: http.Reply = http.parse_reply(tx.view_of(), false)?
+    assert std.json.decode<JsonFastSample>(http.body_text(r_small)?)? == small
+
+    tx.clear()
+    budget_writer_write_json(mut tx, date, large)
+    let r_large: http.Reply = http.parse_reply(tx.view_of(), false)?
+    assert std.json.decode<JsonFastSample>(http.body_text(r_large)?)? == large
+}

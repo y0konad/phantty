@@ -1,0 +1,603 @@
+namespace tls;
+
+/// What `record_frame` said of the front of a buffer.
+@derive(Eq, Show, Copy)
+pub enum RecFramed {
+    Partial
+    Whole { kind: RecordKind, len: u64 }
+    Broken { rule: Rule }
+}
+
+pub fn rec_frame(rx: str) -> RecFramed {
+    let v: Vec<u8> = hex(rx)
+    try {
+        match record_frame(v.view_of())? {
+            Frame.Partial => RecFramed.Partial
+            Frame.Whole { kind, len } => RecFramed.Whole { kind, len }
+        }
+    } catch { RuleBroken { rule } => RecFramed.Broken { rule } }
+}
+
+/// `rec_frame` for a header followed by `n` bytes of body.
+pub fn rec_frame_with(header: str, n: u64) -> RecFramed {
+    let v: Vec<u8> = hex(header)
+    for i in 0..n { v.push(0x61) }
+    try {
+        match record_frame(v.view_of())? {
+            Frame.Partial => RecFramed.Partial
+            Frame.Whole { kind, len } => RecFramed.Whole { kind, len }
+        }
+    } catch { RuleBroken { rule } => RecFramed.Broken { rule } }
+}
+
+/// What opening one record said.
+@derive(Eq, Show, Copy)
+pub enum RecOpened {
+    Got { kind: RecordKind }
+    Broken { rule: Rule }
+}
+
+/// Opens `records` in order under the traffic secret `secret`, and says whether every one opened
+/// and the last one is `kind` carrying `content`.
+pub fn rec_opens(suite: CipherSuite, secret: str, records: Vec<str>, kind: RecordKind, content: str) -> bool {
+    let s: Vec<u8> = hex(secret)
+    let plain = std.bytes.Bytes.new()
+    {
+        let half = HalfConn.from_secret(suite, s.view_of())
+        let last: RecOpened = RecOpened.Broken { rule: Rule.Decode }
+        for r in records {
+            let rec: Vec<u8> = hex(r)
+            plain.clear()
+            last = try {
+                RecOpened.Got { kind: half.open(rec.view_of(), mut plain)? }
+            } catch { RuleBroken { rule } => RecOpened.Broken { rule } }
+            if !(last is RecOpened.Got) { half.wipe(); return false }
+        }
+        let ok: bool = last == RecOpened.Got { kind } && half.seq() == records.len() && is_hex(plain.view_of(), content)
+        half.wipe()
+        ok
+    }
+}
+
+/// Opens `before` in order, which must all open, then `record`, and says what that last one did.
+/// A refusal must leave the output and the sequence number as they were, or the answer is
+/// `Broken { rule: Rule.SeqOverflow }`, which no test here expects.
+pub fn rec_open_after(suite: CipherSuite, secret: str, before: Vec<str>, record: str) -> RecOpened {
+    let s: Vec<u8> = hex(secret)
+    let scratch = std.bytes.Bytes.new()
+    let plain = hex_bytes("5a5a")
+    let rec: Vec<u8> = hex(record)
+    {
+        let half = HalfConn.from_secret(suite, s.view_of())
+        for r in before {
+            let b: Vec<u8> = hex(r)
+            let fine: bool = try {
+                let _k = half.open(b.view_of(), mut scratch)?
+                true
+            } catch { RuleBroken { .. } => false }
+            if !fine { half.wipe(); return RecOpened.Broken { rule: Rule.SeqOverflow } }
+        }
+        let got: RecOpened = try {
+            RecOpened.Got { kind: half.open(rec.view_of(), mut plain)? }
+        } catch {
+            RuleBroken { rule } => if half.seq() == before.len() && holds_hex(plain, "5a5a") { RecOpened.Broken { rule } } else { RecOpened.Broken { rule: Rule.SeqOverflow } }
+        }
+        half.wipe()
+        got
+    }
+}
+
+/// Seals `burn` empty application_data records to advance the sequence number, then `content` as
+/// `kind`, and says whether that last record is `want`.
+pub fn rec_seals(suite: CipherSuite, secret: str, burn: u64, kind: RecordKind, content: str, want: str) -> bool {
+    let s: Vec<u8> = hex(secret)
+    let c: Vec<u8> = hex(content)
+    let scratch = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    {
+        let half = HalfConn.from_secret(suite, s.view_of())
+        for i in 0..burn { half.seal(RecordKind.ApplicationData, "", mut scratch) }
+        half.seal(kind, c.view_of(), mut out)
+        let ok: bool = half.seq() == burn + 1 && is_hex(out.view_of(), want)
+        half.wipe()
+        ok
+    }
+}
+
+pub fn rec_nonce_is(suite: CipherSuite, secret: str, burn: u64, want: str) -> bool {
+    let s: Vec<u8> = hex(secret)
+    let scratch = std.bytes.Bytes.new()
+    let w: [u8; 12] = hex12(want)
+    {
+        let half = HalfConn.from_secret(suite, s.view_of())
+        for i in 0..burn { half.seal(RecordKind.ApplicationData, "", mut scratch) }
+        let n: [u8; 12] = half.nonce()
+        half.wipe()
+        for i: u64 in 0..12 { if n[i] != w[i] { return false } }
+        true
+    }
+}
+
+/// The length `handshake_ready` gives for the handshake bytes `inbox`: 0 for not yet, 1 for a
+/// refusal with `Rule.Decode`, 2 for `Rule.ChainTooLarge`, 3 for any other refusal.
+pub fn rec_ready(inbox: str, more: u64) -> u64 {
+    let v: Vec<u8> = hex(inbox)
+    for i in 0..more { v.push(0) }
+    try {
+        handshake_ready(v.view_of())? ?? 0
+    } catch { RuleBroken { rule } => if rule == Rule.Decode { 1 } else if rule == Rule.ChainTooLarge { 2 } else { 3 } }
+}
+
+test "record_frame waits for a whole record and names its type and length (RFC 8446 §5.1)" {
+    // Under five bytes there is no header yet; with a header, the body may still be on its way.
+    assert rec_frame("") == RecFramed.Partial
+    assert rec_frame("16") == RecFramed.Partial
+    assert rec_frame("16030300") == RecFramed.Partial
+    assert rec_frame("1603030002") == RecFramed.Partial
+    assert rec_frame("160303000201") == RecFramed.Partial
+    assert rec_frame("16030300020100") == RecFramed.Whole { kind: RecordKind.Handshake, len: 2 }
+    // Bytes after the record belong to the next one.
+    assert rec_frame("1603030002010017") == RecFramed.Whole { kind: RecordKind.Handshake, len: 2 }
+    assert rec_frame("140303000101") == RecFramed.Whole { kind: RecordKind.ChangeCipherSpec, len: 1 }
+    assert rec_frame("15030300020228") == RecFramed.Whole { kind: RecordKind.Alert, len: 2 }
+    assert rec_frame("1703030000") == RecFramed.Whole { kind: RecordKind.ApplicationData, len: 0 }
+    // legacy_record_version is not read: 0x0301 on a first ClientHello, and anything else.
+    assert rec_frame("16030100020100") == RecFramed.Whole { kind: RecordKind.Handshake, len: 2 }
+    assert rec_frame("16ffff00020100") == RecFramed.Whole { kind: RecordKind.Handshake, len: 2 }
+}
+
+test "record_frame judges a header before its body arrives" {
+    // A content type that is not 20 to 23: heartbeat (24), an SSLv2 hello (0x80), HTTP (G).
+    assert rec_frame("1803030001") == RecFramed.Broken { rule: Rule.BadRecord }
+    assert rec_frame("8003030001") == RecFramed.Broken { rule: Rule.BadRecord }
+    assert rec_frame("4745542020") == RecFramed.Broken { rule: Rule.BadRecord }
+    assert rec_frame("0003030001") == RecFramed.Broken { rule: Rule.BadRecord }
+    // A handshake, alert or change_cipher_spec record with nothing in it.
+    assert rec_frame("1603030000") == RecFramed.Broken { rule: Rule.BadRecord }
+    assert rec_frame("1503030000") == RecFramed.Broken { rule: Rule.BadRecord }
+    assert rec_frame("1403030000") == RecFramed.Broken { rule: Rule.BadRecord }
+    // Lengths: 2^14 for an unprotected record, 2^14 + 256 for a protected one, and one more.
+    assert rec_frame_with("1603034000", 16384) == RecFramed.Whole { kind: RecordKind.Handshake, len: 16384 }
+    assert rec_frame("1603034001") == RecFramed.Broken { rule: Rule.RecordOverflow }
+    assert rec_frame("1503034001") == RecFramed.Broken { rule: Rule.RecordOverflow }
+    assert rec_frame_with("1703034100", 16640) == RecFramed.Whole { kind: RecordKind.ApplicationData, len: 16640 }
+    assert rec_frame_with("1703034100", 16639) == RecFramed.Partial
+    assert rec_frame("1703034101") == RecFramed.Broken { rule: Rule.RecordOverflow }
+    assert rec_frame("170303ffff") == RecFramed.Broken { rule: Rule.RecordOverflow }
+}
+
+test "the record constants agree with each other and with sealed_len" {
+    assert RECORD_HEADER_LEN == 5
+    assert RECORD_MAX_PLAIN == 16384
+    assert RECORD_MAX_CIPHER == RECORD_MAX_PLAIN + 256
+    assert RECORD_MAX_CIPHER == GCM_MAX_LEN
+    assert RECORD_OVERHEAD == RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN
+    assert KEY_UPDATE_RECORD_LEN == RECORD_OVERHEAD + 5
+    assert KEY_UPDATE_AFTER == 1 << 23
+    assert RECORD_READ_LIMIT == 1 << 24
+    assert HANDSHAKE_MAX_LEN == 65536
+    // `sealed_len` computes directly from the record constants.
+    assert sealed_len(0) == 0
+    assert sealed_len(1) == 1 + RECORD_OVERHEAD + KEY_UPDATE_RECORD_LEN
+    assert sealed_len(RECORD_MAX_PLAIN) == RECORD_MAX_PLAIN + RECORD_OVERHEAD + KEY_UPDATE_RECORD_LEN
+    assert sealed_len(RECORD_MAX_PLAIN + 1) == RECORD_MAX_PLAIN + 1 + 2 * RECORD_OVERHEAD + KEY_UPDATE_RECORD_LEN
+    assert sealed_len(3 * RECORD_MAX_PLAIN) == 3 * RECORD_MAX_PLAIN + 3 * RECORD_OVERHEAD + KEY_UPDATE_RECORD_LEN
+    // Enough records for a second key update to fall due inside one call.
+    assert sealed_len(KEY_UPDATE_AFTER * RECORD_MAX_PLAIN) == KEY_UPDATE_AFTER * RECORD_MAX_PLAIN + KEY_UPDATE_AFTER * RECORD_OVERHEAD + 2 * KEY_UPDATE_RECORD_LEN
+}
+
+test "push_plain_record frames unprotected content, splitting it at 2^14 bytes" {
+    let out = std.bytes.Bytes.new()
+    push_plain_record(RecordKind.Handshake, 0x0301, "hello", mut out)
+    assert holds_hex(out, "160301000568656c6c6f")
+    push_plain_record(RecordKind.Alert, 0x0303, "ab", mut out)
+    assert holds_hex(out, "160301000568656c6c6f15030300026162")
+    // 2^14 + 3 bytes: a full record, then one of three bytes.
+    let big: Vec<u8> = Vec.filled(16387, 0x61u8)
+    let two = std.bytes.Bytes.new()
+    push_plain_record(RecordKind.Handshake, 0x0303, big.view_of(), mut two)
+    assert two.len() == 16387 + 10
+    assert two.byte(0) == 0x16
+    assert two.byte(3) == 0x40
+    assert two.byte(4) == 0x00
+    assert two.byte(16389) == 0x16
+    assert two.byte(16390) == 0x03
+    assert two.byte(16392) == 0x00
+    assert two.byte(16393) == 0x03
+    assert two.byte(16396) == 0x61
+}
+
+test "the dummy change_cipher_spec is one fixed record (RFC 8446 §D.4)" {
+    let out = hex_bytes("ff")
+    push_dummy_ccs(mut out)
+    assert holds_hex(out, "ff140303000101")
+}
+
+test "handshake_ready measures the message at the front of the handshake bytes" {
+    // Type, a 24-bit length, then that many bytes. The answer counts the four-byte header.
+    assert rec_ready("", 0) == 0
+    assert rec_ready("080000", 0) == 0
+    assert rec_ready("08000000", 0) == 4
+    assert rec_ready("08000002", 0) == 0
+    assert rec_ready("08000002", 1) == 0
+    assert rec_ready("08000002", 2) == 6
+    // More than one message waiting: the first is measured.
+    assert rec_ready("08000002", 50) == 6
+    assert rec_ready("0b010000", 65536) == 65540
+    // Over 64 KiB is refused from the header alone: a Certificate (11) by name, the rest as a decode error.
+    assert rec_ready("0b010001", 0) == 2
+    assert rec_ready("0bffffff", 0) == 2
+    assert rec_ready("08010001", 0) == 1
+    assert rec_ready("04ffffff", 0) == 1
+}
+
+test "the record layer opens every protected record of RFC 8448 §3" {
+    // The server's flight, EncryptedExtensions to Finished, under its handshake secret.
+    assert rec_opens(CipherSuite.Aes128GcmSha256, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38", ["17030302a2d1ff334a56f5bff6594a07cc87b580233f500f45e489e7f33af35edf7869fcf40aa40aa2b8ea73f848a7ca07612ef9f945cb960b4068905123ea78b111b429ba9191cd05d2a389280f526134aadc7fc78c4b729df828b5ecf7b13bd9aefb0e57f271585b8ea9bb355c7c79020716cfb9b1183ef3ab20e37d57a6b9d7477609aee6e122a4cf51427325250c7d0e509289444c9b3a648f1d71035d2ed65b0e3cdd0cbae8bf2d0b227812cbb360987255cc744110c453baa4fcd610928d809810e4b7ed1a8fd991f06aa6248204797e36a6a73b70a2559c09ead686945ba246ab66e5edd8044b4c6de3fcf2a89441ac66272fd8fb330ef8190579b3684596c960bd596eea520a56a8d650f563aad27409960dca63d3e688611ea5e22f4415cf9538d51a200c27034272968a264ed6540c84838d89f72c24461aad6d26f59ecaba9acbbb317b66d902f4f292a36ac1b639c637ce343117b659622245317b49eeda0c6258f100d7d961ffb138647e92ea330faeea6dfa31c7a84dc3bd7e1b7a6c7178af36879018e3f252107f243d243dc7339d5684c8b0378bf30244da8c87c843f5e56eb4c5e8280a2b48052cf93b16499a66db7cca71e4599426f7d461e66f99882bd89fc50800becca62d6c74116dbd2972fda1fa80f85df881edbe5a37668936b335583b599186dc5c6918a396fa48a181d6b6fa4f9d62d513afbb992f2b992f67f8afe67f76913fa388cb5630c8ca01e0c65d11c66a1e2ac4c85977b7c7a6999bbf10dc35ae69f5515614636c0b9b68c19ed2e31c0b3b66763038ebba42f3b38edc0399f3a9f23faa63978c317fc9fa66a73f60f0504de93b5b845e275592c12335ee340bbc4fddd502784016e4b3be7ef04dda49f4b440a30cb5d2af939828fd4ae3794e44f94df5a631ede42c1719bfdabf0253fe5175be898e750edc53370d2b"], RecordKind.Handshake, "080000240022000a00140012001d00170018001901000101010201030104001c00024001000000000b0001b9000001b50001b0308201ac30820115a003020102020102300d06092a864886f70d01010b0500300e310c300a06035504031303727361301e170d3136303733303031323335395a170d3236303733303031323335395a300e310c300a0603550403130372736130819f300d06092a864886f70d010101050003818d0030818902818100b4bb498f8279303d980836399b36c6988c0c68de55e1bdb826d3901a2461eafd2de49a91d015abbc9a95137ace6c1af19eaa6af98c7ced43120998e187a80ee0ccb0524b1b018c3e0b63264d449a6d38e22a5fda430846748030530ef0461c8ca9d9efbfae8ea6d1d03e2bd193eff0ab9a8002c47428a6d35a8d88d79f7f1e3f0203010001a31a301830090603551d1304023000300b0603551d0f0404030205a0300d06092a864886f70d01010b05000381810085aad2a0e5b9276b908c65f73a7267170618a54c5f8a7b337d2df7a594365417f2eae8f8a58c8f8172f9319cf36b7fd6c55b80f21a03015156726096fd335e5e67f2dbf102702e608ccae6bec1fc63a42a99be5c3eb7107c3c54e9b9eb2bd5203b1c3b84e0a8b2f759409ba3eac9d91d402dcc0cc8f8961229ac9187b42b4de100000f000084080400805a747c5d88fa9bd2e55ab085a61015b7211f824cd484145ab3ff52f1fda8477b0b7abc90db78e2d33a5c141a078653fa6bef780c5ea248eeaaa785c4f394cab6d30bbe8d4859ee511f602957b15411ac027671459e46445c9ea58c181e818e95b8c3fb0bf3278409d3be152a3da5043e063dda65cdf5aea20d53dfacd42f74f3140000209b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718")
+    // The client's Finished under its handshake secret.
+    assert rec_opens(CipherSuite.Aes128GcmSha256, "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21", ["170303003575ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f80338ac98fc46deb384bd1caeacab6867d726c40546"], RecordKind.Handshake, "14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61")
+    // The server's application secret: NewSessionTicket is record 0, the data record 1, the alert 2.
+    assert rec_opens(CipherSuite.Aes128GcmSha256, "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643", ["17030300de3a6b8f90414a97d6959c3487680de5134a2b240e6cffac116e95d41d6af8f6b580dcf3d11d63c758db289a015940252f55713e061dc13e078891a38efbcf5753ad8ef170ad3c7353d16d9da773b9ca7f2b9fa1b6c0d4a3d03f75e09c30ba1e62972ac46f75f7b981be63439b2999ce13064615139891d5e4c5b406f16e3fc181a77ca475840025db2f0a77f81b5ab05b94c01346755f69232c86519d86cbeeac87aac347d143f9605d64f650db4d023e70e952ca49fe5137121c74bc2697687e248746d6df353005f3bce18696129c8153556b3b6c6779b37bf15985684f"], RecordKind.Handshake, "040000c90000001efad6aac502000000b22c035d829359ee5ff7af4ec900000000262a6494dc486d2c8a34cb33fa90bf1b0070ad3c498883c9367c09a2be785abc55cd226097a3a982117283f82a03a143efd3ff5dd36d64e861be7fd61d2827db279cce145077d454a3664d4e6da4d29ee03725a6a4dafcd0fc67d2aea70529513e3da2677fa5906c5b3f7d8f92f228bda40dda721470f9fbf297b5aea617646fac5c03272e970727c621a79141ef5f7de6505e5bfbc388e93343694093934ae4d3570008002a000400000400")
+    assert rec_opens(CipherSuite.Aes128GcmSha256, "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643", ["17030300de3a6b8f90414a97d6959c3487680de5134a2b240e6cffac116e95d41d6af8f6b580dcf3d11d63c758db289a015940252f55713e061dc13e078891a38efbcf5753ad8ef170ad3c7353d16d9da773b9ca7f2b9fa1b6c0d4a3d03f75e09c30ba1e62972ac46f75f7b981be63439b2999ce13064615139891d5e4c5b406f16e3fc181a77ca475840025db2f0a77f81b5ab05b94c01346755f69232c86519d86cbeeac87aac347d143f9605d64f650db4d023e70e952ca49fe5137121c74bc2697687e248746d6df353005f3bce18696129c8153556b3b6c6779b37bf15985684f", "17030300432e937e11ef4ac740e538ad36005fc4a46932fc3225d05f82aa1b36e30efaf97d90e6dffc602dcb501a59a8fcc49c4bf2e5f0a21c0047c2abf332540dd032e167c2955d"], RecordKind.ApplicationData, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031")
+    assert rec_opens(CipherSuite.Aes128GcmSha256, "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643", ["17030300de3a6b8f90414a97d6959c3487680de5134a2b240e6cffac116e95d41d6af8f6b580dcf3d11d63c758db289a015940252f55713e061dc13e078891a38efbcf5753ad8ef170ad3c7353d16d9da773b9ca7f2b9fa1b6c0d4a3d03f75e09c30ba1e62972ac46f75f7b981be63439b2999ce13064615139891d5e4c5b406f16e3fc181a77ca475840025db2f0a77f81b5ab05b94c01346755f69232c86519d86cbeeac87aac347d143f9605d64f650db4d023e70e952ca49fe5137121c74bc2697687e248746d6df353005f3bce18696129c8153556b3b6c6779b37bf15985684f", "17030300432e937e11ef4ac740e538ad36005fc4a46932fc3225d05f82aa1b36e30efaf97d90e6dffc602dcb501a59a8fcc49c4bf2e5f0a21c0047c2abf332540dd032e167c2955d", "1703030013b58fd67166ebf599d24720cfbe7efa7a8864a9"], RecordKind.Alert, "0100")
+    // The client's application secret: data, then close_notify.
+    assert rec_opens(CipherSuite.Aes128GcmSha256, "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5", ["1703030043a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5b46b395bd54a9a20441e2b62974e1f5a6292a2977014bd1e3deae63aeebb21694915e4", "1703030013c9872760655666b74d7ff1153efd6db6d0b0e3"], RecordKind.Alert, "0100")
+}
+
+test "the record layer seals every protected record of RFC 8448 §3 byte for byte" {
+    assert rec_seals(CipherSuite.Aes128GcmSha256, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38", 0, RecordKind.Handshake, "080000240022000a00140012001d00170018001901000101010201030104001c00024001000000000b0001b9000001b50001b0308201ac30820115a003020102020102300d06092a864886f70d01010b0500300e310c300a06035504031303727361301e170d3136303733303031323335395a170d3236303733303031323335395a300e310c300a0603550403130372736130819f300d06092a864886f70d010101050003818d0030818902818100b4bb498f8279303d980836399b36c6988c0c68de55e1bdb826d3901a2461eafd2de49a91d015abbc9a95137ace6c1af19eaa6af98c7ced43120998e187a80ee0ccb0524b1b018c3e0b63264d449a6d38e22a5fda430846748030530ef0461c8ca9d9efbfae8ea6d1d03e2bd193eff0ab9a8002c47428a6d35a8d88d79f7f1e3f0203010001a31a301830090603551d1304023000300b0603551d0f0404030205a0300d06092a864886f70d01010b05000381810085aad2a0e5b9276b908c65f73a7267170618a54c5f8a7b337d2df7a594365417f2eae8f8a58c8f8172f9319cf36b7fd6c55b80f21a03015156726096fd335e5e67f2dbf102702e608ccae6bec1fc63a42a99be5c3eb7107c3c54e9b9eb2bd5203b1c3b84e0a8b2f759409ba3eac9d91d402dcc0cc8f8961229ac9187b42b4de100000f000084080400805a747c5d88fa9bd2e55ab085a61015b7211f824cd484145ab3ff52f1fda8477b0b7abc90db78e2d33a5c141a078653fa6bef780c5ea248eeaaa785c4f394cab6d30bbe8d4859ee511f602957b15411ac027671459e46445c9ea58c181e818e95b8c3fb0bf3278409d3be152a3da5043e063dda65cdf5aea20d53dfacd42f74f3140000209b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718", "17030302a2d1ff334a56f5bff6594a07cc87b580233f500f45e489e7f33af35edf7869fcf40aa40aa2b8ea73f848a7ca07612ef9f945cb960b4068905123ea78b111b429ba9191cd05d2a389280f526134aadc7fc78c4b729df828b5ecf7b13bd9aefb0e57f271585b8ea9bb355c7c79020716cfb9b1183ef3ab20e37d57a6b9d7477609aee6e122a4cf51427325250c7d0e509289444c9b3a648f1d71035d2ed65b0e3cdd0cbae8bf2d0b227812cbb360987255cc744110c453baa4fcd610928d809810e4b7ed1a8fd991f06aa6248204797e36a6a73b70a2559c09ead686945ba246ab66e5edd8044b4c6de3fcf2a89441ac66272fd8fb330ef8190579b3684596c960bd596eea520a56a8d650f563aad27409960dca63d3e688611ea5e22f4415cf9538d51a200c27034272968a264ed6540c84838d89f72c24461aad6d26f59ecaba9acbbb317b66d902f4f292a36ac1b639c637ce343117b659622245317b49eeda0c6258f100d7d961ffb138647e92ea330faeea6dfa31c7a84dc3bd7e1b7a6c7178af36879018e3f252107f243d243dc7339d5684c8b0378bf30244da8c87c843f5e56eb4c5e8280a2b48052cf93b16499a66db7cca71e4599426f7d461e66f99882bd89fc50800becca62d6c74116dbd2972fda1fa80f85df881edbe5a37668936b335583b599186dc5c6918a396fa48a181d6b6fa4f9d62d513afbb992f2b992f67f8afe67f76913fa388cb5630c8ca01e0c65d11c66a1e2ac4c85977b7c7a6999bbf10dc35ae69f5515614636c0b9b68c19ed2e31c0b3b66763038ebba42f3b38edc0399f3a9f23faa63978c317fc9fa66a73f60f0504de93b5b845e275592c12335ee340bbc4fddd502784016e4b3be7ef04dda49f4b440a30cb5d2af939828fd4ae3794e44f94df5a631ede42c1719bfdabf0253fe5175be898e750edc53370d2b")
+    assert rec_seals(CipherSuite.Aes128GcmSha256, "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21", 0, RecordKind.Handshake, "14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61", "170303003575ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f80338ac98fc46deb384bd1caeacab6867d726c40546")
+    assert rec_seals(CipherSuite.Aes128GcmSha256, "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5", 0, RecordKind.ApplicationData, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031", "1703030043a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5b46b395bd54a9a20441e2b62974e1f5a6292a2977014bd1e3deae63aeebb21694915e4")
+    assert rec_seals(CipherSuite.Aes128GcmSha256, "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5", 1, RecordKind.Alert, "0100", "1703030013c9872760655666b74d7ff1153efd6db6d0b0e3")
+    assert rec_seals(CipherSuite.Aes128GcmSha256, "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643", 0, RecordKind.Handshake, "040000c90000001efad6aac502000000b22c035d829359ee5ff7af4ec900000000262a6494dc486d2c8a34cb33fa90bf1b0070ad3c498883c9367c09a2be785abc55cd226097a3a982117283f82a03a143efd3ff5dd36d64e861be7fd61d2827db279cce145077d454a3664d4e6da4d29ee03725a6a4dafcd0fc67d2aea70529513e3da2677fa5906c5b3f7d8f92f228bda40dda721470f9fbf297b5aea617646fac5c03272e970727c621a79141ef5f7de6505e5bfbc388e93343694093934ae4d3570008002a000400000400", "17030300de3a6b8f90414a97d6959c3487680de5134a2b240e6cffac116e95d41d6af8f6b580dcf3d11d63c758db289a015940252f55713e061dc13e078891a38efbcf5753ad8ef170ad3c7353d16d9da773b9ca7f2b9fa1b6c0d4a3d03f75e09c30ba1e62972ac46f75f7b981be63439b2999ce13064615139891d5e4c5b406f16e3fc181a77ca475840025db2f0a77f81b5ab05b94c01346755f69232c86519d86cbeeac87aac347d143f9605d64f650db4d023e70e952ca49fe5137121c74bc2697687e248746d6df353005f3bce18696129c8153556b3b6c6779b37bf15985684f")
+}
+
+test "a record's nonce is the IV XOR its sequence number (RFC 8446 §5.3)" {
+    // Record 0 uses the IV itself, the `iv expanded` of RFC 8448 §3.
+    assert rec_nonce_is(CipherSuite.Aes128GcmSha256, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38", 0, "5d313eb2671276ee13000b30")
+    assert rec_nonce_is(CipherSuite.Aes128GcmSha256, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38", 1, "5d313eb2671276ee13000b31")
+    assert rec_nonce_is(CipherSuite.Aes128GcmSha256, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38", 2, "5d313eb2671276ee13000b32")
+    assert rec_nonce_is(CipherSuite.Aes128GcmSha256, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38", 258, "5d313eb2671276ee13000a32")
+}
+
+test "the record layer under AES-256-GCM and ChaCha20-Poly1305" {
+    // The same shapes under the other two suites: a 48-byte secret for SHA-384, and ChaCha20-Poly1305,
+    // which must not touch AES at all.
+    assert rec_seals(CipherSuite.Aes256GcmSha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", 0, RecordKind.Handshake, "080000020000", "170303001758398a3a852b518628a63895be14d970a32588952cfc60")
+    assert rec_opens(CipherSuite.Aes256GcmSha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", ["170303001758398a3a852b518628a63895be14d970a32588952cfc60", "1703030016dea90e9c12387d0fb848560d7792a21eb235ce1b646e"], RecordKind.ApplicationData, "68656c6c6f")
+    // An application_data record may be empty (§5.1); an alert follows it.
+    assert rec_opens(CipherSuite.Aes256GcmSha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", ["170303001758398a3a852b518628a63895be14d970a32588952cfc60", "1703030016dea90e9c12387d0fb848560d7792a21eb235ce1b646e", "1703030011a8df0c03b20391bd5e54b58bbc1a017dec", "1703030013b3a9fe7bf1b1ccbf919a9615bb206e196a7379"], RecordKind.Alert, "0100")
+    assert rec_nonce_is(CipherSuite.Aes256GcmSha384, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c", 3, "56cb24b5cf79fcc221ef63ff")
+    assert rec_seals(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", 0, RecordKind.Handshake, "080000020000", "1703030017c7697aae0ae47f64b9a0094c67b4440c8f4b3c51a351e7")
+    assert rec_opens(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030017c7697aae0ae47f64b9a0094c67b4440c8f4b3c51a351e7", "17030300169ce5b7fa81b9d73d952ab2b18e741cd9a921f7f89345"], RecordKind.ApplicationData, "68656c6c6f")
+    // An application_data record may be empty (§5.1); an alert follows it.
+    assert rec_opens(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030017c7697aae0ae47f64b9a0094c67b4440c8f4b3c51a351e7", "17030300169ce5b7fa81b9d73d952ab2b18e741cd9a921f7f89345", "1703030011170a837ff60bf2b9a0c9d01fae9dcae274", "1703030013c044fd8ee45e4a9efed07153011d47374a5532"], RecordKind.Alert, "0100")
+    assert rec_nonce_is(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", 3, "3578e8c2ea91353509a3d18c")
+}
+
+test "the record layer refuses a record it did not expect, and stays where it was" {
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "170303001787e5b8f980caa1b1f4228868214a2d18233fff55955144") == RecOpened.Got { kind: RecordKind.ApplicationData }
+    // One bit off in the tag, in the ciphertext, and in the header, which is the additional data.
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "170303001787e5b8f980caa1b1f4228868214a2d18233fff55955145") == RecOpened.Broken { rule: Rule.BadRecordMac }
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "170303001786e5b8f980caa1b1f4228868214a2d18233fff55955144") == RecOpened.Broken { rule: Rule.BadRecordMac }
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "170301001787e5b8f980caa1b1f4228868214a2d18233fff55955144") == RecOpened.Broken { rule: Rule.BadRecordMac }
+    // Record 0 again where record 1 is due: a replay has the wrong nonce.
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f") == RecOpened.Broken { rule: Rule.BadRecordMac }
+    // A body of 15 bytes, which is shorter than a tag, and 16 that are no tag of anything.
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "170303000f000000000000000000000000000000") == RecOpened.Broken { rule: Rule.BadRecordMac }
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "170303001000000000000000000000000000000000") == RecOpened.Broken { rule: Rule.BadRecordMac }
+    // A protected record always says application_data outside (§5.2).
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "160303001787e5b8f980caa1b1f4228868214a2d18233fff55955144") == RecOpened.Broken { rule: Rule.BadRecord }
+    // Cleartext that is all zeros, or empty under a tag that verifies, has no content type (§5.4).
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "1703030018f480db96eeaeb6f4143d228be0cdb5e86b07b6ac38007799") == RecOpened.Broken { rule: Rule.BadRecord }
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "170303001079b8173b920b7a2941a2f77a5935f6e1") == RecOpened.Broken { rule: Rule.BadRecord }
+    // The real type is one a protected record may not carry: change_cipher_spec, heartbeat.
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "1703030012f5946efde5d975ae5a31b7b328fb8ac365a2") == RecOpened.Broken { rule: Rule.BadRecord }
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "1703030012f598674c006b9505c87cac3be2dee59feb32") == RecOpened.Broken { rule: Rule.BadRecord }
+    // A handshake or alert record with no content.
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "1703030011e25bbcedca1e912346f0bb72a7c455c6b9") == RecOpened.Broken { rule: Rule.BadRecord }
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "1703030011e1c9750903c9b5d0488ecdb9904d34a254") == RecOpened.Broken { rule: Rule.BadRecord }
+    // Content of 2^14 + 1 bytes, in a record whose length is itself allowed.
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "1703034012f480db96eeaeb6f4a7fcd1b837799ed4e377dd84598b42f82976c1f57f0a2e5bfbcca06c5cec75011f3fcf894d599e849f551f7fa7e3acf3504b0327a6a20c63db98807cabb4fb7a9711471a01b01421ee4a5a86187d8ad14b12484a47be95eba3684858b39cbf49cc6502cd97ad03cee090d7b06ec5e30e08ec9c4c30546a23f97283da66eafd9154da5feec43ba12b67185508099e04983abf70c12aa77ad5971ef3a6453d2e4cf5744999d4f0a92d1451ab0d22b958cddb6db0c9cc9f1b0f8c2a1590dc5a1b9f4f27a55b3f58e42f9a370071f927791b4f40ad1d595d9b2e1f734c8ca2c349674657621af208c8acbb9b32260968049922b8125b5b7b07e07a514fa7353e527c39e03227739f9110201d901830b944cc8ca7ac37ba2a9eaa67e41180d49a1a4c9427add1e797b836322573535b2e62b02042da6faeae144ebe4acba8d38463f97f7e6b94e5945b0f1ba0ecb725f19173044dcb05d95dac7a79d48d08a5b7db0e7d5553521071de037cf1a45e76b52fc16db2b21365e943f28155bb579fe32439eb3d99e41d11a490268b9939e2002b02370f4dea9f5fd5b8709756434ccfb28eae5b0e34ff5b02e0f7df12da682a30d62cb80807f9e405aac0375831fae13e6cdb1735f3afa575917c9fae75ac00d9fc4b256c8144cbf56a9fedcf97fe24e04d0a5f547e72e09e1fde262cc2b9d43a00e29b41a72b3594667e3c03f93336f2fc39b3c04f26f168c5f9716edccaf1c02f95bc07d14ce96119950e661d440dccd1cb9fb8bce3cd25699733d1aa61cbd8a44e0d80e9df5d8c6771573eaea601ae3dca55bbddfd47944fa35fbf2b411038f4c051d54753ed308b6d68a3b860d3183927d6cdf3958ada8d8b14c75f9af9f7d46d8de98b70854e8855188942735027ed6b5f8f986f07dce919d52854b4c7892dc704c4c8d99a73008a5b5816c5d65b6205c09cb0798dfe02c108dee6858e263e6e10f2d70a3aff14683a9b4d84879cd6bcc617ec6afd86dc6dcf46de6eb4b832705cf755d0db9935cc0ffd80b173c1e39fade22ae270165aab7b81643e107407978e73302bcc7e9afbfeebda35dead0403e34266290692db566a431bd1f2cc8cd683ae390cb55031ec48580547238633e0464257ac9ccc9cbe176e604dff79bd464df807cfb36e977246881f19f0fcdc3707d2898711428f93efd0fd9a787fb8ee6c9356405e44b76b2221f5e58a64820870dbfcc8c50c524c4c1abb58bc48e0eec2453624ceaee3dc71c34584ea107e61a338901e1dd3b6ed48a7c7059266766f3ad04155632fc86461181da59793c01ce3d36b46d68a72065a3308dd995cf2394d23f205ab919ac8718a96d85a65b1c5b7a08ddf741fe3599c7d657105a6139cd88ca92deb988b0a59638c10911d840e3b46c0375706297a2b7608fed18e34e86ea968628911db330cd5239eda1dd34897e3f18237837928cc5281ca82b8cd32b11852ea1ec34ca41e4c35405a209f1e0a1571b72865b46c839f2ac67b6a580437c5793c80914e6aceb8af7d97ad48e254c4de5ffcee1da5d4c56915d7ca7999404dcddd840b1a8a90a4a2b1aa1a9933d39d9204f4ea7839344b06e436f651e1cd7f4ad4808442260c0ec4f1573ee66040c06b94888ab3d7f9ee5313b7e819bc32b919b6404e8e317b077b9d5bedd8248ccad04f0c2968b9bb7893791ad7d9dd76b179482b278468ad9c5aa002855aebb006519edee219eefa6d8e7b4883d1c2dbc4a4c88f9eb576c536b9de83c04c5456ccb60f1323358b1046c3f51f3c737f3b0062b551ba0645c932b88bd71b976c2072f140f83ac0fa7056674baacfb887f7a20984bb5600ec051566c335e4a781b496f6d1150ec03adf71c88605a376473f34fa88a6bcc2d9e8f43511592db75770c57bc2203aad79220437e072e346330ae87817d4afa3a2c6e9d138ab4428a9a490bac9ac30bbfeb7de2a7d4071bf377a8acc21c4cb15ed90eb5ae15ec024a556f0bd6082ac72aa2650bedc6220871d17fe3e2ae111ea0b2f9b624eca0b9f6764499ad1066558aabcd9f4fe8cadc832ac3c6931d621345fa3c95cec61ff057c9e1c5655e3fb32746818d34766be844a19191e5930c7ee3c3ccc1d0d84ad6933da837ae61580219a67ba9e019137bf88acd0b0cb4fbc32c86c7cd122e8f27a3b37936790363bd9073e20485054e614605a6e5c04252e71138e0b964cb67e86e368ff97f4b5a345a350e6030d13563f2a4777f41281ebbe840daaf03365f06eab685d163589f2dfc98c87405e0c26687591c032eae701daf41b1cb054f79152b7f427dbde5bcb873d7316150882d174bb51ecff0e150fad469c2466d5ec609f97b06f92661360de2a10a5d5698acb796727c48e7d6b7ac2d20705f982a422216251cb90ec9e9a1bd928370bcdc017d91944092ccf422e8b2e9c6f848c66e830b02f79debd21ce1b74032058eca81f2ec1028c1d19f28f27339bc9c993733cef675f1261fb37fc467e93ca56de14b702af24f17a3fe3df317579cdd827b702b28fb262f12157f80862996e3c657e2564d104d495a82bb77fd84ecfb7b3e3c70dbdecf263d998280a0ce4a60ef0144b9ba86b723001c15bfe1ef3d1bb9ace81d59db05fb0f11dfc7e65e196ff635bc33f207690dc83e447bc8eb84c9601a536d86c5784cacecc0bf28a0063a653111be206b765d4eda4a54170dfc2b6a704f3fef1f8ca013048990c580ba91386c68d04c5634a005830fd09505fc684ba9503ec6e5e2b76b6492f323a35d3b4839a4ffa0311c69f07f22e27f814d491df2e32b1946d248a8006b0bc2f22680863cd2c98c8b5a15b13acc62df6fed032e67c4cf872d761b9693998a19c708daaeb8b0e9c56e0fc6737bc658ceb304521aaf8b9ccdbb64be35927bdef80d05b48683e709bef7c7f30a4ba4b8be8c6d38eda8f4977859be95b006e9847affb05524f4432380fa753c42405aeaf4d2495c7907192b653b58b0382e16eab05c5ad8e80b4d7f25464edc087ea2b32aad1e0dd59eb5aa42696f82767379f5fc9088c0d7bc4f264fce0246cf2b2267c032ba22ade46fdde0688cec87419b3b9c825f57fd1037032d27329098dfab52b3ab42effff148f4146b19fe1053c2b64c498a708cd507053e2ca629f6e33478ec8399ba893ece92b6ff0bafab69bcadce43f8ab013d8cffac2b909964468ccf4d8371ebad158c7ab6b4750cd52351f2b0a788bf3510acf7f388e653ed68a67edea8c73530c6e48d10d3caab0bedb1dd8c2db57a2f7fe3c7cdbe8796a22da6570a974f410103ba44a1fd434e6b7f008e59035a55c435b9b06e2895811564eb57b15f8a0fb5f332077122662bc39016366a380aebf49dad39f5daab6f8334de3f3f4eaee20a93e8f3c003a503856d35beadf2d613522583bed0fcfaea9f3e1dad91cbcab144ee235e3c7f0274521949aeb29fc271311013b641152b98fd8a9b087d3c9749ec5b2e42173a791ddbeb89d9af1228eba2e48d698840ef7b9fcb94ef94f8909d08a73692713d596a96bb295ec0aa4691beec30829580f08f52ab96b5006a1a8303b1867847274f9cdec0ab776ebf558d9e43ae9f37c5e3f94b6c9f1bc3c8f4ad21e9cecaf023765ef2ce3730bac223204029c8996c37caf40511d856442bf979798a6233cd2f8c468e5982f252ed2f8fca88c26b020f8412c5fed274cf5b2283a8da710c86c0bef6ac29876b8e072e803cebebc295500e9f29426f4edd76449f63dc0157a5723bf96a7bf451fe4c9a42e540c160798556364a27585ecb86e6de8450bda5b0072efb8be570d85aac8dc8183fa251d0deaf3d4fa1fb6f42a3edddea2253f5ed168bd1b65e08f3646b997d30892543ed2231ad5335014703bce25979dd2f611eebf29bcc80fb4abad0411c769f5baadd2960b93d20fd3b6e49b0f53abfffdbdb935e6a0f4cc5c81cad516ca8715c3f844fe6bdf34d079aede231369df6c6ad94caababee0c013ad8400ac19766f9846e3653cbdd66093e61ed24e25ca915c9d59ad94593a05a255819d4850fb350afc94d521d9361b7ea5620e5a3b05e2cf52f073ae20613c1e2b987d47ce882efdf0db7afc99b47c189718d6b7eb33d484acdb0671b2dc72d7c020b56f06177715552ec59da9f65623f2be09099e8c028775c5d00340409c0f94d016d0b9c478bd3252193d8bb2a80fdcea26ecda5da05d3aac07b1a5a84eea726c4ff975b7ad987f6e3f38429b77ecf3fceff359c0233fc9ea66b20d43a72da50f3ff638982ed18c976a87adc6cf1f465d852f9155124280c64c2863c69b30c40facfa1e961e4473317108cadb52521b66d28edcdb1c674763dd931e92d4c119d350fd63f3982bdad8450f08bedda4ee887eaa07c7947fdc3c3683894e918e883e76d3b53c59ddcac9eb2931a70855f9a5e84f5190533316719cb090e31ea31ae0bfa444e06cd208218d9e7434c3dc2fa807a790b82dac0991237da3968337fcc702a8462ebd6b72f71c7c6f91aa9d23d09430fac6c7bfd74fc26c54ffe86e874fd5ba87814b54946c28fbca7ee3144d1f28b189a164a391b05cfb44f67cd7aefde3e29818c92135205ca4fda7ee6dffac2ac9be1c47e2de270970dea64d1cf4a849437569d8b663041c688cf005d9c02b3a885a5590de6f00144e20dc71576297e374bf2efff48e7b178af39862eb52d832a08e203280d42b1e85416d8d56289915bc9e141a6128c357813934386c7c2eb08c4bbf0420130d83f7dfc988058a3e43c8ff3082e768bb15548a5c086f140a0b03e0fe1e4c78116f65bebc6f098bb185a1e47898543a36d312c1365bf41826be8bc652e22d857014a2fac94e044c62231c2888649f1ff9c510775704b61f3f97f775686aaff4a727ce69f0c69731679933b3dbcb862cddcf33f288ac441c00f4daf3a18e738e8cf95a2e3d2f6ce2dcdf116ebb44d59225c57589091762145178435d569c71bf609e731cbaae944942336c93f5b7cdada5dcb0721a7eea75ea9c7cc02e44429c3d012ce3bffbf85a3f0bdf6adcc16c0356213d7cb726dcc5cdb2860f0017b4ea59b7c76cb1f9cef11e24dbb9171ae1cd5156a601c296becf60e27aeccc586fff7115b69a60963363661d81a2475e88356007a27f61ec4295a2fb254d8a5b1a5446de26dab2a7d6d378c306fe214d60d52c369eea26fb25a3781aa3e732efabb6f44401fa396bd2eda4fa642d50cf70a54e3c945bfef5916c9ab935744609ba9d69c7cf5b637f126a0d32707ae728eb401316598236b565469f038810c3d176a533a83c116eb12c7ae57fdfe0f59dff4bdee70c972d06552bafe004614427c3414c27825081012e04940caf4d708483a3062ce1e5e19a5159cb73bcf3ba4d558dda19dbc1d978ad417d186c802affa833ba64dfe5d9a23f5d7d1e72fa5c1a1979a06d2f258f573911ad6a7b5fcbee0a3142c41f88db5fff6f67043108e6d8b81145011fa58d3f1d5d1a871836370708377e17592b2f5153daefe80ca8340f5e0c84946ecef4cfca148e9bba0fc20d4315d65ef99e0ff8eb664f0c359e2fb44f35bccb9a8a88c53e31c628048b7d2f91818965077b96ccf0bbfd23b3c750f09cac6a72ba41398a1288593b3a3e935cdb2470115c79282cccccc8d384a7e545382dac78dc94536e29b7dd0eaaa98b1033f88f6a6223d3e01155d6b94ca0ce36717bc0d3e895d87f156d9720285d0c571560191212305f6d9b91e7fb5bec39cebac44e67a2f11c18b8161751e58f89b1c2b2edf8eb77f4476b9d148f88eb68f69d03e2b8ae2ca37b6ec71af3c7b0078f55e187d96e090f9b8a4d2e1852790232b444777c8ee362106c45d65109767fbe69d4ce921b4269655797e89fe952d0c02bdc07faa7cf5b5a2a24d4d8f80e71385594326ed1586341dd0f75192dbf671f954c24ce58011c4af0298f2b231adbce114b180dc0e8d34a01048afdccc63edd6b12299956365f72229decf86cfa96b2667dc0490d414d0c6f0a1f3c390384ccf7b00dd50d2085a2e674adcffbb1b6d16d2d0086e4d34915d29d8d2903c19abcbf166329ed6c2409f634e43f2ad38b2e4610033fcdccfb20e24f5a039a7001c707afbdb98adaa1b61f144246b1e1ce2925bcb4f98a771ea71c7465a464b974136657a0aecb278fb6b9b81d6600bcb9a6b89d11923c0d5c0c6f6777a7e88470ee631eb3477ed99cf39474d8c48b7865edcbb35febcb523fd4145226f950a4a49ec3d572754b148e85be22170ae94ae86cf49da5c2f0f4da72f4ed64bda48f8713a05f5dedb905298c6701f63407eb372ecf2a5ee8b1d474d0e56a36f11efe7b184fd00ffb5f9b24ee9ff6da2c73063e6a207fb6281d818cb605f52969422e5eb48417e17a6934245de3f64a42599a1aafa3e5ed50f63812e76fe11220391e335307d1ae71919fd9b5da4e2e9cd40e1a6272f3f6839122ece6431e7f73dd25d181d8c1812a9ee8b37b651bada4f1f0711fc56f33e94bfed3d1d43a34f61c9ae808004f63c4e6711a8a5f0ddff2e98e775c1afe7090ee79652973d5c2533938fca27979591435d4319c35c2201a149a24b5d587d9982ffb791001dcc370dd38a4ce07fad35bc44c91bb1078be1146e21951cbfec5a856bfb11ee66224064172d49168552f121e4f7ee24bfd3b3f9fdb95fc981199d0bb5ceaa6a9da58ba082ea8551081d7fda01f551c3cc163a2444120f3972ba568c660034a9e2734b586b6751c0a1d5d22a528ed90a1deb436e907315caab6a314540517da7b895484e884ea5da8e4b4cb7895c4b0def32db0dac8b5226c0c688c760b7cda0245a09b8f98eb94c5e7a1c112ef9dbfc50944a4f06f70dd85b27fa4c3c8e3d6728d6e6a6b5397a213dcc93076abcd4ae9bd62c4fc4cadd2257321007179f87a080b73f3c1b21984733b7a589ff07ec3c994d059e5955ba09662b78ecff99f6eff93fe3fa8ff1121534424512f6ede1fcfa86cfaf8d1067d707cea386a29706e757a504b38bc8800d761a416e95a5440046c36b2ad2e33359278b5172546cc320ff2dd18e102999993e6a40c864a3c29db9df0a1150c48ae07036f459456b3978e6d479f27e9b013f7c067c4ededfe8f7850be4f5610b05b60cf20b867c7781bceac6e4786d621115d38e3e5ceae421c600d8bc1a4d5e6827db3bd23372e47dfdcdb6da556c9e25a63a41f87350e5a3745e9b6969e5676fc31dd2b4eefcc22093f07aa0cacd9d072826f01ec736053d57c0c53cdb02c55a7013be819e60c93063b67351ee6d4447c8b88cc07e63e45bd51eceb05576220b016e87dc0666c52606e7e0ccfda8959cf304e01b6b4e6264bc17ddde94099a87eacfe9b9daab2e3c696f6fcadfe5accfcd46f43f7be54dd4f7fbb9ba2d0f8c27cda2654ccb39a4047b135ea24020f354611c6e89004417088a1302736728ed8feba8eb6968a55ad5ce46c0fdd4b081a8c13e6f76e1144427075a5ed88b02c961b69ca2c71a55180f95b8b294165386067045ff7f7dc1d28ab1a92cd4d10f08e5a94d70e24dae2272aecdec0602cf4fb44b820f2b3b2a11fe124063e902883bc34218f90f48253ffa513468351e6b48902ba6894da173b539afa1257870ff8fd0679faa23d11a939a0f61f264cbcd16301484cfc51ef5fd9eeac9988c51d76376ab6bf49e7b03c078ba22114916f06709c15991dffb925c9d14f6ebfef2f4e5ebf46dcf366d35c443876e0569b6f8f073ed88bd4e0e53e5fc8d933517e37a739798284d01cd24d205f5606d998fee567da983efc76699b2e02b27de8dbe059ea71ece2e8e04da69c08af2ab258df99e24b9c0fe8aabe37834fcbc679c1975cebe6205f91cf979588671ed3f78adcbe6835eb07cebe19dd61e51c5a9dc3b42f2982798f2522032c3dbf39c166f66ccb58b84f45e976f713f9bf45c0a63638d490d041cd9e91567873189cb686c54b85cb12c954296e6802386ddc47a789b458433f5d7280aa2441f6d6d28f45924913ab1a96d2a7ab3f94cf82294385e812770e1fea22531b16a2f0e5a6d757fc1c9028ffb62dadc96f72e03efe1a0e6cab89264481a421c98e1fe7cf02a17c4d82af2103fe33678729791c86217cbe76eeb1b430f6433e7a565f610a8a1d6efb0daf3dd065a25a7f78e3736e751ae5c65bbbe141d49a84b3d1ee918c83e6df856ce065b9d19e15bd5e341401ceeb1e00a783677ffada44ce52083cc56b6768bd6aa7b902c5439f02685060ae411ac732516a0cda9126073cab90d1af99cee77a84824b149fe49efa009905a50ab35485eeda073e8b7fb8dd1aa5a73086e3099627cd050758674ec9c818ceaa081f98fdbd6620626a16426871a403833fef958f6290445a9c34fa23390bd56d57d35f0abceded5195e3d083bd7f0750be2c59ecfa94b0af0fe56af5080e106cf0b4e082c1863e034698614ac270fa268c94984663f954a46f32840cc8cd75307c0e082e037b435a49fa9a2dfb72ce7a2d1f86be68d72c29ca730433019d5836a80f3901bb88e29b4c8be02e9d26d31508b565d9de093e6f5b951c5002c70cc8972b8407a5924774e9edeb09d635f15296ee4bb227984b85a82eee0deede55386860b63c7f1f7d820eebd800c88df5e4ac40a73a1d57ffcf0de2e6ec11f5f27bebe1e764fa7ce6bab96daf0c1deb3323c6f4916ef158008477a86e5e91d6c4f5d4b31f1b390be7516bd888dea1dd9ef4fdb99b5ff665b2a770ab41eab2e0453f874b9aefa4f9dc0427dd48ea4e05fa8c3f17400eb061edb79e17ceaf61b8f9508bd3a21b7a3c02c635258534c04488a5d7363331f6239062baf76f90b2bc617162d1b306699e9057a9aeaf7f9be64e5d98b83b92de1c731243d755b237bbdd1c1090368066d30374d9c19ac9abe8a011e3fe2ab2cbc3d295335a2638c2b7cd65a00f2474f183875bb2ddf9d4057d76e9f1ef3d99f2a792267943070bb824056dc886790d816190b0b35d25ad7cf4dcb888d2db029d651f15a1b1254e10bb85f83daf0edd186cc2525a69bacdedaa153937df0463931699fae609d0feacaf55ffb913437fad99b1f042ace8e6e7fc2e080d9aa54935a969951524e95eeaa1c4f5ec6c1c856485ea7ca9b395e14544edca93686d1f449d7762f82baa05f96041e361bb7e11328699cfb3eabacc96d82ec8fd20c4ac3b997692072f3fc1ecef8d3e2a4f59b6d8e396e6bb4d0c14f8a8f568044eea1f28ac6f6dd36759309502c25317f5fa48552749b0e96112e605ff97bd4730b8b5764e5cff9c39deb535d417daeba3743a592781758f2bdc74e280445ada7bbfc4234cabc4ca8cb64e62217aa7f3a2c5162733c24e14aa431b4627896ac3f8178c7461dcd5ef4a5f85a4c4fd09b07f8c0cc109ee083b3ee9f829315d2a48f305684ef56beaf13a2820b36a71870d3a05a8edf90bd4efdce3f5f0c84ea10f73a958b0b3d43c90691e24789e8a8eb603e2cdb84a11e327107f2045e8a08cd661ba78d8a04387ed41bb06bdfa4597127bc5f4a400e2c6e58e8692c3b742d05e2b42a96449d794f1ed501f5d18b4e0142029209256c6689457e2ab1b444d5eb416942cebe37a0e992c129d21e959bb8a4a3a484bff2f26935756f9ca57535c41936ae8b8e58423d986d507576079b50cb812faa64fd08370937f63b4ca0051f475c1f753c84f3300b584ec2bb96c04f827a5f170133fea310d299c19780d6cb8af587c34643a5ca5074401368076ffa9590b16c7818386bd3366f29fe3d6ad89bcf68459aee5f6ca1029507eae29ae5e2fdd6510ea0b58e3f1bb39918dc62ec90a2bcc34b81bddd05e062e94cdebc9c341c7fd14c9a0ee6b778d18f887f1efb7751df6afabe82846aebb3f4b5afa672b3336865084f8077048048c714d371f4db693a60d0406e2f7574a869a5186843f1e13bafb915e836970414753279f0562b3b4f57043281f3ebec938d01e3de5d6191c935a721c3b355fe8d6ca62eeb3bce890d9262bc2c5fbcd90090321961eff12eedba63e5747ad0e30d16e5cf01d9ac309285efed7125c3b45988a0a5d79e02993b5f6af9ccb440dadb7cb9a749a04c0d908bb749337c285b3241ff2123fd23e0d62d2235f3ed3649f75d992701a7ed71d5201ff973ba3aa1bff037dceecc4c343bb0c93c800b7ac84f19a1ccc1cd2ccbd9e2691437fbb1c1c16bd135d0152d1b0da7c01d3dee98949459d7a2bcdf38dac23aac54dab346a05c9c2c6693f6608408577cd87fd6640ba79718931d7fe67ec434f0c49944ed94564125c5df29e5e8b611323e23f0c99215233679a78328bf86e52ab2d9b0f0199719ef04b71556acf2b9b8cc02af6c76d9b5d96a5895f0d0918fbca001056211f2325579693c64ba96b5f48020c366d0fa3c23778dddf4cb19388523169c90669f45e998ad7cbe3987f776f3909b719c0a368261513476334776b76efc3d8e9b8f577192970e32a08a9e66131e140517515185049c237e3c71701f64f466bb725fa67d7247caba74d3b947ddc3a8394a866bbfdc6a56e1edc8beffe13f151e77c8d47bcfe5cce5a13000606ccf070529ecc35e9f0f200ec1a6d64a9949f50e2a6ffc310ff126ba50a8ec1abdda78f6b13e6e914954a1385e675b084ebe615ca4aa8d8e6ea5ee4574a3256ec994b2574743b6fbc5a04328b52fa90df2696388200dc3420224ee569fbd2c33bb9368d1db7640e352ff04716f7d83d49431428ffffde216b99c3a9d80b1d954469f7df967ce7f819145ca21f990b68c18ca146b39fd1bd0c3f5b9229046f63067b3dfce3ac3b0e570b1cb4e8b1477719042b7a4912a4226240b638f33cfbaa13398772bd5bd337cdc5650bdcf9bdecdcca39c085647f5ac16078137e57b15280d9c8eca75ef45a4d8b5b59da270bf0213fdcc8398a956f6208e23c09cba3e1eb397d91d1f6b5094a5f5f92966216f82c324bca18ecc8d9e22eb5b1ae9468f4908552b87c09d7b3cf9edd4aff33eda1602d7b5422d3538aecb0d44e30ac6941a3877c3d877aa619cf3f055fa8d48afc285bc554b5b7764af7415428e30bfc0d5fd5dfb1a67a4b3abea5724ef323de496ed171c14dc6a9caa8fb7fb66da9545ed223bbf55126b07d313a4d42a0bdac98c39af03e57db6da1cf941d90a0273b4d0e726460b8b36b1f449cc97d60d0f5205ea32b70a0de7c7b10eecbbd08d30ba3770ddaba6306f6b1509ec84eb1fd6aa6a0ee4425b246f4475993625c48371bd4dbda0b21a504b1c580fcb09a27dc5308a395eadb382497e463edad117d29fb86fc8b91c2836d1c1589632976db132693f4db3efd1649b17356e0a9f290d2b267d945f3700f8dc144962f573b6726e150d384cc0a1932ca4a9c917a6839cf2b606ca15c2bb26e8a1cb0ad6a933a174049df3d6217f7cb553495f5af220312f199e7e15598acc5f9ad5cee277e4f9041941894553fd2148ffa1543ef1c497a29dafc43c62a137a4d74ebd1f5006be036e83738cfbc9b774c3a5899bd0d55db036a9b1c116e9c1822381c45c60c4331afa8498715bc9b188878544d8083fef0e82149d8551054ea4bc78ce3f9d4dd8cdb6d7591f339d2eb4ec6e7a14ca36c61bcc85a7d7470136bb581268030ac341f895feb52fcd3501207af645597d3553ad46494b5bc0f7844dc678f597c6f3bdc2d7f0a12d7ef0c368ce249b2775f84676034035cdfd5a6b1b48b17d839ceddd12a72b2d7f62a2204a7aa6a5c52197f67ec6156578a58b86bb672219f3cdf582e74958e69e8266e76ab77a8eab38e98056dc172b9db4c5ab11a75837d7304ed8b0b8efab4681023eda31d9091abd9f91034890bce2aceba853acace48986d4f583bb87fde9b72849f22fef1f66f68e698141604fde1d5970203881da0e43a8a384314a6f570ffa650a146ef68d4e4addab7fe2e05daf9314f6e8b502285e5050bfe0746b50b5d1e2540eeccdf7d55e647549a2906091ecf06f4ca22d7b0d38375567a56366526c3bc002546dd7d5b9bb1ed7d578ec18079d3d4020d7a0f037a5fb9e3ca9ab8335c8a77e6419484cc7f429d4f1e37ff984e1413582abb4eb18cb55d979797a3d0bc14f45f3b225c36fb49a90fc63e9aa98c1ae60d08099f5d18781d8679ae1e1ee49b3e92eb4271638f025bc70c7149caf69f8ad791dc9185c44bbbca5d6d83683b1ac63ecfa2eb1d4b004e2cc2db1d7b416c5e45db1b63261eebfd3bd9a25b3261aededa3777adf97a9339b0b6f807a2bbfec8d24bf1572c1975e955031eddaa3a4b05330621df252fcd7dda1f501fb832602e43dc498d8a7d7f0b8a076a9bea11c484b9d26656f97344e11a9bb7b22f669f4da1d3e7eb1205898041ca282359c478aa10afa97459249961f40f7dbb8752c03d20d9c0074547f65d6aea4d89c53ca3a8879278f28fed2fdedbbd3dd5f9d23d8a28b84adc304111e47d5f2767c30ca2c5eb6f85c8e2faceef42001efb4f98db7cddb14051e29d176418afc0497c729ad025c46b8b730236f5649dee6579a6a82435240b8e79721726bfa6a9d2a29c82bef0cd3c95c2cd1a61707cf406719efb87484637187abc666e46899816a77e585b049dfb854555e467a902d96a960ccedf20a46076239d77012284452ef1e76327ccdfc517cbee98c3df6400eed0925067e40283c1cece3afc86b37693c499f9bb0b953e8e18082138d56bb7eb42c85c60abf95af2f3ff2adcc37fd439c31a9d0fa8ce28489a40188a04f1599826ff80e80f7c33c3676e0559ddb127801dba4f37ba2a038c7de60a035552e7a11a357d90345ffd58b333d1bb21ddc27af6a5329e46650eb1f47c9e07dc35c2a4fc7607a46d72a5a246475203a1c0eb72205c3a32fe6ae85cd1969ac660d9f1d6c2318ba09c51526c01dc96996da79153d51d029e4b9095ec54b0726440e9daf6461329a044e996425924b2247c2bd4aabca0dbc8845c25190ac45e3a9d87848787e845398ce050d226ce8425a93483cfe7066873cffb33652d9de36e3263c41bdfa9ae09e70d44b8d4db36860245df7c51ed8f2f18f8597da7eb5bec1ff82a913f9c05c7a7025eb3b90f073749049f0d23cbf894355b3289c248c3ac2c9b56cf1b28f6f117a70fe20dbfbfe5bd1f96436c305629b30da78c7b86a8f9dbf0b1c46a81f4986f0018b3c3f66a30a3cf09b0ee02f289034f7e2633d7be54f81415fb94252ac892630e91fd993a2639f66cfddd6e17fbbd8501a549346f3a9e86ac6bd8d9a9b70ec0dbb1e37ab913ab5ef9a920bd652662b1ca1afe9d485811cdc39b30c78e45e4dc38d554d9af0f77eedcb50965523e0e4735b5c7c2ab15cc4f66a6183b891effbec848163a14a3b658d0c9f06d94c456d1725a813b5e10fc0883bc9592976f269abdc4aff3720d17d130fe27ef5df4cf3be6be92a5c33bfdad8d7554ab724290bdb2eaaf9a805523d5503e129fc434f9f7e3dccbdf723aea9ba47336fefdcb74b323bd1335988e75cbe1dbd85118b1e963ac65bcb2b24bc8d9e7ab65d6e74098eb8cbbd305cc75dd5e3f34cb0bb776b07112f899196ac9574e6977edfe1063b492f6a22cbbd61775e5c0cb4a4d4ee835f3cb827a2ca73fcaca58701a145292477361b44bfcdd0200ad778453d019dbb92585fb5d5aec041f97a6da7adac028e0b26c2eb95f925223e74e866d4d013a8295082c2227714b516b5d84c17ee43a1036fff2387e1f7e89ac56b38df64d4f3edbf5efb1ecabfcf01b6779df76e54e559f1828ab2ab4886b6ce1714631ce90c161fe3370d90f5e0432e7f83b562697c2de551cbaf6e0f362600b7d5b817cea81ec99d4c2f9d9a0f389f9fca0c2015f3d664b6436a793813090d0ad41ea62ea89514f02f6bd18fe74aa81166d406c6169aec042f0cb5b1af6fa41c0cca05b14bf33de2ee83eb67da136c13f5cad359440a030b61f1ce4b8b9dc5b42a02bf342eeee01dad71401552004ce64b179b9195107639e96e7581427cd72f0f75abc461045ed5808797d4fc50690755dca6886e087d80aebd4920302315f347a40bc5ab46903e73570c83f71eef0d09eb94f656349325ee106d08ded3509f8b814f95db6d253039f2a312a581966fc7ab8028e38a84cad0828cd309e177c5d06e1aefe8f14e5962392b5d8e08009a3ffe054a8fcf0b9a85026be83bcd932b56ad2d69bf6fcb2d3385148b5ad3b193ab22f0a7c7b94f240dfe5eb498d9241038aea1a3d21da90cfdf65be860cd86d8ab495c5fbe48307f3ca81b7364906f613f79dd2ac7e598d3b6fb0c6e24acdc71abf67ec9b9f19478a3a273d19ba7cc2fb68094eae72ec822b7c5bf9060fdf1e1bb87992139d12ce69e815f41c3b8dee02a7beb6c9b5abd6ee85cab3591b00a5440c700d640301752ea0b20fb993726b222c78fd70574d334a58ae26bd408f13a5d39b54d93f3830371d6aaa5d5fe71e32df8698c7c029e4e32796c15a0715771ad3a84b43676773f66b9ed4d4a38793636011f33385ff69ad385330c4e720bbebe5c851dc6b9a000dc4e8be0657506648944a6a0589777246f7a6210c09e2415f49317b5670168e48254ba2cfc3a021db19d217c5c63ae4884e635ca653dc20b23fddee0e3e84a51e27d599b92b560c00df6b27a1594506807db7aef3d355fb288a62c18ef707322675419c226b361387f25d27e59efa0ffca3e775faffd50b70d0b62b977f018076ea3d16e05c5f8eba0485d883bfb48451105c9b93d524e43341031608e803dab26bbcb7fc426a5b3693c2d97d76f599620b906064b5c8b78e6a2b64f175a05a39e452271849c2573cf912238200c0be274e33abccf08a6b428d05aa0c94bd3f06f99ea34b07105be687220a979bd216209ce68bcbe2f4febf09a5898de123b2db47f05625e4e62e0c66deef3f0fc18b6f4b806c7605f44d66b648a8e86fc41a8d37db9838616c3431d74e8d9848d31bcfc507ab4e7eb6733816985ed3bf6a390c98e287d4fdbd193b5976c1182392f95bb031f3cf59e4512c0e217c20d7407954158b4ff53b1cc69b67bcf039cb9dfaa163d869fdbd8df0070b058c59fd6a85c187646e00e431c08b3a7ff2dfc7404ab341d7a9a23edcfaa6140b32f5792f43dda675cd531c89fb498d03877601c66331656afa18bd8ea5fc2806d4883db0ad64a6ed9131d7a2e9c4261c76b13e20f809855be1d9495b8b26c8ecb2d81ea4b9d19b7fb2bf219c06b0ef18486008ef80123460eaf6ef5a99374bc7a50f45a7cf80053abba68de37bd169aa2b05ee67689be2fccc3b8706bfcd73e05be164bef1eedc1ebc04c4b459d50a334c6b48616688c5ab7f410cf9d74136127c54af4744f2ff5dfe94e3fb96ecc8454ed37e6e3670a8237f08d616722a97ef57cdce3e8d5c9337f7f100fc53149527930a3b2b9cef39877875381657b10e9c83b3381243dfdf392910424c761a1630936b3603b50b8e82a6d7551808e1cc656076457aedb2f33f676a9394ed58c41768e1bebce2b0067d250b250a658259bc0c2bd6d98c7023d75afc5469caf0504493af1e98b18a317f16de3aa3cdb30cf69f9538c27fb7e3d315a60035a7b3548e73ff35e8ee3c8175640b93d24824e25f32a6417293b4c0105a46810766dd15999992d3a1a5ed946b20c3474fc118bdbda3195a6d368683489bc8b40bcd8203e538002f1111043fc801854f73b2cadc5697bdb96028cf15a15252bfe9c3f44ef36175f7c6cd3e9b23b04793b1dfffb7dd273a6fc0df33a3100e5306280ffe0ab7b4b23ac2a1d2cb87394b5b19d79164875789958e35a2539a9096218ec5679c507dc7fa256e1e513fe19a2be517786a90b9307d0ecb442dc28b1f848390327b67b7a0b4874575da358b61f5081dd34176b3ca174de245590551dfb975ac823109225cf329ff53a6bddf79b1bf0588aa96d0f010f599206ba5e88894e02ef7e3b7896f762e1e572e063011bda87c8a5ae1fa6e769d7dfe05e362539b38291786f66b0bbc2a333d2a769416da65116326280f906eea2c1200a9f07bb4293736041f23307cb590a8260784f79a0f5f5551460169c47fcdc149ed43ef145038e608452d821e2b280d9440f848d502f96d33c94bcd4e761f82967e9b33747a84c192434971f6bf0f493e7d7a8655e3e9096f63d11fd8a9b20230f2e68999adc64c3cf3be9ad39969dea7f5731e5fd6195b45e1f9d8c9ee8d7cb7949819845bf8b7d6525d782a35826db2781f099b924b088bfed97df31490020cbb2bc6c572c100567bd2830c2c5a3dd1856e00bbc77efb228fad47e1eac80579185a43426a0759f4986c880e1b4b5ca5f5f7b2279e2a6c7ddd87341ea83bfed9e5e8ca928ff74e682c876d1901037883ae182763b7543a2b6144fc8bf6bf789819c6a20ecea5a5deb2603977dab4c05ab47275ec0ac545ca5207a8519d15364fe42994d6a1276bc96a989a69b91fa89a78800d6e86df7abdfd9f8143950b7d3c66d2399b6d8fe1da0129858536573e553a9cc24fde3323feb27d9c0add252987166d66fdf1d935cdf6655707858fe7c37dae96da5e6d043dc7b3b7d54eef4124cd4631fe215a4d45e1188bb4fb1df63ec8eef2e9afa200de8876606cdbe822708198aae8285e71f66440aa253808986b5b0202ef469b79a8750e02912d126f4fcad0f987f444a19b9e1d209f1a4b32725116859626b5455f587ed749f75059498227818585c4ec48f962e3e56b8c35018a431d9d37452cae5a50da0bb99d9b00eb54a2218c18f81f7cf112f4827444c1b1010e9aa38ff0550c39274c0d0b1b4dfb3876d156c3188a7bb64713e0bee7550072f092020d49de498beba00cb7d9107faac4ba43a4bfca269e13795982b4751e806bfc972bace65c0fb183aa368dd3860c3120242655051f276eeb2b4928f968dbaa024499736a7db7ecd1b72c639339c9618a0289c2e5dab553b19873bbeb4556e656a75076646f04810abc9a0f2406b1c42bfffdda6a8aa2b7570c2cbb4e6a6e604aa226d73bc9db71cb2d54a8d874b2548b9d8852807272ac480cecb0e948d8f9f55ee8b12c355cef7af8d97a9c8934f63b7b838f1f5a77f04d4eaaffab80b3626f180f3237da2e09560335d3684d9c5b08a80e28f4fba0380ff0d0fad0aa96f58bea82543fa33a10a681d6fba07073dfdf772e75b4f5a4a437b05612b6abc28bfa0993510c340ccb81aa862135e06dd04ff2f244e002d81d151c2099597f7a1360c6f97be3ac0d63f6c77857ae07bcc01b1db96aa1c3962071465aac3344ac18c45b0253268b0cc32b2c994c5b31d0f7982b26cc7f52c851dbec54d6a06819c28f7570229c4af5d425ba0e73e4d373894b60e9e84a6db709807d3d0a56f82329a3a3567ef6715f128573f724f9aee64da2f86322d60603afb5a1cdc7a35e18a6969acb4545cbc2c8ea953a8ef03f16513a66bc5c5923a31c3db8a23c897adbb3af1484ec0c9133dcdd4108becba9b3f418742ab887c30680f486ed8244a0e9d17f8a8e35b50d6d77668889b711ede8a1a97aaf2cdc724e2d6e4f0c5e93f353adc5cee455a9fa0664f89da09ed019c8299db33ecea06ef95030310d67e638af340335c8017c3e5b3f24cc454f8c2aedc375f8b5228afd215fce0a8ea6c4173f75d60acfa6d3664b0ea14ccb949c0c9c7ce2fe02b443f77852d33c2128864f91e7ee625e75a14680e42f5faeb84c96f6a2da9d3657038c319c17abc70306eeecea8598114fedc62fffdd33fedfac57b431a12d921ad34527a27d1e1de5beb4925b7fb295de56b5863dc7ad531a6c654dd7737a8410f27b28a82739ce96d1e2bf22ed59c124a9d0d835f39c86f83815e197be3c169ebfa5b9d5cc49fa750c4e23a19ca3284dd5ee59f9ad19d74aa19e332875ff6b367292e3e04b9621496aed005d0f4aabc9c817f24a5fac4c3c66a2716681c1e4c7539775b02248963e992e9ff3e1d3c78d7958cf3b8104fff4a8689412110bc3b9d2e181444b9cdad1102a6aba7abe9a359c98b501002970db93b1fc5b597162c625e1b35eb119a376fdd0b450e11140881241c9437dddb5430a01d4729090d4e55f2f0b68fc4b714c3f6b066c9e328846e03c00597185df054e075daf6b70b56b581e92bfb6ef76a82eedb98321db927df84727687fb5b78fc4cc6d03aef0300796b6730735d92bb6cb617be5ec6b0c71663b45432f71abcaabd3da592801b46fa6c9b7b5cb479158b06ebb3e7116c17041d78c92143f0a3bca9c27439913985e5581938c1798a5b7dca0f829d40387ebfb078173c395a1a5589fd6757d1386a15ba5a068ff9fd317475d4c30d126218219e67242799517ba64ed68a10c1aba9d1fae9d999edff091aa2ed1dc19f95129365a322faae5fc3a1cbc4320b7311c3f403781eae68b9ac61e3e57c62abbec2c72165c6e7e13001e845290ed1d7be228794d034598b8f7ed1ffd2b4d6515820889c5248b33f7224954c09c407eaaa0468ba367ff87e481367ccd99201baf120069d4e25aeca812d3a7809fe5ad9477b7e259ea08b2a6ab7dbce961c4c6de93ad496fb4df3c732eeca2c5f0355c05c31a605a41c1eb3330973ffb06b3408738befe23417090522e4bba67e149c4603be0e3e8ee742e225df6c12c515bcf46d6c98311a1aa56645ceabfb3f8ac1d7675c6c1a790562795d1f07dcb97d793a1ecb6e524570be0d07c5f57b0fb527649c8f0b34d5aaee20a80c7ec181e683cc47df4ccd472fd6cc197bb234e69eb2f6a7cefceb989f68ef555f451b0bd8f4e662f9117b2c835d6870b46f914fafbb357ee7f79f3f3f6be091bd3bad0e18c27e9248053308a48391d0cc5370fb266caf62dfc2c39ad0bfbb9ed77280ca70d4790bce18b8071709ba50886e5cb42c0724a8638a48d2731adf03029009672a64bf4e9e930fb0e34284df44f58e1df85dfa7d8faf84ca96d887ebe5212f46537323700d5d10c929c0f50fb2b9c3f278c6360a2c7847aa148203584e940bdc72eb3ea88b2690e26b3be2771e124463760b2e5000977104ad07d2494b72cecd1db35ba7556e6e18a2b715bfe23e59288919ba183a52875061e030caac3aa919c0742732439a1903f571bdd312522ea93fea94336ed5072c099ce7e9211081d54eb32ef9d6927cfd06223818824f4d178d50b3adb44c8bdd62a1581152ff3679dc85a0a251a6bb5e4402da25c7dd58366ee38a62e8f6bba4ab605b100d2cb3c98fcfc250b6615a54c7923d3c00a49f2c21f99afd5b5b92ef8f73c5d2dbdf574dd3d65565d0e4714b0312c42064d30495866f3011e163c2d536eb50dfb9bc59ba8050e228cb8c3ccd1b1852231ebe7d838c4e3dc0f5ac1645acb7585dfdbe0a6ce6a813a694b1de7cf326c2ebf9b9f3ffea4105374317583fc29306733952f42c66e9653b8f110f0b44a8bf90145f59885e14a4374dde3576d8f133fcfad55fef2d7219573fc114ad45f68866387e2907ae7a002424d8e1a07771ac68d36db920af04679abfd3f3c83aa3addad662ecce2a12111f00fb1abd421d3d83982e384b4ae8a09adaee63fd043d5757e71159128ba5413e675828b92f27ef99d65e2334193a4142c49bddcabd046b2a8aa8fa8acb5428c1a92956f48e3ee1ba61b6d10140a0db14a980b3a73b78370cf55870de48885fd7103d9817a883977cb91e441adcf52473c21c44f33b557e1a34bb9dd1916de1f92d874d2403235a1eca15d548228081b54dfbd782bdf0328304e0691e7dd2888005271b58c792ffd2f663dd15d5f4d31f9f8a1405930088ca7f00a654dc8047e7abade2b90e84bdeb0e7afffad52057360df8609eb9925e10d54e51092a3f81d57ca804f2e9cb53cfa97f728b36667f9e76436d3154dbf69c21f438f91e85f791b4cc905bb3a3d7552885fd7235badfc8596710021b0372f796f6c0aca2fa02f3afad4feb89535429e8906e7579f01e9b8285f7d6399476509f5cb38277f4512512c8604d5cc8333d0f22bea92bfb46dcec47b459ea0bfe42664a9cf5db8a4133f97e4dd69893f38ecc87606ec05c27f10fc10fb9194d1f5dab6ca05b18fac59edc60659d011dcea47855d68f257a12ecc0f8ee1a5c230218aae5a08ee5a3d1cea668b670f20d40668ec220c03535e860a649cbe104a2567d7c1ea37b89cbe81af93b585bf749b637783e84c3d7bd78bfad672795a71667e4373cd04a58f40d391c9f5b389acc37aead6783280ab95da940ce66fcc1c84a16705b0f701e8cbce741f1f4f0dc5e6e5c12bf914fa60d7004d595b5c763054ea0622a1dc2efbcbdbb6bcc2401c866bdc983032ce6934b429ba169fbcd20baa5e1ac908199facd35f27e676336faf5aed332088302b9440b89a08634af3e3f7a877699d7fcbbbfc2acc1df60ba992e4792b16d46d042c600b4e4312243ab5d22b8dc1915fbfc0207fb45fd30f2b7269e4ea58108eb95c30c91b590e36dc20abc4e0d98b20c66e174cc21f1e5ea16cb25e7f781e288539f0f3650e6f0afa43aaeeadeac3741b971a06de050b2817f0b7ac100ca90655cb150a45fb3635052d69373edb4a7dbca5f12b106eef7f28b44d25b6d49808f4b86111affbfcfe6a00b4587ccaf26498ef7ff47b7bc4ed61b9b6f7beeda3042b52210e15fd11fc01b65cecb28819359d71b449e8069223580bdfc386a1f3fffecd7c4d85694837a133d99a03eaee2e0d681aac78dc863a42aef99acb523104531f8ab1dcf5c5acdb75768074c3f94f3ae2074f0f073ce72428bcf4323c93b099cec7441b74335be2d34f9a4e58eb78db8e0a5d8d1713ce00551f250efc3475a42980cf47f1e63a52e56b816c803d2924a345958c25e1c07f7a67cc4ce397a1486ff841795a9d6da40b4041dc71e45c08e46b9aa2b6dc4d7b818cab98561be82395dbe3273899d434cea1bf4fb01ececd545c23f2d1752a95eaafb70267a9eed83db52f3489fbb63f6d4e1cd2b0a4a834c362a1ea8a9d5bc2d44c4636275b3362634bfe40d9da3e6d1878619f1f482ed96e365867a70b563cd4294c9d4ba290e64112081e48fe98f22d06b459781e8fe15c4cc82ae9cb4a97fce458645fb5b3a4b421652e8cb1f185751b21ac3828ef1a2a42ce34be6027438ec3803d392d16627da060faa89496da975a9b6369ce8c65465bbee478fd6067f82f7dcf26e4afd65c0f3e8393a30e31993f239b07a2fdec190127c14ceafdbd973f0f0f050ecdfe1a98e0f1efdd88494ed935f3756229d17c9a7e8db871d3d2811d8854b29d6d365ac62d785fed89816c037b4a0e07939bccb23bbad03bab2098a216247122fd5f159a3858705f1f1a412506c740228018e7fab95f2ce12c47729cb97cba8d9311e4705ca9f3b2a2c8821ab24dfea9f2a4faeaf36d7012c6064cb89011dbebc85eefb2e35366857ff8fe4121c61ac3fb63aa9c2bf251134699f18b7bf6b3bd04904307d7b606dd3760b245ee749943ba7826752fbbb7ce984fde865c2c7355b6cbdf4b926212be0dc238988ae8a37b8d99a6ea60f6dafad7070d18451df627ff76797b14355183dedfae536b1c8564ba72f11066e23b187e5b23b3e223aa33c7dfabd849902f78d8391691b44af3abbaa2bf8fa01c8564c4111a38d73c7f1e7793b8d350c7ecb3915b0f2294d00822e62d52a6cf4151ff47ba9c718bf0a4476c5c3f4c9914aa835dbd86314488947d4d5e4f100b8cce14dfc5efbc9dc38cca1de9ea2dc5721e885df100014b91d0476e7b5d37b56cd5fc943aeff0fc8314749bbc1368d6cf121212a10e3cb98c69d95da8d86c6bd78fab54ca4afb3179a7cfa98d475ec245ff127002a7fe798e441b7c62d276d94a828b542df9925f46bccf061c5b3b0c50bcbbbf0ce217071d11b4e81aac3bd3d6fe8eb582757762985d6d060cad2ce95de97817054dcf99675d3b894c4c4699efac6dd2c666e898744139514fc188f0ad3b66973380463570ab02e74f1acdecfa2d818e477e1b2524cc997b9559b49d474fe1fc3785b84b32fa9efb4eb01eb1d551ce62d325c7f629e0ff6d2e3cecc810798aca9184dd16f04de0398edc73b9fbfc9ae8da41635b96e993c92c4c03507e7074faa4fb9a6f37273c70e4cf8b5de76a0b86871e9df0aba96c23867838087a71c12c5fe887648e3bdcc2649e110771460279d76910d38a6dedbacbfabf429b922ce6cbb16d4b2a4864f65d8d4884a29be5cfe979ed3781e2d0dea0e4d59522822da38bd5f3d94c698a1082d34003851e74893107b5c44e5d441c3290301aafddc3e9c5a0fe19d92232a6c313a2da197bee23fd741f41c930acbe471f74ec509c520579f45807afe8f39d4a9dc32be78d99cc647e3841cca66016f043567a3382c85c83fb7b1555783be8780f6a878d58ea0c21a29afdb93fe5001ac1adadb9aa590816189cc23a19d79c4a45191af0f94b2ba262d9374f4b469d446b3467eebf551a3b331b079e7c294786f32b3097bec48243fda9e2f06b6cffc8d2bdbd378e18f7d3018a955ff57ae84d9c39b123071c1eebff847ff55bf068fa36631b0e6ff2222e53fe40399b8caf512ca06074c86c77c9e904980815dcddc18218dd53fad583d45a9fad2d1b646ecef42ca1bf5a4d74e4b29878b02cdd9e023f4d8eab72b2ee39b20d6114ccad34f03337e50e64052ab7da77c17a8fd463712410f9d0db46143eb1dc267087cb1f139bbc92bd3c5e46d0923ab545a430a8d0f5bda38e6d0038ce24733bd0a55c748832ddcbdf6eb8ad0681a58e6f59e0ffadee9f42afe02afcb9103bc7b4d3972436f3f5ea28818c4d31469820ef23069b8360018b57098cc4917f4173ef3e738030da15c01397c324e7e21f22606e405eebeae9877dce1ac6a47a2dd2d7e62f7a4fef6d746e9b707605cb256a0df593ad61a71fac4093e93ebf401859e165162fa4f451ae869f78bab2e6adad396d71a0285f8cfdec8e1907361164edda7266f13fef2c71dc130fb601529342314af4390abf5b6e31263b0505074053f2ee647abfed9494c6f21ad74d8d999092f316193f4320a8b51bd2b1dcf5510b70ef4765cdecb5407ed76a7aa3f0e9ae227ef71c99bcf4422fb843156598d5553a3ebee638a4373f9dd0edcd28e003710c57c30dc31dcb7e2a939d08ad8f88d179f57f46b9ea78c863bd475271a1ef9c5dc8419d5883bc4162021c914a5e72ee9e45f4bda0520e2ff9809d7f426982a3b2bc1abe8c6f") == RecOpened.Broken { rule: Rule.RecordOverflow }
+    // Padding after the content type is stripped (§5.4): seven zeros, and an empty record that is all padding.
+    assert rec_opens(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f", "170303001e87e5b8f980caa1f4a7fcd1b83779787f96cb1a353872a61610468e04fea3"], RecordKind.ApplicationData, "7365636f6e64")
+    assert rec_opens(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f", "170303002fe380db96eeaeb6f4a7fcd1b837799ed4e377dd84598b42f82976c1f57f0a2efdd328ebff36f55c609e617e8c8940fb"], RecordKind.ApplicationData, "")
+    // Content of exactly 2^14 bytes is the most a record carries.
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "1703034011f480db96eeaeb6f4a7fcd1b837799ed4e377dd84598b42f82976c1f57f0a2e5bfbcca06c5cec75011f3fcf894d599e849f551f7fa7e3acf3504b0327a6a20c63db98807cabb4fb7a9711471a01b01421ee4a5a86187d8ad14b12484a47be95eba3684858b39cbf49cc6502cd97ad03cee090d7b06ec5e30e08ec9c4c30546a23f97283da66eafd9154da5feec43ba12b67185508099e04983abf70c12aa77ad5971ef3a6453d2e4cf5744999d4f0a92d1451ab0d22b958cddb6db0c9cc9f1b0f8c2a1590dc5a1b9f4f27a55b3f58e42f9a370071f927791b4f40ad1d595d9b2e1f734c8ca2c349674657621af208c8acbb9b32260968049922b8125b5b7b07e07a514fa7353e527c39e03227739f9110201d901830b944cc8ca7ac37ba2a9eaa67e41180d49a1a4c9427add1e797b836322573535b2e62b02042da6faeae144ebe4acba8d38463f97f7e6b94e5945b0f1ba0ecb725f19173044dcb05d95dac7a79d48d08a5b7db0e7d5553521071de037cf1a45e76b52fc16db2b21365e943f28155bb579fe32439eb3d99e41d11a490268b9939e2002b02370f4dea9f5fd5b8709756434ccfb28eae5b0e34ff5b02e0f7df12da682a30d62cb80807f9e405aac0375831fae13e6cdb1735f3afa575917c9fae75ac00d9fc4b256c8144cbf56a9fedcf97fe24e04d0a5f547e72e09e1fde262cc2b9d43a00e29b41a72b3594667e3c03f93336f2fc39b3c04f26f168c5f9716edccaf1c02f95bc07d14ce96119950e661d440dccd1cb9fb8bce3cd25699733d1aa61cbd8a44e0d80e9df5d8c6771573eaea601ae3dca55bbddfd47944fa35fbf2b411038f4c051d54753ed308b6d68a3b860d3183927d6cdf3958ada8d8b14c75f9af9f7d46d8de98b70854e8855188942735027ed6b5f8f986f07dce919d52854b4c7892dc704c4c8d99a73008a5b5816c5d65b6205c09cb0798dfe02c108dee6858e263e6e10f2d70a3aff14683a9b4d84879cd6bcc617ec6afd86dc6dcf46de6eb4b832705cf755d0db9935cc0ffd80b173c1e39fade22ae270165aab7b81643e107407978e73302bcc7e9afbfeebda35dead0403e34266290692db566a431bd1f2cc8cd683ae390cb55031ec48580547238633e0464257ac9ccc9cbe176e604dff79bd464df807cfb36e977246881f19f0fcdc3707d2898711428f93efd0fd9a787fb8ee6c9356405e44b76b2221f5e58a64820870dbfcc8c50c524c4c1abb58bc48e0eec2453624ceaee3dc71c34584ea107e61a338901e1dd3b6ed48a7c7059266766f3ad04155632fc86461181da59793c01ce3d36b46d68a72065a3308dd995cf2394d23f205ab919ac8718a96d85a65b1c5b7a08ddf741fe3599c7d657105a6139cd88ca92deb988b0a59638c10911d840e3b46c0375706297a2b7608fed18e34e86ea968628911db330cd5239eda1dd34897e3f18237837928cc5281ca82b8cd32b11852ea1ec34ca41e4c35405a209f1e0a1571b72865b46c839f2ac67b6a580437c5793c80914e6aceb8af7d97ad48e254c4de5ffcee1da5d4c56915d7ca7999404dcddd840b1a8a90a4a2b1aa1a9933d39d9204f4ea7839344b06e436f651e1cd7f4ad4808442260c0ec4f1573ee66040c06b94888ab3d7f9ee5313b7e819bc32b919b6404e8e317b077b9d5bedd8248ccad04f0c2968b9bb7893791ad7d9dd76b179482b278468ad9c5aa002855aebb006519edee219eefa6d8e7b4883d1c2dbc4a4c88f9eb576c536b9de83c04c5456ccb60f1323358b1046c3f51f3c737f3b0062b551ba0645c932b88bd71b976c2072f140f83ac0fa7056674baacfb887f7a20984bb5600ec051566c335e4a781b496f6d1150ec03adf71c88605a376473f34fa88a6bcc2d9e8f43511592db75770c57bc2203aad79220437e072e346330ae87817d4afa3a2c6e9d138ab4428a9a490bac9ac30bbfeb7de2a7d4071bf377a8acc21c4cb15ed90eb5ae15ec024a556f0bd6082ac72aa2650bedc6220871d17fe3e2ae111ea0b2f9b624eca0b9f6764499ad1066558aabcd9f4fe8cadc832ac3c6931d621345fa3c95cec61ff057c9e1c5655e3fb32746818d34766be844a19191e5930c7ee3c3ccc1d0d84ad6933da837ae61580219a67ba9e019137bf88acd0b0cb4fbc32c86c7cd122e8f27a3b37936790363bd9073e20485054e614605a6e5c04252e71138e0b964cb67e86e368ff97f4b5a345a350e6030d13563f2a4777f41281ebbe840daaf03365f06eab685d163589f2dfc98c87405e0c26687591c032eae701daf41b1cb054f79152b7f427dbde5bcb873d7316150882d174bb51ecff0e150fad469c2466d5ec609f97b06f92661360de2a10a5d5698acb796727c48e7d6b7ac2d20705f982a422216251cb90ec9e9a1bd928370bcdc017d91944092ccf422e8b2e9c6f848c66e830b02f79debd21ce1b74032058eca81f2ec1028c1d19f28f27339bc9c993733cef675f1261fb37fc467e93ca56de14b702af24f17a3fe3df317579cdd827b702b28fb262f12157f80862996e3c657e2564d104d495a82bb77fd84ecfb7b3e3c70dbdecf263d998280a0ce4a60ef0144b9ba86b723001c15bfe1ef3d1bb9ace81d59db05fb0f11dfc7e65e196ff635bc33f207690dc83e447bc8eb84c9601a536d86c5784cacecc0bf28a0063a653111be206b765d4eda4a54170dfc2b6a704f3fef1f8ca013048990c580ba91386c68d04c5634a005830fd09505fc684ba9503ec6e5e2b76b6492f323a35d3b4839a4ffa0311c69f07f22e27f814d491df2e32b1946d248a8006b0bc2f22680863cd2c98c8b5a15b13acc62df6fed032e67c4cf872d761b9693998a19c708daaeb8b0e9c56e0fc6737bc658ceb304521aaf8b9ccdbb64be35927bdef80d05b48683e709bef7c7f30a4ba4b8be8c6d38eda8f4977859be95b006e9847affb05524f4432380fa753c42405aeaf4d2495c7907192b653b58b0382e16eab05c5ad8e80b4d7f25464edc087ea2b32aad1e0dd59eb5aa42696f82767379f5fc9088c0d7bc4f264fce0246cf2b2267c032ba22ade46fdde0688cec87419b3b9c825f57fd1037032d27329098dfab52b3ab42effff148f4146b19fe1053c2b64c498a708cd507053e2ca629f6e33478ec8399ba893ece92b6ff0bafab69bcadce43f8ab013d8cffac2b909964468ccf4d8371ebad158c7ab6b4750cd52351f2b0a788bf3510acf7f388e653ed68a67edea8c73530c6e48d10d3caab0bedb1dd8c2db57a2f7fe3c7cdbe8796a22da6570a974f410103ba44a1fd434e6b7f008e59035a55c435b9b06e2895811564eb57b15f8a0fb5f332077122662bc39016366a380aebf49dad39f5daab6f8334de3f3f4eaee20a93e8f3c003a503856d35beadf2d613522583bed0fcfaea9f3e1dad91cbcab144ee235e3c7f0274521949aeb29fc271311013b641152b98fd8a9b087d3c9749ec5b2e42173a791ddbeb89d9af1228eba2e48d698840ef7b9fcb94ef94f8909d08a73692713d596a96bb295ec0aa4691beec30829580f08f52ab96b5006a1a8303b1867847274f9cdec0ab776ebf558d9e43ae9f37c5e3f94b6c9f1bc3c8f4ad21e9cecaf023765ef2ce3730bac223204029c8996c37caf40511d856442bf979798a6233cd2f8c468e5982f252ed2f8fca88c26b020f8412c5fed274cf5b2283a8da710c86c0bef6ac29876b8e072e803cebebc295500e9f29426f4edd76449f63dc0157a5723bf96a7bf451fe4c9a42e540c160798556364a27585ecb86e6de8450bda5b0072efb8be570d85aac8dc8183fa251d0deaf3d4fa1fb6f42a3edddea2253f5ed168bd1b65e08f3646b997d30892543ed2231ad5335014703bce25979dd2f611eebf29bcc80fb4abad0411c769f5baadd2960b93d20fd3b6e49b0f53abfffdbdb935e6a0f4cc5c81cad516ca8715c3f844fe6bdf34d079aede231369df6c6ad94caababee0c013ad8400ac19766f9846e3653cbdd66093e61ed24e25ca915c9d59ad94593a05a255819d4850fb350afc94d521d9361b7ea5620e5a3b05e2cf52f073ae20613c1e2b987d47ce882efdf0db7afc99b47c189718d6b7eb33d484acdb0671b2dc72d7c020b56f06177715552ec59da9f65623f2be09099e8c028775c5d00340409c0f94d016d0b9c478bd3252193d8bb2a80fdcea26ecda5da05d3aac07b1a5a84eea726c4ff975b7ad987f6e3f38429b77ecf3fceff359c0233fc9ea66b20d43a72da50f3ff638982ed18c976a87adc6cf1f465d852f9155124280c64c2863c69b30c40facfa1e961e4473317108cadb52521b66d28edcdb1c674763dd931e92d4c119d350fd63f3982bdad8450f08bedda4ee887eaa07c7947fdc3c3683894e918e883e76d3b53c59ddcac9eb2931a70855f9a5e84f5190533316719cb090e31ea31ae0bfa444e06cd208218d9e7434c3dc2fa807a790b82dac0991237da3968337fcc702a8462ebd6b72f71c7c6f91aa9d23d09430fac6c7bfd74fc26c54ffe86e874fd5ba87814b54946c28fbca7ee3144d1f28b189a164a391b05cfb44f67cd7aefde3e29818c92135205ca4fda7ee6dffac2ac9be1c47e2de270970dea64d1cf4a849437569d8b663041c688cf005d9c02b3a885a5590de6f00144e20dc71576297e374bf2efff48e7b178af39862eb52d832a08e203280d42b1e85416d8d56289915bc9e141a6128c357813934386c7c2eb08c4bbf0420130d83f7dfc988058a3e43c8ff3082e768bb15548a5c086f140a0b03e0fe1e4c78116f65bebc6f098bb185a1e47898543a36d312c1365bf41826be8bc652e22d857014a2fac94e044c62231c2888649f1ff9c510775704b61f3f97f775686aaff4a727ce69f0c69731679933b3dbcb862cddcf33f288ac441c00f4daf3a18e738e8cf95a2e3d2f6ce2dcdf116ebb44d59225c57589091762145178435d569c71bf609e731cbaae944942336c93f5b7cdada5dcb0721a7eea75ea9c7cc02e44429c3d012ce3bffbf85a3f0bdf6adcc16c0356213d7cb726dcc5cdb2860f0017b4ea59b7c76cb1f9cef11e24dbb9171ae1cd5156a601c296becf60e27aeccc586fff7115b69a60963363661d81a2475e88356007a27f61ec4295a2fb254d8a5b1a5446de26dab2a7d6d378c306fe214d60d52c369eea26fb25a3781aa3e732efabb6f44401fa396bd2eda4fa642d50cf70a54e3c945bfef5916c9ab935744609ba9d69c7cf5b637f126a0d32707ae728eb401316598236b565469f038810c3d176a533a83c116eb12c7ae57fdfe0f59dff4bdee70c972d06552bafe004614427c3414c27825081012e04940caf4d708483a3062ce1e5e19a5159cb73bcf3ba4d558dda19dbc1d978ad417d186c802affa833ba64dfe5d9a23f5d7d1e72fa5c1a1979a06d2f258f573911ad6a7b5fcbee0a3142c41f88db5fff6f67043108e6d8b81145011fa58d3f1d5d1a871836370708377e17592b2f5153daefe80ca8340f5e0c84946ecef4cfca148e9bba0fc20d4315d65ef99e0ff8eb664f0c359e2fb44f35bccb9a8a88c53e31c628048b7d2f91818965077b96ccf0bbfd23b3c750f09cac6a72ba41398a1288593b3a3e935cdb2470115c79282cccccc8d384a7e545382dac78dc94536e29b7dd0eaaa98b1033f88f6a6223d3e01155d6b94ca0ce36717bc0d3e895d87f156d9720285d0c571560191212305f6d9b91e7fb5bec39cebac44e67a2f11c18b8161751e58f89b1c2b2edf8eb77f4476b9d148f88eb68f69d03e2b8ae2ca37b6ec71af3c7b0078f55e187d96e090f9b8a4d2e1852790232b444777c8ee362106c45d65109767fbe69d4ce921b4269655797e89fe952d0c02bdc07faa7cf5b5a2a24d4d8f80e71385594326ed1586341dd0f75192dbf671f954c24ce58011c4af0298f2b231adbce114b180dc0e8d34a01048afdccc63edd6b12299956365f72229decf86cfa96b2667dc0490d414d0c6f0a1f3c390384ccf7b00dd50d2085a2e674adcffbb1b6d16d2d0086e4d34915d29d8d2903c19abcbf166329ed6c2409f634e43f2ad38b2e4610033fcdccfb20e24f5a039a7001c707afbdb98adaa1b61f144246b1e1ce2925bcb4f98a771ea71c7465a464b974136657a0aecb278fb6b9b81d6600bcb9a6b89d11923c0d5c0c6f6777a7e88470ee631eb3477ed99cf39474d8c48b7865edcbb35febcb523fd4145226f950a4a49ec3d572754b148e85be22170ae94ae86cf49da5c2f0f4da72f4ed64bda48f8713a05f5dedb905298c6701f63407eb372ecf2a5ee8b1d474d0e56a36f11efe7b184fd00ffb5f9b24ee9ff6da2c73063e6a207fb6281d818cb605f52969422e5eb48417e17a6934245de3f64a42599a1aafa3e5ed50f63812e76fe11220391e335307d1ae71919fd9b5da4e2e9cd40e1a6272f3f6839122ece6431e7f73dd25d181d8c1812a9ee8b37b651bada4f1f0711fc56f33e94bfed3d1d43a34f61c9ae808004f63c4e6711a8a5f0ddff2e98e775c1afe7090ee79652973d5c2533938fca27979591435d4319c35c2201a149a24b5d587d9982ffb791001dcc370dd38a4ce07fad35bc44c91bb1078be1146e21951cbfec5a856bfb11ee66224064172d49168552f121e4f7ee24bfd3b3f9fdb95fc981199d0bb5ceaa6a9da58ba082ea8551081d7fda01f551c3cc163a2444120f3972ba568c660034a9e2734b586b6751c0a1d5d22a528ed90a1deb436e907315caab6a314540517da7b895484e884ea5da8e4b4cb7895c4b0def32db0dac8b5226c0c688c760b7cda0245a09b8f98eb94c5e7a1c112ef9dbfc50944a4f06f70dd85b27fa4c3c8e3d6728d6e6a6b5397a213dcc93076abcd4ae9bd62c4fc4cadd2257321007179f87a080b73f3c1b21984733b7a589ff07ec3c994d059e5955ba09662b78ecff99f6eff93fe3fa8ff1121534424512f6ede1fcfa86cfaf8d1067d707cea386a29706e757a504b38bc8800d761a416e95a5440046c36b2ad2e33359278b5172546cc320ff2dd18e102999993e6a40c864a3c29db9df0a1150c48ae07036f459456b3978e6d479f27e9b013f7c067c4ededfe8f7850be4f5610b05b60cf20b867c7781bceac6e4786d621115d38e3e5ceae421c600d8bc1a4d5e6827db3bd23372e47dfdcdb6da556c9e25a63a41f87350e5a3745e9b6969e5676fc31dd2b4eefcc22093f07aa0cacd9d072826f01ec736053d57c0c53cdb02c55a7013be819e60c93063b67351ee6d4447c8b88cc07e63e45bd51eceb05576220b016e87dc0666c52606e7e0ccfda8959cf304e01b6b4e6264bc17ddde94099a87eacfe9b9daab2e3c696f6fcadfe5accfcd46f43f7be54dd4f7fbb9ba2d0f8c27cda2654ccb39a4047b135ea24020f354611c6e89004417088a1302736728ed8feba8eb6968a55ad5ce46c0fdd4b081a8c13e6f76e1144427075a5ed88b02c961b69ca2c71a55180f95b8b294165386067045ff7f7dc1d28ab1a92cd4d10f08e5a94d70e24dae2272aecdec0602cf4fb44b820f2b3b2a11fe124063e902883bc34218f90f48253ffa513468351e6b48902ba6894da173b539afa1257870ff8fd0679faa23d11a939a0f61f264cbcd16301484cfc51ef5fd9eeac9988c51d76376ab6bf49e7b03c078ba22114916f06709c15991dffb925c9d14f6ebfef2f4e5ebf46dcf366d35c443876e0569b6f8f073ed88bd4e0e53e5fc8d933517e37a739798284d01cd24d205f5606d998fee567da983efc76699b2e02b27de8dbe059ea71ece2e8e04da69c08af2ab258df99e24b9c0fe8aabe37834fcbc679c1975cebe6205f91cf979588671ed3f78adcbe6835eb07cebe19dd61e51c5a9dc3b42f2982798f2522032c3dbf39c166f66ccb58b84f45e976f713f9bf45c0a63638d490d041cd9e91567873189cb686c54b85cb12c954296e6802386ddc47a789b458433f5d7280aa2441f6d6d28f45924913ab1a96d2a7ab3f94cf82294385e812770e1fea22531b16a2f0e5a6d757fc1c9028ffb62dadc96f72e03efe1a0e6cab89264481a421c98e1fe7cf02a17c4d82af2103fe33678729791c86217cbe76eeb1b430f6433e7a565f610a8a1d6efb0daf3dd065a25a7f78e3736e751ae5c65bbbe141d49a84b3d1ee918c83e6df856ce065b9d19e15bd5e341401ceeb1e00a783677ffada44ce52083cc56b6768bd6aa7b902c5439f02685060ae411ac732516a0cda9126073cab90d1af99cee77a84824b149fe49efa009905a50ab35485eeda073e8b7fb8dd1aa5a73086e3099627cd050758674ec9c818ceaa081f98fdbd6620626a16426871a403833fef958f6290445a9c34fa23390bd56d57d35f0abceded5195e3d083bd7f0750be2c59ecfa94b0af0fe56af5080e106cf0b4e082c1863e034698614ac270fa268c94984663f954a46f32840cc8cd75307c0e082e037b435a49fa9a2dfb72ce7a2d1f86be68d72c29ca730433019d5836a80f3901bb88e29b4c8be02e9d26d31508b565d9de093e6f5b951c5002c70cc8972b8407a5924774e9edeb09d635f15296ee4bb227984b85a82eee0deede55386860b63c7f1f7d820eebd800c88df5e4ac40a73a1d57ffcf0de2e6ec11f5f27bebe1e764fa7ce6bab96daf0c1deb3323c6f4916ef158008477a86e5e91d6c4f5d4b31f1b390be7516bd888dea1dd9ef4fdb99b5ff665b2a770ab41eab2e0453f874b9aefa4f9dc0427dd48ea4e05fa8c3f17400eb061edb79e17ceaf61b8f9508bd3a21b7a3c02c635258534c04488a5d7363331f6239062baf76f90b2bc617162d1b306699e9057a9aeaf7f9be64e5d98b83b92de1c731243d755b237bbdd1c1090368066d30374d9c19ac9abe8a011e3fe2ab2cbc3d295335a2638c2b7cd65a00f2474f183875bb2ddf9d4057d76e9f1ef3d99f2a792267943070bb824056dc886790d816190b0b35d25ad7cf4dcb888d2db029d651f15a1b1254e10bb85f83daf0edd186cc2525a69bacdedaa153937df0463931699fae609d0feacaf55ffb913437fad99b1f042ace8e6e7fc2e080d9aa54935a969951524e95eeaa1c4f5ec6c1c856485ea7ca9b395e14544edca93686d1f449d7762f82baa05f96041e361bb7e11328699cfb3eabacc96d82ec8fd20c4ac3b997692072f3fc1ecef8d3e2a4f59b6d8e396e6bb4d0c14f8a8f568044eea1f28ac6f6dd36759309502c25317f5fa48552749b0e96112e605ff97bd4730b8b5764e5cff9c39deb535d417daeba3743a592781758f2bdc74e280445ada7bbfc4234cabc4ca8cb64e62217aa7f3a2c5162733c24e14aa431b4627896ac3f8178c7461dcd5ef4a5f85a4c4fd09b07f8c0cc109ee083b3ee9f829315d2a48f305684ef56beaf13a2820b36a71870d3a05a8edf90bd4efdce3f5f0c84ea10f73a958b0b3d43c90691e24789e8a8eb603e2cdb84a11e327107f2045e8a08cd661ba78d8a04387ed41bb06bdfa4597127bc5f4a400e2c6e58e8692c3b742d05e2b42a96449d794f1ed501f5d18b4e0142029209256c6689457e2ab1b444d5eb416942cebe37a0e992c129d21e959bb8a4a3a484bff2f26935756f9ca57535c41936ae8b8e58423d986d507576079b50cb812faa64fd08370937f63b4ca0051f475c1f753c84f3300b584ec2bb96c04f827a5f170133fea310d299c19780d6cb8af587c34643a5ca5074401368076ffa9590b16c7818386bd3366f29fe3d6ad89bcf68459aee5f6ca1029507eae29ae5e2fdd6510ea0b58e3f1bb39918dc62ec90a2bcc34b81bddd05e062e94cdebc9c341c7fd14c9a0ee6b778d18f887f1efb7751df6afabe82846aebb3f4b5afa672b3336865084f8077048048c714d371f4db693a60d0406e2f7574a869a5186843f1e13bafb915e836970414753279f0562b3b4f57043281f3ebec938d01e3de5d6191c935a721c3b355fe8d6ca62eeb3bce890d9262bc2c5fbcd90090321961eff12eedba63e5747ad0e30d16e5cf01d9ac309285efed7125c3b45988a0a5d79e02993b5f6af9ccb440dadb7cb9a749a04c0d908bb749337c285b3241ff2123fd23e0d62d2235f3ed3649f75d992701a7ed71d5201ff973ba3aa1bff037dceecc4c343bb0c93c800b7ac84f19a1ccc1cd2ccbd9e2691437fbb1c1c16bd135d0152d1b0da7c01d3dee98949459d7a2bcdf38dac23aac54dab346a05c9c2c6693f6608408577cd87fd6640ba79718931d7fe67ec434f0c49944ed94564125c5df29e5e8b611323e23f0c99215233679a78328bf86e52ab2d9b0f0199719ef04b71556acf2b9b8cc02af6c76d9b5d96a5895f0d0918fbca001056211f2325579693c64ba96b5f48020c366d0fa3c23778dddf4cb19388523169c90669f45e998ad7cbe3987f776f3909b719c0a368261513476334776b76efc3d8e9b8f577192970e32a08a9e66131e140517515185049c237e3c71701f64f466bb725fa67d7247caba74d3b947ddc3a8394a866bbfdc6a56e1edc8beffe13f151e77c8d47bcfe5cce5a13000606ccf070529ecc35e9f0f200ec1a6d64a9949f50e2a6ffc310ff126ba50a8ec1abdda78f6b13e6e914954a1385e675b084ebe615ca4aa8d8e6ea5ee4574a3256ec994b2574743b6fbc5a04328b52fa90df2696388200dc3420224ee569fbd2c33bb9368d1db7640e352ff04716f7d83d49431428ffffde216b99c3a9d80b1d954469f7df967ce7f819145ca21f990b68c18ca146b39fd1bd0c3f5b9229046f63067b3dfce3ac3b0e570b1cb4e8b1477719042b7a4912a4226240b638f33cfbaa13398772bd5bd337cdc5650bdcf9bdecdcca39c085647f5ac16078137e57b15280d9c8eca75ef45a4d8b5b59da270bf0213fdcc8398a956f6208e23c09cba3e1eb397d91d1f6b5094a5f5f92966216f82c324bca18ecc8d9e22eb5b1ae9468f4908552b87c09d7b3cf9edd4aff33eda1602d7b5422d3538aecb0d44e30ac6941a3877c3d877aa619cf3f055fa8d48afc285bc554b5b7764af7415428e30bfc0d5fd5dfb1a67a4b3abea5724ef323de496ed171c14dc6a9caa8fb7fb66da9545ed223bbf55126b07d313a4d42a0bdac98c39af03e57db6da1cf941d90a0273b4d0e726460b8b36b1f449cc97d60d0f5205ea32b70a0de7c7b10eecbbd08d30ba3770ddaba6306f6b1509ec84eb1fd6aa6a0ee4425b246f4475993625c48371bd4dbda0b21a504b1c580fcb09a27dc5308a395eadb382497e463edad117d29fb86fc8b91c2836d1c1589632976db132693f4db3efd1649b17356e0a9f290d2b267d945f3700f8dc144962f573b6726e150d384cc0a1932ca4a9c917a6839cf2b606ca15c2bb26e8a1cb0ad6a933a174049df3d6217f7cb553495f5af220312f199e7e15598acc5f9ad5cee277e4f9041941894553fd2148ffa1543ef1c497a29dafc43c62a137a4d74ebd1f5006be036e83738cfbc9b774c3a5899bd0d55db036a9b1c116e9c1822381c45c60c4331afa8498715bc9b188878544d8083fef0e82149d8551054ea4bc78ce3f9d4dd8cdb6d7591f339d2eb4ec6e7a14ca36c61bcc85a7d7470136bb581268030ac341f895feb52fcd3501207af645597d3553ad46494b5bc0f7844dc678f597c6f3bdc2d7f0a12d7ef0c368ce249b2775f84676034035cdfd5a6b1b48b17d839ceddd12a72b2d7f62a2204a7aa6a5c52197f67ec6156578a58b86bb672219f3cdf582e74958e69e8266e76ab77a8eab38e98056dc172b9db4c5ab11a75837d7304ed8b0b8efab4681023eda31d9091abd9f91034890bce2aceba853acace48986d4f583bb87fde9b72849f22fef1f66f68e698141604fde1d5970203881da0e43a8a384314a6f570ffa650a146ef68d4e4addab7fe2e05daf9314f6e8b502285e5050bfe0746b50b5d1e2540eeccdf7d55e647549a2906091ecf06f4ca22d7b0d38375567a56366526c3bc002546dd7d5b9bb1ed7d578ec18079d3d4020d7a0f037a5fb9e3ca9ab8335c8a77e6419484cc7f429d4f1e37ff984e1413582abb4eb18cb55d979797a3d0bc14f45f3b225c36fb49a90fc63e9aa98c1ae60d08099f5d18781d8679ae1e1ee49b3e92eb4271638f025bc70c7149caf69f8ad791dc9185c44bbbca5d6d83683b1ac63ecfa2eb1d4b004e2cc2db1d7b416c5e45db1b63261eebfd3bd9a25b3261aededa3777adf97a9339b0b6f807a2bbfec8d24bf1572c1975e955031eddaa3a4b05330621df252fcd7dda1f501fb832602e43dc498d8a7d7f0b8a076a9bea11c484b9d26656f97344e11a9bb7b22f669f4da1d3e7eb1205898041ca282359c478aa10afa97459249961f40f7dbb8752c03d20d9c0074547f65d6aea4d89c53ca3a8879278f28fed2fdedbbd3dd5f9d23d8a28b84adc304111e47d5f2767c30ca2c5eb6f85c8e2faceef42001efb4f98db7cddb14051e29d176418afc0497c729ad025c46b8b730236f5649dee6579a6a82435240b8e79721726bfa6a9d2a29c82bef0cd3c95c2cd1a61707cf406719efb87484637187abc666e46899816a77e585b049dfb854555e467a902d96a960ccedf20a46076239d77012284452ef1e76327ccdfc517cbee98c3df6400eed0925067e40283c1cece3afc86b37693c499f9bb0b953e8e18082138d56bb7eb42c85c60abf95af2f3ff2adcc37fd439c31a9d0fa8ce28489a40188a04f1599826ff80e80f7c33c3676e0559ddb127801dba4f37ba2a038c7de60a035552e7a11a357d90345ffd58b333d1bb21ddc27af6a5329e46650eb1f47c9e07dc35c2a4fc7607a46d72a5a246475203a1c0eb72205c3a32fe6ae85cd1969ac660d9f1d6c2318ba09c51526c01dc96996da79153d51d029e4b9095ec54b0726440e9daf6461329a044e996425924b2247c2bd4aabca0dbc8845c25190ac45e3a9d87848787e845398ce050d226ce8425a93483cfe7066873cffb33652d9de36e3263c41bdfa9ae09e70d44b8d4db36860245df7c51ed8f2f18f8597da7eb5bec1ff82a913f9c05c7a7025eb3b90f073749049f0d23cbf894355b3289c248c3ac2c9b56cf1b28f6f117a70fe20dbfbfe5bd1f96436c305629b30da78c7b86a8f9dbf0b1c46a81f4986f0018b3c3f66a30a3cf09b0ee02f289034f7e2633d7be54f81415fb94252ac892630e91fd993a2639f66cfddd6e17fbbd8501a549346f3a9e86ac6bd8d9a9b70ec0dbb1e37ab913ab5ef9a920bd652662b1ca1afe9d485811cdc39b30c78e45e4dc38d554d9af0f77eedcb50965523e0e4735b5c7c2ab15cc4f66a6183b891effbec848163a14a3b658d0c9f06d94c456d1725a813b5e10fc0883bc9592976f269abdc4aff3720d17d130fe27ef5df4cf3be6be92a5c33bfdad8d7554ab724290bdb2eaaf9a805523d5503e129fc434f9f7e3dccbdf723aea9ba47336fefdcb74b323bd1335988e75cbe1dbd85118b1e963ac65bcb2b24bc8d9e7ab65d6e74098eb8cbbd305cc75dd5e3f34cb0bb776b07112f899196ac9574e6977edfe1063b492f6a22cbbd61775e5c0cb4a4d4ee835f3cb827a2ca73fcaca58701a145292477361b44bfcdd0200ad778453d019dbb92585fb5d5aec041f97a6da7adac028e0b26c2eb95f925223e74e866d4d013a8295082c2227714b516b5d84c17ee43a1036fff2387e1f7e89ac56b38df64d4f3edbf5efb1ecabfcf01b6779df76e54e559f1828ab2ab4886b6ce1714631ce90c161fe3370d90f5e0432e7f83b562697c2de551cbaf6e0f362600b7d5b817cea81ec99d4c2f9d9a0f389f9fca0c2015f3d664b6436a793813090d0ad41ea62ea89514f02f6bd18fe74aa81166d406c6169aec042f0cb5b1af6fa41c0cca05b14bf33de2ee83eb67da136c13f5cad359440a030b61f1ce4b8b9dc5b42a02bf342eeee01dad71401552004ce64b179b9195107639e96e7581427cd72f0f75abc461045ed5808797d4fc50690755dca6886e087d80aebd4920302315f347a40bc5ab46903e73570c83f71eef0d09eb94f656349325ee106d08ded3509f8b814f95db6d253039f2a312a581966fc7ab8028e38a84cad0828cd309e177c5d06e1aefe8f14e5962392b5d8e08009a3ffe054a8fcf0b9a85026be83bcd932b56ad2d69bf6fcb2d3385148b5ad3b193ab22f0a7c7b94f240dfe5eb498d9241038aea1a3d21da90cfdf65be860cd86d8ab495c5fbe48307f3ca81b7364906f613f79dd2ac7e598d3b6fb0c6e24acdc71abf67ec9b9f19478a3a273d19ba7cc2fb68094eae72ec822b7c5bf9060fdf1e1bb87992139d12ce69e815f41c3b8dee02a7beb6c9b5abd6ee85cab3591b00a5440c700d640301752ea0b20fb993726b222c78fd70574d334a58ae26bd408f13a5d39b54d93f3830371d6aaa5d5fe71e32df8698c7c029e4e32796c15a0715771ad3a84b43676773f66b9ed4d4a38793636011f33385ff69ad385330c4e720bbebe5c851dc6b9a000dc4e8be0657506648944a6a0589777246f7a6210c09e2415f49317b5670168e48254ba2cfc3a021db19d217c5c63ae4884e635ca653dc20b23fddee0e3e84a51e27d599b92b560c00df6b27a1594506807db7aef3d355fb288a62c18ef707322675419c226b361387f25d27e59efa0ffca3e775faffd50b70d0b62b977f018076ea3d16e05c5f8eba0485d883bfb48451105c9b93d524e43341031608e803dab26bbcb7fc426a5b3693c2d97d76f599620b906064b5c8b78e6a2b64f175a05a39e452271849c2573cf912238200c0be274e33abccf08a6b428d05aa0c94bd3f06f99ea34b07105be687220a979bd216209ce68bcbe2f4febf09a5898de123b2db47f05625e4e62e0c66deef3f0fc18b6f4b806c7605f44d66b648a8e86fc41a8d37db9838616c3431d74e8d9848d31bcfc507ab4e7eb6733816985ed3bf6a390c98e287d4fdbd193b5976c1182392f95bb031f3cf59e4512c0e217c20d7407954158b4ff53b1cc69b67bcf039cb9dfaa163d869fdbd8df0070b058c59fd6a85c187646e00e431c08b3a7ff2dfc7404ab341d7a9a23edcfaa6140b32f5792f43dda675cd531c89fb498d03877601c66331656afa18bd8ea5fc2806d4883db0ad64a6ed9131d7a2e9c4261c76b13e20f809855be1d9495b8b26c8ecb2d81ea4b9d19b7fb2bf219c06b0ef18486008ef80123460eaf6ef5a99374bc7a50f45a7cf80053abba68de37bd169aa2b05ee67689be2fccc3b8706bfcd73e05be164bef1eedc1ebc04c4b459d50a334c6b48616688c5ab7f410cf9d74136127c54af4744f2ff5dfe94e3fb96ecc8454ed37e6e3670a8237f08d616722a97ef57cdce3e8d5c9337f7f100fc53149527930a3b2b9cef39877875381657b10e9c83b3381243dfdf392910424c761a1630936b3603b50b8e82a6d7551808e1cc656076457aedb2f33f676a9394ed58c41768e1bebce2b0067d250b250a658259bc0c2bd6d98c7023d75afc5469caf0504493af1e98b18a317f16de3aa3cdb30cf69f9538c27fb7e3d315a60035a7b3548e73ff35e8ee3c8175640b93d24824e25f32a6417293b4c0105a46810766dd15999992d3a1a5ed946b20c3474fc118bdbda3195a6d368683489bc8b40bcd8203e538002f1111043fc801854f73b2cadc5697bdb96028cf15a15252bfe9c3f44ef36175f7c6cd3e9b23b04793b1dfffb7dd273a6fc0df33a3100e5306280ffe0ab7b4b23ac2a1d2cb87394b5b19d79164875789958e35a2539a9096218ec5679c507dc7fa256e1e513fe19a2be517786a90b9307d0ecb442dc28b1f848390327b67b7a0b4874575da358b61f5081dd34176b3ca174de245590551dfb975ac823109225cf329ff53a6bddf79b1bf0588aa96d0f010f599206ba5e88894e02ef7e3b7896f762e1e572e063011bda87c8a5ae1fa6e769d7dfe05e362539b38291786f66b0bbc2a333d2a769416da65116326280f906eea2c1200a9f07bb4293736041f23307cb590a8260784f79a0f5f5551460169c47fcdc149ed43ef145038e608452d821e2b280d9440f848d502f96d33c94bcd4e761f82967e9b33747a84c192434971f6bf0f493e7d7a8655e3e9096f63d11fd8a9b20230f2e68999adc64c3cf3be9ad39969dea7f5731e5fd6195b45e1f9d8c9ee8d7cb7949819845bf8b7d6525d782a35826db2781f099b924b088bfed97df31490020cbb2bc6c572c100567bd2830c2c5a3dd1856e00bbc77efb228fad47e1eac80579185a43426a0759f4986c880e1b4b5ca5f5f7b2279e2a6c7ddd87341ea83bfed9e5e8ca928ff74e682c876d1901037883ae182763b7543a2b6144fc8bf6bf789819c6a20ecea5a5deb2603977dab4c05ab47275ec0ac545ca5207a8519d15364fe42994d6a1276bc96a989a69b91fa89a78800d6e86df7abdfd9f8143950b7d3c66d2399b6d8fe1da0129858536573e553a9cc24fde3323feb27d9c0add252987166d66fdf1d935cdf6655707858fe7c37dae96da5e6d043dc7b3b7d54eef4124cd4631fe215a4d45e1188bb4fb1df63ec8eef2e9afa200de8876606cdbe822708198aae8285e71f66440aa253808986b5b0202ef469b79a8750e02912d126f4fcad0f987f444a19b9e1d209f1a4b32725116859626b5455f587ed749f75059498227818585c4ec48f962e3e56b8c35018a431d9d37452cae5a50da0bb99d9b00eb54a2218c18f81f7cf112f4827444c1b1010e9aa38ff0550c39274c0d0b1b4dfb3876d156c3188a7bb64713e0bee7550072f092020d49de498beba00cb7d9107faac4ba43a4bfca269e13795982b4751e806bfc972bace65c0fb183aa368dd3860c3120242655051f276eeb2b4928f968dbaa024499736a7db7ecd1b72c639339c9618a0289c2e5dab553b19873bbeb4556e656a75076646f04810abc9a0f2406b1c42bfffdda6a8aa2b7570c2cbb4e6a6e604aa226d73bc9db71cb2d54a8d874b2548b9d8852807272ac480cecb0e948d8f9f55ee8b12c355cef7af8d97a9c8934f63b7b838f1f5a77f04d4eaaffab80b3626f180f3237da2e09560335d3684d9c5b08a80e28f4fba0380ff0d0fad0aa96f58bea82543fa33a10a681d6fba07073dfdf772e75b4f5a4a437b05612b6abc28bfa0993510c340ccb81aa862135e06dd04ff2f244e002d81d151c2099597f7a1360c6f97be3ac0d63f6c77857ae07bcc01b1db96aa1c3962071465aac3344ac18c45b0253268b0cc32b2c994c5b31d0f7982b26cc7f52c851dbec54d6a06819c28f7570229c4af5d425ba0e73e4d373894b60e9e84a6db709807d3d0a56f82329a3a3567ef6715f128573f724f9aee64da2f86322d60603afb5a1cdc7a35e18a6969acb4545cbc2c8ea953a8ef03f16513a66bc5c5923a31c3db8a23c897adbb3af1484ec0c9133dcdd4108becba9b3f418742ab887c30680f486ed8244a0e9d17f8a8e35b50d6d77668889b711ede8a1a97aaf2cdc724e2d6e4f0c5e93f353adc5cee455a9fa0664f89da09ed019c8299db33ecea06ef95030310d67e638af340335c8017c3e5b3f24cc454f8c2aedc375f8b5228afd215fce0a8ea6c4173f75d60acfa6d3664b0ea14ccb949c0c9c7ce2fe02b443f77852d33c2128864f91e7ee625e75a14680e42f5faeb84c96f6a2da9d3657038c319c17abc70306eeecea8598114fedc62fffdd33fedfac57b431a12d921ad34527a27d1e1de5beb4925b7fb295de56b5863dc7ad531a6c654dd7737a8410f27b28a82739ce96d1e2bf22ed59c124a9d0d835f39c86f83815e197be3c169ebfa5b9d5cc49fa750c4e23a19ca3284dd5ee59f9ad19d74aa19e332875ff6b367292e3e04b9621496aed005d0f4aabc9c817f24a5fac4c3c66a2716681c1e4c7539775b02248963e992e9ff3e1d3c78d7958cf3b8104fff4a8689412110bc3b9d2e181444b9cdad1102a6aba7abe9a359c98b501002970db93b1fc5b597162c625e1b35eb119a376fdd0b450e11140881241c9437dddb5430a01d4729090d4e55f2f0b68fc4b714c3f6b066c9e328846e03c00597185df054e075daf6b70b56b581e92bfb6ef76a82eedb98321db927df84727687fb5b78fc4cc6d03aef0300796b6730735d92bb6cb617be5ec6b0c71663b45432f71abcaabd3da592801b46fa6c9b7b5cb479158b06ebb3e7116c17041d78c92143f0a3bca9c27439913985e5581938c1798a5b7dca0f829d40387ebfb078173c395a1a5589fd6757d1386a15ba5a068ff9fd317475d4c30d126218219e67242799517ba64ed68a10c1aba9d1fae9d999edff091aa2ed1dc19f95129365a322faae5fc3a1cbc4320b7311c3f403781eae68b9ac61e3e57c62abbec2c72165c6e7e13001e845290ed1d7be228794d034598b8f7ed1ffd2b4d6515820889c5248b33f7224954c09c407eaaa0468ba367ff87e481367ccd99201baf120069d4e25aeca812d3a7809fe5ad9477b7e259ea08b2a6ab7dbce961c4c6de93ad496fb4df3c732eeca2c5f0355c05c31a605a41c1eb3330973ffb06b3408738befe23417090522e4bba67e149c4603be0e3e8ee742e225df6c12c515bcf46d6c98311a1aa56645ceabfb3f8ac1d7675c6c1a790562795d1f07dcb97d793a1ecb6e524570be0d07c5f57b0fb527649c8f0b34d5aaee20a80c7ec181e683cc47df4ccd472fd6cc197bb234e69eb2f6a7cefceb989f68ef555f451b0bd8f4e662f9117b2c835d6870b46f914fafbb357ee7f79f3f3f6be091bd3bad0e18c27e9248053308a48391d0cc5370fb266caf62dfc2c39ad0bfbb9ed77280ca70d4790bce18b8071709ba50886e5cb42c0724a8638a48d2731adf03029009672a64bf4e9e930fb0e34284df44f58e1df85dfa7d8faf84ca96d887ebe5212f46537323700d5d10c929c0f50fb2b9c3f278c6360a2c7847aa148203584e940bdc72eb3ea88b2690e26b3be2771e124463760b2e5000977104ad07d2494b72cecd1db35ba7556e6e18a2b715bfe23e59288919ba183a52875061e030caac3aa919c0742732439a1903f571bdd312522ea93fea94336ed5072c099ce7e9211081d54eb32ef9d6927cfd06223818824f4d178d50b3adb44c8bdd62a1581152ff3679dc85a0a251a6bb5e4402da25c7dd58366ee38a62e8f6bba4ab605b100d2cb3c98fcfc250b6615a54c7923d3c00a49f2c21f99afd5b5b92ef8f73c5d2dbdf574dd3d65565d0e4714b0312c42064d30495866f3011e163c2d536eb50dfb9bc59ba8050e228cb8c3ccd1b1852231ebe7d838c4e3dc0f5ac1645acb7585dfdbe0a6ce6a813a694b1de7cf326c2ebf9b9f3ffea4105374317583fc29306733952f42c66e9653b8f110f0b44a8bf90145f59885e14a4374dde3576d8f133fcfad55fef2d7219573fc114ad45f68866387e2907ae7a002424d8e1a07771ac68d36db920af04679abfd3f3c83aa3addad662ecce2a12111f00fb1abd421d3d83982e384b4ae8a09adaee63fd043d5757e71159128ba5413e675828b92f27ef99d65e2334193a4142c49bddcabd046b2a8aa8fa8acb5428c1a92956f48e3ee1ba61b6d10140a0db14a980b3a73b78370cf55870de48885fd7103d9817a883977cb91e441adcf52473c21c44f33b557e1a34bb9dd1916de1f92d874d2403235a1eca15d548228081b54dfbd782bdf0328304e0691e7dd2888005271b58c792ffd2f663dd15d5f4d31f9f8a1405930088ca7f00a654dc8047e7abade2b90e84bdeb0e7afffad52057360df8609eb9925e10d54e51092a3f81d57ca804f2e9cb53cfa97f728b36667f9e76436d3154dbf69c21f438f91e85f791b4cc905bb3a3d7552885fd7235badfc8596710021b0372f796f6c0aca2fa02f3afad4feb89535429e8906e7579f01e9b8285f7d6399476509f5cb38277f4512512c8604d5cc8333d0f22bea92bfb46dcec47b459ea0bfe42664a9cf5db8a4133f97e4dd69893f38ecc87606ec05c27f10fc10fb9194d1f5dab6ca05b18fac59edc60659d011dcea47855d68f257a12ecc0f8ee1a5c230218aae5a08ee5a3d1cea668b670f20d40668ec220c03535e860a649cbe104a2567d7c1ea37b89cbe81af93b585bf749b637783e84c3d7bd78bfad672795a71667e4373cd04a58f40d391c9f5b389acc37aead6783280ab95da940ce66fcc1c84a16705b0f701e8cbce741f1f4f0dc5e6e5c12bf914fa60d7004d595b5c763054ea0622a1dc2efbcbdbb6bcc2401c866bdc983032ce6934b429ba169fbcd20baa5e1ac908199facd35f27e676336faf5aed332088302b9440b89a08634af3e3f7a877699d7fcbbbfc2acc1df60ba992e4792b16d46d042c600b4e4312243ab5d22b8dc1915fbfc0207fb45fd30f2b7269e4ea58108eb95c30c91b590e36dc20abc4e0d98b20c66e174cc21f1e5ea16cb25e7f781e288539f0f3650e6f0afa43aaeeadeac3741b971a06de050b2817f0b7ac100ca90655cb150a45fb3635052d69373edb4a7dbca5f12b106eef7f28b44d25b6d49808f4b86111affbfcfe6a00b4587ccaf26498ef7ff47b7bc4ed61b9b6f7beeda3042b52210e15fd11fc01b65cecb28819359d71b449e8069223580bdfc386a1f3fffecd7c4d85694837a133d99a03eaee2e0d681aac78dc863a42aef99acb523104531f8ab1dcf5c5acdb75768074c3f94f3ae2074f0f073ce72428bcf4323c93b099cec7441b74335be2d34f9a4e58eb78db8e0a5d8d1713ce00551f250efc3475a42980cf47f1e63a52e56b816c803d2924a345958c25e1c07f7a67cc4ce397a1486ff841795a9d6da40b4041dc71e45c08e46b9aa2b6dc4d7b818cab98561be82395dbe3273899d434cea1bf4fb01ececd545c23f2d1752a95eaafb70267a9eed83db52f3489fbb63f6d4e1cd2b0a4a834c362a1ea8a9d5bc2d44c4636275b3362634bfe40d9da3e6d1878619f1f482ed96e365867a70b563cd4294c9d4ba290e64112081e48fe98f22d06b459781e8fe15c4cc82ae9cb4a97fce458645fb5b3a4b421652e8cb1f185751b21ac3828ef1a2a42ce34be6027438ec3803d392d16627da060faa89496da975a9b6369ce8c65465bbee478fd6067f82f7dcf26e4afd65c0f3e8393a30e31993f239b07a2fdec190127c14ceafdbd973f0f0f050ecdfe1a98e0f1efdd88494ed935f3756229d17c9a7e8db871d3d2811d8854b29d6d365ac62d785fed89816c037b4a0e07939bccb23bbad03bab2098a216247122fd5f159a3858705f1f1a412506c740228018e7fab95f2ce12c47729cb97cba8d9311e4705ca9f3b2a2c8821ab24dfea9f2a4faeaf36d7012c6064cb89011dbebc85eefb2e35366857ff8fe4121c61ac3fb63aa9c2bf251134699f18b7bf6b3bd04904307d7b606dd3760b245ee749943ba7826752fbbb7ce984fde865c2c7355b6cbdf4b926212be0dc238988ae8a37b8d99a6ea60f6dafad7070d18451df627ff76797b14355183dedfae536b1c8564ba72f11066e23b187e5b23b3e223aa33c7dfabd849902f78d8391691b44af3abbaa2bf8fa01c8564c4111a38d73c7f1e7793b8d350c7ecb3915b0f2294d00822e62d52a6cf4151ff47ba9c718bf0a4476c5c3f4c9914aa835dbd86314488947d4d5e4f100b8cce14dfc5efbc9dc38cca1de9ea2dc5721e885df100014b91d0476e7b5d37b56cd5fc943aeff0fc8314749bbc1368d6cf121212a10e3cb98c69d95da8d86c6bd78fab54ca4afb3179a7cfa98d475ec245ff127002a7fe798e441b7c62d276d94a828b542df9925f46bccf061c5b3b0c50bcbbbf0ce217071d11b4e81aac3bd3d6fe8eb582757762985d6d060cad2ce95de97817054dcf99675d3b894c4c4699efac6dd2c666e898744139514fc188f0ad3b66973380463570ab02e74f1acdecfa2d818e477e1b2524cc997b9559b49d474fe1fc3785b84b32fa9efb4eb01eb1d551ce62d325c7f629e0ff6d2e3cecc810798aca9184dd16f04de0398edc73b9fbfc9ae8da41635b96e993c92c4c03507e7074faa4fb9a6f37273c70e4cf8b5de76a0b86871e9df0aba96c23867838087a71c12c5fe887648e3bdcc2649e110771460279d76910d38a6dedbacbfabf429b922ce6cbb16d4b2a4864f65d8d4884a29be5cfe979ed3781e2d0dea0e4d59522822da38bd5f3d94c698a1082d34003851e74893107b5c44e5d441c3290301aafddc3e9c5a0fe19d92232a6c313a2da197bee23fd741f41c930acbe471f74ec509c520579f45807afe8f39d4a9dc32be78d99cc647e3841cca66016f043567a3382c85c83fb7b1555783be8780f6a878d58ea0c21a29afdb93fe5001ac1adadb9aa590816189cc23a19d79c4a45191af0f94b2ba262d9374f4b469d446b3467eebf551a3b331b079e7c294786f32b3097bec48243fda9e2f06b6cffc8d2bdbd378e18f7d3018a955ff57ae84d9c39b123071c1eebff847ff55bf068fa36631b0e6ff2222e53fe40399b8caf512ca06074c86c77c9e904980815dcddc18218dd53fad583d45a9fad2d1b646ecef42ca1bf5a4d74e4b29878b02cdd9e023f4d8eab72b2ee39b20d6114ccad34f03337e50e64052ab7da77c17a8fd463712410f9d0db46143eb1dc267087cb1f139bbc92bd3c5e46d0923ab545a430a8d0f5bda38e6d0038ce24733bd0a55c748832ddcbdf6eb8ad0681a58e6f59e0ffadee9f42afe02afcb9103bc7b4d3972436f3f5ea28818c4d31469820ef23069b8360018b57098cc4917f4173ef3e738030da15c01397c324e7e21f22606e405eebeae9877dce1ac6a47a2dd2d7e62f7a4fef6d746e9b707605cb256a0df593ad61a71fac4093e93ebf401859e165162fa4f451ae869f78bab2e6adad396d71a0285f8cfdec8e1907361164edda7266f13fef2c71dc130fb601529342314af4390abf5b6e31263b0505074053f2ee647abfed9494c6f21ad74d8d999092f316193f4320a8b51bd2b1dcf5510b70ef4765cdecb5407ed76a7aa3f0e9ae227ef71c99bcf4422fb843156598d5553a3ebee638a4373f9dd0edcd28e003710c57c30dc31dcb7e2a939d08ad8f88d179f57f46b9ea78c863bd475271a1ef9c5dc8419d5883bc4162021c914a5e72ee9e45f4bdb731ff61b349309f478ff40056012f4292") == RecOpened.Got { kind: RecordKind.ApplicationData }
+}
+
+test "a key that has sealed nothing is not spent" {
+    let s: Vec<u8> = hex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc")
+    let half = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, s.view_of())
+    assert half.seq() == 0
+    assert !half.is_spent()
+    half.wipe()
+}
+
+test "a record whose header length is not its body is refused before the AEAD (RFC 8446 §5.1)" {
+    // A valid record whose header claims one byte fewer than it carries: the body is intact, so
+    // only the length disagrees, and the AEAD never runs.
+    assert rec_open_after(CipherSuite.ChaCha20Poly1305Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", ["1703030016a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f"], "1703030015a90008df7ef3727bb5ec48498eb43083c6f07cf8e98f") == RecOpened.Broken { rule: Rule.BadRecord }
+}
+
+test "HalfConn.open wipes stripped inner content-type byte past plain.len" {
+    let secret: Vec<u8> = hex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc")
+    let tx_h = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, secret.view_of())
+    let rx_h = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, secret.view_of())
+    let wire = std.bytes.Bytes.new()
+    let msg: [u8] = "hi"
+    tx_h.seal(RecordKind.ApplicationData, msg, mut wire)
+    let plain = std.bytes.Bytes.with_capacity(16)
+    tx_h.wipe()
+    let kind: RecordKind = try { rx_h.open(wire.view_of(), mut plain)? } catch { err => { rx_h.wipe(); fail err } }
+    rx_h.wipe()
+    assert kind is RecordKind.ApplicationData && plain.len() == 2 && plain.byte(0) == 104u8 && plain.byte(1) == 105u8
+}
+
+
+test "HalfConn.open strips zero padding accurately across 8-byte word and tail boundaries" {
+    provide { Arena } {
+        let secret: Vec<u8> = hex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc")
+        let key_s: [u8] = std.slice.new<u8>(32, 0u8)
+        hkdf_expand_label(HashAlg.Sha256, secret.view_of(), "key", "", mut key_s)
+        let iv_s: [u8] = std.slice.new<u8>(12, 0u8)
+        hkdf_expand_label(HashAlg.Sha256, secret.view_of(), "iv", "", mut iv_s)
+        let key_arr: [u8; 32] = array32(key_s)
+        let iv_arr: [u8; 12] = array12(iv_s)
+        let rx_h = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, secret.view_of())
+        let seq: u64 = 0
+        for plen: u64 in 0..19 {
+            for pad: u64 in 0..11 {
+                let inner_len: u64 = plen + 1 + pad
+                let inner: [u8] = std.slice.new<u8>(inner_len, 0u8)
+                for i in 0..plen { inner[i] = ((i * 29 + 1) & 0xff).to_u8() }
+                inner[plen] = RecordKind.ApplicationData.code()
+                let hdr: [u8] = std.slice.new<u8>(RECORD_HEADER_LEN, 0u8)
+                hdr[0] = RecordKind.ApplicationData.code(); hdr[1] = 0x03; hdr[2] = 0x03
+                put_be16(mut hdr, 3, (inner_len + AEAD_TAG_LEN).to_u16())
+                let nonce: [u8; 12] = iv_arr
+                for i: u64 in 0..8 { nonce[4 + i] = nonce[4 + i] ^ ((seq >> (56 - 8 * i)) & 0xff).to_u8() }
+                let wire = std.bytes.Bytes.with_capacity(RECORD_HEADER_LEN + inner_len + AEAD_TAG_LEN)
+                wire.push_bytes(hdr)
+                try { std.crypto.chacha20_poly1305_seal(key_arr, nonce, hdr, inner, mut wire)? } catch { err => { rx_h.wipe(); fail err } }
+                seq = seq + 1
+                let plain = std.bytes.Bytes.new()
+                let kind: RecordKind = try { rx_h.open(wire.view_of(), mut plain)? } catch { err => { rx_h.wipe(); fail err } }
+                assert kind is RecordKind.ApplicationData && plain.len() == plen
+                for i in 0..plen { assert plain.byte(i) == inner[i] }
+            }
+        }
+        // All-zero inner plaintext spanning multiple 8-byte words + tail must fail BadRecord.
+        let zeros: [u8] = std.slice.new<u8>(27, 0u8)
+        let hdr: [u8] = std.slice.new<u8>(RECORD_HEADER_LEN, 0u8)
+        hdr[0] = RecordKind.ApplicationData.code(); hdr[1] = 0x03; hdr[2] = 0x03
+        put_be16(mut hdr, 3, (zeros.len + AEAD_TAG_LEN).to_u16())
+        let nonce: [u8; 12] = iv_arr
+        for i: u64 in 0..8 { nonce[4 + i] = nonce[4 + i] ^ ((seq >> (56 - 8 * i)) & 0xff).to_u8() }
+        let bad_wire = std.bytes.Bytes.new()
+        bad_wire.push_bytes(hdr)
+        try { std.crypto.chacha20_poly1305_seal(key_arr, nonce, hdr, zeros, mut bad_wire)? } catch { err => { rx_h.wipe(); fail err } }
+        let plain = std.bytes.Bytes.new()
+        let refused: bool = try { let _ = rx_h.open(bad_wire.view_of(), mut plain)?; false } catch { RuleBroken { rule } => rule is Rule.BadRecord }
+        rx_h.wipe()
+        assert refused && plain.len() == 0
+    }
+}
+
+
+test "record layer rejects zero-length handshake/alert/ccs, oversized plain/cipher, and seq overflow" {
+    // Zero-length non-application_data records are refused immediately by record_frame (§5.1).
+    for ty in [0x14u8, 0x15u8, 0x16u8] {
+        let hdr: [u8; 5] = [ty, 0x03, 0x03, 0x00, 0x00]
+        let bad: bool = try { let _ = record_frame(hdr)?; false } catch { RuleBroken { rule } => rule is Rule.BadRecord }
+        assert bad
+        // 16384 (0x4000) is the max plaintext record; 16385 (0x4001) is RecordOverflow.
+        let ok_hdr: [u8; 5] = [ty, 0x03, 0x03, 0x40, 0x00]
+        assert record_frame(ok_hdr)? is Frame.Partial
+        let over_hdr: [u8; 5] = [ty, 0x03, 0x03, 0x40, 0x01]
+        let over: bool = try { let _ = record_frame(over_hdr)?; false } catch { RuleBroken { rule } => rule is Rule.RecordOverflow }
+        assert over
+    }
+    // Application data allows up to 16640 (0x4100); 16641 (0x4101) is RecordOverflow.
+    let app_ok: [u8; 5] = [0x17u8, 0x03, 0x03, 0x41, 0x00]
+    assert record_frame(app_ok)? is Frame.Partial
+    let app_over: [u8; 5] = [0x17u8, 0x03, 0x03, 0x41, 0x01]
+    let app_bad: bool = try { let _ = record_frame(app_over)?; false } catch { RuleBroken { rule } => rule is Rule.RecordOverflow }
+    assert app_bad
+
+    // Retired / u64.MAX HalfConn has zeroed key+iv and rejects open with SeqOverflow.
+    let secret: Vec<u8> = hex("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff")
+    let h: HalfConn = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, secret.view_of())
+    let wire = std.bytes.Bytes.new()
+    h.seal(RecordKind.ApplicationData, "hi", mut wire)
+    h.retire()
+    assert h.seq() == std.u64.MAX
+    for i: u64 in 0..32 { assert h.key.key[i] == 0u8 }
+    for i: u64 in 0..12 { assert h.iv[i] == 0u8 }
+    let out = std.bytes.Bytes.new()
+    let seq_over: bool = try { let _ = h.open(wire.view_of(), mut out)?; false } catch { RuleBroken { rule } => rule is Rule.SeqOverflow }
+    tls.internal.disarm_half_conn(move h)
+    assert seq_over && out.len() == 0
+
+    // Empty inner Handshake and Alert records are refused as BadRecord; empty ApplicationData is valid.
+    let tx_h: HalfConn = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, secret.view_of())
+    let rx_h: HalfConn = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, secret.view_of())
+    let empty_hs = std.bytes.Bytes.new()
+    rec_seal_raw(mut tx_h, RecordKind.Handshake, "", mut empty_hs)
+    let hs_bad: bool = try { let _ = rx_h.open(empty_hs.view_of(), mut out)?; false } catch { RuleBroken { rule } => rule is Rule.BadRecord }
+    assert hs_bad && rx_h.seq() == 0
+    let tx_h2: HalfConn = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, secret.view_of())
+    let empty_app = std.bytes.Bytes.new()
+    tx_h2.seal(RecordKind.ApplicationData, "", mut empty_app)
+    let app_kind: bool = try { rx_h.open(empty_app.view_of(), mut out)? is RecordKind.ApplicationData } catch { err => { tx_h.wipe(); tx_h2.wipe(); rx_h.wipe(); fail err } }
+    assert app_kind && out.len() == 0
+    tx_h.wipe()
+    tx_h2.wipe()
+    rx_h.wipe()
+}
+
+test "record layer enforces RECORD_READ_LIMIT before decryption and resets on rekey (RFC 8446 §5.5)" {
+    let secret: [u8; 48] = [0x42; 48]
+    let next_secret: [u8; 48] = [0x99; 48]
+    for suite in SUITES {
+        let n: u64 = suite.hash().len()
+        let reader: HalfConn = HalfConn.from_secret(suite, secret[0..n])
+        let writer: HalfConn = HalfConn.from_secret(suite, secret[0..n])
+        reader.seq = RECORD_READ_LIMIT - 1
+        writer.seq = RECORD_READ_LIMIT - 1
+        assert reader.is_spent()
+        let out = std.bytes.Bytes.new()
+        let last_ok = std.bytes.Bytes.new()
+        writer.seal(RecordKind.ApplicationData, "hi", mut last_ok)
+        let ok_last: bool = try {
+            reader.open(last_ok.view_of(), mut out)? is RecordKind.ApplicationData
+        } catch {
+            RuleBroken { .. } => false
+        }
+        assert ok_last && reader.seq() == RECORD_READ_LIMIT && holds_hex(out, "6869")
+        let at_limit = std.bytes.Bytes.new()
+        writer.seal(RecordKind.ApplicationData, "no", mut at_limit)
+        let over_valid: bool = try {
+            let _ = reader.open(at_limit.view_of(), mut out)?
+            false
+        } catch {
+            RuleBroken { rule } => rule is Rule.SeqOverflow
+        }
+        assert over_valid && reader.seq() == RECORD_READ_LIMIT && holds_hex(out, "6869")
+        // A tampered record at the limit still reports SeqOverflow, proving open stops before AEAD.
+        at_limit.set(at_limit.len() - 1, at_limit.byte(at_limit.len() - 1) ^ 1u8)
+        let over_bad: bool = try {
+            let _ = reader.open(at_limit.view_of(), mut out)?
+            false
+        } catch {
+            RuleBroken { rule } => rule is Rule.SeqOverflow
+        }
+        assert over_bad && reader.seq() == RECORD_READ_LIMIT && holds_hex(out, "6869")
+        reader.rekey(suite, next_secret[0..n])
+        writer.rekey(suite, next_secret[0..n])
+        assert reader.seq() == 0 && !reader.is_spent()
+        let fresh = std.bytes.Bytes.new()
+        writer.seal(RecordKind.ApplicationData, "ok", mut fresh)
+        let ok_fresh: bool = try {
+            reader.open(fresh.view_of(), mut out)? is RecordKind.ApplicationData
+        } catch {
+            RuleBroken { .. } => false
+        }
+        reader.wipe()
+        writer.wipe()
+        assert ok_fresh && holds_hex(out, "68696f6b")
+    }
+}
+
+/// `mark` bytes of 0xaa, then `len` zeros with 0x01 at 0 when `early` and 0x17 at `hit`.
+priv fn rln_buf(mark: u64, len: u64, hit: u64, early: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(mark + len)
+    for _ in 0..mark { b.push_byte(0xaa) }
+    for i in 0..len {
+        let v: u8 = if i == hit { 0x17 } else if early && i == 0 { 0x01 } else { 0 }
+        b.push_byte(v)
+    }
+    b
+}
+
+test "rec_last_nonzero finds the last nonzero byte in every word lane and the tail" {
+    let none: u64 = 0xffffffffffffffffu64
+    let marks: [u64; 4] = [0, 1, 7, 8]
+    for mi: u64 in 0..4 {
+        let mark: u64 = marks[mi]
+        for len: u64 in 0..27 {
+            let zeros = rln_buf(mark, len, none, false)
+            assert (rec_last_nonzero(zeros, mark, mark + len) ?? none) == none
+            for hit in 0..len {
+                let one = rln_buf(mark, len, hit, false)
+                assert (rec_last_nonzero(one, mark, mark + len) ?? none) == mark + hit
+                let two = rln_buf(mark, len, hit, true)
+                assert (rec_last_nonzero(two, mark, mark + len) ?? none) == mark + hit
+            }
+        }
+    }
+}
+
+test "rec_last_nonzero matches across 16/32/64-byte SIMD and overlapping tail boundaries" {
+    let none: u64 = 0xffffffffffffffffu64
+    for mark in [0u64, 3] {
+        for len in [31u64, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 96, 112, 113, 127, 128, 129, 255] {
+            let zeros = rln_buf(mark, len, none, false)
+            assert (rec_last_nonzero(zeros, mark, mark + len) ?? none) == none
+            for hit in 0..len {
+                let one = rln_buf(mark, len, hit, false)
+                assert (rec_last_nonzero(one, mark, mark + len) ?? none) == mark + hit
+                let two = rln_buf(mark, len, hit, true)
+                assert (rec_last_nonzero(two, mark, mark + len) ?? none) == mark + hit
+            }
+        }
+    }
+}
+
+/// Seals one protected record directly via `aead_seal_spans` without `HalfConn.seal`'s inner-type
+/// or non-empty preconditions, so tests can verify `HalfConn.open` refuses forbidden inner records.
+priv fn rec_seal_raw(mut h: HalfConn, kind: RecordKind, content: [u8], mut out: std.bytes.Bytes) {
+    let rec_body: u64 = content.len + 1 + AEAD_TAG_LEN
+    let header: [u8; 5] = [
+        RecordKind.ApplicationData.code(),
+        0x03,
+        0x03,
+        (rec_body >> 8).to_u8(),
+        (rec_body & 0xff).to_u8(),
+    ]
+    let inner_type: [u8; 1] = [kind.code()]
+    out.push_bytes(header)
+    let nonce: [u8; 12] = h.nonce()
+    aead_seal_spans(h.key, nonce, header, content, "", inner_type, mut out)
+    zeroize_bytes(mut nonce)
+    h.seq = h.seq + 1
+}
+
+test "rec_seal_allowed and HalfConn seal paths enforce RFC 8446 §5/§5.4 inner record rules" {
+    // pkg/tls declares no .Ffi, so TrapChild cannot fork here; ChangeCipherSpec and
+    // empty Handshake/Alert are enforced at runtime by `requires` via `rec_seal_allowed` on
+    // `HalfConn.seal`, `half_seal_pair_direct`, and `half_seal_pair_aes`.
+    assert !rec_seal_allowed(RecordKind.ChangeCipherSpec, false)
+    assert !rec_seal_allowed(RecordKind.ChangeCipherSpec, true)
+    assert !rec_seal_allowed(RecordKind.Handshake, false)
+    assert rec_seal_allowed(RecordKind.Handshake, true)
+    assert !rec_seal_allowed(RecordKind.Alert, false)
+    assert rec_seal_allowed(RecordKind.Alert, true)
+    assert rec_seal_allowed(RecordKind.ApplicationData, false)
+    assert rec_seal_allowed(RecordKind.ApplicationData, true)
+
+    let secret: [u8; 32] = [0x33; 32]
+    // Empty ApplicationData remains valid on all three paths, and one non-empty span suffices.
+    let direct: HalfConn = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, secret)
+    let out = std.bytes.Bytes.new()
+    direct.seal(RecordKind.ApplicationData, "", mut out)
+    half_seal_pair_direct(mut direct, RecordKind.ApplicationData, "", "", mut out)
+    half_seal_pair_direct(mut direct, RecordKind.Handshake, "", "x", mut out)
+    half_seal_pair_direct(mut direct, RecordKind.Alert, "x", "", mut out)
+    assert direct.seq() == 4
+    direct.wipe()
+
+    let aes: HalfConn = HalfConn.from_secret(CipherSuite.Aes128GcmSha256, secret)
+    let hoist = std.crypto.AesGcmHoisted.new()
+    half_prepare_aes(aes, mut hoist, 1)
+    half_seal_pair_aes(mut aes, hoist, RecordKind.ApplicationData, "", "", mut out)
+    half_seal_pair_aes(mut aes, hoist, RecordKind.Handshake, "", "x", mut out)
+    half_seal_pair_aes(mut aes, hoist, RecordKind.Alert, "x", "", mut out)
+    assert aes.seq() == 3
+    hoist.zeroize()
+    aes.wipe()
+
+    // Raw-sealed forbidden records remain refused by HalfConn.open with BadRecord.
+    for kind in [RecordKind.ChangeCipherSpec, RecordKind.Handshake, RecordKind.Alert] {
+        let tx_h: HalfConn = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, secret)
+        let rx_h: HalfConn = HalfConn.from_secret(CipherSuite.ChaCha20Poly1305Sha256, secret)
+        let bad = std.bytes.Bytes.new()
+        let payload: [u8] = if kind is RecordKind.ChangeCipherSpec { "\x01" } else { "" }
+        rec_seal_raw(mut tx_h, kind, payload, mut bad)
+        let plain = std.bytes.Bytes.new()
+        let refused: bool = try { let _ = rx_h.open(bad.view_of(), mut plain)?; false } catch { RuleBroken { rule } => rule is Rule.BadRecord }
+        assert refused && rx_h.seq() == 0 && plain.len() == 0
+        tx_h.wipe()
+        rx_h.wipe()
+    }
+}

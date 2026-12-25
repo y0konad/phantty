@@ -1,0 +1,558 @@
+/// `http.response_service` over whole requests as bytes: what it writes, and whether it says the connection
+/// closes. No socket and no layer: the request is text pushed into a `Bytes`.
+namespace http
+
+/// An app with two routes that counts the requests it answered.
+@derive(Copy)
+pub struct Greeter {
+    hits: u64,
+}
+
+priv service GreeterCtrl {
+    fn hits() -> u64;
+}
+
+priv layer GreeterLayer: App, GreeterCtrl {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/", 0u32)?
+        b.add(Method.Post, "/echo", 1u32)?
+    }
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        let _ = count.fetch_add(1, std.sync.Ordering.AcqRel)
+        Response.text(200, move "hello\n")
+    }
+    fn hits() -> u64 { std.sync.Atomic.load(count, std.sync.Ordering.Acquire) }
+}
+
+/// What `answer` wrote for one request, and whether it said the connection closes.
+pub struct Wrote {
+    text: str,
+    close: bool,
+}
+
+priv fn bytes_text(b: std.bytes.Bytes) -> str {
+    std.bytes.to_str(b.view_of()) ?? ""
+}
+
+/// `answer`'s response to `raw`, one whole request, from `greeter_routes`.
+priv fn answer_to(raw: str, mut app: Greeter) -> Wrote {
+    let rx = std.bytes.Bytes.with_capacity(raw.len)
+    rx.push_str(raw)
+    let tx = std.bytes.Bytes.with_capacity(256)
+    let close: bool = provide { Arena, GreeterLayer } {
+        let scan: u64 = 0
+        let date: [u8] = std.slice.new(0, 0)
+        let router: Router = must_compile_app()
+        let parsed: Parsed = next_request(rx.view_of(), mut scan, 1024)
+        let c: bool = match parsed {
+            Parsed.Whole { req } => {
+                let app_req: Request = Request.from_wire(req, move rx)
+                response_service(router, mut app_req, date, mut tx)
+            },
+            _ => true,
+        }
+        app.hits = app.hits + GreeterCtrl.hits()
+        c
+    }
+    Wrote { text: bytes_text(tx), close }
+}
+
+test "a 404 on a kept connection keeps it and does not say close" {
+    let app = Greeter { hits: 0 }
+    let w = answer_to("GET /nowhere HTTP/1.1\r\nHost: x\r\n\r\n", mut app)
+    assert w.text.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert !w.text.contains("Connection: close")
+    assert !w.close
+    assert app.hits == 0
+}
+
+test "a 405 names the Allow list, keeps the connection and does not say close" {
+    let app = Greeter { hits: 0 }
+    let w = answer_to("DELETE / HTTP/1.1\r\nHost: x\r\n\r\n", mut app)
+    assert w.text.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+    assert w.text.contains("Allow: GET, HEAD\r\n")
+    assert !w.text.contains("Connection: close")
+    assert !w.close
+}
+
+test "a request that asks to close is told close once, whatever its status" {
+    let app = Greeter { hits: 0 }
+    let hit = answer_to("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", mut app)
+    let miss = answer_to("GET /nowhere HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", mut app)
+    let old = answer_to("GET / HTTP/1.0\r\n\r\n", mut app)
+    assert hit.close && hit.text.split("Connection: close\r\n").len() == 2
+    assert miss.close && miss.text.split("Connection: close\r\n").len() == 2
+    assert old.close && old.text.split("Connection: close\r\n").len() == 2
+}
+
+test "HEAD on a GET route gets the GET's headers and no body" {
+    let app = Greeter { hits: 0 }
+    let get = answer_to("GET / HTTP/1.1\r\nHost: x\r\n\r\n", mut app)
+    let head = answer_to("HEAD / HTTP/1.1\r\nHost: x\r\n\r\n", mut app)
+    assert get.text == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nhello\n"
+    assert head.text == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\n"
+    assert !head.close
+    assert app.hits == 2
+}
+
+test "HEAD on a path with no route gets the 404's headers and no body" {
+    let app = Greeter { hits: 0 }
+    let head = answer_to("HEAD /nowhere HTTP/1.1\r\nHost: x\r\n\r\n", mut app)
+    assert head.text == "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\n"
+}
+
+test "HEAD takes a GET route unless the path has a HEAD route of its own" {
+    let hit = Hit { index: 9, params: Vec.new(), query: "" }
+    assert resolve([post_route("/a"), get_route("/a")], Method.Head, "/a", "", mut hit) == Found.Some { index: 1 }
+    assert resolve([get_route("/a"), route(Method.Head, "/a")], Method.Head, "/a", "", mut hit) == Found.Some { index: 1 }
+    assert resolve([post_route("/a")], Method.Head, "/a", "", mut hit) == Found.WrongMethod { allow: "POST" }
+    assert resolve([get_route("/a")], Method.Post, "/a", "", mut hit) == Found.WrongMethod { allow: "GET" }
+}
+
+test "an error's body is its reason phrase and a newline, whoever answers it" {
+    let app = Greeter { hits: 0 }
+    assert answer_to("GET /nowhere HTTP/1.1\r\nHost: x\r\n\r\n", mut app).text.ends_with("\r\n\r\nNot Found\n")
+    assert answer_to("DELETE / HTTP/1.1\r\nHost: x\r\n\r\n", mut app).text.ends_with("\r\n\r\nMethod Not Allowed\n")
+    assert Response.status(404).body == Body.Text("Not Found\n") && Response.status(405).body == Body.Text("Method Not Allowed\n") && Response.status(400).body == Body.Text("Bad Request\n")
+    let no_param = Hit { index: 0, params: Vec.new(), query: "" }
+    assert (try { path_u64(no_param, "id")?; Body.Empty } catch { Answered { answer } => answer.body.clone() }) == Response.status(404).body
+    let not_a_number = Hit { index: 0, params: [Param { name: "id", value: "seven" }], query: "" }
+    assert (try { path_u64(not_a_number, "id")?; Body.Empty } catch { Answered { answer } => answer.body.clone() }) == Response.status(404).body
+    let bad_escape = Hit { index: 0, params: [Param { name: "id", value: "%zz" }], query: "" }
+    assert (try { Body.Text(path_str(bad_escape, "id")?) } catch { Answered { answer } => answer.body.clone() }) == Response.status(400).body
+}
+
+/// `hit`'s path value `name`, or the status it fails with as text.
+priv fn captured_path_value(hit: Hit, name: str) -> str {
+    try { path_str(hit, name)? } catch { Answered { answer } => "${answer.status}" }
+}
+
+/// `hit`'s query value `name`, or the status it fails with as text.
+priv fn query_value(hit: Hit, name: str) -> str {
+    try { query_str(hit, name)? } catch { Answered { answer } => "${answer.status}" }
+}
+
+test "a path value is decoded as a path segment: a plus stays a plus" {
+    let hit = Hit { index: 0, params: [Param { name: "x", value: "a+b" }, Param { name: "y", value: "a%20b%2Bc" }, Param { name: "z", value: "%zz" }], query: "" }
+    assert captured_path_value(hit, "x") == "a+b"
+    assert captured_path_value(hit, "y") == "a b+c"
+    assert captured_path_value(hit, "z") == "400"
+    assert captured_path_value(hit, "w") == "404"
+}
+
+test "a query value is found by its decoded key, as std.url finds it" {
+    let hit = Hit { index: 0, params: Vec.new(), query: "a%20b=1&c+d=2&e=x+y%21&e=again&bad=%zz" }
+    assert query_value(hit, "a b") == "1"
+    assert query_value(hit, "c d") == "2"
+    assert query_value(hit, "e") == "x y!"
+    assert query_value(hit, "missing") == "400"
+    assert query_value(Hit { index: 0, params: Vec.new(), query: "e=1" }, "missing") == "400"
+    assert (std.url.query_param("a%20b=1", "a b") ?? "") == query_value(hit, "a b")
+}
+
+test "write_response matches begin_body_sized/end_response across Content-Length digit widths and HeadOnly" {
+    let date: [u8; 37] = http.date_header(std.time.Timestamp { ns: 1793661304000000000 })
+    for n in [0u64, 1, 9, 10, 13, 24, 99, 100, 999, 1000, 9999, 10000, 99999, 100000] {
+        let payload: str = std.text.repeat("a", n)
+        let got = std.bytes.Bytes.new()
+        write_response(mut got, Response { status: 200, content_type: "text/plain; charset=utf-8", headers: "", body: Body.Text(payload.clone()) }, date, false, BodyMode.Full)
+
+        let want = std.bytes.Bytes.new()
+        let rw: http.ResponseWriter = http.begin_response(mut want, 200, date)
+        assert http.push_header(mut want, rw, "Content-Type", "text/plain; charset=utf-8")
+        let rb: http.ResponseBody = http.begin_body_sized(mut want, move rw, n)
+        want.push_str(payload)
+        http.end_response(mut want, move rb)
+        assert std.bytes.eq(got.view_of(), want.view_of())
+        let cl_line: str = "Content-Length: ${n}\r\n\r\n"
+        assert bytes_text(got).contains(cl_line)
+
+        let head = std.bytes.Bytes.new()
+        write_response(mut head, Response { status: 200, content_type: "text/plain; charset=utf-8", headers: "", body: Body.Text(std.text.repeat("b", n)) }, date, false, BodyMode.HeadOnly)
+        assert got.len() == head.len() + n
+        assert std.bytes.eq(got.view_of()[0..head.len()], head.view_of())
+    }
+}
+
+test "write_response emits current and changing Date seconds and drops malformed Date values" {
+    let cache: http.DateCache = http.DateCache.new()
+    let d1: [u8; 37] = cache.header(std.time.Timestamp { ns: 1793661304100000000 })
+    let d1_same: [u8; 37] = cache.header(std.time.Timestamp { ns: 1793661304900000000 })
+    let d2: [u8; 37] = cache.header(std.time.Timestamp { ns: 1793661305000000000 })
+
+    let tx1 = std.bytes.Bytes.new()
+    write_response(mut tx1, Response.text(200, move "one"), d1, false, BodyMode.Full)
+    let tx1b = std.bytes.Bytes.new()
+    write_response(mut tx1b, Response.text(200, move "one"), d1_same, false, BodyMode.Full)
+    let tx2 = std.bytes.Bytes.new()
+    write_response(mut tx2, Response.text(200, move "two"), d2, false, BodyMode.Full)
+    assert std.bytes.eq(tx1.view_of(), tx1b.view_of())
+    assert bytes_text(tx1).contains("Date: Mon, 02 Nov 2026 23:15:04 GMT\r\n")
+    assert bytes_text(tx2).contains("Date: Mon, 02 Nov 2026 23:15:05 GMT\r\n")
+    assert !bytes_text(tx2).contains("23:15:04")
+
+    for bad in [
+        "",
+        "Date:",
+        "Date\r\n",
+        "Xate: Mon, 02 Nov 2026 23:15:04 GMT\r\n",
+        "Date: bad\r\nX-Injected: yes\r\n",
+        "Date: bad\nline\r\n",
+        "Date: bad\rline\r\n",
+        "Date: bad\0nul\r\n",
+        "Date: Mon, 02 Nov 2026 23:15:04 GMT",
+    ] {
+        let tx = std.bytes.Bytes.new()
+        write_response(mut tx, Response.text(200, move "ok"), bad, false, BodyMode.Full)
+        let out: str = bytes_text(tx)
+        assert !out.contains("Date:") && !out.contains("X-Injected") && !out.contains("Xate:")
+    }
+}
+
+test "write_response filters forbidden/malformed headers and enforces 1xx/204/205/304 rules" {
+    let raw_headers: str = "X-Request-Id: req-9\r\nContent-Length: 999\r\ncOnTeNt-LeNgTh: 0\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nTrailer: X-Sum\r\nUpgrade: h2c\r\nBad Name: 1\r\n:empty\r\nNoColon\r\n\r\nX-Bad: 1\nEvil: 2\r\nX-Empty:\r\nAllow: GET\r\n"
+    let tx = std.bytes.Bytes.new()
+    write_response(mut tx, Response { status: 200, content_type: "text/plain; charset=utf-8", headers: raw_headers, body: Body.Text("req-9") }, b"", true, BodyMode.Full)
+    let out: str = bytes_text(tx)
+    assert out == "HTTP/1.1 200 OK\r\nX-Request-Id: req-9\r\nX-Empty:\r\nAllow: GET\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 5\r\n\r\nreq-9"
+
+    let long_hdr: Response = Response.text(200, move "hi")
+    long_hdr = long_hdr.with_header("X-Request-Id", "req-1234567890abcdef")
+    let ltx = std.bytes.Bytes.new()
+    write_response(mut ltx, move long_hdr, b"", false, BodyMode.Full)
+    assert bytes_text(ltx).contains("X-Request-Id: req-1234567890abcdef\r\n")
+
+    for mode in [BodyMode.Full, BodyMode.HeadOnly] {
+        for code in [100u16, 101, 103, 204, 304] {
+            let btx = std.bytes.Bytes.new()
+            write_response(mut btx, Response { status: code, content_type: "text/plain", headers: "", body: Body.Text("secret") }, b"", false, mode)
+            let bout: str = bytes_text(btx)
+            assert bout.ends_with("\r\n\r\n") && !bout.contains("Content-Length") && !bout.contains("secret")
+        }
+        let rtx = std.bytes.Bytes.new()
+        write_response(mut rtx, Response { status: 205, content_type: "text/plain", headers: "", body: Body.Text("secret") }, b"", false, mode)
+        assert bytes_text(rtx) == "HTTP/1.1 205 Reset Content\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n"
+    }
+
+    for bad_code in [0u16, 99, 600, 1204] {
+        let ctx = std.bytes.Bytes.new()
+        write_response(mut ctx, Response { status: bad_code, content_type: "application/json", headers: "", body: Body.Text("{}") }, b"", false, BodyMode.Full)
+        assert bytes_text(ctx).starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+        assert bytes_text(ctx).contains("Content-Type: application/json\r\n")
+        assert bytes_text(ctx).ends_with("Content-Length: 2\r\n\r\n{}")
+    }
+
+    let custom_tx = std.bytes.Bytes.new()
+    write_response(mut custom_tx, Response { status: 200, content_type: "text/csv; header=present", headers: "", body: Body.Text("a") }, b"", false, BodyMode.Full)
+    assert bytes_text(custom_tx).contains("Content-Type: text/csv; header=present\r\n")
+
+    // Generic begin_body_sized / end_response emits exact-width Content-Length and still handles
+    // callers whose final body grows past (or shrinks below) the hinted digit width.
+    let gen = std.bytes.Bytes.new()
+    let grw: http.ResponseWriter = http.begin_response(mut gen, 200, b"")
+    let grb: http.ResponseBody = http.begin_body_sized(mut gen, move grw, 3)
+    gen.push_str("xyz")
+    http.end_response(mut gen, move grb)
+    assert bytes_text(gen) == "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz"
+
+    let zero = std.bytes.Bytes.new()
+    let zrw: http.ResponseWriter = http.begin_response(mut zero, 200, b"")
+    let zrb: http.ResponseBody = http.begin_body_sized(mut zero, move zrw, 0)
+    http.end_response(mut zero, move zrb)
+    assert bytes_text(zero) == "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+
+    let grow = std.bytes.Bytes.new()
+    let urw: http.ResponseWriter = http.begin_response(mut grow, 200, b"")
+    let urb: http.ResponseBody = http.begin_body_sized(mut grow, move urw, 3)
+    grow.push_str("012345678901")
+    http.end_response(mut grow, move urb)
+    assert bytes_text(grow) == "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n012345678901"
+
+    let shrink = std.bytes.Bytes.new()
+    let srw: http.ResponseWriter = http.begin_response(mut shrink, 200, b"")
+    let srb: http.ResponseBody = http.begin_body_sized(mut shrink, move srw, 100)
+    shrink.push_str("hi")
+    http.end_response(mut shrink, move srb)
+    assert bytes_text(shrink) == "HTTP/1.1 200 OK\r\nContent-Length:   2\r\n\r\nhi"
+}
+
+test "begin_body and begin_chunks strip multiple pre-existing framing headers" {
+    let tx1 = std.bytes.Bytes.new()
+    let r1 = http.begin_response(mut tx1, 200, b"")
+    tx1.push_str("X-Keep: yes\r\nContent-Length: 99\r\ntransfer-encoding: chunked\r\nCONTENT-LENGTH: 1\r\n")
+    let b1 = http.begin_body(mut tx1, move r1)
+    tx1.push_str("hi")
+    http.end_response(mut tx1, move b1)
+    assert bytes_text(tx1) == "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nContent-Length:      2\r\n\r\nhi"
+
+    let tx2 = std.bytes.Bytes.new()
+    let r2 = http.begin_response(mut tx2, 200, b"")
+    tx2.push_str("Content-Length: 5\r\nX-Keep: still\r\nContent-Length: 9\r\nTransfer-Encoding: gzip\r\n")
+    let w2 = http.begin_chunks(mut tx2, move r2)
+    http.write_chunk(mut tx2, w2, b"ok")
+    assert http.finish_chunks(mut tx2, move w2, "")
+    assert bytes_text(tx2) == "HTTP/1.1 200 OK\r\nX-Keep: still\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+}
+
+priv service InterimCtrl {
+    fn hits() -> u64;
+}
+
+priv layer InterimAppLayer: App, InterimCtrl {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/100", 100u32)?
+        b.add(Method.Get, "/101", 101u32)?
+        b.add(Method.Get, "/102", 102u32)?
+        b.add(Method.Get, "/103", 103u32)?
+        b.add(Method.Get, "/99", 99u32)?
+        b.add(Method.Get, "/ok", 200u32)?
+    }
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        let _ = count.fetch_add(1, std.sync.Ordering.AcqRel)
+        match req.route_id() {
+            100u32 => Response.status(100),
+            101u32 => Response.status(101),
+            102u32 => Response.status(102),
+            103u32 => Response.status(103),
+            99u32 => Response.status(99),
+            _ => Response.status(200),
+        }
+    }
+    fn hits() -> u64 { std.sync.Atomic.load(count, std.sync.Ordering.Acquire) }
+}
+
+priv fn interim_answer(raw: str) -> Wrote {
+    let rx = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let tx = std.bytes.Bytes.with_capacity(128)
+    let close: bool = provide { InterimAppLayer } {
+        let router: Router = must_compile_app()
+        let scan: u64 = 0
+        match next_request(rx.view_of(), mut scan, 1024) {
+            Parsed.Whole { req } => {
+                let app_req: Request = Request.from_wire(req, move rx)
+                response_service(router, mut app_req, b"", mut tx)
+            },
+            _ => true,
+        }
+    }
+    Wrote { text: bytes_text(tx), close }
+}
+
+test "response_service and received_service close keep-alive connections on interim 1xx responses" {
+    for code in ["100", "101", "102", "103"] {
+        let w = interim_answer("GET /${code} HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert w.close
+        assert w.text.starts_with("HTTP/1.1 ${code} ")
+        assert !w.text.contains("Connection: close") && !w.text.contains("Content-Length")
+    }
+
+    // Even when the peer requested close, omit Connection: close on an interim 1xx head.
+    let w_close = interim_answer("GET /103 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    assert w_close.close && w_close.text.starts_with("HTTP/1.1 103 ") && !w_close.text.contains("Connection: close")
+
+    // Out-of-range status below 100 clamps to 500 rather than acting as interim 1xx.
+    let w_low = interim_answer("GET /99 HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert !w_low.close && w_low.text.starts_with("HTTP/1.1 500 ") && !w_low.text.contains("Connection: close")
+    let w_low_close = interim_answer("GET /99 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    assert w_low_close.close && w_low_close.text.starts_with("HTTP/1.1 500 ") && w_low_close.text.contains("Connection: close\r\n")
+
+    let now = Now { ms: 5, date: date_header(std.time.Timestamp { ns: 1793661304000000000 }) }
+    for code in ["100", "102", "103"] {
+        provide { InterimAppLayer } {
+            let router: Router = must_compile_app()
+            let c = Conn.open(Config {}, 0)
+            c.rx.push_str("GET /${code} HTTP/1.1\r\nHost: x\r\n\r\nGET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
+            received_service(mut c, router, Config {}, now)
+            let out: str = bytes_text(c.tx)
+            assert InterimCtrl.hits() == 1
+            assert out.starts_with("HTTP/1.1 ${code} ") && !out.contains("HTTP/1.1 200")
+            assert !out.contains("Connection: close")
+            assert c.phase() is Phase.Writing { keep: false, .. } && c.rx.len() == 0
+        }
+    }
+
+    // 101 is still dropped without output and closes immediately.
+    provide { InterimAppLayer } {
+        let router: Router = must_compile_app()
+        let c101 = Conn.open(Config {}, 0)
+        c101.rx.push_str("GET /101 HTTP/1.1\r\nHost: x\r\n\r\nGET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
+        received_service(mut c101, router, Config {}, now)
+        assert InterimCtrl.hits() == 1 && c101.tx.len() == 0 && c101.rx.len() == 0 && c101.phase() == Phase.Closed
+    }
+
+    // Clamped 99 -> 500 still keeps the connection alive for a pipelined request.
+    provide { InterimAppLayer } {
+        let router: Router = must_compile_app()
+        let c99 = Conn.open(Config {}, 0)
+        c99.rx.push_str("GET /99 HTTP/1.1\r\nHost: x\r\n\r\nGET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
+        received_service(mut c99, router, Config {}, now)
+        let out99: str = bytes_text(c99.tx)
+        assert InterimCtrl.hits() == 2 && out99.contains("HTTP/1.1 500 ") && out99.contains("HTTP/1.1 200 ")
+        assert c99.phase() is Phase.Writing { keep: true, .. }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_write_json_response(
+    mut tx: std.bytes.Bytes,
+    headers: str,
+    value: JsonFastSample,
+    date: [u8],
+    close: bool,
+    mode: BodyMode,
+) {
+    write_json_response(mut tx, 200, headers, value, date, close, mode)
+}
+
+test "write_json_response handles Full, HeadOnly, pipelined prefix, close, and 7-digit expansion" {
+    let date: [u8; 37] = http.date_header(std.time.Timestamp { ns: 1793661304000000000 })
+    let sample = JsonFastSample {
+        name: "item-1",
+        count: 123,
+        ratio: 1.5,
+        active: true,
+        tags: ["a", "b"],
+    }
+    let want_json: str = std.json.encode(sample)
+    let prefix: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+    for close in [false, true] {
+        let full = std.bytes.Bytes.new()
+        full.push_str(prefix)
+        write_json_response(mut full, 200, "X-Trace: 7\r\n", sample, date, close, BodyMode.Full)
+
+        let head = std.bytes.Bytes.new()
+        head.push_str(prefix)
+        write_json_response(mut head, 200, "X-Trace: 7\r\n", sample, date, close, BodyMode.HeadOnly)
+
+        assert full.len() == head.len() + want_json.len()
+        assert std.bytes.eq(full.view_of()[0..head.len()], head.view_of())
+        assert std.bytes.eq(head.view_of()[0..prefix.len()], prefix)
+
+        let head_tail: str = std.bytes.to_str(head.view_of()[prefix.len()..head.len()]) ?? ""
+        assert head_tail.contains("Date: Mon, 02 Nov 2026 23:15:04 GMT\r\n")
+        assert head_tail.contains("X-Trace: 7\r\nContent-Type: application/json\r\n")
+        assert head_tail.contains("Connection: close\r\n") == close
+        assert head_tail.ends_with("\r\n\r\n")
+
+        let reply: http.Reply = http.parse_reply(full.view_of()[prefix.len()..full.len()], false)?
+        assert reply.status == 200
+        assert std.json.decode<JsonFastSample>(http.body_text(reply)?)? == sample
+
+        let parsed_head: http.ReplyHead = http.parse_reply_head(head.view_of()[prefix.len()..head.len()], false)?
+        assert parsed_head.framing == http.BodyFraming.Sized { len: want_json.len() }
+    }
+
+    // 1,000,000-byte string encodes to 1,000,002 JSON bytes (7 digits, wider than 6-digit slot).
+    let big: str = std.text.repeat("a", 1_000_000)
+    let big_full = std.bytes.Bytes.new()
+    big_full.push_str("PRE:")
+    write_json_response(mut big_full, 200, "", big, b"", false, BodyMode.Full)
+
+    let big_head = std.bytes.Bytes.new()
+    big_head.push_str("PRE:")
+    write_json_response(mut big_head, 200, "", big, b"", false, BodyMode.HeadOnly)
+
+    assert bytes_text(big_head) == "PRE:HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000002\r\n\r\n"
+    assert big_full.len() == big_head.len() + 1_000_002
+    assert std.bytes.eq(big_full.view_of()[0..big_head.len()], big_head.view_of())
+}
+
+test "write_json_response filters headers, validates Date, clamps status, and handles bodyless 1xx/204/205/304" {
+    let raw_headers: str = "X-Request-Id: req-9\r\nContent-Length: 999\r\ncOnTeNt-LeNgTh: 0\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nContent-Type: text/html\r\ncOnTeNt-TyPe: text/plain\r\nTrailer: X-Sum\r\nUpgrade: h2c\r\nBad Name: 1\r\n:empty\r\nNoColon\r\n\r\nX-Bad: 1\nEvil: 2\r\nX-Cr: 1\rEvil: 2\r\nX-Nul: 1\02\r\nX-Empty:\r\nAllow: GET\r\n"
+    let tx = std.bytes.Bytes.new()
+    write_json_response(mut tx, 200, raw_headers, "ok", b"", true, BodyMode.Full)
+    assert bytes_text(tx) == "HTTP/1.1 200 OK\r\nX-Request-Id: req-9\r\nX-Empty:\r\nAllow: GET\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length:      4\r\n\r\n\"ok\""
+
+    let good_date: [u8; 37] = http.date_header(std.time.Timestamp { ns: 1793661304000000000 })
+    let dtx = std.bytes.Bytes.new()
+    write_json_response(mut dtx, 200, "", 1u64, good_date, false, BodyMode.Full)
+    assert bytes_text(dtx).contains("Date: Mon, 02 Nov 2026 23:15:04 GMT\r\n")
+
+    for bad in [
+        "",
+        "Date:",
+        "Date\r\n",
+        "Xate: Mon, 02 Nov 2026 23:15:04 GMT\r\n",
+        "Date: bad\r\nX-Injected: yes\r\n",
+        "Date: bad\nline\r\n",
+        "Date: bad\rline\r\n",
+        "Date: bad\0nul\r\n",
+        "Date: Mon, 02 Nov 2026 23:15:04 GMT",
+    ] {
+        let btx = std.bytes.Bytes.new()
+        write_json_response(mut btx, 200, "", 1u64, bad, false, BodyMode.Full)
+        let out: str = bytes_text(btx)
+        assert !out.contains("Date:") && !out.contains("X-Injected") && !out.contains("Xate:")
+    }
+
+    for bad_code in [0u16, 99, 600, 1204] {
+        let ctx = std.bytes.Bytes.new()
+        write_json_response(mut ctx, bad_code, "", 0u64, b"", true, BodyMode.Full)
+        assert bytes_text(ctx) == "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length:      1\r\n\r\n0"
+    }
+
+    for mode in [BodyMode.Full, BodyMode.HeadOnly] {
+        for close in [false, true] {
+            for code in [100u16, 101, 103, 204, 304] {
+                let btx = std.bytes.Bytes.new()
+                write_json_response(mut btx, code, "Connection: close\r\n", JsonEncodeForbidden {}, b"", close, mode)
+                let bout: str = bytes_text(btx)
+                assert bout.starts_with("HTTP/1.1 ${code} ")
+                assert bout.ends_with("\r\n\r\n") && !bout.contains("Content-Length")
+                assert bout.contains("Connection: close\r\n") == (close && code >= 200)
+                if !close {
+                    let want = std.bytes.Bytes.new()
+                    write_response(mut want, Response.json(code, "ignored"), b"", false, mode)
+                    assert std.bytes.eq(btx.view_of(), want.view_of())
+                }
+            }
+
+            let rtx = std.bytes.Bytes.new()
+            write_json_response(mut rtx, 205, "", JsonEncodeForbidden {}, b"", close, mode)
+            let want205: str = if close {
+                "HTTP/1.1 205 Reset Content\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            } else {
+                "HTTP/1.1 205 Reset Content\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n"
+            }
+            assert bytes_text(rtx) == want205
+        }
+    }
+}
+
+test "write_json_response allocates zero heap bytes on a pre-reserved buffer" {
+    let date: [u8; 37] = http.date_header(std.time.Timestamp { ns: 1793661304000000000 })
+    let hdrs: str = "X-Id: 1\r\nContent-Type: text/plain\r\n"
+    let small = JsonFastSample {
+        name: "longer-than-twenty-three-bytes \"esc\"",
+        count: 11,
+        ratio: 1.5,
+        active: true,
+        tags: ["a"],
+    }
+    let large = JsonFastSample {
+        name: std.text.repeat("q", 400),
+        count: 12,
+        ratio: 0.25,
+        active: false,
+        tags: ["long-tag-alpha", "long-tag-beta"],
+    }
+    let tx = std.bytes.Bytes.with_capacity(4096)
+
+    for mode in [BodyMode.Full, BodyMode.HeadOnly] {
+        for close in [false, true] {
+            tx.clear()
+            budget_write_json_response(mut tx, hdrs, small, date, close, mode)
+            assert tx.len() > 0
+
+            tx.clear()
+            budget_write_json_response(mut tx, hdrs, large, date, close, mode)
+            assert tx.len() > 0
+        }
+    }
+}

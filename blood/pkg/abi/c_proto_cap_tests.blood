@@ -1,0 +1,149 @@
+/// Boundary tests for the 255 `ffi_ctx` parameter index and 256 callback count caps in `abi.C`.
+namespace abi
+
+priv fn cap_binders(count: u64, ty: u64) -> Vec<std.meta.Binder> {
+    [std.meta.Binder.View { ty: mty(ty) } for _: u64 in 0..count]
+}
+
+priv fn cap_params(count: u64, ty: u64) -> Vec<std.meta.ParamSig> {
+    [ps_of("p${i}", ty, std.meta.Convention.Read) for i in 0..count]
+}
+
+priv fn cap_derive_op(mut s: std.meta.Schema, id_svc: u64, op: std.meta.OpSig) -> str {
+    s.target = mdef(id_svc)
+    s.defs[id_svc].shape = std.meta.DefShape.Service { ops: [op.clone()], mounts: [], attrs: [], doc: "" }
+    emitted(derive_c(s))
+}
+
+priv fn cap_derive_export(mut s: std.meta.Schema, id_svc: u64, name: str, params: Vec<std.meta.ParamSig>) -> str {
+    s.target = mdef(id_svc)
+    s.defs[id_svc].shape = std.meta.DefShape.Fn {
+        sig: std.meta.FnSig { name: name.clone(), params: params.clone(), return_type: mty(16), fails: [], needs: [] },
+        doc: "",
+    }
+    emitted(derive_c(s))
+}
+
+test "abi.C mirrors > 255 callback and ffi_ctx index caps" {
+    let base = ffi_base_decls()
+    let id_svc: u64 = 9u64 + base.len()
+    base.push(svc_decl("CapHost", []))
+    let id_ctx: u64 = 9u64 + base.len()
+    base.push(strukt("Ctx", [priv_fld("ffi_ctx", U64)], lay(std.meta.Repr.Transparent, 0, [])))
+
+    let tys = ffi_base_types()
+    let t0: u64 = 16u64 + tys.len()
+    let t_ctx = t0
+    let t_fn_void = t0 + 1
+    let t_cl_void = t0 + 2
+    let t_cfn_void = t0 + 3
+    let t_fn_ctx_255 = t0 + 4
+    let t_fn_ctx_256 = t0 + 5
+    let t_cl_ctx_255 = t0 + 6
+    let t_cl_ctx_256 = t0 + 7
+    let t_cfn_ctx_255 = t0 + 8
+    let t_cfn_ctx_256 = t0 + 9
+    let t_fn_plain_257 = t0 + 10
+    let t_fn_ctx_dup = t0 + 11
+    let t_fn_ctx_mut = t0 + 12
+
+    let b_255 = cap_binders(255, 18)
+    b_255.push(std.meta.Binder.View { ty: mty(t_ctx) })
+    let b_256 = cap_binders(256, 18)
+    b_256.push(std.meta.Binder.View { ty: mty(t_ctx) })
+    let b_dup: Vec<std.meta.Binder> = [std.meta.Binder.View { ty: mty(t_ctx) }]
+    for _: u64 in 1..256 { b_dup.push(std.meta.Binder.View { ty: mty(18) }) }
+    b_dup.push(std.meta.Binder.View { ty: mty(t_ctx) })
+    let b_mut = cap_binders(256, 18)
+    b_mut.push(std.meta.Binder.Mut { ty: mty(t_ctx) })
+
+    let empty_from = std.meta.FromClause { rows: [] }
+    tys.push(std.meta.TyNode.Named { def: mdef(id_ctx), args: [] })
+    tys.push(std.meta.TyNode.Fn { ty: std.meta.FnType { from: empty_from.clone(), params: [], ret: mty(16) } })
+    tys.push(std.meta.TyNode.Closure { ty: std.meta.ClosureType { params: [], ret: mty(16), forwards_fails: false } })
+    tys.push(std.meta.TyNode.Named { def: mdef(15), args: [mty(t_fn_void)] })
+    tys.push(std.meta.TyNode.Fn { ty: std.meta.FnType { from: empty_from.clone(), params: b_255.clone(), ret: mty(16) } })
+    tys.push(std.meta.TyNode.Fn { ty: std.meta.FnType { from: empty_from.clone(), params: b_256.clone(), ret: mty(16) } })
+    tys.push(std.meta.TyNode.Closure { ty: std.meta.ClosureType { params: b_255, ret: mty(16), forwards_fails: false } })
+    tys.push(std.meta.TyNode.Closure { ty: std.meta.ClosureType { params: b_256, ret: mty(16), forwards_fails: false } })
+    tys.push(std.meta.TyNode.Named { def: mdef(15), args: [mty(t_fn_ctx_255)] })
+    tys.push(std.meta.TyNode.Named { def: mdef(15), args: [mty(t_fn_ctx_256)] })
+    tys.push(std.meta.TyNode.Fn { ty: std.meta.FnType { from: empty_from.clone(), params: cap_binders(257, 18), ret: mty(16) } })
+    tys.push(std.meta.TyNode.Fn { ty: std.meta.FnType { from: empty_from.clone(), params: b_dup, ret: mty(16) } })
+    tys.push(std.meta.TyNode.Fn { ty: std.meta.FnType { from: empty_from, params: b_mut, ret: mty(16) } })
+
+    let s = extended(id_svc, base, tys)
+    let r = std.meta.Convention.Read
+    let m = std.meta.Convention.Inout
+
+    // 1. Outer `ffi_ctx`: index 255 accepted (even past an expanded slice); index 256 refused.
+    let outer_ctx_255 = cap_params(255, 18)
+    outer_ctx_255[0] = ps_of("p0", t_fn_void, r)
+    outer_ctx_255[1] = ps_of("p1", 26, r)
+    outer_ctx_255.push(ps_of("p255", t_ctx, r))
+    let got_ctx_255 = cap_derive_op(mut s, id_svc, op_of("f", "ctx_255", outer_ctx_255, 16, [], false))
+    assert got_ctx_255.starts_with("extern void ctx_255(") && got_ctx_255.ends_with(", Ctx p255);\n")
+
+    let outer_ctx_255_solo = cap_params(255, 18)
+    outer_ctx_255_solo.push(ps_of("p255", t_ctx, r))
+    assert cap_derive_op(mut s, id_svc, op_of("f", "ctx_solo", outer_ctx_255_solo, 16, [], false)) == "!ctx_solo: `ffi_ctx` handle requires a paired callback parameter"
+
+    let outer_ctx_256 = cap_params(256, 18)
+    outer_ctx_256[0] = ps_of("p0", t_fn_void, r)
+    outer_ctx_256.push(ps_of("p256", t_ctx, r))
+    assert cap_derive_op(mut s, id_svc, op_of("f", "ctx_256", outer_ctx_256, 16, [], false)) == "!p256: `ffi_ctx` handle parameter index 256 exceeds the 255 limit"
+
+    let outer_ctx_dup = cap_params(256, 18)
+    outer_ctx_dup[0] = ps_of("p0", t_ctx, r)
+    outer_ctx_dup.push(ps_of("p256", t_ctx, r))
+    assert cap_derive_op(mut s, id_svc, op_of("f", "ctx_dup", outer_ctx_dup, 16, [], false)) == "!p256: an extern C op may carry at most one `ffi_ctx` handle"
+
+    let outer_ctx_mut = cap_params(256, 18)
+    outer_ctx_mut.push(ps_of("p256", t_ctx, m))
+    assert cap_derive_op(mut s, id_svc, op_of("f", "ctx_mut", outer_ctx_mut, 16, [], false)) == "!p256: `ffi_ctx` handle crosses only by view"
+
+    let exp_ctx_256 = cap_params(256, 18)
+    exp_ctx_256.push(ps_of("p256", t_ctx, r))
+    let got_exp = cap_derive_export(mut s, id_svc, "exp_ctx_256", exp_ctx_256)
+    assert got_exp.starts_with("extern void exp_ctx_256(") && got_exp.ends_with(", Ctx p256);\n")
+
+    // 2. Outer callback count: 256 callbacks accepted (even past param index 255 or paired with ctx at 0); 257th refused.
+    let cb_256_shifted = cap_params(257, t_fn_void)
+    cb_256_shifted[0] = ps_of("p0", 18, r)
+    cb_256_shifted[256] = ps_of("p256", t_cl_void, r)
+    let got_cb_256 = cap_derive_op(mut s, id_svc, op_of("f", "cb_256", cb_256_shifted, 16, [], false))
+    assert got_cb_256.starts_with("extern void cb_256(int32_t p0,") && got_cb_256.ends_with(", void (*p256)(void));\n")
+
+    let cb_256_with_ctx = cap_params(257, t_fn_void)
+    cb_256_with_ctx[0] = ps_of("p0", t_ctx, r)
+    let got_cb_ctx = cap_derive_op(mut s, id_svc, op_of("f", "cb_ctx", cb_256_with_ctx, 16, [], false))
+    assert got_cb_ctx.starts_with("extern void cb_ctx(Ctx p0,")
+
+    let cb_257_fn = cap_params(257, t_fn_void)
+    assert cap_derive_op(mut s, id_svc, op_of("f", "cb_257", cb_257_fn, 16, [], false)) == "!p256: an extern C op may carry at most 256 callback parameters"
+
+    let cb_257_cl = cap_params(257, t_fn_void)
+    cb_257_cl[256] = ps_of("p256", t_cl_void, r)
+    assert cap_derive_op(mut s, id_svc, op_of("f", "cb_257_cl", cb_257_cl, 16, [], false)) == "!p256: an extern C op may carry at most 256 callback parameters"
+
+    let cfn_257 = cap_params(257, t_cfn_void)
+    let got_cfn_257 = cap_derive_op(mut s, id_svc, op_of("f", "cfn_257", cfn_257, 16, [], false))
+    assert got_cfn_257.starts_with("extern void cfn_257(") && got_cfn_257.ends_with(", void (*p256)(void));\n")
+
+    // 3. Inner callback `ffi_ctx`: index 255 accepted; index 256 refused across fn, closure, CFn, @c_symbol, and @export.
+    let inner_err = "callback `ffi_ctx` handle parameter index 256 exceeds the 255 limit"
+    assert cap_derive_op(mut s, id_svc, op_of("f", "in_fn_255", [ps_of("cb", t_fn_ctx_255, r)], 16, [], false)).ends_with(", Ctx a255));\n")
+    assert cap_derive_op(mut s, id_svc, op_of("f", "in_fn_256", [ps_of("cb", t_fn_ctx_256, r)], 16, [], false)) == "!cb: ${inner_err}"
+    assert cap_derive_op(mut s, id_svc, op_of("f", "in_cl_255", [ps_of("cb", t_cl_ctx_255, r)], 16, [], false)).ends_with(", Ctx a255));\n")
+    assert cap_derive_op(mut s, id_svc, op_of("f", "in_cl_256", [ps_of("cb", t_cl_ctx_256, r)], 16, [], false)) == "!cb: ${inner_err}"
+    assert cap_derive_op(mut s, id_svc, op_of("f", "in_cfn_255", [ps_of("cb", t_cfn_ctx_255, r)], 16, [], false)).ends_with(", Ctx a255));\n")
+    assert cap_derive_op(mut s, id_svc, op_of("f", "in_cfn_256", [ps_of("cb", t_cfn_ctx_256, r)], 16, [], false)) == "!cb: ${inner_err}"
+    assert cap_derive_op(mut s, id_svc, op_of("f", "in_plain_257", [ps_of("cb", t_fn_plain_257, r)], 16, [], false)).ends_with(", int32_t a256));\n")
+    assert cap_derive_op(mut s, id_svc, op_of("f", "in_dup", [ps_of("cb", t_fn_ctx_dup, r)], 16, [], false)) == "!cb: callback may take at most one `ffi_ctx` handle"
+    assert cap_derive_op(mut s, id_svc, op_of("f", "in_mut", [ps_of("cb", t_fn_ctx_mut, r)], 16, [], false)) == "!a256: callback context handle crosses only by view"
+
+    let csym: Vec<std.meta.Attr> = [std.meta.Attr { by: mdef(20), args: [std.meta.AttrArg { key: "", value: std.meta.AttrValue.Str { value: "c_sym" } }] }]
+    assert cap_derive_op(mut s, id_svc, op_with_attrs("sym", csym, [], t_cfn_ctx_255)).ends_with(", Ctx a255);\n")
+    assert cap_derive_op(mut s, id_svc, op_with_attrs("sym", csym, [], t_cfn_ctx_256)) == "!sym: ${inner_err}"
+    assert cap_derive_export(mut s, id_svc, "exp_cfn_256", [ps_of("cb", t_cfn_ctx_256, r)]) == "!cb: ${inner_err}"
+}

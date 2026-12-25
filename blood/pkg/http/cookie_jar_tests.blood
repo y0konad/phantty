@@ -1,0 +1,862 @@
+/// Tests for `cookie_jar.blood`: RFC 6265 client cookie storage, expiry (`Max-Age` and `Expires`),
+/// domain scope (including IP literals), path matching, `Secure`/`HttpOnly`/`SameSite`, cookie
+/// name prefixes, ordering, malformed headers, pruning, and capacity eviction.
+namespace http
+
+priv fn cj_test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1u8; 16])
+}
+
+test "cookie jar stores, formats, and replaces cookies by (name, domain, path)" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar.is_empty()
+    assert jar.len() == 0
+    assert jar.cookie_header("example.com", "/", true, 100) is .None
+
+    assert jar.store_set_cookie("Example.COM", "/app/page", true, "a=1", 100)
+    assert jar.store_set_cookie("example.com", "/app/page", true, "b=2", 100)
+    // Name and path are case-sensitive; domain is case-insensitive.
+    assert jar.store_set_cookie("example.com", "/app/page", true, "A=upper", 100)
+    assert jar.store_set_cookie("example.com", "/App/page", true, "a=other-path", 100)
+    assert jar.len() == 4
+    assert !jar.is_empty()
+
+    assert jar.cookie_header("example.com", "/app", true, 100) == .Some("a=1; b=2; A=upper")
+    assert jar.cookie_header("EXAMPLE.COM", "/App", true, 100) == .Some("a=other-path")
+
+    // Replacing `a` on the same (domain, path) updates its value and preserves creation_seq.
+    assert jar.store_set_cookie("EXAMPLE.com", "/app/other", true, "a=1-new", 200)
+    assert jar.len() == 4
+    assert jar.cookie_header("example.com", "/app", true, 200) == .Some("a=1-new; b=2; A=upper")
+}
+
+test "cookie jar enforces Max-Age, deletion, saturation, invalid values, and precedence over Expires" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar.store_set_cookie("example.com", "/", true, "s=1; Max-Age=60", 1000)
+    assert jar.cookie_header("example.com", "/", true, 1059) == .Some("s=1")
+    assert jar.cookie_header("example.com", "/", true, 1060) is .None
+
+    // Max-Age=0 deletes an existing cookie immediately.
+    assert jar.store_set_cookie("example.com", "/", true, "s=2; Max-Age=300", 1000)
+    assert jar.store_set_cookie("example.com", "/", true, "s=x; Max-Age=0", 1005)
+    assert jar.is_empty()
+
+    // Negative Max-Age deletes an existing cookie immediately.
+    assert jar.store_set_cookie("example.com", "/", true, "s=3; Max-Age=300", 1000)
+    assert jar.store_set_cookie("example.com", "/", true, "s=x; Max-Age=-10", 1005)
+    assert jar.is_empty()
+
+    // Deleting a non-existent cookie is accepted without inserting.
+    assert jar.store_set_cookie("example.com", "/", true, "ghost=1; Max-Age=0", 1005)
+    assert jar.is_empty()
+
+    // Huge Max-Age saturates to i64.MAX without trapping.
+    assert jar.store_set_cookie("example.com", "/", true, "far=1; Max-Age=999999999999999999999999", 1000)
+    let far: Vec<StoredCookie> = jar.matching_cookies("example.com", "/", true, 1000)
+    assert far.len() == 1
+    assert far[0].expires_at == .Some(std.i64.MAX)
+
+    // Invalid Max-Age values (including huge number with trailing junk) are ignored (session).
+    assert jar.store_set_cookie("example.com", "/", true, "b1=1; Max-Age=+", 1000)
+    assert jar.store_set_cookie("example.com", "/", true, "b2=1; Max-Age=-", 1000)
+    assert jar.store_set_cookie("example.com", "/", true, "b3=1; Max-Age=+10", 1000)
+    assert jar.store_set_cookie("example.com", "/", true, "b4=1; Max-Age=10s", 1000)
+    assert jar.store_set_cookie("example.com", "/", true, "b5=1; Max-Age=99999999999999999999999x", 1000)
+    assert jar.store_set_cookie("example.com", "/", true, "b6=1; Max-Age=", 1000)
+    let bads: Vec<StoredCookie> = jar.matching_cookies("example.com", "/", true, 1000)
+    assert bads.len() == 7
+    assert bads[1].expires_at is .None
+    assert bads[6].expires_at is .None
+
+    // Max-Age overrides Expires in both directions (regardless of attribute order).
+    assert jar.store_set_cookie(
+        "example.com",
+        "/",
+        true,
+        "win1=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=50",
+        1000,
+    )
+    assert jar.cookie_header("example.com", "/", true, 1049) is .Some(_)
+    assert jar.store_set_cookie(
+        "example.com",
+        "/",
+        true,
+        "win1=1; Max-Age=0; Expires=Fri, 31 Dec 9999 23:59:59 GMT",
+        1010,
+    )
+    let after: Vec<StoredCookie> = jar.matching_cookies("example.com", "/", true, 1010)
+    assert after.len() == 7
+
+    // Invalid Max-Age is ignored so Expires still applies; now_secs=i64.MAX saturates safely.
+    assert jar.store_set_cookie("example.com", "/", true, "fb=1; Max-Age=100", 1000)
+    assert jar.store_set_cookie(
+        "example.com",
+        "/",
+        true,
+        "fb=2; Max-Age=bogus; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        1005,
+    )
+    assert jar.matching_cookies("example.com", "/", true, 1005).len() == 7
+    assert jar.store_set_cookie("example.com", "/", true, "sat=1; Max-Age=10", std.i64.MAX - 5)
+    assert jar.matching_cookies("example.com", "/", true, std.i64.MAX - 1).len() == 8
+    assert jar.store_set_cookie("example.com", "/", true, "sat_end=1; Max-Age=10", std.i64.MAX)
+}
+
+test "cookie jar parses Expires across IMF-fixdate, RFC 850, asctime, Netscape, leap years, and bounds" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    // IMF-fixdate (Sun, 06 Nov 1994 08:49:37 GMT = 784_111_777).
+    assert jar.store_set_cookie("example.com", "/", true, "imf=1; Expires=Sun, 06 Nov 1994 08:49:37 GMT", 0)
+    // RFC 850: 70..=99 -> 1970..=1999, 00..=69 -> 2000..=2069.
+    assert jar.store_set_cookie("example.com", "/", true, "r70=1; Expires=Thursday, 01-Jan-70 00:00:01 GMT", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "r99=1; Expires=Friday, 31-Dec-99 23:59:59 GMT", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "r00=1; Expires=Saturday, 01-Jan-00 00:00:00 GMT", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "r69=1; Expires=Tuesday, 31-Dec-69 23:59:59 GMT", 0)
+    // asctime and Netscape hyphenated 4-digit year + far future year 9999.
+    assert jar.store_set_cookie("example.com", "/", true, "asc=1; Expires=Sun Nov  6 08:49:37 1994", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "net=1; Expires=Thu, 01-jan-1970 00:00:02 GMT", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "y9999=1; Expires=Fri, 31 Dec 9999 23:59:59 GMT", 0)
+    // Valid leap day (2024-02-29 12:00:00 UTC = 1_709_208_000).
+    assert jar.store_set_cookie("example.com", "/", true, "leap=1; Expires=Thu, 29 Feb 2024 12:00:00 GMT", 0)
+
+    let list: Vec<StoredCookie> = jar.matching_cookies("example.com", "/", true, 0)
+    assert list.len() == 9
+    assert list[0].expires_at == .Some(784_111_777)
+    assert list[1].expires_at == .Some(1)
+    assert list[2].expires_at == .Some(946_684_799)
+    assert list[3].expires_at == .Some(946_684_800)
+    assert list[4].expires_at == .Some(3_155_759_999)
+    assert list[5].expires_at == .Some(784_111_777)
+    assert list[6].expires_at == .Some(2)
+    assert list[7].expires_at == .Some(253_402_300_799)
+    assert list[8].expires_at == .Some(1_709_208_000)
+
+    // Invalid leap day, year < 1601, out-of-range time, and malformed dates fall back to session.
+    let jar2: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar2.store_set_cookie("example.com", "/", true, "a=1; Expires=Sat, 29 Feb 2025 12:00:00 GMT", 0)
+    assert jar2.store_set_cookie("example.com", "/", true, "b=1; Expires=Sun, 31 Dec 1600 23:59:59 GMT", 0)
+    assert jar2.store_set_cookie("example.com", "/", true, "c=1; Expires=not-a-date", 0)
+    assert jar2.store_set_cookie("example.com", "/", true, "d=1; Expires=Thu, 01 Jan 2030 24:00:00 GMT", 0)
+    assert jar2.store_set_cookie("example.com", "/", true, "e=1; Expires=Thu, 01 Jan 2030 00:00:60 GMT", 0)
+    assert jar2.store_set_cookie("example.com", "/", true, "f=1; Expires=01 Jan 10000 00:00:00 GMT", 0)
+    // Year 1601 is valid and already expired at epoch 0, so it is not retained.
+    assert jar2.store_set_cookie("example.com", "/", true, "old=1; Expires=Mon, 01 Jan 1601 00:00:00 GMT", 0)
+    let list2: Vec<StoredCookie> = jar2.matching_cookies("example.com", "/", true, 9_999_999_999)
+    assert list2.len() == 6
+    for i in 0..list2.len() {
+        assert list2[i].expires_at is .None
+    }
+
+    // Past Expires deletes an existing cookie.
+    assert jar2.store_set_cookie("example.com", "/", true, "a=gone; Expires=Thu, 01-Jan-1970 00:00:00 GMT", 10)
+    assert jar2.len() == 5
+}
+
+test "cookie jar enforces domain scope, host-only cookies, and IP literal rules" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    // Host-only default does not match subdomains.
+    assert jar.store_set_cookie("example.com", "/", true, "ho=1", 0)
+    assert jar.cookie_header("example.com", "/", true, 0) == .Some("ho=1")
+    assert jar.cookie_header("sub.example.com", "/", true, 0) is .None
+
+    // Domain=example.com and Domain=.example.com match apex and subdomains, case-insensitively.
+    assert jar.store_set_cookie("sub.example.com", "/", true, "d1=1; Domain=EXAMPLE.com", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "d2=2; Domain=.example.com", 0)
+    assert jar.cookie_header("example.com", "/", true, 0) == .Some("ho=1; d1=1; d2=2")
+    assert jar.cookie_header("sub.example.com", "/", true, 0) == .Some("d1=1; d2=2")
+    assert jar.cookie_header("a.b.EXAMPLE.COM", "/", true, 0) == .Some("d1=1; d2=2")
+    assert jar.cookie_header("notexample.com", "/", true, 0) is .None
+
+    // Empty Domain attribute is ignored (stays host-only).
+    assert jar.store_set_cookie("example.com", "/", true, "ed=1; Domain=", 0)
+    assert jar.cookie_header("sub.example.com", "/", true, 0) == .Some("d1=1; d2=2")
+
+    // Disallowed domains are rejected.
+    assert !jar.store_set_cookie("example.com", "/", true, "x=1; Domain=other.com", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "x=1; Domain=sub.example.com", 0)
+    assert !jar.store_set_cookie("notexample.com", "/", true, "x=1; Domain=example.com", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "x=1; Domain=..example.com", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "x=1; Domain=.", 0)
+    assert !jar.store_set_cookie("", "/", true, "x=1", 0)
+    assert !jar.store_set_cookie("example.com:8080", "/", true, "x=1", 0)
+
+    // IPv4 and IPv6 literals reject suffix Domain attributes and stay host-only on exact match.
+    assert jar.store_set_cookie("127.0.0.1", "/", true, "v4=1", 0)
+    assert !jar.store_set_cookie("127.0.0.1", "/", true, "bad=1; Domain=0.0.1", 0)
+    assert !jar.store_set_cookie("127.0.0.1", "/", true, "bad=1; Domain=.0.0.1", 0)
+    assert jar.store_set_cookie("127.0.0.1", "/", true, "v4eq=1; Domain=127.0.0.1", 0)
+    assert jar.cookie_header("127.0.0.1", "/", true, 0) == .Some("v4=1; v4eq=1")
+    assert jar.cookie_header("1.127.0.0.1", "/", true, 0) is .None
+    assert jar.cookie_header("sub.127.0.0.1", "/", true, 0) is .None
+    assert !jar.store_set_cookie("127.1", "/", true, "bad=1; Domain=1", 0)
+
+    // Numeric spellings stay exact-host-only, including bare hex components and a root dot.
+    for host in ["127.0x.0x.0x1", "0X7F.0x.0x.0x1", "0x.0X.", "999.0x999999999999"] {
+        assert jar.store_set_cookie(host, "/", true, "alias=1; Domain=${host}", 0)
+        assert jar.cookie_header(host, "/", true, 0) == .Some("alias=1")
+        assert jar.cookie_header("sub.${host}", "/", true, 0) is .None
+    }
+    assert !jar.store_set_cookie("127.0x.0x.0x1", "/", true, "bad=1; Domain=0x.0x1", 0)
+    assert !jar.store_set_cookie("0x.0X.", "/", true, "bad=1; Domain=0x.", 0)
+    // Cookie-only names keep their existing classification, including invalid DNS syntax.
+    assert canonical_cookie_host("foo.123") == .Some(("foo.123", false))
+    assert canonical_cookie_host("1..0x") == .Some(("1..0x", false))
+    assert canonical_cookie_host("0x..") == .Some(("0x..", false))
+    assert canonical_cookie_host("bad!host") == .Some(("bad!host", false))
+    assert canonical_cookie_host(".0x") is .None
+    assert jar.store_set_cookie("www.0x.0x", "/", true, "dns=1; Domain=0x.0x", 0)
+    assert jar.cookie_header("other.0x.0x", "/", true, 0) == .Some("dns=1")
+
+    assert jar.store_set_cookie("[::1]", "/", true, "v6=1", 0)
+    assert !jar.store_set_cookie("[::1]", "/", true, "bad=1; Domain=1", 0)
+    assert !jar.store_set_cookie("[::1]", "/", true, "bad=1; Domain=[::1]", 0)
+    assert jar.store_set_cookie("[2001:DB8::1]", "/", true, "v6c=1; Domain=2001:db8::1", 0)
+    assert jar.cookie_header("::1", "/", true, 0) == .Some("v6=1")
+    assert jar.cookie_header("[::1]", "/", true, 0) == .Some("v6=1")
+    assert jar.cookie_header("[2001:db8::1]", "/", true, 0) == .Some("v6c=1")
+}
+
+test "cookie jar computes default paths and enforces path boundaries" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar.store_set_cookie("example.com", "", true, "p_empty=1", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "p_root=1", 0)
+    assert jar.store_set_cookie("example.com", "/a", true, "p_a=1", 0)
+    assert jar.store_set_cookie("example.com", "/a/b", true, "p_ab=1", 0)
+    assert jar.store_set_cookie("example.com", "/a/b/", true, "p_abs=1", 0)
+    assert jar.store_set_cookie("example.com", "/x/y?z=1/2", true, "p_q=1", 0)
+    assert jar.store_set_cookie("example.com", "/x/y#z/2", true, "p_f=1", 0)
+    // Relative Path attribute falls back to default-path, overriding an earlier Path.
+    assert jar.store_set_cookie("example.com", "/m/n", true, "p_rel=1; Path=/other; Path=rel", 0)
+
+    let all_root: Vec<StoredCookie> = jar.matching_cookies("example.com", "/", true, 0)
+    assert all_root.len() == 3
+    let all_a: Vec<StoredCookie> = jar.matching_cookies("example.com", "/a", true, 0)
+    assert all_a.len() == 4
+    assert all_a[0].name == "p_ab" && all_a[0].path == "/a"
+    let all_ab: Vec<StoredCookie> = jar.matching_cookies("example.com", "/a/b", true, 0)
+    assert all_ab.len() == 5
+    assert all_ab[0].name == "p_abs" && all_ab[0].path == "/a/b"
+    let all_x: Vec<StoredCookie> = jar.matching_cookies("example.com", "/x?foo=bar", true, 0)
+    assert all_x.len() == 5
+    let all_m: Vec<StoredCookie> = jar.matching_cookies("example.com", "/m", true, 0)
+    assert all_m.len() == 4 && all_m[0].name == "p_rel" && all_m[0].path == "/m"
+
+    // Boundary check: /app matches /app and /app/x, NOT /apple.
+    let jar2: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar2.store_set_cookie("example.com", "/", true, "k=1; Path=/app", 0)
+    assert jar2.store_set_cookie("example.com", "/", true, "r=1; Path=/", 0)
+    assert jar2.cookie_header("example.com", "/app", true, 0) == .Some("k=1; r=1")
+    assert jar2.cookie_header("example.com", "/app/", true, 0) == .Some("k=1; r=1")
+    assert jar2.cookie_header("example.com", "/app/x?q=1", true, 0) == .Some("k=1; r=1")
+    assert jar2.cookie_header("example.com", "/app#frag", true, 0) == .Some("k=1; r=1")
+    assert jar2.cookie_header("example.com", "/apple", true, 0) == .Some("r=1")
+    assert jar2.cookie_header("example.com", "", true, 0) == .Some("r=1")
+    assert jar2.cookie_header("example.com", "?onlyquery", true, 0) == .Some("r=1")
+}
+
+test "cookie jar enforces Secure, HttpOnly, SameSite, and __Secure-/__Host- prefixes" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    // Non-HTTPS cannot store a Secure cookie.
+    assert !jar.store_set_cookie("example.com", "/", false, "sec=1; Secure", 0)
+    assert jar.is_empty()
+
+    assert jar.store_set_cookie("example.com", "/", true, "sec=1; Secure; HttpOnly; SameSite=Strict", 0)
+    assert jar.store_set_cookie("example.com", "/", false, "pub=2; HttpOnly; SameSite=lax", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "none=3; Secure; SameSite=NONE", 0)
+    assert jar.store_set_cookie("example.com", "/", false, "unk=4; SameSite=Bogus", 0)
+
+    // Non-HTTPS cannot overwrite or delete an existing Secure cookie.
+    assert !jar.store_set_cookie("example.com", "/", false, "sec=evil", 0)
+    assert !jar.store_set_cookie("example.com", "/", false, "sec=x; Max-Age=0", 0)
+
+    // Retrieval sends Secure only over HTTPS, and always includes HttpOnly.
+    assert jar.cookie_header("example.com", "/", false, 0) == .Some("pub=2; unk=4")
+    assert jar.cookie_header("example.com", "/", true, 0) == .Some("sec=1; pub=2; none=3; unk=4")
+
+    let snapped: Vec<StoredCookie> = jar.matching_cookies("example.com", "/", true, 0)
+    assert snapped[0].secure && snapped[0].http_only && snapped[0].same_site == .Some(SameSite.Strict)
+    assert !snapped[1].secure && snapped[1].http_only && snapped[1].same_site == .Some(SameSite.Lax)
+    assert snapped[2].secure && !snapped[2].http_only && snapped[2].same_site == .Some(SameSite.None)
+    assert snapped[3].same_site is .None
+
+    // __Secure- and __Host- prefixes.
+    assert !jar.store_set_cookie("example.com", "/", true, "__Secure-a=1", 0)
+    assert !jar.store_set_cookie("example.com", "/", false, "__Secure-a=1; Secure", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "__Secure-a=1; Secure; Domain=example.com", 0)
+
+    assert !jar.store_set_cookie("example.com", "/", true, "__Host-a=1; Secure; Domain=example.com; Path=/", 0)
+    assert !jar.store_set_cookie("127.0.0.1", "/", true, "__Host-ip=1; Secure; Domain=127.0.0.1; Path=/", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "__Host-a=1; Secure; Path=/sub", 0)
+    assert !jar.store_set_cookie("example.com", "/sub/page", true, "__Host-a=1; Secure", 0)
+    assert jar.store_set_cookie("example.com", "/sub/page", true, "__Host-a=1; Secure; Path=/", 0)
+}
+
+test "cookie jar orders longer paths first and earlier creation first, preserving replacement order" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar.store_set_cookie("example.com", "/", true, "first=1; Path=/", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "second=2; Path=/", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "deep=3; Path=/a/b", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "mid=4; Path=/a", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "mid2=5; Path=/a", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "first=1b; Path=/", 50)
+    assert jar.cookie_header("example.com", "/a/b/c", true, 50)
+        == .Some("deep=3; mid=4; mid2=5; first=1b; second=2")
+}
+
+test "cookie jar handles malformed headers, whitespace, empty values, equals in values, and CTLs" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert !jar.store_set_cookie("example.com", "/", true, "", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "noequals", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "=noname", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "   =noname", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "bad name=1", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "a=1\r\nX: y", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "a=1\n", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "a=1\0", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "a=1\u{7f}", 0)
+    assert jar.is_empty()
+
+    assert jar.store_set_cookie("example.com", "/", true, "empty=", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "eq=b=c=d", 0)
+    assert jar.store_set_cookie("example.com", "/", true, " \t sp \t = \t val \t ; Unknown=xyz ; Foo", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "q=\"keep quotes\"", 0)
+    assert jar.cookie_header("example.com", "/", true, 0)
+        == .Some("empty=; eq=b=c=d; sp=val; q=\"keep quotes\"")
+}
+
+test "cookie jar prunes expired cookies without dropping session cookies and enforces limits" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key(), CookieJarLimits {
+        max_cookie_bytes: 10,
+        max_per_domain: 2,
+        max_cookies: 3,
+    })
+    assert jar.limits().max_cookie_bytes == 10
+    assert jar.store_set_cookie("a.com", "/", true, "sess=1", 0)
+    assert jar.store_set_cookie("a.com", "/", true, "tmp=2; Max-Age=10", 0)
+    assert jar.len() == 2
+
+    // Oversize cookie rejected (name 5 + value 6 = 11 > 10).
+    assert !jar.store_set_cookie("a.com", "/", true, "aaaaa=bbbbbb", 0)
+
+    // Explicit prune drops expired `tmp`, retains session `sess`.
+    jar.prune_expired(10)
+    assert jar.len() == 1
+    assert jar.cookie_header("a.com", "/", true, 1_000_000) == .Some("sess=1")
+
+    // Per-domain eviction prefers expired entries before oldest live cookie.
+    assert jar.store_set_cookie("a.com", "/", true, "exp=1; Max-Age=5", 100)
+    assert jar.store_set_cookie("a.com", "/", true, "live=2", 106)
+    assert jar.cookie_header("a.com", "/", true, 106) == .Some("sess=1; live=2")
+
+    // When all entries on a.com are live, adding a third evicts oldest (`sess`).
+    assert jar.store_set_cookie("a.com", "/", true, "third=3", 107)
+    assert jar.cookie_header("a.com", "/", true, 107) == .Some("live=2; third=3")
+
+    // Global cap (3): adding 2 cookies on b.com evicts oldest globally (`live` on a.com).
+    assert jar.store_set_cookie("b.com", "/", true, "b1=1", 108)
+    assert jar.len() == 3
+    assert jar.store_set_cookie("b.com", "/", true, "b2=2", 109)
+    assert jar.len() == 3
+    assert jar.cookie_header("a.com", "/", true, 109) == .Some("third=3")
+    assert jar.cookie_header("b.com", "/", true, 109) == .Some("b1=1; b2=2")
+
+    jar.clear()
+    assert jar.is_empty()
+
+    // Zero capacity rejects all new cookies.
+    let zero: CookieJar = CookieJar.with_key(cj_test_key(), CookieJarLimits { max_cookies: 0 })
+    assert !zero.store_set_cookie("a.com", "/", true, "x=1", 0)
+    assert zero.is_empty()
+}
+
+test "cookie jar prunes expired entries before Secure checks and replacement creation order" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar.store_set_cookie("example.com", "/", true, "sid=1; Secure; Max-Age=10", 0)
+    // Expired Secure cookie does not block a later HTTP write without an explicit prune_expired call.
+    assert jar.store_set_cookie("example.com", "/", false, "sid=2", 100)
+    assert jar.cookie_header("example.com", "/", false, 100) == .Some("sid=2")
+
+    // Expired cookie does not lend its stale creation_seq to a fresh replacement.
+    let jar2: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar2.store_set_cookie("example.com", "/", true, "a=1; Max-Age=10", 0)
+    assert jar2.store_set_cookie("example.com", "/", true, "b=2", 5)
+    assert jar2.store_set_cookie("example.com", "/", true, "a=3", 100)
+    assert jar2.cookie_header("example.com", "/", true, 100) == .Some("b=2; a=3")
+}
+
+test "cookie jar blocks non-HTTPS shadowing of Secure cookies across domain and path scope" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar.store_set_cookie("example.com", "/", true, "sid=good; Secure; Path=/", 0)
+    assert !jar.store_set_cookie("example.com", "/", false, "sid=bad; Path=/app", 0)
+
+    let jar2: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar2.store_set_cookie("example.com", "/", true, "sid=good; Secure; Domain=example.com; Path=/", 0)
+    assert !jar2.store_set_cookie("sub.example.com", "/", false, "sid=bad; Path=/", 0)
+
+    let jar3: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar3.store_set_cookie("sub.example.com", "/", true, "sid=good; Secure; Path=/", 0)
+    assert !jar3.store_set_cookie("sub.example.com", "/", false, "sid=bad; Domain=example.com; Path=/", 0)
+
+    let jar4: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar4.store_set_cookie("example.com", "/", true, "sid=good; Secure; Path=/login", 0)
+    assert jar4.store_set_cookie("example.com", "/", false, "sid=ok; Path=/", 0)
+    assert jar4.cookie_header("example.com", "/", false, 0) == .Some("sid=ok")
+
+    // Numeric-looking Domain values can overlap on DNS hosts, even though numeric request hosts
+    // do not suffix-match. Check both orders of broader/narrower Domain values.
+    let jar5: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar5.store_set_cookie("app.0x.0x", "/", true, "sid=good; Secure; Domain=0x.0x", 0)
+    assert !jar5.store_set_cookie("app.0x.0x.0x", "/", false, "sid=bad; Domain=0x.0x.0x", 0)
+    assert jar5.cookie_header("app.0x.0x.0x", "/", true, 0) == .Some("sid=good")
+    let jar6: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar6.store_set_cookie("app.0x.0x.0x", "/", true, "sid=good; Secure; Domain=0x.0x.0x", 0)
+    assert !jar6.store_set_cookie("app.0x.0x", "/", false, "sid=bad; Domain=0x.0x", 0)
+}
+
+test "cookie jar matches __Secure- and __Host- prefixes case-insensitively and requires explicit Path for __Host-" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert !jar.store_set_cookie("example.com", "/", false, "__host-sid=x; Domain=example.com", 0)
+    assert !jar.store_set_cookie("example.com", "/", false, "__HOST-sid=x; Secure; Path=/", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "__SECURE-a=1", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "__Host-a=1; Secure", 0)
+    assert jar.is_empty()
+
+    assert jar.store_set_cookie("example.com", "/", true, "__host-sid=ok; Secure; Path=/", 0)
+    assert jar.cookie_header("example.com", "/", true, 0) == .Some("__host-sid=ok")
+}
+
+test "cookie jar prefers evicting non-Secure cookies and prevents HTTP from evicting Secure cookies" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key(), CookieJarLimits { max_per_domain: 2, max_cookies: 10 })
+    assert jar.store_set_cookie("example.com", "/", true, "sid=good; Secure", 0)
+    assert jar.store_set_cookie("example.com", "/", false, "x=1", 1)
+    assert jar.store_set_cookie("example.com", "/", false, "y=2", 2)
+    assert jar.cookie_header("example.com", "/", true, 2) == .Some("sid=good; y=2")
+
+    let one_dom: CookieJar = CookieJar.with_key(cj_test_key(), CookieJarLimits { max_per_domain: 1, max_cookies: 10 })
+    assert one_dom.store_set_cookie("example.com", "/", true, "sid=good; Secure", 0)
+    assert !one_dom.store_set_cookie("example.com", "/", false, "x=1", 1)
+    assert one_dom.cookie_header("example.com", "/", true, 1) == .Some("sid=good")
+    assert one_dom.store_set_cookie("example.com", "/", true, "y=2", 2)
+    assert one_dom.cookie_header("example.com", "/", true, 2) == .Some("y=2")
+
+    let one_global: CookieJar = CookieJar.with_key(cj_test_key(), CookieJarLimits { max_per_domain: 10, max_cookies: 1 })
+    assert one_global.store_set_cookie("a.com", "/", true, "sid=good; Secure", 0)
+    assert !one_global.store_set_cookie("b.com", "/", false, "x=1", 1)
+    assert one_global.cookie_header("a.com", "/", true, 1) == .Some("sid=good")
+    assert one_global.store_set_cookie("b.com", "/", true, "y=2", 2)
+    assert one_global.cookie_header("b.com", "/", true, 2) == .Some("y=2")
+    assert one_global.cookie_header("a.com", "/", true, 2) is .None
+}
+
+test "cookie jar accumulates Max-Age in u64 without truncating and resets SameSite on unknown value" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar.store_set_cookie("example.com", "/", true, "half=1; Max-Age=9223372036854775808", std.i64.MIN)
+    assert jar.store_set_cookie("example.com", "/", true, "full=1; Max-Age=18446744073709551615", std.i64.MIN)
+    let items: Vec<StoredCookie> = jar.matching_cookies("example.com", "/", true, std.i64.MIN)
+    assert items.len() == 2
+    assert items[0].expires_at == .Some(0)
+    assert items[1].expires_at == .Some(std.i64.MAX)
+
+    let jar2: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar2.store_set_cookie("example.com", "/", true, "s1=1; SameSite=Lax; SameSite=Bogus", 0)
+    assert jar2.store_set_cookie("example.com", "/", true, "s2=2; SameSite=Bogus; SameSite=Strict", 0)
+    let ss: Vec<StoredCookie> = jar2.matching_cookies("example.com", "/", true, 0)
+    assert ss.len() == 2
+    assert ss[0].same_site is .None
+    assert ss[1].same_site == .Some(SameSite.Strict)
+}
+
+test "cookie jar rejects SameSite=None without Secure and accepts it with Secure over HTTPS" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar.store_set_cookie("example.com", "/", true, "keep=1; Secure", 0)
+
+    assert !jar.store_set_cookie("example.com", "/", true, "a=1; SameSite=None", 0)
+    assert !jar.store_set_cookie("example.com", "/", false, "a=1; SameSite=None", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "a=1; samesite=none", 0)
+    assert !jar.store_set_cookie("example.com", "/", false, "a=1; SameSite=None; Secure", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "a=1; SameSite=Lax; SameSite=None", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "keep=x; SameSite=None; Max-Age=0", 0)
+    assert jar.len() == 1
+
+    assert jar.store_set_cookie("example.com", "/", false, "lax=1; SameSite=None; SameSite=Lax", 0)
+    assert jar.store_set_cookie("example.com", "/", false, "bogus=1; SameSite=None; SameSite=Bogus", 0)
+    assert jar.store_set_cookie("example.com", "/", true, "ok=1; SameSite=None; Secure", 0)
+    assert jar.store_set_cookie("example.com", "/", false, "strict=1; SameSite=Strict", 0)
+    assert jar.len() == 5
+
+    let items: Vec<StoredCookie> = jar.matching_cookies("example.com", "/", true, 0)
+    assert items[0].name == "keep" && items[0].value == "1"
+    assert items[1].name == "lax" && items[1].same_site == .Some(SameSite.Lax)
+    assert items[2].name == "bogus" && items[2].same_site is .None
+    assert items[3].name == "ok" && items[3].secure && items[3].same_site == .Some(SameSite.None)
+    assert items[4].name == "strict" && !items[4].secure && items[4].same_site == .Some(SameSite.Strict)
+}
+
+test "cookie jar ignores attributes whose trimmed value exceeds 1024 bytes" {
+    let path_1024: str = "/${std.text.repeat("a", 1023)}"
+    let path_1025: str = "/${std.text.repeat("b", 1024)}"
+    assert path_1024.len() == 1024
+    assert path_1025.len() == 1025
+
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert jar.store_set_cookie("example.com", "/dir/page", true, "ok=1; Path=${path_1024}", 0)
+    assert jar.store_set_cookie("example.com", "/dir/page", true, "padded=1; Path=   ${path_1024}   ", 0)
+    assert jar.store_set_cookie("example.com", "/dir/page", true, "over=1; Path=${path_1025}; Secure", 0)
+    assert jar.store_set_cookie("example.com", "/dir/page", true, "keep=1; Path=/valid; Path=${path_1025}; HttpOnly", 0)
+
+    let long_match: Vec<StoredCookie> = jar.matching_cookies("example.com", path_1024, true, 0)
+    assert long_match.len() == 2
+    assert long_match[0].name == "ok" && long_match[0].path == path_1024
+    assert long_match[1].name == "padded" && long_match[1].path == path_1024
+
+    let dir_match: Vec<StoredCookie> = jar.matching_cookies("example.com", "/dir", true, 0)
+    assert dir_match.len() == 1
+    assert dir_match[0].name == "over" && dir_match[0].path == "/dir" && dir_match[0].secure
+
+    let valid_match: Vec<StoredCookie> = jar.matching_cookies("example.com", "/valid", true, 0)
+    assert valid_match.len() == 1
+    assert valid_match[0].name == "keep" && valid_match[0].path == "/valid" && valid_match[0].http_only
+
+    // Oversize Domain and SameSite attributes are likewise skipped without rejecting or resetting.
+    let jar2: CookieJar = CookieJar.with_key(cj_test_key())
+    let big_dom: str = std.text.repeat("x", 1025)
+    let big_ss: str = std.text.repeat("z", 1025)
+    assert jar2.store_set_cookie("example.com", "/", true, "dom=1; Domain=${big_dom}", 0)
+    assert jar2.store_set_cookie("example.com", "/", true, "ss=1; SameSite=Strict; SameSite=${big_ss}", 0)
+    let root: Vec<StoredCookie> = jar2.matching_cookies("example.com", "/", true, 0)
+    assert root.len() == 2
+    assert root[0].name == "dom" && root[0].host_only && root[0].domain == "example.com"
+    assert root[1].name == "ss" && root[1].same_site == .Some(SameSite.Strict)
+}
+
+test "cookie jar checks raw stored paths when blocking non-HTTPS shadowing of Secure cookies" {
+    let j1: CookieJar = CookieJar.with_key(cj_test_key())
+    assert j1.store_set_cookie("example.com", "/", true, "sid=good; Secure; Path=/a?b", 0)
+    assert !j1.store_set_cookie("example.com", "/", false, "sid=bad; Path=/a?b/x", 0)
+    assert !j1.store_set_cookie("example.com", "/", false, "sid=bad; Path=/a?b", 0)
+    assert j1.store_set_cookie("example.com", "/", false, "sid=ok; Path=/a?bc", 0)
+    assert j1.len() == 2
+
+    let j2: CookieJar = CookieJar.with_key(cj_test_key())
+    assert j2.store_set_cookie("example.com", "/", true, "sid=good; Secure; Path=/a", 0)
+    assert j2.store_set_cookie("example.com", "/", false, "sid=ok; Path=/a?b/x", 0)
+    assert j2.store_set_cookie("example.com", "/", false, "sid=ok2; Path=/a?b", 0)
+    assert !j2.store_set_cookie("example.com", "/", false, "sid=bad; Path=/a/x?b", 0)
+    assert j2.len() == 3
+
+    let j3: CookieJar = CookieJar.with_key(cj_test_key())
+    assert j3.store_set_cookie("example.com", "/", true, "sid=good; Secure; Path=/a#b", 0)
+    assert !j3.store_set_cookie("example.com", "/", false, "sid=bad; Path=/a#b/x", 0)
+    assert j3.len() == 1
+
+    let j4: CookieJar = CookieJar.with_key(cj_test_key())
+    assert j4.store_set_cookie("example.com", "/", true, "sid=good; Secure; Path=/a", 0)
+    assert j4.store_set_cookie("example.com", "/", false, "sid=ok; Path=/a#b/x", 0)
+    assert j4.len() == 2
+
+    let j5: CookieJar = CookieJar.with_key(cj_test_key())
+    assert j5.store_set_cookie("example.com", "/", true, "sid=good; Secure; Path=/a?b/", 0)
+    assert !j5.store_set_cookie("example.com", "/", false, "sid=bad; Path=/a?b/x", 0)
+    assert j5.len() == 1
+}
+
+test "CookieJar rejects cross-host single-label Domain attributes and pins exact matches host-only" {
+    let jar: CookieJar = CookieJar.with_key(cj_test_key())
+    assert !jar.store_set_cookie("example.com", "/", true, "super=1; Domain=com", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "super=1; Domain=.com", 0)
+    assert !jar.store_set_cookie("a.b.org", "/", true, "super=1; Domain=org", 0)
+    assert jar.len() == 0
+
+    // Trailing-dot FQDN TLDs, case-folded TLDs, empty-label domains, and subdomain -> localhost.
+    assert !jar.store_set_cookie("example.com.", "/", true, "super=1; Domain=com.", 0)
+    assert !jar.store_set_cookie("example.com.", "/", true, "super=1; Domain=.com.", 0)
+    assert !jar.store_set_cookie("example.com", "/", true, "super=1; Domain=COM", 0)
+    assert !jar.store_set_cookie("a..", "/", true, "super=1; Domain=..", 0)
+    assert !jar.store_set_cookie("a..com", "/", true, "super=1; Domain=..com", 0)
+    assert !jar.store_set_cookie("example.com..", "/", true, "super=1; Domain=com..", 0)
+    assert !jar.store_set_cookie("sub.localhost", "/", false, "dev=1; Domain=localhost", 0)
+    assert !jar.store_set_cookie("localhost", "/", true, "__Host-id=1; Secure; Path=/; Domain=localhost", 0)
+    assert jar.len() == 0
+
+    // Exact-match single-label host (including trailing-dot FQDN) stores as host-only.
+    assert jar.store_set_cookie("localhost", "/", false, "dev=1; Domain=localhost", 0)
+    assert jar.cookie_header("localhost", "/", false, 0) == .Some("dev=1")
+    assert jar.cookie_header("sub.localhost", "/", false, 0) is .None
+    assert jar.store_set_cookie("localhost.", "/", false, "fq=1; Domain=localhost.", 0)
+    assert jar.cookie_header("localhost.", "/", false, 0) == .Some("fq=1")
+    assert jar.cookie_header("sub.localhost.", "/", false, 0) is .None
+    assert jar.store_set_cookie("localhost", "/", false, "dot=1; Domain=.LOCALHOST", 0)
+    assert jar.cookie_header("sub.localhost", "/", false, 0) is .None
+}
+
+test "CookieJar equality ignores stale min_expires_at lower bound" {
+    let j1 = CookieJar.with_key(cj_test_key())
+    assert j1.store_set_cookie("example.com", "/", true, "p=1; Max-Age=10", 0)
+    assert j1.store_set_cookie("example.com", "/", true, "p=1; Max-Age=100", 0)
+    let j2 = CookieJar.with_key(cj_test_key())
+    assert j2.store_set_cookie("example.com", "/", true, "p=1; Max-Age=100", 0)
+    assert j1 == j2
+    // No-op prune_expired tightens j1's lower bound without changing equality.
+    j1.prune_expired(10)
+    assert j1 == j2
+
+    // Deleting the sole persistent cookie while a session cookie remains also stays equal across no-op prune.
+    let j3 = CookieJar.with_key(cj_test_key())
+    assert j3.store_set_cookie("example.com", "/", true, "s=1", 0)
+    assert j3.store_set_cookie("example.com", "/", true, "p=1; Max-Age=10", 0)
+    assert j3.store_set_cookie("example.com", "/", true, "p=; Max-Age=0", 0)
+    let j3_before = j3.clone()
+    j3.prune_expired(10)
+    assert j3 == j3_before
+}
+
+priv layer CjFailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv layer CjCountRandom(state: std.sync.Shared<std.sync.Mutex<(u64, u64)>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let idx: u64 = std.sync.Shared.with_mutex<(u64, u64), u64>(state, |mut st: (u64, u64)| -> u64 {
+            let (calls, total) = st
+            st = (calls + 1u64, total + n)
+            calls + 1u64
+        })
+        let out: Vec<u8> = Vec.with_capacity(n)
+        let seed: u8 = (idx & 0xffu64).to_u8()
+        for i in 0u64..n {
+            out.push(seed ^ (i & 0xffu64).to_u8())
+        }
+        out
+    }
+}
+
+priv fn cj_assert_x1_group(keys: [str], sip_key: std.crypto.SipKey) {
+    let hashes: [u64; 6] = [0u64; 6]
+    for i in 0u64..keys.len() {
+        assert keys[i].len() == 24u64
+        assert std.Hash.hash(keys[i]) == 0u64
+        let h: u64 = std.SipHash.sip_hash(keys[i], sip_key)
+        assert h != 0u64
+        for j in 0u64..i {
+            assert hashes[j] != h
+        }
+        hashes[i] = h
+    }
+}
+
+test "CookieJar.new draws one SipKey from std.sys.Random and propagates IoError" {
+    let counts: std.sync.Shared<std.sync.Mutex<(u64, u64)>> =
+        std.sync.Shared.new_mutex<(u64, u64)>((0u64, 0u64))
+    defer std.sync.Shared.release_mutex<(u64, u64)>(move counts)
+    provide { CjCountRandom(counts) } {
+        let jar: CookieJar = CookieJar.new()?
+        assert jar.is_empty()
+        assert jar.limits() == CookieJarLimits.default()
+        assert jar.store_set_cookie("example.com", "/", true, "a=1", 0)
+        assert jar.cookie_header("example.com", "/", true, 0) == .Some("a=1")
+    }
+    let after_new: (u64, u64) = std.sync.Shared.with_mutex<(u64, u64), (u64, u64)>(counts, |mut st: (u64, u64)| -> (u64, u64) { st })
+    assert after_new.0 == 1u64 && after_new.1 == 16u64
+
+    let lim: CookieJarLimits = CookieJarLimits { max_cookie_bytes: 32u64, max_per_domain: 1u64, max_cookies: 2u64 }
+    provide { CjCountRandom(counts) } {
+        let jar: CookieJar = CookieJar.new(lim)?
+        assert jar.limits() == lim
+        assert jar.store_set_cookie("a.example", "/", true, "k1=v1", 0)
+        assert jar.store_set_cookie("a.example", "/", true, "k2=v2", 0)
+        assert jar.len() == 1u64
+        assert jar.cookie_header("a.example", "/", true, 0) == .Some("k2=v2")
+    }
+    let after_lim: (u64, u64) = std.sync.Shared.with_mutex<(u64, u64), (u64, u64)>(counts, |mut st: (u64, u64)| -> (u64, u64) { st })
+    assert after_lim.0 == 2u64 && after_lim.1 == 32u64
+
+    provide { std.sys.Random.Fixed } {
+        let j: CookieJar = CookieJar.new()?
+        assert j.store_set_cookie("fixed.example", "/", true, "f=1", 0)
+        assert j.cookie_header("fixed.example", "/", true, 0) == .Some("f=1")
+    }
+
+    provide { std.sys.Random.Live } {
+        let j: CookieJar = CookieJar.new()?
+        assert j.store_set_cookie("sys.example", "/", true, "s=1", 0)
+        assert j.cookie_header("sys.example", "/", true, 0) == .Some("s=1")
+    }
+
+    let new_failed: bool = provide { CjFailRandom } {
+        try {
+            let _ = CookieJar.new()?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+    }
+    assert new_failed
+
+    let lim_failed: bool = provide { CjFailRandom } {
+        try {
+            let _ = CookieJar.new(lim)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+    }
+    assert lim_failed
+
+    // Distinct SipKeys still compare equal when logical jar contents match.
+    let ka: CookieJar = CookieJar.with_key(std.crypto.SipKey.from_bytes([0x11u8; 16]))
+    let kb: CookieJar = CookieJar.with_key(std.crypto.SipKey.from_bytes([0x22u8; 16]))
+    assert ka.store_set_cookie("eq.example", "/", true, "x=1", 0)
+    assert kb.store_set_cookie("eq.example", "/", true, "x=1", 0)
+    assert ka == kb
+}
+
+test "CookieJar.clear preserves its SipKey and supports re-insert, overwrite, and eviction" {
+    let lim: CookieJarLimits = CookieJarLimits { max_per_domain: 3u64, max_cookies: 5u64 }
+    let jar: CookieJar = CookieJar.with_key(cj_test_key(), lim)
+    // Populate past SecureMap small mode (4) across domains and Secure protection.
+    assert jar.store_set_cookie("a.example", "/", true, "s0=v0; Secure; Max-Age=60", 10)
+    assert jar.store_set_cookie("b.example", "/", true, "s1=v1", 10)
+    assert jar.store_set_cookie("c.example", "/", true, "s2=v2", 10)
+    assert jar.store_set_cookie("d.example", "/", true, "s3=v3", 10)
+    assert jar.store_set_cookie("e.example", "/", true, "s4=v4", 10)
+    assert jar.len() == 5u64
+
+    let snap: CookieJar = jar.clone()
+    // clear() is pure (no std.sys.Random in scope) and retains the existing SipKey.
+    jar.clear()
+    assert jar.is_empty() && jar.len() == 0u64
+    assert jar.cookie_header("a.example", "/", true, 10) is .None
+    assert jar.cookie_header("e.example", "/", true, 10) is .None
+    assert snap.len() == 5u64
+    assert snap.cookie_header("a.example", "/", true, 10) == .Some("s0=v0")
+    // Repeated clear on an empty jar is a safe no-op.
+    jar.clear()
+    assert jar.is_empty()
+
+    // Old Secure entry must no longer block non-HTTPS writes after clear().
+    assert jar.store_set_cookie("a.example", "/", false, "s0=plain", 10)
+    assert jar.store_set_cookie("b.example", "/", true, "p1=1", 10)
+    assert jar.store_set_cookie("c.example", "/", true, "p2=2; Secure", 10)
+    assert jar.store_set_cookie("d.example", "/", true, "p3=3", 10)
+    assert jar.store_set_cookie("e.example", "/", true, "p4=4", 10)
+    assert jar.len() == 5u64
+
+    // Overwrite preserves len and creation_seq; Secure shadowing remains enforced.
+    assert jar.store_set_cookie("b.example", "/", true, "p1=1b", 11)
+    assert jar.len() == 5u64
+    assert jar.cookie_header("b.example", "/", true, 11) == .Some("p1=1b")
+    assert !jar.store_set_cookie("c.example", "/", false, "p2=bad", 11)
+
+    // Eviction drops oldest non-Secure cookie (a.example), skipping the Secure cookie once needed.
+    assert jar.store_set_cookie("f.example", "/", true, "p5=5", 12)
+    assert jar.len() == 5u64
+    assert jar.cookie_header("a.example", "/", true, 12) is .None
+    assert jar.cookie_header("b.example", "/", true, 12) == .Some("p1=1b")
+    assert jar.cookie_header("f.example", "/", true, 12) == .Some("p5=5")
+    assert jar.cookie_header("c.example", "/", true, 12) == .Some("p2=2")
+}
+
+test "CookieJar handles X1 24-byte wy_fold zero-hash colliding names, domains, and entry keys" {
+    let key: std.crypto.SipKey = cj_test_key()
+
+    // 1. by_domain: 6 distinct 24-byte 2-label domains with std.Hash.hash == 0.
+    let doms: [str; 6] = [
+        "dhct1aa.x0000000u43v53k2",
+        "di4kjma.x00000003d5dk3rz",
+        "d1rwyma.x00000002kzd7mck",
+        "doramua.x0000000e4k8inmw",
+        "dzyefva.x0000000kilq4fm7",
+        "dilbywa.x0000000z16yajlx",
+    ]
+    cj_assert_x1_group(doms, key)
+    let dj: CookieJar = CookieJar.with_key(key, CookieJarLimits { max_per_domain: 4u64, max_cookies: 5u64 })
+    for i in 0u64..5u64 {
+        assert dj.store_set_cookie(doms[i], "/", true, "k=v${i}", 0)
+    }
+    assert dj.len() == 5u64
+    for i in 0u64..5u64 {
+        assert dj.cookie_header(doms[i], "/", true, 0) == .Some("k=v${i}")
+    }
+    assert dj.store_set_cookie(doms[2u64], "/", true, "k=updated", 0)
+    assert dj.len() == 5u64
+    assert dj.cookie_header(doms[2u64], "/", true, 0) == .Some("k=updated")
+    assert dj.store_set_cookie(doms[5u64], "/", true, "k=v5", 0)
+    assert dj.len() == 5u64
+    assert dj.cookie_header(doms[0u64], "/", true, 0) is .None
+    assert dj.cookie_header(doms[1u64], "/", true, 0) == .Some("k=v1")
+    assert dj.cookie_header(doms[2u64], "/", true, 0) == .Some("k=updated")
+    assert dj.cookie_header(doms[5u64], "/", true, 0) == .Some("k=v5")
+
+    // 2. secure_by_name: 6 distinct 24-byte token cookie names with std.Hash.hash == 0.
+    let names: [str; 6] = [
+        "ckucweaanm000000vG.BNbqa",
+        "ckz1weaanm000000WsikoS.i",
+        "ckcw2eaanm000000oN-d.P2P",
+        "ck9awfaanm000000SeQ006Ym",
+        "ckydhhaanm000000a0OJgFqe",
+        "ckj2uhaanm000000aDFwEYEZ",
+    ]
+    cj_assert_x1_group(names, key)
+    let nj: CookieJar = CookieJar.with_key(key, CookieJarLimits { max_per_domain: 6u64, max_cookies: 6u64 })
+    for i in 0u64..6u64 {
+        assert nj.store_set_cookie("sec.example", "/", true, "${names[i]}=s${i}; Secure", 0)
+    }
+    assert nj.len() == 6u64
+    for i in 0u64..6u64 {
+        assert !nj.store_set_cookie("sec.example", "/", false, "${names[i]}=spoof", 0)
+    }
+    assert nj.store_set_cookie("sec.example", "/", true, "${names[3u64]}=s3b; Secure", 0)
+    assert nj.len() == 6u64
+    // Expire names[1]; only that name becomes writable over HTTP.
+    assert nj.store_set_cookie("sec.example", "/", true, "${names[1u64]}=; Max-Age=0", 0)
+    assert nj.len() == 5u64
+    assert nj.store_set_cookie("sec.example", "/", false, "${names[1u64]}=plain", 0)
+    assert !nj.store_set_cookie("sec.example", "/", false, "${names[0u64]}=spoof", 0)
+    assert nj.len() == 6u64
+    // Next Secure insert evicts the sole non-Secure cookie (names[1]), preserving names[0..=5] Secure ones.
+    assert nj.store_set_cookie("sec.example", "/", true, "extra=1; Secure", 0)
+    assert nj.len() == 6u64
+    assert nj.cookie_header("sec.example", "/", false, 0) is .None
+    assert !nj.store_set_cookie("sec.example", "/", false, "${names[3u64]}=spoof", 0)
+
+    // 3. entry_idx: 6 distinct 24-byte `cookie_entry_key` strings ("1:<n>:5:b.com:<p>") with std.Hash.hash == 0.
+    let ekeys: [str; 6] = [
+        "1:8:5:b.com:/lga0Mp2PaEP",
+        "1:k:5:b.com:/76eaaPPcvBr",
+        "1:5:5:b.com:/5qfreXJiLe9",
+        "1:k:5:b.com:/eshQCGXxCdv",
+        "1:v:5:b.com:/3riY0XjV7dK",
+        "1:1:5:b.com:/iwjeKfFay4U",
+    ]
+    let enames: [str; 6] = ["8", "k", "5", "k", "v", "1"]
+    let epaths: [str; 6] = [
+        "/lga0Mp2PaEP",
+        "/76eaaPPcvBr",
+        "/5qfreXJiLe9",
+        "/eshQCGXxCdv",
+        "/3riY0XjV7dK",
+        "/iwjeKfFay4U",
+    ]
+    cj_assert_x1_group(ekeys, key)
+    let ej: CookieJar = CookieJar.with_key(key, CookieJarLimits { max_per_domain: 5u64, max_cookies: 5u64 })
+    for i in 0u64..5u64 {
+        assert ej.store_set_cookie("b.com", "/", true, "${enames[i]}=e${i}; Path=${epaths[i]}", 0)
+    }
+    assert ej.len() == 5u64
+    for i in 0u64..5u64 {
+        assert ej.cookie_header("b.com", epaths[i], true, 0) == .Some("${enames[i]}=e${i}")
+    }
+    assert ej.store_set_cookie("b.com", "/", true, "${enames[1u64]}=e1b; Path=${epaths[1u64]}", 0)
+    assert ej.len() == 5u64
+    assert ej.cookie_header("b.com", epaths[1u64], true, 0) == .Some("k=e1b")
+    assert ej.cookie_header("b.com", epaths[3u64], true, 0) == .Some("k=e3")
+    assert ej.store_set_cookie("b.com", "/", true, "${enames[5u64]}=e5; Path=${epaths[5u64]}", 0)
+    assert ej.len() == 5u64
+    assert ej.cookie_header("b.com", epaths[0u64], true, 0) is .None
+    assert ej.cookie_header("b.com", epaths[5u64], true, 0) == .Some("1=e5")
+    ej.clear()
+    assert ej.is_empty()
+    assert ej.store_set_cookie("b.com", "/", true, "${enames[0u64]}=again; Path=${epaths[0u64]}", 0)
+    assert ej.cookie_header("b.com", epaths[0u64], true, 0) == .Some("8=again")
+}

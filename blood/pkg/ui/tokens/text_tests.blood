@@ -1,0 +1,1188 @@
+namespace ui.tokens.text_tests
+
+test "no room fits nothing, whichever end gives way" {
+    for cut in [ui.tokens.Cut.Right, ui.tokens.Cut.Left, ui.tokens.Cut.Middle] {
+        assert ui.tokens.fit("toolong", 0, cut) == "" && ui.tokens.fit("", 0, cut) == ""
+    }
+}
+
+test "a text that fits is whole, and one that does not keeps one … where it was cut" {
+    assert ui.tokens.fit("short", 5, ui.tokens.Cut.Middle) == "short"
+    assert ui.tokens.fit("toolong", 1, ui.tokens.Cut.Middle) == "…"
+    assert ui.tokens.fit("one two three", 9, ui.tokens.Cut.Right) == "one two…"
+    assert ui.tokens.fit("one two three", 8, ui.tokens.Cut.Left) == "…o three"
+    assert ui.tokens.fit("one two three", 7, ui.tokens.Cut.Left) == "…three"
+    assert ui.tokens.fit("one two three", 7, ui.tokens.Cut.Middle) == "one…ree"
+}
+
+test "a wide or combined cluster is kept whole or dropped whole" {
+    assert ui.tokens.fit("ab東京", 5, ui.tokens.Cut.Right) == "ab東…"
+    assert ui.tokens.fit("ab東京", 4, ui.tokens.Cut.Right) == "ab…"
+    assert ui.tokens.fit("ab東京", 4, ui.tokens.Cut.Left) == "…京"
+    assert ui.tokens.fit("e\u{301}tude", 3, ui.tokens.Cut.Right) == "e\u{301}t…"
+}
+
+test "space followed by combining mark is never split by trim, fit, or wrap_break" {
+    let s: str = "abc \u{301}x"
+    // Cluster boundaries: [0,1) 'a', [1,2) 'b', [2,3) 'c', [3,6) " \u{301}", [6,7) 'x'.
+    let tr: ui.tokens.Trim = ui.tokens.trim(s, 0, s.len(), 3, ui.tokens.Cut.Left)
+    assert tr.dots && tr.tail == 3
+    assert ui.tokens.fit(s, 3, ui.tokens.Cut.Left) == "… \u{301}x"
+
+    let w: str = "a \u{301}b"
+    let b1: ui.tokens.LineBreak = ui.tokens.wrap_break(w, 0, w.len(), 1)
+    assert b1.end == 1 && b1.next == 1 && b1.cols == 1
+    let b2: ui.tokens.LineBreak = ui.tokens.wrap_break(w, b1.next, w.len(), 1)
+    assert b2.end == 4 && b2.next == 4 && b2.cols == 1
+    let b3: ui.tokens.LineBreak = ui.tokens.wrap_break(w, b2.next, w.len(), 1)
+    assert b3.end == 5 && b3.next == 5 && b3.cols == 1
+
+    // max_cols == 0 also advances by full cluster, never inside " \u{301}".
+    let b0: ui.tokens.LineBreak = ui.tokens.wrap_break(w, 1, w.len(), 0)
+    assert b0.end == 1 && b0.next == 4 && b0.cols == 0
+}
+
+test "width zero returns empty string even for zero-cell combining marks" {
+    for cut in [ui.tokens.Cut.Right, ui.tokens.Cut.Left, ui.tokens.Cut.Middle] {
+        assert ui.tokens.fit("\u{301}", 0, cut) == ""
+        let tr: ui.tokens.Trim = ui.tokens.trim("\u{301}", 0, 2, 0, cut)
+        assert !tr.dots && tr.head == 0 && tr.tail == 2
+    }
+}
+
+test "next_wrapped_line drops CR before LF but preserves a bare trailing CR at EOF" {
+    let at1: u64 = 0
+    let l1: ui.tokens.TextLine = ui.tokens.next_wrapped_line("x\r", 12, mut at1)
+    assert l1.start == 0 && l1.end == 2 && at1 == 3
+
+    let at2: u64 = 0
+    let l2: ui.tokens.TextLine = ui.tokens.next_wrapped_line("x\r\ny", 12, mut at2)
+    assert l2.start == 0 && l2.end == 1 && at2 == 3
+    let l3: ui.tokens.TextLine = ui.tokens.next_wrapped_line("x\r\ny", 12, mut at2)
+    assert l3.start == 3 && l3.end == 4 && at2 == 5
+}
+
+test "wrap_break caps leading-space scan at col 0 and keeps combining marks intact at cutoff" {
+    let sp: str = std.text.with_capacity(65536u64)
+    for _i in 0..65536u64 { sp.push(" ") }
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < sp.len() {
+        let b: ui.tokens.LineBreak = ui.tokens.wrap_break(sp, at, sp.len(), 1u64)
+        assert b.cols == 1u64 && b.end == at + 1u64 && b.next == at + 1u64
+        at = b.next
+        count += 1u64
+    }
+    assert count == 65536u64
+
+    // Combining mark right at the cutoff (bytes: 0:' ', 1:' ', 2..5:" \u{301}", 5:'x').
+    let s: str = "   \u{301}x"
+    let b1: ui.tokens.LineBreak = ui.tokens.wrap_break(s, 0u64, s.len(), 2u64)
+    assert b1.end == 2u64 && b1.next == 2u64 && b1.cols == 2u64
+    let b2: ui.tokens.LineBreak = ui.tokens.wrap_break(s, b1.next, s.len(), 2u64)
+    assert b2.end == 6u64 && b2.next == 6u64 && b2.cols == 2u64
+
+    let s2: str = "  \u{301}x"
+    let c1: ui.tokens.LineBreak = ui.tokens.wrap_break(s2, 0u64, s2.len(), 1u64)
+    assert c1.end == 1u64 && c1.next == 1u64 && c1.cols == 1u64
+    let c2: ui.tokens.LineBreak = ui.tokens.wrap_break(s2, c1.next, s2.len(), 1u64)
+    assert c2.end == 4u64 && c2.next == 4u64 && c2.cols == 1u64
+}
+
+test "str_width_with matches OpenTUI Devanagari, Vedic, Hangul filler, and 4 width methods" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    let nz = ui.tokens.WidthMethod.NoZwj
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+    // All 9 previously diverging rows from OpenTUI's text-corpus.json
+    assert ui.tokens.str_width_with("\u{0928}\u{092E}\u{0938}\u{094D}\u{0924}\u{0947}", u) == 4u64
+    assert ui.tokens.str_width_with("\u{0938}\u{0902}\u{0938}\u{094D}\u{0915}\u{0943}\u{0924}\u{093F}", u) == 4u64
+    assert ui.tokens.str_width_with("\u{0915}\u{094D}\u{0924}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{091C}\u{094D}\u{091E}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{0915}\u{094D}\u{200D}\u{0937}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{1CF5}\u{0915}", u) == 2u64
+    assert ui.tokens.str_width_with("Hello \u{0928}\u{092E}\u{0938}\u{094D}\u{0924}\u{0947} World", u) == 16u64
+    assert ui.tokens.str_width_with("Hello \u{4E16}\u{754C}! \u{0928}\u{092E}\u{0938}\u{094D}\u{0924}\u{0947} \u{1F64F}", u) == 19u64
+    assert ui.tokens.str_width_with("a\u{1160}b", u) == 3u64
+    assert ui.tokens.str_width_with("a\u{1160}b", nz) == 3u64
+    assert ui.tokens.str_width_with("a\u{1160}b", uw) == 3u64
+    // Non-emoji base + Fitzpatrick modifier stays 1; text-default emoji base widens in Unicode but not UnicodeWide
+    assert ui.tokens.str_width_with("a\u{1F3FB}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{261D}\u{1F3FB}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{261D}\u{1F3FB}", uw) == 1u64
+    // Devanagari RA after virama (क्र) does not widen beyond 1
+    assert ui.tokens.str_width_with("\u{0915}\u{094D}\u{0930}", u) == 1u64
+    // VS16 widens width-1 scalar to 2; VS15 keeps width 1
+    assert ui.tokens.str_width_with("\u{2764}\u{FE0F}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{2764}\u{FE0E}", u) == 1u64
+    // Wcwidth sums individual codepoint widths; NoZwj adds across ZWJ
+    assert ui.tokens.str_width_with("\u{1F468}\u{200D}\u{1F469}", wc) == 4u64
+    assert ui.tokens.str_width_with("\u{1F468}\u{200D}\u{1F469}", nz) == 4u64
+    assert ui.tokens.str_width_with("\u{1F468}\u{200D}\u{1F469}", u) == 2u64
+    // Regional indicator flag pairs stay width 2 (not 4) across Unicode, Wcwidth, NoZwj, and UnicodeWide
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{1F1F8}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{1F1F8}", wc) == 2u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{1F1F8}", nz) == 2u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{1F1F8}", uw) == 2u64
+    // Tab width parameter
+    assert ui.tokens.str_width_range_with("a\tb", 0u64, 3u64, u, 4u64) == 6u64
+    assert ui.tokens.str_width_with("a\tb", u) == 2u64
+}
+
+test "NoZwj splits across ZWJ consistently and trim_with/wrap_break_with/fit_with obey WidthMethod" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    let nz = ui.tokens.WidthMethod.NoZwj
+    // NoZwj sums independent segments around U+200D (matches draw.blood splitting)
+    assert ui.tokens.str_width_with("\u{0915}\u{094D}\u{200D}\u{0930}", nz) == 2u64
+    assert ui.tokens.str_width_with("\u{2764}\u{FE0F}\u{200D}\u{1F525}", nz) == 4u64
+    assert ui.tokens.str_width_with("\u{1F468}\u{200D}", nz) == 2u64
+    assert ui.tokens.str_width_with("\u{1F1FA}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{1F1FA}", wc) == 1u64
+
+    let fam: str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+    let tr_u = ui.tokens.trim_with(fam, 0u64, fam.len(), 2u64, ui.tokens.Cut.Right, u)
+    assert !tr_u.dots && tr_u.head == fam.len()
+    let tr_wc = ui.tokens.trim_with(fam, 0u64, fam.len(), 2u64, ui.tokens.Cut.Right, wc)
+    assert tr_wc.dots && tr_wc.head == 0u64
+    assert ui.tokens.fit_with(fam, 2u64, ui.tokens.Cut.Right, wc) == "…"
+    assert ui.tokens.fit_with(fam, 6u64, ui.tokens.Cut.Right, wc) == fam
+
+    let line: str = "hi "
+    let both: str = std.text.with_capacity(line.len() + fam.len())
+    both.push(line)
+    both.push(fam)
+    let wb_u = ui.tokens.wrap_break_with(both, 0u64, both.len(), 6u64, u)
+    assert wb_u.end == both.len() && wb_u.cols == 5u64
+    let wb_wc = ui.tokens.wrap_break_with(both, 0u64, both.len(), 6u64, wc)
+    assert wb_wc.end == 2u64 && wb_wc.cols == 2u64 && wb_wc.next == 3u64
+}
+
+test "NoZwj and str_width_range_with stay strictly bounded within slice and linear on long ZWJ chains" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let nz = ui.tokens.WidthMethod.NoZwj
+    // Multi-scalar ZWJ pieces must not peek past U+200D
+    assert ui.tokens.str_width_with("\u{2764}\u{FE0E}\u{200D}\u{1F525}", nz) == 3u64
+    assert ui.tokens.str_width_with("\u{1F441}\u{FE0E}\u{200D}\u{1F5E8}\u{FE0E}", nz) == 2u64
+    assert ui.tokens.str_width_with("\u{2764}\u{FE0E}\u{200D}\u{1F525}", u) == 2u64
+    // Truncated Unicode prefixes must not include excluded trailing scalars
+    assert ui.tokens.str_width_range_with("\u{2764}\u{FE0E}\u{200D}\u{1F525}", 0u64, 6u64, u, 0u64) == 1u64
+    assert ui.tokens.str_width_range_with("e\u{0301}\u{FE0F}", 0u64, 3u64, u, 0u64) == 1u64
+    // Non-ZWJ Fitzpatrick text-default base stays 2 in Unicode
+    assert ui.tokens.str_width_with("\u{261D}\u{1F3FB}", u) == 2u64
+    // Long chain of skin-toned emoji joined by ZWJ stays O(N)
+    let buf = std.bytes.Bytes.with_capacity(22000u64)
+    for i in 0u64..1500u64 {
+        if i > 0u64 { buf.push_str("\u{200D}") }
+        buf.push_str("\u{1F468}\u{1F3FB}")
+    }
+    let chain = std.text.from_utf8_lossy(buf.view_of())
+    assert ui.tokens.str_width_with(chain, nz) == 3000u64
+}
+
+test "str_width_range_with and cluster_width_with match on identical prefixes split mid-codepoint" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+    let nz = ui.tokens.WidthMethod.NoZwj
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    // Bytes [0..3] are identical (0x23 0xEF 0xB8) even though byte 3 differs (0x8E vs 0x8F)
+    assert ui.tokens.str_width_range_with("#\u{FE0E}", 0u64, 3u64, u, 0u64) == ui.tokens.str_width_range_with("#\u{FE0F}", 0u64, 3u64, u, 0u64)
+    assert ui.tokens.str_width_range_with("#\u{FE0E}", 0u64, 3u64, uw, 0u64) == ui.tokens.str_width_range_with("#\u{FE0F}", 0u64, 3u64, uw, 0u64)
+    assert ui.tokens.str_width_range_with("#\u{FE0E}", 0u64, 3u64, nz, 0u64) == ui.tokens.str_width_range_with("#\u{FE0F}", 0u64, 3u64, nz, 0u64)
+    assert ui.tokens.str_width_range_with("#\u{FE0E}", 0u64, 3u64, wc, 0u64) == ui.tokens.str_width_range_with("#\u{FE0F}", 0u64, 3u64, wc, 0u64)
+    // Cut inside the first scalar: lone 0xE4 decodes as U+FFFD (width 1, matching cluster_at)
+    assert ui.tokens.str_width_range_with("\u{4E2D}", 0u64, 1u64, u, 0u64) == 1u64
+    assert ui.tokens.cluster_width_with("\u{4E2D}", 0u64, 1u64, u) == 1u64
+    assert ui.tokens.cluster_width_with("#\u{FE0F}", 0u64, 2u64, u) == 1u64
+    assert ui.tokens.cluster_width_with("\u{2764}\u{FE0F}", 0u64, 4u64, u) == 1u64
+}
+
+test "next_wrapped_line wraps CRLF paragraphs, trailing spaces, empty lines, and bare CR accurately" {
+    let s1: str = "abcd efgh\r\nij\r\n"
+    let at1: u64 = 0
+    let a1: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s1, 6, mut at1)
+    assert a1 == ui.tokens.TextLine { start: 0, end: 4, cols: 4 } && at1 == 5
+    let a2: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s1, 6, mut at1)
+    assert a2 == ui.tokens.TextLine { start: 5, end: 9, cols: 4 } && at1 == 11
+    let a3: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s1, 6, mut at1)
+    assert a3 == ui.tokens.TextLine { start: 11, end: 13, cols: 2 } && at1 == 15
+    let a4: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s1, 6, mut at1)
+    assert a4 == ui.tokens.TextLine { start: 15, end: 15, cols: 0 } && at1 == 16
+    let a5: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s1, 6, mut at1)
+    assert a5 == ui.tokens.TextLine { start: 15, end: 15, cols: 0 } && at1 == 16
+
+    // Trailing space before CRLF is kept when it fits and dropped when the run overflows.
+    let s2: str = "ab \r\ncd"
+    let at2: u64 = 0
+    let b1: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s2, 3, mut at2)
+    assert b1 == ui.tokens.TextLine { start: 0, end: 3, cols: 3 } && at2 == 5
+    let b2: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s2, 3, mut at2)
+    assert b2 == ui.tokens.TextLine { start: 5, end: 7, cols: 2 } && at2 == 8
+
+    let s3: str = "ab  \r\ncd"
+    let at3: u64 = 0
+    let c1: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s3, 3, mut at3)
+    assert c1 == ui.tokens.TextLine { start: 0, end: 2, cols: 2 } && at3 == 6
+    let c2: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s3, 3, mut at3)
+    assert c2 == ui.tokens.TextLine { start: 6, end: 8, cols: 2 } && at3 == 9
+
+    // Leading spaces overflowing before CRLF split across lines and still consume the CRLF.
+    let s4: str = "   \r\nx"
+    let at4: u64 = 0
+    let d1: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s4, 2, mut at4)
+    assert d1 == ui.tokens.TextLine { start: 0, end: 2, cols: 2 } && at4 == 2
+    let d2: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s4, 2, mut at4)
+    assert d2 == ui.tokens.TextLine { start: 2, end: 3, cols: 1 } && at4 == 5
+    let d3: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s4, 2, mut at4)
+    assert d3 == ui.tokens.TextLine { start: 5, end: 6, cols: 1 } && at4 == 7
+
+    // Empty CRLF, double CR before LF, and mid-paragraph bare CR stay exact.
+    let s5: str = "\r\na\r\r\nb\rc"
+    let at5: u64 = 0
+    let e1: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s5, 10, mut at5)
+    assert e1 == ui.tokens.TextLine { start: 0, end: 0, cols: 0 } && at5 == 2
+    let e2: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s5, 10, mut at5)
+    assert e2 == ui.tokens.TextLine { start: 2, end: 4, cols: 1 } && at5 == 6
+    let e3: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s5, 10, mut at5)
+    assert e3 == ui.tokens.TextLine { start: 6, end: 9, cols: 2 } && at5 == 10
+
+    // max_cols == 0 returns each unwrapped paragraph, stripping CR only before LF.
+    let s6: str = "ab\r\ncd\r"
+    let at6: u64 = 0
+    let f1: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s6, 0, mut at6)
+    assert f1 == ui.tokens.TextLine { start: 0, end: 2, cols: 2 } && at6 == 4
+    let f2: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s6, 0, mut at6)
+    assert f2 == ui.tokens.TextLine { start: 4, end: 7, cols: 2 } && at6 == 8
+}
+
+test "next_wrapped_line wraps a long single paragraph identically to wrap_break" {
+    let words: u64 = 4000u64
+    let para: str = std.text.with_capacity(words * 5u64)
+    for _i in 0u64..words { para.push("abcd ") }
+    let at: u64 = 0u64
+    let lines: u64 = 0u64
+    while at <= para.len() {
+        let start: u64 = at
+        let got: ui.tokens.TextLine = ui.tokens.next_wrapped_line(para, 10u64, mut at)
+        let want: ui.tokens.LineBreak = ui.tokens.wrap_break(para, start, para.len(), 10u64)
+        assert got.start == start && got.end == want.end && got.cols == want.cols
+        lines += 1u64
+    }
+    assert lines == 2000u64 && at == para.len() + 1u64
+
+    let run_len: u64 = 4096u64
+    let run: str = std.text.with_capacity(run_len + 3u64)
+    for _i in 0u64..run_len { run.push("x") }
+    run.push("\r\nz")
+    let r_at: u64 = 0u64
+    let r_lines: u64 = 0u64
+    let last: ui.tokens.TextLine = ui.tokens.TextLine { start: 0u64, end: 0u64, cols: 0u64 }
+    while r_at <= run.len() {
+        last = ui.tokens.next_wrapped_line(run, 1u64, mut r_at)
+        r_lines += 1u64
+    }
+    assert r_lines == run_len + 1u64
+    assert last == ui.tokens.TextLine { start: run_len + 2u64, end: run_len + 3u64, cols: 1u64 }
+    assert r_at == run.len() + 1u64
+}
+
+test "next_wrapped_line width at zero matches Unicode wrap, trim keeps Prepend plus space intact, and bounds clamp" {
+    let at0: u64 = 0u64
+    let atw: u64 = 0u64
+    let u0 = ui.tokens.next_wrapped_line("\u{1160}", 0u64, mut at0)
+    let uw = ui.tokens.next_wrapped_line("\u{1160}", 100u64, mut atw)
+    assert u0 == uw && u0.cols == 1u64
+
+    let d0_at: u64 = 0u64
+    let dw_at: u64 = 0u64
+    let conj = "\u{0915}\u{094D}\u{0924}"
+    let d0 = ui.tokens.next_wrapped_line(conj, 0u64, mut d0_at)
+    let dw = ui.tokens.next_wrapped_line(conj, 100u64, mut dw_at)
+    assert d0 == dw
+
+    // U+0600 (Prepend) joins to the following ASCII space as one 3-byte cluster; right/middle cuts keep it whole.
+    let ps = "\u{0600} abcd"
+    let tr = ui.tokens.trim(ps, 0u64, ps.len(), 2u64, ui.tokens.Cut.Right)
+    assert tr == ui.tokens.Trim { head: 3u64, tail: ps.len(), dots: true }
+    let tm = ui.tokens.trim(ps, 0u64, ps.len(), 3u64, ui.tokens.Cut.Middle)
+    assert tm == ui.tokens.Trim { head: 3u64, tail: ps.len() - 1u64, dots: true }
+    // A second standalone ASCII space after the Prepend+space cluster is still trimmed at the cut.
+    let ps2 = "\u{0600}  abcd"
+    let tr2 = ui.tokens.trim(ps2, 0u64, ps2.len(), 3u64, ui.tokens.Cut.Right)
+    assert tr2 == ui.tokens.Trim { head: 3u64, tail: ps2.len(), dots: true }
+
+    // Past-end and reversed ranges normalize cleanly before every branch.
+    assert ui.tokens.trim_with("abc", 0u64, 99u64, 0u64, ui.tokens.Cut.Right, ui.tokens.WidthMethod.Unicode)
+        == ui.tokens.Trim { head: 0u64, tail: 3u64, dots: false }
+    assert ui.tokens.trim_with("abc", 5u64, 2u64, 10u64, ui.tokens.Cut.Right, ui.tokens.WidthMethod.Unicode)
+        == ui.tokens.Trim { head: 2u64, tail: 2u64, dots: false }
+    assert ui.tokens.wrap_break("abc", 0u64, 99u64, 10u64) == ui.tokens.LineBreak { end: 3u64, next: 3u64, cols: 3u64 }
+    assert ui.tokens.wrap_break("abc", 5u64, 2u64, 10u64) == ui.tokens.LineBreak { end: 2u64, next: 2u64, cols: 0u64 }
+    assert ui.tokens.cluster_width_with("a", 0u64, 99u64, ui.tokens.WidthMethod.Unicode) == 1u64
+
+    // str_width_range_with saturates cleanly at std.u64.MAX on huge tab widths and following clusters.
+    let max_u64: u64 = std.u64.MAX
+    assert ui.tokens.str_width_range_with("\t", 0u64, 1u64, ui.tokens.WidthMethod.Unicode, max_u64) == max_u64
+    assert ui.tokens.str_width_range_with("\ta", 0u64, 2u64, ui.tokens.WidthMethod.Unicode, max_u64) == max_u64
+    assert ui.tokens.str_width_range_with("\t\t", 0u64, 2u64, ui.tokens.WidthMethod.Unicode, max_u64) == max_u64
+    assert ui.tokens.str_width_range_with("\t😀", 0u64, 5u64, ui.tokens.WidthMethod.Unicode, max_u64) == max_u64
+    assert ui.tokens.str_width_range_with("a\tb", 0u64, 3u64, ui.tokens.WidthMethod.Unicode, 4u64) == 6u64
+    assert ui.tokens.str_width_range_with("a\tb", 0u64, 3u64, ui.tokens.WidthMethod.Unicode, max_u64 - 1u64) == max_u64
+
+    // trim_with treats a space whose combining mark lies outside `to` as a standalone trimmable space.
+    let sp_comb: str = "a \u{0301}"
+    assert ui.tokens.trim(sp_comb, 0u64, 2u64, 2u64, ui.tokens.Cut.Right) == ui.tokens.Trim { head: 2u64, tail: 2u64, dots: false }
+    let sp_comb2: str = "ab \u{0301}"
+    assert ui.tokens.trim(sp_comb2, 0u64, 3u64, 2u64, ui.tokens.Cut.Right) == ui.tokens.Trim { head: 1u64, tail: 3u64, dots: true }
+}
+
+test "r5 oversized cluster drops following standalone spaces and UnicodeWide exceptions match doc" {
+    // 1. Oversized cluster followed by trailing space at EOF drops the space instead of yielding a blank line.
+    let at1: u64 = 0u64
+    let s1: str = "界 "
+    let l1: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s1, 1u64, mut at1)
+    assert l1 == ui.tokens.TextLine { start: 0u64, end: 3u64, cols: 2u64 }
+    assert at1 == s1.len() + 1u64
+
+    // Oversized cluster followed by spaces and another word yields two lines with no blank row between them.
+    let at2: u64 = 0u64
+    let s2: str = "界   x"
+    let a1: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s2, 1u64, mut at2)
+    assert a1 == ui.tokens.TextLine { start: 0u64, end: 3u64, cols: 2u64 } && at2 == 6u64
+    let a2: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s2, 1u64, mut at2)
+    assert a2 == ui.tokens.TextLine { start: 6u64, end: 7u64, cols: 1u64 } && at2 == s2.len() + 1u64
+
+    // Respects limit and preserves space+combining-mark clusters.
+    let wb_lim: ui.tokens.LineBreak = ui.tokens.wrap_break("界  x", 0u64, 4u64, 1u64)
+    assert wb_lim == ui.tokens.LineBreak { end: 3u64, next: 4u64, cols: 2u64 }
+    let s_mk: str = "界 \u{0301}"
+    let wb_mk: ui.tokens.LineBreak = ui.tokens.wrap_break(s_mk, 0u64, s_mk.len(), 1u64)
+    assert wb_mk == ui.tokens.LineBreak { end: 3u64, next: 3u64, cols: 2u64 }
+    let s_nl: str = "界 \nx"
+    let at3: u64 = 0u64
+    let n1: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s_nl, 1u64, mut at3)
+    let n2: ui.tokens.TextLine = ui.tokens.next_wrapped_line(s_nl, 1u64, mut at3)
+    assert n1 == ui.tokens.TextLine { start: 0u64, end: 3u64, cols: 2u64 }
+    assert n2 == ui.tokens.TextLine { start: 5u64, end: 6u64, cols: 1u64 } && at3 == s_nl.len() + 1u64
+
+    // 2. UnicodeWide pinned exceptions in measurement and wrapping:
+    // Fitzpatrick on ASCII/text-default base, Devanagari RA after virama/linker, Hangul L+U+1160.
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+    assert ui.tokens.str_width_with("a🏻", uw) == 1u64
+    assert ui.tokens.str_width_with("☝🏻", uw) == 1u64
+    assert ui.tokens.str_width_with("\u{0915}\u{094D}\u{0930}", uw) == 1u64
+    assert ui.tokens.str_width_with("\u{0915}\u{094D}\u{200D}\u{0930}", uw) == 1u64
+    assert ui.tokens.str_width_with("\u{1100}\u{1160}", uw) == 2u64
+    let pair: str = "a🏻b"
+    assert ui.tokens.wrap_break_with(pair, 0u64, pair.len(), 2u64, uw)
+        == ui.tokens.LineBreak { end: pair.len(), next: pair.len(), cols: 2u64 }
+    let kra: str = "\u{0915}\u{094D}\u{0930}b"
+    assert ui.tokens.wrap_break_with(kra, 0u64, kra.len(), 2u64, uw)
+        == ui.tokens.LineBreak { end: kra.len(), next: kra.len(), cols: 2u64 }
+}
+
+test "UnicodeWide widens zero-width starters with nonzero followers and Unicode widens U+0978..=U+097F and U+11B0A" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    let nz = ui.tokens.WidthMethod.NoZwj
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+
+    // Leading zero-width linker + consonant (one 6-byte cluster) widens to 2 only in UnicodeWide.
+    let vk: str = "\u{094D}\u{0915}"
+    assert ui.tokens.str_width_with(vk, uw) == 2u64
+    assert ui.tokens.cluster_width_with(vk, 0u64, 6u64, uw) == 2u64
+    assert ui.tokens.str_width_with(vk, u) == 1u64
+    assert ui.tokens.str_width_with(vk, wc) == 1u64
+    assert ui.tokens.str_width_with(vk, nz) == 1u64
+    let vkx: str = "\u{094D}\u{0915}x"
+    assert ui.tokens.wrap_break_with(vkx, 0u64, vkx.len(), 2u64, uw)
+        == ui.tokens.LineBreak { end: 6u64, next: 6u64, cols: 2u64 }
+
+    // Intervening extender, zero-width + spacing mark, Prepend + Vedic linker, and non-lead V + U+1160.
+    assert ui.tokens.str_width_with("\u{094D}\u{0308}\u{0915}", uw) == 2u64
+    assert ui.tokens.str_width_with("\u{094D}\u{0308}\u{0915}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{0301}\u{093E}", uw) == 2u64
+    assert ui.tokens.str_width_with("\u{0301}\u{093E}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{0600}\u{1CF5}", uw) == 2u64
+    assert ui.tokens.str_width_with("\u{0600}\u{1CF5}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{1161}\u{1160}", uw) == 2u64
+    assert ui.tokens.str_width_with("\u{1161}\u{1160}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{0301}\u{0308}", uw) == 0u64
+
+    // RA after virama remains excluded (1 cell); chained conjunct stays at 2 rather than inflating to 3.
+    assert ui.tokens.str_width_with("\u{094D}\u{0930}", uw) == 1u64
+    assert ui.tokens.str_width_with("\u{094D}\u{0930}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{094D}\u{200D}\u{0930}", uw) == 1u64
+    assert ui.tokens.str_width_with("\u{094D}\u{0915}\u{094D}\u{0924}", uw) == 2u64
+    assert ui.tokens.str_width_with("\u{094D}\u{0915}\u{094D}\u{0924}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{094D}\u{0915}\u{094D}\u{0930}", uw) == 2u64
+    assert ui.tokens.str_width_with("\u{094D}\u{0915}\u{094D}\u{0930}", u) == 1u64
+
+    // All Devanagari InCB=Consonant additions in U+0978..=U+097F and Extended-A U+11B0A widen to 2 in Unicode.
+    for s in [
+        "\u{0915}\u{094D}\u{0978}",
+        "\u{0915}\u{094D}\u{0979}",
+        "\u{0915}\u{094D}\u{097A}",
+        "\u{0915}\u{094D}\u{097B}",
+        "\u{0915}\u{094D}\u{097C}",
+        "\u{0915}\u{094D}\u{097D}",
+        "\u{0915}\u{094D}\u{097E}",
+        "\u{0915}\u{094D}\u{097F}",
+    ] {
+        assert std.text.cluster_bounded(s, 0u64, 9u64).end == 9u64
+        assert ui.tokens.str_width_with(s, u) == 2u64
+    }
+    assert std.text.cluster_bounded("\u{0915}\u{094D}\u{11B0A}", 0u64, 10u64).end == 10u64
+    assert ui.tokens.str_width_with("\u{0915}\u{094D}\u{11B0A}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{1CF5}\u{0978}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{1CF6}\u{097F}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{1CF5}\u{11B0A}", u) == 2u64
+
+    // Adjacent non-consonants U+0977 and U+11B09 stay at width 1 when measured as one span.
+    assert ui.tokens.cluster_width_with("\u{0915}\u{094D}\u{0977}", 0u64, 9u64, u) == 1u64
+    assert ui.tokens.cluster_width_with("\u{0915}\u{094D}\u{11B09}", 0u64, 10u64, u) == 1u64
+}
+
+test "left and middle cuts drop trailing clusters that would join or widen the ellipsis" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    let nz = ui.tokens.WidthMethod.NoZwj
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+
+    for m in [u, wc, nz, uw] {
+        let left_vs16: str = ui.tokens.fit_with("x\u{AD}\u{FE0F}", 1u64, ui.tokens.Cut.Left, m)
+        assert left_vs16 == "…"
+        assert ui.tokens.str_width_with(left_vs16, m) <= 1u64
+        let mid_vs16: str = ui.tokens.fit_with("x\u{AD}\u{FE0F}", 1u64, ui.tokens.Cut.Middle, m)
+        assert mid_vs16 == "…"
+        assert ui.tokens.str_width_with(mid_vs16, m) <= 1u64
+    }
+    assert ui.tokens.fit("x\u{AD}\u{FE0F}", 2u64, ui.tokens.Cut.Left) == "x\u{AD}\u{FE0F}"
+    assert ui.tokens.fit("x\u{AD}\u{FE0F}y", 2u64, ui.tokens.Cut.Left) == "…y"
+    assert ui.tokens.fit("ab\u{AD}\u{FE0F}c", 3u64, ui.tokens.Cut.Middle) == "a…c"
+    assert ui.tokens.fit("x\u{AD}\u{0301}\u{FE0F}y", 2u64, ui.tokens.Cut.Left) == "…y"
+    assert ui.tokens.fit("x\u{AD}\u{FE0F} y", 3u64, ui.tokens.Cut.Left) == "…y"
+    assert ui.tokens.fit("x\u{AD}\u{0301}y", 2u64, ui.tokens.Cut.Left) == "…y"
+    assert ui.tokens.fit("x\u{AD}\u{094D}\u{0915}y", 3u64, ui.tokens.Cut.Left) == "…y"
+    assert ui.tokens.fit("x\u{AD}\u{200D}\u{1F680}", 3u64, ui.tokens.Cut.Left) == "…\u{1F680}"
+    assert ui.tokens.fit("x\u{AD} \u{0301}y", 3u64, ui.tokens.Cut.Left) == "… \u{0301}y"
+    // Truncated multi-byte byte at the tail boundary decodes lossily as U+FFFD (does not join `…`).
+    assert ui.tokens.trim_with("x\u{AD}\u{FE0F}", 0u64, 4u64, 2u64, ui.tokens.Cut.Left, u)
+        == ui.tokens.Trim { head: 0u64, tail: 3u64, dots: true }
+    assert ui.tokens.trim_with("x\u{AD}\u{FE0F}", 0u64, 4u64, 1u64, ui.tokens.Cut.Left, u)
+        == ui.tokens.Trim { head: 0u64, tail: 4u64, dots: true }
+}
+
+test "standalone regional indicator keeps width 1 before non-widening selectors while flag pairs stay 2" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    let nz = ui.tokens.WidthMethod.NoZwj
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+
+    assert ui.tokens.str_width_with("\u{1F1FA}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{FE0E}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{FE0E}", wc) == 1u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{FE0E}", nz) == 1u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{FE0E}", uw) == 1u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{0301}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{200D}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{1F3FB}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{FE0F}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{1F1F8}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{1F1F8}\u{FE0E}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{1F1FA}\u{094D}\u{0915}", u) == 2u64
+    assert ui.tokens.str_width_with("\u{0600}\u{6F22}", u) == 2u64
+    assert ui.tokens.fit("\u{1F1FA}\u{FE0E}", 1u64, ui.tokens.Cut.Right) == "\u{1F1FA}\u{FE0E}"
+}
+
+/// Asserts `str_width_with`, `str_width_range_with` (inside `"x...y"`), and — when `s` is empty or
+/// a single grapheme cluster — `cluster_width_with` match `(u, wc, nz, uw)`.
+priv fn assert_width_matrix(s: str, u_w: u64, wc_w: u64, nz_w: u64, uw_w: u64) {
+    let wrapped: str = std.text.concat("x", std.text.concat(s, "y"))
+    let end: u64 = 1u64 + s.len()
+    let single: bool = s.len() == 0u64 || std.text.cluster_bounded(s, 0u64, s.len()).end == s.len()
+    let methods: [ui.tokens.WidthMethod; 4] = [
+        ui.tokens.WidthMethod.Unicode,
+        ui.tokens.WidthMethod.Wcwidth,
+        ui.tokens.WidthMethod.NoZwj,
+        ui.tokens.WidthMethod.UnicodeWide,
+    ]
+    let wants: [u64; 4] = [u_w, wc_w, nz_w, uw_w]
+    for i in 0u64..4u64 {
+        let m: ui.tokens.WidthMethod = methods[i]
+        let want: u64 = wants[i]
+        assert ui.tokens.str_width_with(s, m) == want
+        assert ui.tokens.str_width_range_with(wrapped, 1u64, end, m, 4u64) == want
+        if single {
+            assert ui.tokens.cluster_width_with(s, 0u64, s.len(), m) == want
+        }
+    }
+}
+
+test "regional indicators, accents, presentation selectors, joiners, and modifiers across all width methods" {
+    let methods: [ui.tokens.WidthMethod; 4] = [
+        ui.tokens.WidthMethod.Unicode,
+        ui.tokens.WidthMethod.Wcwidth,
+        ui.tokens.WidthMethod.NoZwj,
+        ui.tokens.WidthMethod.UnicodeWide,
+    ]
+
+    // Non-vacuous precondition: stdlib joins a lone RI + combining acute into one width-2 cluster,
+    // so preserving width 1 requires `cluster_width_joined` to keep `scalar_width` over `base_w`.
+    assert std.text.cluster_bounded("\u{1F1FA}\u{0301}", 0u64, 6u64).end == 6u64
+    assert std.text.grapheme_width("\u{1F1FA}\u{0301}") == 2u64
+
+    // Empty and reversed cluster slices.
+    assert_width_matrix("", 0u64, 0u64, 0u64, 0u64)
+    for m in methods {
+        assert ui.tokens.cluster_width_with("", 0u64, 0u64, m) == 0u64
+        assert ui.tokens.cluster_width_with("\u{1F1FA}", 4u64, 4u64, m) == 0u64
+        assert ui.tokens.cluster_width_with("\u{1F1FA}", 4u64, 0u64, m) == 0u64
+    }
+
+    // Single regional indicator alone and with zero-width marks / selectors / joiners.
+    assert_width_matrix("\u{1F1FA}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{0301}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{0300}\u{0301}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{FE0E}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{FE0F}", 2u64, 1u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F1FA}\u{200D}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{200C}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{034F}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{200B}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{E0100}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{20E3}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{E0067}\u{E0062}\u{E007F}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{0301}\u{200D}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{200D}\u{0301}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{FE0E}\u{0301}\u{200D}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{200D}\u{200D}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F1FA}\u{200D}\u{FE0F}", 2u64, 1u64, 1u64, 2u64)
+    assert_width_matrix("\u{1F1FA}\u{1F3FB}", 1u64, 3u64, 1u64, 1u64)
+
+    // Every regional indicator scalar (U+1F1E6..=U+1F1FF) and adjacent non-RI boundaries.
+    for cp in 0x1F1E6u32..0x1F200u32 {
+        assert std.text.char_width(std.text.Char(cp)) == 2u64
+        assert ui.tokens.scalar_width(cp) == 1u64
+        let ri: str = std.text.from_scalar(cp)
+        assert_width_matrix(std.text.concat(ri, "\u{0301}"), 1u64, 1u64, 1u64, 1u64)
+        assert_width_matrix(std.text.concat(ri, "\u{FE0E}"), 1u64, 1u64, 1u64, 1u64)
+        assert_width_matrix(std.text.concat(ri, "\u{200D}"), 1u64, 1u64, 1u64, 1u64)
+    }
+    assert_width_matrix("\u{1F1E5}\u{0301}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F200}\u{0301}", 2u64, 2u64, 2u64, 2u64)
+
+    // Paired, odd, even, and mark-separated regional indicators.
+    assert std.text.cluster_bounded("\u{1F1FA}\u{1F1F8}", 0u64, 8u64).end == 8u64
+    assert std.text.grapheme_count("\u{1F1FA}\u{0301}\u{1F1F8}") == 2u64
+    assert std.text.grapheme_count("\u{1F1FA}\u{200D}\u{1F1F8}") == 2u64
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F1E6}\u{1F1FF}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{0301}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{FE0E}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{FE0F}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{200D}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{200C}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{1F3FB}", 2u64, 4u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{1F1EF}", 3u64, 3u64, 3u64, 3u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{1F1EF}\u{0301}", 3u64, 3u64, 3u64, 3u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{1F1EF}\u{FE0E}", 3u64, 3u64, 3u64, 3u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{1F1EF}\u{200D}", 3u64, 3u64, 3u64, 3u64)
+    assert_width_matrix("\u{1F1FA}\u{1F1F8}\u{1F1EF}\u{1F1F5}", 4u64, 4u64, 4u64, 4u64)
+    assert_width_matrix("\u{1F1FA}\u{0301}\u{1F1F8}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F1FA}\u{200D}\u{1F1F8}", 2u64, 2u64, 2u64, 2u64)
+
+    // Accents, text/emoji presentation, ZWJ sequences, trailing joiners, and skin-tone modifiers.
+    assert_width_matrix("e\u{0301}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{6F22}\u{0301}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{2764}\u{FE0E}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{2764}\u{FE0F}", 2u64, 1u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F600}\u{FE0E}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F600}\u{FE0F}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("\u{1F468}\u{200D}\u{1F469}", 2u64, 4u64, 4u64, 2u64)
+    assert_width_matrix("\u{2764}\u{200D}\u{1F525}", 2u64, 3u64, 3u64, 2u64)
+    assert_width_matrix("a\u{200D}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{2764}\u{200D}", 1u64, 1u64, 1u64, 1u64)
+    assert_width_matrix("\u{1F468}\u{200D}", 2u64, 2u64, 2u64, 2u64)
+    assert_width_matrix("a\u{1F3FB}", 1u64, 3u64, 1u64, 1u64)
+    assert_width_matrix("\u{261D}\u{1F3FB}", 2u64, 3u64, 2u64, 1u64)
+    assert_width_matrix("\u{1F44B}\u{1F3FB}", 2u64, 4u64, 2u64, 2u64)
+
+    // Wrapping and truncation callers agree on width 1 for lone RI + zero-width mark.
+    for s in ["\u{1F1FA}\u{0301}", "\u{1F1FA}\u{FE0E}", "\u{1F1FA}\u{200D}"] {
+        let with_x: str = std.text.concat(s, "x")
+        for m in methods {
+            assert ui.tokens.fit_with(s, 1u64, ui.tokens.Cut.Right, m) == s
+            assert ui.tokens.trim_with(s, 0u64, s.len(), 1u64, ui.tokens.Cut.Right, m)
+                == ui.tokens.Trim { head: s.len(), tail: s.len(), dots: false }
+            assert ui.tokens.wrap_break_with(with_x, 0u64, with_x.len(), 2u64, m)
+                == ui.tokens.LineBreak { end: with_x.len(), next: with_x.len(), cols: 2u64 }
+            let at: u64 = 0u64
+            assert ui.tokens.next_wrapped_line_with(with_x, 2u64, mut at, m)
+                == ui.tokens.TextLine { start: 0u64, end: with_x.len(), cols: 2u64 }
+                && at == with_x.len() + 1u64
+        }
+    }
+}
+
+test "UnicodeWide applies the RA-after-linker exception to every Unicode 18 InCB=Linker scalar" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+
+    assert ui.tokens.str_width_with("\u{09CD}\u{0930}", uw) == 1u64
+    assert ui.tokens.str_width_with("\u{09CD}\u{0930}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{09CD}\u{200D}\u{0930}", uw) == 1u64
+    assert ui.tokens.str_width_with("\u{0915}\u{09CD}\u{0930}", uw) == 1u64
+    assert ui.tokens.str_width_with("\u{0915}\u{09CD}\u{0930}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{0995}\u{09CD}\u{0930}", uw) == 1u64
+    assert ui.tokens.str_width_with("\u{09CD}\u{0915}", uw) == 2u64
+    assert ui.tokens.str_width_with("\u{0600}\u{0930}", uw) == 2u64
+    assert ui.tokens.str_width_with("\u{0915}\u{09CD}\u{0924}", u) == 1u64
+    assert ui.tokens.str_width_with("\u{0915}\u{09CD}\u{0930}\u{094D}\u{0924}", uw) == 2u64
+    assert ui.tokens.str_width_with("\u{0915}\u{09CD}\u{0930}\u{094D}\u{0924}", u) == 2u64
+
+    // All 23 class-6 and class-18 linkers in std/unicode.blood (Unicode 18.0.0).
+    assert std.text.unicode_version() == "18.0.0"
+    for cp in [
+        0x094Du32, 0x09CDu32, 0x0ACDu32, 0x0B4Du32, 0x0C4Du32, 0x0D4Du32,
+        0x1039u32, 0x17D2u32, 0x1A60u32, 0x1B44u32, 0x1BABu32, 0x1CF5u32,
+        0x1CF6u32, 0xA9C0u32, 0xAAF6u32, 0x10A3Fu32, 0x11133u32, 0x113D0u32,
+        0x1193Eu32, 0x11A3Au32, 0x11A47u32, 0x11A99u32, 0x11F42u32,
+    ] {
+        let pair: str = std.text.concat(std.text.from_scalar(cp), "\u{0930}")
+        assert std.text.cluster_bounded(pair, 0u64, pair.len()).end == pair.len()
+        assert ui.tokens.str_width_with(pair, uw) == 1u64
+        assert ui.tokens.str_width_with(pair, u) == 1u64
+    }
+}
+
+test "printable ASCII shortcuts in cluster_width_with and wrap_break preserve Unicode boundaries" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    let nz = ui.tokens.WidthMethod.NoZwj
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+
+    for b in 32u8..127u8 {
+        let ch: str = std.text.from_scalar(b.to_u32())
+        for m in [u, wc, nz, uw] {
+            assert ui.tokens.cluster_width_with(ch, 0u64, 1u64, m) == 1u64
+            assert ui.tokens.cluster_width_with(ch, 0u64, 99u64, m) == 1u64
+        }
+    }
+    for ctrl in ["\u{0000}", "\t", "\n", "\r", "\u{001F}", "\u{007F}"] {
+        for m in [u, wc, nz, uw] {
+            assert ui.tokens.cluster_width_with(ctrl, 0u64, 1u64, m) == 0u64
+        }
+    }
+    assert ui.tokens.cluster_width_with("e\u{0301}", 0u64, 3u64, u) == 1u64
+    assert ui.tokens.cluster_width_with("#\u{FE0F}", 0u64, 4u64, u) == 2u64
+    assert ui.tokens.cluster_width_with("#\u{FE0F}", 0u64, 1u64, u) == 1u64
+    assert ui.tokens.cluster_width_with(" \u{FE0F}", 0u64, 4u64, u) == 2u64
+    assert ui.tokens.cluster_width_with("1\u{FE0F}\u{20E3}", 0u64, 7u64, u) == 2u64
+
+    assert ui.tokens.wrap_break("hello world", 0u64, 11u64, 5u64) == ui.tokens.LineBreak { end: 5u64, next: 6u64, cols: 5u64 }
+    assert ui.tokens.wrap_break("hello world", 0u64, 11u64, 7u64) == ui.tokens.LineBreak { end: 5u64, next: 6u64, cols: 5u64 }
+    // ASCII space followed by non-joining CJK remains a breakable standalone space.
+    assert ui.tokens.wrap_break("a 日", 0u64, 5u64, 3u64) == ui.tokens.LineBreak { end: 1u64, next: 2u64, cols: 1u64 }
+    assert ui.tokens.wrap_break("a 日", 0u64, 5u64, 4u64) == ui.tokens.LineBreak { end: 5u64, next: 5u64, cols: 4u64 }
+    assert ui.tokens.wrap_break("a\u{65E5}b", 0u64, 5u64, 1u64) == ui.tokens.LineBreak { end: 1u64, next: 1u64, cols: 1u64 }
+    assert ui.tokens.wrap_break("a\u{65E5}b", 0u64, 5u64, 3u64) == ui.tokens.LineBreak { end: 4u64, next: 4u64, cols: 3u64 }
+    assert ui.tokens.wrap_break("a\tb", 0u64, 3u64, 2u64) == ui.tokens.LineBreak { end: 3u64, next: 3u64, cols: 2u64 }
+}
+
+test "next_wrapped_line with max_cols zero handles empty, no-newline, trailing-newline, past-end, and long lines" {
+    let at_empty: u64 = 0u64
+    assert ui.tokens.next_wrapped_line("", 0u64, mut at_empty) == ui.tokens.TextLine { start: 0u64, end: 0u64, cols: 0u64 } && at_empty == 1u64
+    assert ui.tokens.next_wrapped_line("", 0u64, mut at_empty) == ui.tokens.TextLine { start: 0u64, end: 0u64, cols: 0u64 } && at_empty == 1u64
+
+    let at_plain: u64 = 0u64
+    assert ui.tokens.next_wrapped_line("hello", 0u64, mut at_plain) == ui.tokens.TextLine { start: 0u64, end: 5u64, cols: 5u64 } && at_plain == 6u64
+
+    let at_trail: u64 = 0u64
+    assert ui.tokens.next_wrapped_line("a\n", 0u64, mut at_trail) == ui.tokens.TextLine { start: 0u64, end: 1u64, cols: 1u64 } && at_trail == 2u64
+    assert ui.tokens.next_wrapped_line("a\n", 0u64, mut at_trail) == ui.tokens.TextLine { start: 2u64, end: 2u64, cols: 0u64 } && at_trail == 3u64
+
+    let long: str = std.text.with_capacity(100u64)
+    for _i in 0u64..80u64 { long.push("a") }
+    long.push("\nb")
+    let at_long: u64 = 0u64
+    assert ui.tokens.next_wrapped_line(long, 0u64, mut at_long) == ui.tokens.TextLine { start: 0u64, end: 80u64, cols: 80u64 } && at_long == 81u64
+    assert ui.tokens.next_wrapped_line(long, 0u64, mut at_long) == ui.tokens.TextLine { start: 81u64, end: 82u64, cols: 1u64 } && at_long == 83u64
+
+    let long_no_nl: str = std.text.with_capacity(80u64)
+    for _i in 0u64..80u64 { long_no_nl.push("z") }
+    let at_nn: u64 = 0u64
+    assert ui.tokens.next_wrapped_line(long_no_nl, 0u64, mut at_nn) == ui.tokens.TextLine { start: 0u64, end: 80u64, cols: 80u64 } && at_nn == 81u64
+}
+
+/// Whether a truncated `fit_with` output keeps `…` as its own standalone 3-byte grapheme cluster
+/// starting at `t.head` (neither merged into a preceding cluster nor extended by a following one).
+priv fn has_separate_ellipsis(out: str, t: ui.tokens.Trim) -> bool {
+    if !t.dots { return true }
+    if !std.text.matches_at(out, t.head, "…") { return false }
+    if std.text.cluster_bounded(out, t.head, out.len()).end != t.head + 3u64 { return false }
+    let pos: u64 = 0u64
+    while pos < t.head {
+        let next: u64 = std.text.cluster_bounded(out, pos, out.len()).end
+        if next <= pos { return false }
+        pos = next
+    }
+    pos == t.head
+}
+
+/// Checks width parity with `trim_with` and standalone-ellipsis clustering for `fit_with`.
+priv fn fit_matches_trim(s: str, cols: u64, cut: ui.tokens.Cut, m: ui.tokens.WidthMethod) -> bool {
+    let t: ui.tokens.Trim = ui.tokens.trim_with(s, 0u64, s.len(), cols, cut, m)
+    let out: str = ui.tokens.fit_with(s, cols, cut, m)
+    let head_w: u64 = ui.tokens.str_width_range_with(s, 0u64, t.head, m, 0u64)
+    let tail_w: u64 = ui.tokens.str_width_range_with(s, t.tail, s.len(), m, 0u64)
+    let dots_w: u64 = if t.dots { 1u64 } else { 0u64 }
+    ui.tokens.str_width_with(out, m) == head_w + dots_w + tail_w
+        && has_separate_ellipsis(out, t)
+}
+
+test "right and middle cuts drop trailing Prepend clusters that would join the ellipsis" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    let nz = ui.tokens.WidthMethod.NoZwj
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+
+    assert ui.tokens.fit("\u{0600}\u{00AD}x", 2u64, ui.tokens.Cut.Right) == "…"
+    assert ui.tokens.trim("\u{0600}\u{00AD}x", 0u64, 5u64, 2u64, ui.tokens.Cut.Right)
+        == ui.tokens.Trim { head: 0u64, tail: 5u64, dots: true }
+    assert ui.tokens.fit("\u{0600}\u{00AD}xx", 2u64, ui.tokens.Cut.Right) == "…"
+    assert ui.tokens.fit("\u{0600}\u{00AD}xy", 3u64, ui.tokens.Cut.Middle) == "…y"
+    assert ui.tokens.trim("\u{0600}\u{00AD}xy", 0u64, 6u64, 3u64, ui.tokens.Cut.Middle)
+        == ui.tokens.Trim { head: 0u64, tail: 5u64, dots: true }
+    assert ui.tokens.fit("\u{0600}\u{0601}\u{00AD}xx", 2u64, ui.tokens.Cut.Right) == "…"
+    assert ui.tokens.fit("\u{0600}\u{0601}\u{00AD}xx", 3u64, ui.tokens.Cut.Right) == "\u{0600}\u{0601}\u{00AD}…"
+    assert ui.tokens.fit("\u{0600}a", 2u64, ui.tokens.Cut.Right) == "\u{0600}a"
+    assert ui.tokens.fit("\u{0600}abc", 2u64, ui.tokens.Cut.Right) == "\u{0600}a…"
+    assert ui.tokens.fit("a\u{0600}\u{00AD}x", 3u64, ui.tokens.Cut.Right) == "a…"
+    assert ui.tokens.fit("a \u{0600}\u{00AD}x", 4u64, ui.tokens.Cut.Right) == "a…"
+    assert ui.tokens.fit("\u{0600}\u{00AD}xx", 3u64, ui.tokens.Cut.Right) == "\u{0600}\u{00AD}…"
+    assert ui.tokens.fit("\u{0600}\u{200B}xy", 2u64, ui.tokens.Cut.Right) == "\u{0600}\u{200B}…"
+    assert ui.tokens.fit("\u{0600}\u{0301}\u{00AD}xx", 2u64, ui.tokens.Cut.Right) == "\u{0600}\u{0301}…"
+    assert ui.tokens.fit("\u{110BD}\u{00AD}x", 2u64, ui.tokens.Cut.Right) == "…"
+    assert ui.tokens.fit("a\u{0600}\u{00AD}\u{00AD}\u{0301}bc", 5u64, ui.tokens.Cut.Middle) == "a…bc"
+
+    for m in [u, wc, nz, uw] {
+        assert fit_matches_trim("\u{0600}\u{00AD}x", 2u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("\u{0600}\u{00AD}xx", 2u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("\u{0600}\u{00AD}xy", 3u64, ui.tokens.Cut.Middle, m)
+        assert fit_matches_trim("\u{0600}\u{0601}\u{00AD}xx", 2u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("\u{0600}\u{0601}\u{00AD}xx", 3u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("\u{0600}a", 2u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("\u{0600}abc", 2u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("a\u{0600}\u{00AD}x", 3u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("a \u{0600}\u{00AD}x", 4u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("\u{0600}\u{00AD}xx", 3u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("\u{0600}\u{200B}xy", 2u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("\u{0600}\u{0301}\u{00AD}xx", 2u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("\u{110BD}\u{00AD}x", 2u64, ui.tokens.Cut.Right, m)
+        assert fit_matches_trim("a\u{0600}\u{00AD}\u{00AD}\u{0301}bc", 5u64, ui.tokens.Cut.Middle, m)
+    }
+    assert ui.tokens.fit_with("\u{0600}\u{0601}\u{00AD}xx", 3u64, ui.tokens.Cut.Right, wc) == "…"
+    assert ui.tokens.fit_with("\u{0600}\u{0601}\u{00AD}xx", 3u64, ui.tokens.Cut.Right, uw) == "…"
+    assert ui.tokens.fit_with("\u{0600}a", 2u64, ui.tokens.Cut.Right, wc) == "\u{0600}a"
+    assert ui.tokens.fit_with("\u{0600}a", 2u64, ui.tokens.Cut.Right, uw) == "\u{0600}a"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_scalar_width(c: u32) -> u64 {
+    ui.tokens.scalar_width(c)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_cluster_width_with(s: str, at: u64, end: u64, method: ui.tokens.WidthMethod) -> u64 {
+    ui.tokens.cluster_width_with(s, at, end, method)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_str_width_range_with(s: str, from: u64, to: u64, method: ui.tokens.WidthMethod, tab_width: u64) -> u64 {
+    ui.tokens.str_width_range_with(s, from, to, method, tab_width)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_str_width_with(s: str, method: ui.tokens.WidthMethod) -> u64 {
+    ui.tokens.str_width_with(s, method)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_wrap_break_with(s: str, start: u64, limit: u64, max_cols: u64, method: ui.tokens.WidthMethod) -> ui.tokens.LineBreak {
+    ui.tokens.wrap_break_with(s, start, limit, max_cols, method)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_next_wrapped_line(text: str, max_cols: u64, mut at: u64) -> ui.tokens.TextLine {
+    ui.tokens.next_wrapped_line(text, max_cols, mut at)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_next_wrapped_line_with(text: str, max_cols: u64, mut at: u64, method: ui.tokens.WidthMethod) -> ui.tokens.TextLine {
+    ui.tokens.next_wrapped_line_with(text, max_cols, mut at, method)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_trim_with(s: str, from: u64, to: u64, cols: u64, cut: ui.tokens.Cut, method: ui.tokens.WidthMethod) -> ui.tokens.Trim {
+    ui.tokens.trim_with(s, from, to, cols, cut, method)
+}
+
+test "measurement, wrapping, and trimming stay zero-heap-alloc across scripts" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    let nz = ui.tokens.WidthMethod.NoZwj
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+
+    assert za_scalar_width(0x61u32) == 1u64
+    assert za_scalar_width(0x00u32) == 0u64
+    assert za_scalar_width(0x1Fu32) == 0u64
+    assert za_scalar_width(0x7Fu32) == 0u64
+    assert za_scalar_width(0x200Du32) == 0u64
+    assert za_scalar_width(0x1F1FAu32) == 1u64
+    assert za_scalar_width(0xFE0Fu32) == 0u64
+    assert za_scalar_width(0x0915u32) == 1u64
+    assert za_scalar_width(0x094Du32) == 0u64
+    assert za_scalar_width(0x0600u32) == 1u64
+    assert za_scalar_width(0x110BDu32) == 1u64
+    assert za_scalar_width(0x6F22u32) == 2u64
+    assert za_scalar_width(0x1160u32) == 1u64
+
+    let ascii: str = "hello world"
+    let long_ascii: str = "abcdefghijklmnopqrstuvwxyz 0123456789"
+    let c0: str = "\u{0000}\u{0007}\u{001F}\u{007F}"
+    let zwj: str = "\u{1F469}\u{200D}\u{1F680}"
+    let ri: str = "\u{1F1FA}\u{1F1F8}"
+    let vs16: str = "#\u{FE0F}"
+    let dev: str = "\u{0915}\u{094D}\u{0924}"
+    let prep: str = "\u{0600}\u{00AD}x"
+    let prep_mid: str = "\u{0600}\u{00AD}xy"
+    let prep4: str = "\u{110BD}\u{00AD}x"
+    let vs16_cut: str = "x\u{00AD}\u{FE0F}y"
+
+    assert za_cluster_width_with(ascii, 0u64, 1u64, u) == 1u64
+    assert za_cluster_width_with(c0, 0u64, 1u64, u) == 0u64
+    assert za_cluster_width_with(zwj, 0u64, zwj.len(), u) == 2u64
+    assert za_cluster_width_with(zwj, 0u64, zwj.len(), wc) == 4u64
+    assert za_cluster_width_with(zwj, 0u64, zwj.len(), nz) == 4u64
+    assert za_cluster_width_with(zwj, 0u64, zwj.len(), uw) == 2u64
+    assert za_cluster_width_with(ri, 0u64, ri.len(), u) == 2u64
+    assert za_cluster_width_with(vs16, 0u64, vs16.len(), u) == 2u64
+    assert za_cluster_width_with(vs16, 0u64, vs16.len(), wc) == 1u64
+    assert za_cluster_width_with(dev, 0u64, dev.len(), u) == 2u64
+    assert za_cluster_width_with(prep, 0u64, 2u64, u) == 1u64
+    assert za_cluster_width_with(prep4, 0u64, 4u64, u) == 1u64
+
+    assert za_str_width_with(ascii, u) == 11u64
+    assert za_str_width_with(long_ascii, u) == 37u64
+    assert za_str_width_with(c0, u) == 0u64
+    assert za_str_width_with(zwj, u) == 2u64
+    assert za_str_width_with(ri, u) == 2u64
+    assert za_str_width_with(vs16, u) == 2u64
+    assert za_str_width_with(dev, u) == 2u64
+    assert za_str_width_with(prep, u) == 3u64
+    assert za_str_width_with(prep4, u) == 3u64
+    assert za_str_width_range_with("a\tb\tc", 0u64, 5u64, u, 4u64) == 11u64
+
+    assert za_wrap_break_with(ascii, 0u64, ascii.len(), 5u64, u)
+        == ui.tokens.LineBreak { end: 5u64, next: 6u64, cols: 5u64 }
+    assert za_wrap_break_with(long_ascii, 0u64, long_ascii.len(), 26u64, u)
+        == ui.tokens.LineBreak { end: 26u64, next: 27u64, cols: 26u64 }
+
+    for m in [u, wc, nz, uw] {
+        for s in [
+            "hello world",
+            "abcdefghijklmnopqrstuvwxyz 0123456789",
+            "\u{0000}\u{0007}\u{001F}\u{007F}",
+            "\u{1F469}\u{200D}\u{1F680}",
+            "\u{1F1FA}\u{1F1F8}",
+            "\u{1F1FA}\u{0301}",
+            "\u{1F1FA}\u{FE0E}",
+            "\u{1F1FA}\u{200D}",
+            "#\u{FE0F}",
+            "\u{0915}\u{094D}\u{0924}",
+            "\u{0600}\u{00AD}x",
+            "\u{110BD}\u{00AD}x",
+        ] {
+            let n: u64 = s.len()
+            let c_end: u64 = std.text.cluster_bounded(s, 0u64, n).end
+            let cw: u64 = za_cluster_width_with(s, 0u64, c_end, m)
+            let rw: u64 = za_str_width_range_with(s, 0u64, n, m, 4u64)
+            let sw: u64 = za_str_width_with(s, m)
+            let br: ui.tokens.LineBreak = za_wrap_break_with(s, 0u64, n, 4u64, m)
+            assert cw == ui.tokens.cluster_width_with(s, 0u64, c_end, m)
+            assert rw == sw
+            assert br.end <= br.next && br.next <= n
+        }
+    }
+
+    let para: str = "ab cd\nef"
+    let at: u64 = 0u64
+    assert za_next_wrapped_line(para, 3u64, mut at) == ui.tokens.TextLine { start: 0u64, end: 2u64, cols: 2u64 } && at == 3u64
+    assert za_next_wrapped_line(para, 3u64, mut at) == ui.tokens.TextLine { start: 3u64, end: 5u64, cols: 2u64 } && at == 6u64
+    assert za_next_wrapped_line(para, 3u64, mut at) == ui.tokens.TextLine { start: 6u64, end: 8u64, cols: 2u64 } && at == 9u64
+    let at0: u64 = 0u64
+    assert za_next_wrapped_line(para, 0u64, mut at0) == ui.tokens.TextLine { start: 0u64, end: 5u64, cols: 5u64 } && at0 == 6u64
+    assert za_wrap_break_with("    hello", 0u64, 9u64, 8u64, u)
+        == ui.tokens.LineBreak { end: 4u64, next: 4u64, cols: 4u64 }
+    let at_zwj: u64 = 0u64
+    assert za_next_wrapped_line_with(zwj, 3u64, mut at_zwj, wc)
+        == ui.tokens.TextLine { start: 0u64, end: zwj.len(), cols: 4u64 } && at_zwj == zwj.len() + 1u64
+
+    // `trim_with` uses at most 7-byte SSO probes and allocates nothing; `fit_with` calls
+    // `std.text.with_capacity` to build an owned output string and is intentionally excluded here.
+    assert za_trim_with(prep, 0u64, prep.len(), 2u64, ui.tokens.Cut.Right, u)
+        == ui.tokens.Trim { head: 0u64, tail: 5u64, dots: true }
+    assert za_trim_with(prep_mid, 0u64, prep_mid.len(), 3u64, ui.tokens.Cut.Middle, u)
+        == ui.tokens.Trim { head: 0u64, tail: 5u64, dots: true }
+    assert za_trim_with(prep4, 0u64, prep4.len(), 2u64, ui.tokens.Cut.Right, u)
+        == ui.tokens.Trim { head: 0u64, tail: 7u64, dots: true }
+    assert za_trim_with(vs16_cut, 0u64, vs16_cut.len(), 2u64, ui.tokens.Cut.Left, u)
+        == ui.tokens.Trim { head: 0u64, tail: 6u64, dots: true }
+
+    let plain_w1: str = "──────────────────────────────── • · — ✓ ⠿"
+    assert za_str_width_with(plain_w1, u) == 42u64
+    assert za_trim_with(plain_w1, 0u64, plain_w1.len(), 35u64, ui.tokens.Cut.Right, u).dots
+    assert za_trim_with(long_ascii, 0u64, long_ascii.len(), 35u64, ui.tokens.Cut.Right, u)
+        == ui.tokens.Trim { head: 34u64, tail: 37u64, dots: true }
+    assert za_trim_with(long_ascii, 0u64, long_ascii.len(), 35u64, ui.tokens.Cut.Left, u)
+        == ui.tokens.Trim { head: 0u64, tail: 3u64, dots: true }
+    assert za_wrap_break_with("• item · tail", 0u64, 16u64, 6u64, u)
+        == ui.tokens.LineBreak { end: 8u64, next: 9u64, cols: 6u64 }
+}
+
+test "wrap_break breaks after leading spaces only when the following word fits alone" {
+    assert ui.tokens.wrap_break("    hello", 0u64, 9u64, 8u64) == ui.tokens.LineBreak { end: 4u64, next: 4u64, cols: 4u64 }
+    assert ui.tokens.wrap_break("    hello", 4u64, 9u64, 8u64) == ui.tokens.LineBreak { end: 9u64, next: 9u64, cols: 5u64 }
+
+    assert ui.tokens.wrap_break("    hello world", 0u64, 15u64, 8u64) == ui.tokens.LineBreak { end: 4u64, next: 4u64, cols: 4u64 }
+    assert ui.tokens.wrap_break("    hello world", 4u64, 15u64, 8u64) == ui.tokens.LineBreak { end: 9u64, next: 10u64, cols: 5u64 }
+    assert ui.tokens.wrap_break("    hello world", 10u64, 15u64, 8u64) == ui.tokens.LineBreak { end: 15u64, next: 15u64, cols: 5u64 }
+
+    assert ui.tokens.wrap_break("    verylongword", 0u64, 16u64, 8u64) == ui.tokens.LineBreak { end: 8u64, next: 8u64, cols: 8u64 }
+    assert ui.tokens.wrap_break("    verylongword", 8u64, 16u64, 8u64) == ui.tokens.LineBreak { end: 16u64, next: 16u64, cols: 8u64 }
+
+    assert ui.tokens.wrap_break("    hi", 0u64, 6u64, 8u64) == ui.tokens.LineBreak { end: 6u64, next: 6u64, cols: 6u64 }
+
+    assert ui.tokens.wrap_break("    12345678", 0u64, 12u64, 8u64) == ui.tokens.LineBreak { end: 4u64, next: 4u64, cols: 4u64 }
+    assert ui.tokens.wrap_break("    12345678", 4u64, 12u64, 8u64) == ui.tokens.LineBreak { end: 12u64, next: 12u64, cols: 8u64 }
+
+    assert ui.tokens.wrap_break("    a bcde", 0u64, 10u64, 8u64) == ui.tokens.LineBreak { end: 5u64, next: 6u64, cols: 5u64 }
+    assert ui.tokens.wrap_break("    a bcde", 6u64, 10u64, 8u64) == ui.tokens.LineBreak { end: 10u64, next: 10u64, cols: 4u64 }
+
+    let comb: str = "  e\u{0301}e\u{0301}e\u{0301}"
+    assert comb.len() == 11u64
+    assert ui.tokens.wrap_break(comb, 0u64, comb.len(), 3u64) == ui.tokens.LineBreak { end: 2u64, next: 2u64, cols: 2u64 }
+    assert ui.tokens.wrap_break(comb, 2u64, comb.len(), 3u64) == ui.tokens.LineBreak { end: 11u64, next: 11u64, cols: 3u64 }
+
+    assert ui.tokens.wrap_break("  \u{65E5}", 0u64, 5u64, 2u64) == ui.tokens.LineBreak { end: 2u64, next: 2u64, cols: 2u64 }
+    assert ui.tokens.wrap_break("  \u{65E5}", 2u64, 5u64, 2u64) == ui.tokens.LineBreak { end: 5u64, next: 5u64, cols: 2u64 }
+}
+
+test "next_wrapped_line_with measures and wraps according to WidthMethod" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    let couple: str = "\u{1F468}\u{200D}\u{1F469}"
+    assert couple.len() == 11u64
+
+    let at_wc3: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(couple, 3u64, mut at_wc3, wc) == ui.tokens.TextLine { start: 0u64, end: 11u64, cols: 4u64 } && at_wc3 == 12u64
+    let at_u3: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(couple, 3u64, mut at_u3, u) == ui.tokens.TextLine { start: 0u64, end: 11u64, cols: 2u64 } && at_u3 == 12u64
+
+    let at_wc0: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(couple, 0u64, mut at_wc0, wc) == ui.tokens.TextLine { start: 0u64, end: 11u64, cols: 4u64 } && at_wc0 == 12u64
+    let at_u0: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(couple, 0u64, mut at_u0, u) == ui.tokens.TextLine { start: 0u64, end: 11u64, cols: 2u64 } && at_u0 == 12u64
+
+    let with_a: str = "\u{1F468}\u{200D}\u{1F469} a"
+    let at_au3: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(with_a, 3u64, mut at_au3, u) == ui.tokens.TextLine { start: 0u64, end: 11u64, cols: 2u64 } && at_au3 == 12u64
+    assert ui.tokens.next_wrapped_line_with(with_a, 3u64, mut at_au3, u) == ui.tokens.TextLine { start: 12u64, end: 13u64, cols: 1u64 } && at_au3 == 14u64
+    let at_awc3: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(with_a, 3u64, mut at_awc3, wc) == ui.tokens.TextLine { start: 0u64, end: 11u64, cols: 4u64 } && at_awc3 == 12u64
+    assert ui.tokens.next_wrapped_line_with(with_a, 3u64, mut at_awc3, wc) == ui.tokens.TextLine { start: 12u64, end: 13u64, cols: 1u64 } && at_awc3 == 14u64
+
+    let at_au4: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(with_a, 4u64, mut at_au4, u) == ui.tokens.TextLine { start: 0u64, end: 13u64, cols: 4u64 } && at_au4 == 14u64
+    let at_awc4: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(with_a, 4u64, mut at_awc4, wc) == ui.tokens.TextLine { start: 0u64, end: 11u64, cols: 4u64 } && at_awc4 == 12u64
+    assert ui.tokens.next_wrapped_line_with(with_a, 4u64, mut at_awc4, wc) == ui.tokens.TextLine { start: 12u64, end: 13u64, cols: 1u64 } && at_awc4 == 14u64
+
+    let indented_couple: str = "  \u{1F468}\u{200D}\u{1F469}"
+    let at_iu4: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(indented_couple, 4u64, mut at_iu4, u) == ui.tokens.TextLine { start: 0u64, end: 13u64, cols: 4u64 } && at_iu4 == 14u64
+    let at_iwc4: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(indented_couple, 4u64, mut at_iwc4, wc) == ui.tokens.TextLine { start: 0u64, end: 2u64, cols: 2u64 } && at_iwc4 == 2u64
+    assert ui.tokens.next_wrapped_line_with(indented_couple, 4u64, mut at_iwc4, wc) == ui.tokens.TextLine { start: 2u64, end: 13u64, cols: 4u64 } && at_iwc4 == 14u64
+
+    let para: str = "    hello\nworld"
+    let at_p: u64 = 0u64
+    assert ui.tokens.next_wrapped_line_with(para, 8u64, mut at_p, u) == ui.tokens.TextLine { start: 0u64, end: 4u64, cols: 4u64 } && at_p == 4u64
+    assert ui.tokens.next_wrapped_line_with(para, 8u64, mut at_p, u) == ui.tokens.TextLine { start: 4u64, end: 9u64, cols: 5u64 } && at_p == 10u64
+    assert ui.tokens.next_wrapped_line_with(para, 8u64, mut at_p, u) == ui.tokens.TextLine { start: 10u64, end: 15u64, cols: 5u64 } && at_p == 16u64
+}
+
+priv fn repeat_str(n: u64, ch: str) -> str {
+    let out: str = std.text.with_capacity(n * ch.len())
+    for _i in 0u64..n { out.push(ch) }
+    out
+}
+
+priv fn oracle_width_range(s: str, from: u64, to: u64, method: ui.tokens.WidthMethod) -> u64 {
+    let lim: u64 = if to > s.len() { s.len() } else { to }
+    let i: u64 = from
+    let total: u64 = 0u64
+    while i < lim {
+        let cl_end: u64 = std.text.cluster_bounded(s, i, lim).end
+        if cl_end <= i { break }
+        total = std.u64.saturating_add(total, ui.tokens.cluster_width_with(s, i, cl_end, method))
+        i = cl_end
+    }
+    total
+}
+
+test "plain_w1 and SIMD ASCII run boundaries preserve width, wrapping, and truncation" {
+    let u = ui.tokens.WidthMethod.Unicode
+    let wc = ui.tokens.WidthMethod.Wcwidth
+    let nz = ui.tokens.WidthMethod.NoZwj
+    let uw = ui.tokens.WidthMethod.UnicodeWide
+    let methods: [ui.tokens.WidthMethod; 4] = [wc, u, nz, uw]
+
+    // SIMD 32-byte chunk boundaries: 31, 32, 33, 63, 64, 65.
+    for len in [31u64, 32u64, 33u64, 63u64, 64u64, 65u64] {
+        let base: str = repeat_str(len, "a")
+        let with_comb: str = std.text.concat(base, "\u{0301}")
+        let with_box: str = std.text.concat(base, "─")
+        let with_dot: str = std.text.concat(base, "·")
+        let with_box_comb: str = std.text.concat(base, "─\u{0301}")
+        let with_box_vs16: str = std.text.concat(base, "─\u{fe0f}")
+        let with_hash_vs16: str = std.text.concat(base, "#\u{fe0f}")
+        let with_tab: str = std.text.concat(base, "\tx")
+        let with_del: str = std.text.concat(base, "\u{007f}x")
+        let with_nul: str = std.text.concat(base, "\u{0000}x")
+        let with_sp_box: str = std.text.concat(base, "   •")
+        let with_sp_comb: str = std.text.concat(base, "   \u{0301}")
+
+        for m in methods {
+            let vs16_w: u64 = if m is ui.tokens.WidthMethod.Wcwidth { 1u64 } else { 2u64 }
+            assert ui.tokens.str_width_with(base, m) == len
+            assert ui.tokens.str_width_range_with(base, 1u64, len, m, 0u64) == len - 1u64
+            assert ui.tokens.str_width_with(with_comb, m) == len
+            assert ui.tokens.str_width_with(with_box, m) == len + 1u64
+            assert ui.tokens.str_width_with(with_dot, m) == len + 1u64
+            assert ui.tokens.str_width_with(with_box_comb, m) == len + 1u64
+            assert ui.tokens.str_width_with(with_box_vs16, m) == len + vs16_w
+            assert ui.tokens.str_width_with(with_hash_vs16, m) == len + vs16_w
+            assert ui.tokens.str_width_range_with(with_tab, 0u64, with_tab.len(), m, 4u64) == len + 5u64
+            assert ui.tokens.str_width_with(with_tab, m) == len + 1u64
+            assert ui.tokens.str_width_with(with_del, m) == len + 1u64
+            assert ui.tokens.str_width_with(with_nul, m) == len + 1u64
+
+            // Truncated UTF-8 boundary right after a SIMD ASCII run matches the cluster oracle.
+            assert ui.tokens.str_width_range_with(with_box, 0u64, len + 1u64, m, 0u64)
+                == oracle_width_range(with_box, 0u64, len + 1u64, m)
+            assert ui.tokens.str_width_range_with(with_box, 0u64, len + 2u64, m, 0u64)
+                == oracle_width_range(with_box, 0u64, len + 2u64, m)
+            assert ui.tokens.str_width_range_with(with_dot, 0u64, len + 1u64, m, 0u64)
+                == oracle_width_range(with_dot, 0u64, len + 1u64, m)
+
+            // Cut.Right with combining mark / VS16 / plain_w1 right at the column boundary.
+            assert ui.tokens.trim_with(with_comb, 0u64, with_comb.len(), len, ui.tokens.Cut.Right, m)
+                == ui.tokens.Trim { head: len + 2u64, tail: len + 2u64, dots: false }
+            assert ui.tokens.trim_with(with_comb, 0u64, with_comb.len(), len - 1u64, ui.tokens.Cut.Right, m)
+                == ui.tokens.Trim { head: len - 2u64, tail: len + 2u64, dots: true }
+            assert ui.tokens.trim_with(with_box, 0u64, with_box.len(), len + 1u64, ui.tokens.Cut.Right, m)
+                == ui.tokens.Trim { head: len + 3u64, tail: len + 3u64, dots: false }
+            assert ui.tokens.trim_with(with_box, 0u64, with_box.len(), len, ui.tokens.Cut.Right, m)
+                == ui.tokens.Trim { head: len - 1u64, tail: len + 3u64, dots: true }
+            if m is ui.tokens.WidthMethod.Wcwidth {
+                assert ui.tokens.trim_with(with_hash_vs16, 0u64, with_hash_vs16.len(), len + 1u64, ui.tokens.Cut.Right, m)
+                    == ui.tokens.Trim { head: len + 4u64, tail: len + 4u64, dots: false }
+                assert ui.tokens.trim_with(with_box_vs16, 0u64, with_box_vs16.len(), len + 1u64, ui.tokens.Cut.Right, m)
+                    == ui.tokens.Trim { head: len + 6u64, tail: len + 6u64, dots: false }
+            } else {
+                assert ui.tokens.trim_with(with_hash_vs16, 0u64, with_hash_vs16.len(), len + 1u64, ui.tokens.Cut.Right, m)
+                    == ui.tokens.Trim { head: len, tail: len + 4u64, dots: true }
+                assert ui.tokens.trim_with(with_box_vs16, 0u64, with_box_vs16.len(), len + 1u64, ui.tokens.Cut.Right, m)
+                    == ui.tokens.Trim { head: len, tail: len + 6u64, dots: true }
+            }
+
+            // Trailing spaces before plain_w1 drop on cut; space + combining mark stays atomic.
+            assert ui.tokens.trim_with(with_sp_box, 0u64, with_sp_box.len(), len + 3u64, ui.tokens.Cut.Right, m)
+                == ui.tokens.Trim { head: len, tail: with_sp_box.len(), dots: true }
+            assert ui.tokens.trim_with(with_sp_comb, 0u64, with_sp_comb.len(), len + 3u64, ui.tokens.Cut.Right, m)
+                == ui.tokens.Trim { head: with_sp_comb.len(), tail: with_sp_comb.len(), dots: false }
+            assert ui.tokens.trim_with(with_sp_comb, 0u64, with_sp_comb.len(), len + 2u64, ui.tokens.Cut.Right, m)
+                == ui.tokens.Trim { head: len, tail: with_sp_comb.len(), dots: true }
+        }
+    }
+
+    // Representative TUI plain_w1 scalars across all 4 WidthMethods and Cut modes.
+    for m in methods {
+        assert ui.tokens.trim_with("abc   •", 0u64, 9u64, 6u64, ui.tokens.Cut.Right, m)
+            == ui.tokens.Trim { head: 3u64, tail: 9u64, dots: true }
+        assert ui.tokens.trim_with("abc   •", 0u64, 9u64, 7u64, ui.tokens.Cut.Right, m)
+            == ui.tokens.Trim { head: 9u64, tail: 9u64, dots: false }
+        assert ui.tokens.trim_with("•", 0u64, 3u64, 1u64, ui.tokens.Cut.Right, m)
+            == ui.tokens.Trim { head: 3u64, tail: 3u64, dots: false }
+        assert ui.tokens.trim_with("•x", 0u64, 4u64, 1u64, ui.tokens.Cut.Right, m)
+            == ui.tokens.Trim { head: 0u64, tail: 4u64, dots: true }
+        assert ui.tokens.trim_with("abc\t", 0u64, 4u64, 3u64, ui.tokens.Cut.Right, m)
+            == ui.tokens.Trim { head: 4u64, tail: 4u64, dots: false }
+        assert ui.tokens.trim_with("─────", 0u64, 15u64, 3u64, ui.tokens.Cut.Right, m)
+            == ui.tokens.Trim { head: 6u64, tail: 15u64, dots: true }
+        assert ui.tokens.trim_with("─────", 0u64, 15u64, 3u64, ui.tokens.Cut.Left, m)
+            == ui.tokens.Trim { head: 0u64, tail: 9u64, dots: true }
+        assert ui.tokens.trim_with("─────", 0u64, 15u64, 3u64, ui.tokens.Cut.Middle, m)
+            == ui.tokens.Trim { head: 3u64, tail: 12u64, dots: true }
+        assert ui.tokens.fit_with("foo · bar · baz", 7u64, ui.tokens.Cut.Left, m) == "…· baz"
+        assert ui.tokens.fit_with("foo · bar · baz", 7u64, ui.tokens.Cut.Middle, m) == "foo…baz"
+
+        assert ui.tokens.wrap_break_with("• item", 0u64, 8u64, 4u64, m)
+            == ui.tokens.LineBreak { end: 3u64, next: 4u64, cols: 1u64 }
+        assert ui.tokens.wrap_break_with("• item", 0u64, 8u64, 6u64, m)
+            == ui.tokens.LineBreak { end: 8u64, next: 8u64, cols: 6u64 }
+        assert ui.tokens.wrap_break_with("  • item", 0u64, 10u64, 2u64, m)
+            == ui.tokens.LineBreak { end: 2u64, next: 2u64, cols: 2u64 }
+        assert ui.tokens.wrap_break_with("    ────", 0u64, 16u64, 6u64, m)
+            == ui.tokens.LineBreak { end: 4u64, next: 4u64, cols: 4u64 }
+        assert ui.tokens.wrap_break_with("a · b", 0u64, 6u64, 3u64, m)
+            == ui.tokens.LineBreak { end: 4u64, next: 5u64, cols: 3u64 }
+        assert ui.tokens.wrap_break_with("a · b", 0u64, 6u64, 2u64, m)
+            == ui.tokens.LineBreak { end: 1u64, next: 2u64, cols: 1u64 }
+        assert ui.tokens.wrap_break_with("┃ text", 0u64, 8u64, 4u64, m)
+            == ui.tokens.LineBreak { end: 3u64, next: 4u64, cols: 1u64 }
+        assert ui.tokens.wrap_break_with("a\u{0301} •", 0u64, 7u64, 2u64, m)
+            == ui.tokens.LineBreak { end: 3u64, next: 4u64, cols: 1u64 }
+        assert ui.tokens.wrap_break_with("a •\u{0301}", 0u64, 7u64, 2u64, m)
+            == ui.tokens.LineBreak { end: 1u64, next: 2u64, cols: 1u64 }
+
+        for sample in ["a·b", "·", "a─b", "─", "a•b", "a✓b", "a⠿b", "a…b", "a⋯b"] {
+            for cut in 0u64..sample.len() {
+                assert ui.tokens.str_width_range_with(sample, 0u64, cut, m, 0u64)
+                    == oracle_width_range(sample, 0u64, cut, m)
+            }
+        }
+        assert ui.tokens.str_width_with("–—‘’“”•…‹›⋯✓✗⠀⠿⣿─│┃▀█·éΩЯ", m) == 25u64
+    }
+}
+
+test "str_width_range_with saturates at std.u64.MAX across SIMD ASCII runs and plain_w1" {
+    let run40: str = repeat_str(40u64, "a")
+    let s1: str = std.text.concat("\t", std.text.concat(run40, "─\t"))
+    let s2: str = std.text.concat("\t", run40)
+    let methods: [ui.tokens.WidthMethod; 4] = [
+        ui.tokens.WidthMethod.Wcwidth,
+        ui.tokens.WidthMethod.Unicode,
+        ui.tokens.WidthMethod.NoZwj,
+        ui.tokens.WidthMethod.UnicodeWide,
+    ]
+    for m in methods {
+        assert ui.tokens.str_width_range_with(s1, 0u64, s1.len(), m, std.u64.MAX) == std.u64.MAX
+        assert ui.tokens.str_width_range_with(s2, 0u64, s2.len(), m, std.u64.MAX - 10u64) == std.u64.MAX
+        assert ui.tokens.str_width_range_with("\t─", 0u64, 4u64, m, std.u64.MAX) == std.u64.MAX
+        assert ui.tokens.str_width_range_with("\t──", 0u64, 7u64, m, std.u64.MAX - 1u64) == std.u64.MAX
+        assert ui.tokens.str_width_range_with("\t─", 0u64, 4u64, m, std.u64.MAX - 2u64) == std.u64.MAX - 1u64
+    }
+}

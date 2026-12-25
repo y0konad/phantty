@@ -1,0 +1,369 @@
+/// Regression tests for `SseParser` single-pass CR/LF scanning and line-ending boundaries.
+namespace http
+
+fn sse_test_drain(mut p: SseParser, chunk: [u8], mut out: Vec<SseEvent>) fails { BadReply } {
+    let at: u64 = 0u64
+    loop {
+        let .Some(ev) = p.step(chunk, mut at)? else { break }
+        out.push(ev)
+    }
+    assert at == chunk.len()
+}
+
+fn sse_test_collect_by(raw: [u8], step: u64) -> Vec<SseEvent> fails { BadReply } {
+    assert step > 0u64
+    let p: SseParser = SseParser.new()
+    let out: Vec<SseEvent> = Vec.new()
+    let n: u64 = raw.len()
+    loop (pos: u64 = 0u64) {
+        if pos >= n { break }
+        let rem: u64 = n - pos
+        let end: u64 = if rem > step { pos + step } else { n }
+        sse_test_drain(mut p, raw[pos..end], mut out)?
+        continue(end)
+    }
+    out
+}
+
+fn sse_test_push_a(mut dst: std.bytes.Bytes, count: u64) {
+    let block: [u8] = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let full: u64 = count / block.len()
+    let rem: u64 = count % block.len()
+    for _i in 0u64..full {
+        dst.push_bytes(block)
+    }
+    if rem > 0u64 {
+        dst.push_bytes(block[0u64..rem])
+    }
+}
+
+fn sse_test_step_err(mut p: SseParser, chunk: [u8], mut at: u64) -> Option<u64> {
+    try {
+        assert p.step(chunk, mut at)? is .None
+        Option.None
+    } catch {
+        BadReply { at: err_at } => Option.Some(err_at),
+    }
+}
+
+test "sse parser handles many CR-only lines in a single chunk" {
+    let comment_lines: u64 = 16_384u64
+    let single_events: u64 = 2_000u64
+    let multi_lines: u64 = 2_000u64
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        comment_lines * 11u64 + single_events * 10u64 + multi_lines * 8u64 + 1u64,
+    )
+    for _i in 0u64..comment_lines {
+        wire.push_bytes(b":keepalive\r")
+    }
+    for _i in 0u64..single_events {
+        wire.push_bytes(b"data: ok\r\r")
+    }
+    for _i in 0u64..multi_lines {
+        wire.push_bytes(b"data: x\r")
+    }
+    wire.push_byte('\r')
+
+    let p: SseParser = SseParser.new()
+    let events: Vec<SseEvent> = Vec.new()
+    {
+        let raw: [u8] = wire.view_of()
+        assert std.bytes.find_byte(raw, 0u64, raw.len(), '\n') == raw.len()
+        sse_test_drain(mut p, raw, mut events)?
+    }
+    assert events.len() == single_events + 1u64
+    assert p.pending_lf && !p.has_data && p.line.len() == 0u64
+    let all_ok: bool = true
+    for i in 0u64..single_events {
+        if events[i].event != "message" || events[i].data != "ok" || events[i].id != "" || !(events[i].retry is .None) {
+            all_ok = false
+            break
+        }
+    }
+    assert all_ok
+    let want_multi_len: u64 = multi_lines * 2u64 - 1u64
+    assert events[single_events].event == "message"
+    assert events[single_events].data.len() == want_multi_len
+    assert events[single_events].data.byte(0u64) == 'x'
+    assert events[single_events].data.byte(1u64) == '\n'
+    assert events[single_events].data.byte(want_multi_len - 1u64) == 'x'
+
+    // Verify `feed` agrees across the same CR-only buffer without cloning events.
+    let fp: SseParser = SseParser.new()
+    let fed_lens: Vec<u64> = Vec.new()
+    let kept: bool = fp.feed(wire, 0u64, wire.len(), |ev: SseEvent| -> bool {
+        fed_lens.push(ev.data.len())
+        true
+    })?
+    assert kept && fed_lens.len() == single_events + 1u64
+    assert fed_lens[0u64] == 2u64 && fed_lens[single_events] == want_multi_len
+
+    // Exercise CR-only lines spanning `find_byte2`'s near, 16-, 32-, 48-, and 256-byte scan paths.
+    let widths: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    for w in [5u64, 17u64, 33u64, 49u64, 300u64] {
+        widths.push_bytes(b"data: ")
+        sse_test_push_a(mut widths, w)
+        widths.push_bytes(b"\r\r")
+    }
+    let wp: SseParser = SseParser.new()
+    let wide_events: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut wp, widths.view_of(), mut wide_events)?
+    assert wide_events.len() == 5u64
+    assert wide_events[0u64].data.len() == 5u64
+    assert wide_events[1u64].data.len() == 17u64
+    assert wide_events[2u64].data.len() == 33u64
+    assert wide_events[3u64].data.len() == 49u64
+    assert wide_events[4u64].data.len() == 300u64
+}
+
+test "sse parser keeps CRLF split across chunks identical to contiguous CRLF" {
+    let p: SseParser = SseParser.new()
+    let out: Vec<SseEvent> = Vec.new()
+
+    sse_test_drain(mut p, b"event: ping\r", mut out)?
+    assert out.len() == 0u64 && p.pending_lf
+    // An empty chunk between CR and LF must preserve `pending_lf`.
+    sse_test_drain(mut p, b"", mut out)?
+    assert out.len() == 0u64 && p.pending_lf
+    sse_test_drain(mut p, b"\nid: 9\r", mut out)?
+    assert out.len() == 0u64 && p.pending_lf
+    sse_test_drain(mut p, b"\nretry: 250\r", mut out)?
+    assert out.len() == 0u64 && p.pending_lf
+    sse_test_drain(mut p, b"\ndata: one\r", mut out)?
+    assert out.len() == 0u64 && p.pending_lf
+    sse_test_drain(mut p, b"\ndata: two\r", mut out)?
+    assert out.len() == 0u64 && p.pending_lf
+    sse_test_drain(mut p, b"\n\r", mut out)?
+    assert out.len() == 1u64 && p.pending_lf
+    assert out[0u64] == SseEvent { event: "ping", data: "one\ntwo", id: "9", retry: Option.Some(250u64) }
+    sse_test_drain(mut p, b"\n", mut out)?
+    assert out.len() == 1u64 && !p.pending_lf && !p.has_data
+    sse_test_drain(mut p, b"data: after\r\n\r\n", mut out)?
+    assert out.len() == 2u64 && !p.pending_lf
+    assert out[1u64] == SseEvent { event: "message", data: "after", id: "9", retry: Option.None }
+
+    // Split on the blank dispatching CRLF right before a second event.
+    let p2: SseParser = SseParser.new()
+    let out2: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut p2, b"data: first\r\n\r", mut out2)?
+    assert out2.len() == 1u64 && out2[0u64].data == "first" && p2.pending_lf
+    sse_test_drain(mut p2, b"\ndata: second\r\n\r\n", mut out2)?
+    assert out2.len() == 2u64 && out2[1u64].data == "second" && !p2.pending_lf
+
+    // Split CRLF immediately followed by a bare LF dispatches once.
+    let p3: SseParser = SseParser.new()
+    let out3: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut p3, b"data: mixed\r", mut out3)?
+    assert out3.len() == 0u64 && p3.pending_lf
+    sse_test_drain(mut p3, b"\n\n", mut out3)?
+    assert out3.len() == 1u64 && out3[0u64].data == "mixed" && !p3.pending_lf
+
+    // Chunked parity across every adjacent byte pair.
+    let sample: [u8] = b"data: a\r\ndata: b\r\n\r\ndata: c\r\n\r\n"
+    let want: Vec<SseEvent> = sse_test_collect_by(sample, sample.len())?
+    assert want.len() == 2u64
+    assert sse_test_collect_by(sample, 1u64)? == want
+    assert sse_test_collect_by(sample, 2u64)? == want
+    assert sse_test_collect_by(sample, 3u64)? == want
+    assert sse_test_collect_by(sample, 5u64)? == want
+}
+
+test "sse parser handles bare CR at chunk end" {
+    // Bare CR followed by a field line in the next chunk must not swallow the leading byte.
+    let p1: SseParser = SseParser.new()
+    let out1: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut p1, b"data: alpha\r", mut out1)?
+    assert out1.len() == 0u64 && p1.has_data && p1.pending_lf
+    sse_test_drain(mut p1, b"data: beta\r", mut out1)?
+    assert out1.len() == 0u64 && p1.has_data && p1.pending_lf
+    sse_test_drain(mut p1, b"\r", mut out1)?
+    assert out1.len() == 1u64 && out1[0u64].data == "alpha\nbeta" && !p1.has_data && p1.pending_lf
+
+    // Bare CR followed by a second bare CR dispatches the pending event.
+    let p2: SseParser = SseParser.new()
+    let out2: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut p2, b"data: solo\r", mut out2)?
+    assert out2.len() == 0u64 && p2.has_data && p2.pending_lf
+    sse_test_drain(mut p2, b"\r", mut out2)?
+    assert out2.len() == 1u64 && out2[0u64].data == "solo" && !p2.has_data && p2.pending_lf
+
+    // Consecutive CR-terminated events separated across chunks.
+    let p3: SseParser = SseParser.new()
+    let out3: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut p3, b"data: one\r\r", mut out3)?
+    assert out3.len() == 1u64 && out3[0u64].data == "one" && p3.pending_lf
+    sse_test_drain(mut p3, b"data: two\r\r", mut out3)?
+    assert out3.len() == 2u64 && out3[1u64].data == "two" && p3.pending_lf
+
+    // Bare CR at chunk end followed by a single LF completes one CRLF rather than two breaks.
+    let p4: SseParser = SseParser.new()
+    let out4: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut p4, b"data: x\r", mut out4)?
+    assert out4.len() == 0u64 && p4.has_data && p4.pending_lf
+    sse_test_drain(mut p4, b"\n", mut out4)?
+    assert out4.len() == 0u64 && p4.has_data && !p4.pending_lf
+    sse_test_drain(mut p4, b"\n", mut out4)?
+    assert out4.len() == 1u64 && out4[0u64].data == "x" && !p4.has_data && !p4.pending_lf
+
+    // Trailing bare CR with no subsequent chunk keeps the event buffered.
+    let p5: SseParser = SseParser.new()
+    let out5: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut p5, b"data: hold\r", mut out5)?
+    assert out5.len() == 0u64 && p5.has_data && p5.pending_lf && p5.line.len() == 0u64
+}
+
+test "sse parser handles LF lines and mixed line endings across chunk sizes" {
+    let wire: [u8] = b": comment\nevent: note\nid: 3\nretry: 100\ndata: l1\ndata: l2\n\n\n\ndata:\n\ndata\n\ndata: crlf\r\n\r\ndata: cr\r\rdata: lf\n\ndata: trailing"
+    let want: Vec<SseEvent> = sse_test_collect_by(wire, wire.len())?
+    assert want.len() == 6u64
+    assert want[0u64] == SseEvent { event: "note", data: "l1\nl2", id: "3", retry: Option.Some(100u64) }
+    assert want[1u64] == SseEvent { event: "message", data: "", id: "3", retry: Option.None }
+    assert want[2u64] == SseEvent { event: "message", data: "", id: "3", retry: Option.None }
+    assert want[3u64] == SseEvent { event: "message", data: "crlf", id: "3", retry: Option.None }
+    assert want[4u64] == SseEvent { event: "message", data: "cr", id: "3", retry: Option.None }
+    assert want[5u64] == SseEvent { event: "message", data: "lf", id: "3", retry: Option.None }
+    assert sse_test_collect_by(wire, 1u64)? == want
+    assert sse_test_collect_by(wire, 2u64)? == want
+    assert sse_test_collect_by(wire, 3u64)? == want
+    assert sse_test_collect_by(wire, 7u64)? == want
+}
+
+test "sse parser enforces line and data limits on CR and split-CRLF streams" {
+    // Exact line cap with CR-only terminators succeeds.
+    let exact_payload: u64 = SSE_LINE_MAX - 6u64
+    let exact_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SSE_LINE_MAX + 2u64)
+    exact_buf.push_bytes(b"data: ")
+    sse_test_push_a(mut exact_buf, exact_payload)
+    exact_buf.push_bytes(b"\r\r")
+    let p_exact: SseParser = SseParser.new()
+    let exact_out: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut p_exact, exact_buf.view_of(), mut exact_out)?
+    assert exact_out.len() == 1u64 && p_exact.pending_lf
+    assert exact_out[0u64].data.len() == exact_payload
+    assert exact_out[0u64].data.byte(0u64) == 'a'
+    assert exact_out[0u64].data.byte(exact_payload - 1u64) == 'a'
+
+    // One byte past `SSE_LINE_MAX` terminated by CR sets `pending_lf` and skips its paired LF.
+    let over_cr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SSE_LINE_MAX + 2u64)
+    sse_test_push_a(mut over_cr, SSE_LINE_MAX + 1u64)
+    over_cr.push_byte('\r')
+    let p_cr: SseParser = SseParser.new()
+    let at_cr: u64 = 0u64
+    assert sse_test_step_err(mut p_cr, over_cr.view_of(), mut at_cr) == Option.Some(SSE_LINE_MAX)
+    assert at_cr == SSE_LINE_MAX + 2u64 && p_cr.pending_lf && !p_cr.discard_line
+    assert !p_cr.has_data && p_cr.line.len() == 0u64
+    let cr_out: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut p_cr, b"\ndata: ok\r\r", mut cr_out)?
+    assert cr_out.len() == 1u64 && cr_out[0u64].data == "ok" && p_cr.pending_lf
+
+    // Over-cap line without EOL discards tail through a split CRLF before resuming.
+    let over_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SSE_LINE_MAX + 1u64)
+    sse_test_push_a(mut over_raw, SSE_LINE_MAX + 1u64)
+    let p_disc: SseParser = SseParser.new()
+    let at_disc: u64 = 0u64
+    assert sse_test_step_err(mut p_disc, over_raw.view_of(), mut at_disc) == Option.Some(SSE_LINE_MAX)
+    assert at_disc == SSE_LINE_MAX + 1u64 && p_disc.discard_line && !p_disc.pending_lf
+    let disc_out: Vec<SseEvent> = Vec.new()
+    sse_test_drain(mut p_disc, b"event: forged\r", mut disc_out)?
+    assert disc_out.len() == 0u64 && !p_disc.discard_line && p_disc.pending_lf
+    sse_test_drain(mut p_disc, b"\ndata: clean\r\n\r\n", mut disc_out)?
+    assert disc_out.len() == 1u64 && !p_disc.pending_lf
+    assert disc_out[0u64] == SseEvent { event: "message", data: "clean", id: "", retry: Option.None }
+
+    // CR-only lines whose joined payload exceeds `SSE_DATA_MAX` fail cleanly and reset state.
+    let data_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 * 1_000_007u64)
+    for _i in 0u64..5u64 {
+        data_buf.push_bytes(b"data: ")
+        sse_test_push_a(mut data_buf, 1_000_000u64)
+        data_buf.push_byte('\r')
+    }
+    let p_data: SseParser = SseParser.new()
+    let at_data: u64 = 0u64
+    assert sse_test_step_err(mut p_data, data_buf.view_of(), mut at_data) == Option.Some(SSE_DATA_MAX)
+    assert at_data == data_buf.len()
+    assert !p_data.has_data && p_data.data.len() == 0u64 && p_data.line.len() == 0u64 && !p_data.pending_lf
+}
+
+priv fn sse_hub_test_verify_compaction_and_tombstones() -> bool {
+    provide { http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([1u8; 16]), SseHubConfig { max_pending_per_conn: 16u64 }) } {
+            let c1: ConnId = ConnId { slot: 0u32, gen: 1u32 }
+            let c2: ConnId = ConnId { slot: 1u32, gen: 1u32 }
+            let c3: ConnId = ConnId { slot: 2u32, gen: 1u32 }
+            let c4: ConnId = ConnId { slot: 3u32, gen: 1u32 }
+            let ok1: bool = SseHub.subscribe(c1, "r") && SseHub.subscribe(c2, "r") && SseHub.subscribe(c3, "r") && SseHub.subscribe(c4, "r")
+            let ok_dup: bool = SseHub.subscribe(c2, "r") && SseHub.subscriber_count("r") == 4u64
+            // Unsubscribe head c1 then middle c2 from [c1, c2, c3, c4]: strict FIFO order [c3, c4] must remain.
+            SseHub.unsubscribe(c1, "r")
+            let _ = SseHub.publish("r", SseFrame.data("fifo"))
+            let fd: Vec<SseDelivery> = SseHub.drain_pending()
+            let ok_fifo: bool = fd.len() == 3u64 && fd[0u64].conn == c2 && fd[1u64].conn == c3 && fd[2u64].conn == c4
+            SseHub.unsubscribe(c2, "r")
+            let ok_mid: bool = ok_fifo && SseHub.subscriber_count("r") == 2u64 && SseHub.subscribe(c4, "r") && SseHub.subscriber_count("r") == 2u64
+            SseHub.unsubscribe(c4, "r")
+            let ok_tail: bool = SseHub.subscriber_count("r") == 1u64
+            let _ = SseHub.subscribe(c1, "r")
+            let _ = SseHub.subscribe(c2, "r")
+            let _ = SseHub.subscribe(c4, "r")
+
+            // Publish 2 frames to each of 4 subscribers (8 pending), then unsubscribe_all c1 (deferred: 2 < 4),
+            // push a fresh frame to c1 (seq >= drop_before[c1]), then unsubscribe_all c2 (triggers compaction: 4 >= 4).
+            let p1: u64 = SseHub.publish("r", SseFrame.data("m1"))
+            let p2: u64 = SseHub.publish("r", SseFrame.data("m2"))
+            SseHub.unsubscribe_all(c1)
+            let ok_re: bool = SseHub.push_to(c1, SseFrame.data("after"))
+            SseHub.unsubscribe_all(c2)
+            let drained: Vec<SseDelivery> = SseHub.drain_pending()
+            let cnt_c1_after: u64 = 0u64
+            let cnt_c1_old: u64 = 0u64
+            let cnt_c2: u64 = 0u64
+            let cnt_c3: u64 = 0u64
+            let cnt_c4: u64 = 0u64
+            for d in drained {
+                if d.conn == c1 {
+                    if d.frame.data == "after" { cnt_c1_after += 1u64 } else { cnt_c1_old += 1u64 }
+                } else if d.conn == c2 { cnt_c2 += 1u64 }
+                else if d.conn == c3 { cnt_c3 += 1u64 }
+                else if d.conn == c4 { cnt_c4 += 1u64 }
+            }
+            // Drop all remaining subscribers with pending frames -> keep == 0 path.
+            let _ = SseHub.publish("r", SseFrame.data("last"))
+            SseHub.unsubscribe_all(c3)
+            SseHub.unsubscribe_all(c4)
+            let empty: Vec<SseDelivery> = SseHub.drain_pending()
+            ok1 && ok_dup && ok_mid && ok_tail && p1 == 4u64 && p2 == 4u64 && ok_re
+                && drained.len() == 5u64 && cnt_c1_after == 1u64 && cnt_c1_old == 0u64
+                && cnt_c2 == 0u64 && cnt_c3 == 2u64 && cnt_c4 == 2u64 && empty.is_empty()
+                && SseHub.subscriber_count("r") == 0u64
+    }
+}
+
+test "SseHub preserves FIFO order across tombstone compaction and lazy pending compaction" {
+    let key = std.crypto.SipKey.from_bytes([2u8; 16])
+    let ok_compact: bool = provide { http.SseHub.MemoryWithKey(key, SseHubConfig { max_pending_per_conn: 4u64 }) } {
+        // Subscribe 80 connections (exceeds 64-entry compaction threshold), remove all 40 odds to trigger compaction.
+        for i in 0u32..80u32 {
+            let _ = SseHub.subscribe(ConnId { slot: i, gen: 1u32 }, "big")
+        }
+        for i in 0u32..40u32 {
+            SseHub.unsubscribe(ConnId { slot: i * 2u32 + 1u32, gen: 1u32 }, "big")
+        }
+        let c40: bool = SseHub.subscriber_count("big") == 40u64
+        // Remove two post-compaction entries (verifies index remap after compaction) and a duplicate (no-op).
+        SseHub.unsubscribe(ConnId { slot: 2u32, gen: 1u32 }, "big")
+        SseHub.unsubscribe(ConnId { slot: 40u32, gen: 1u32 }, "big")
+        SseHub.unsubscribe(ConnId { slot: 40u32, gen: 1u32 }, "big")
+        let c38: bool = SseHub.subscriber_count("big") == 38u64
+        let _ = SseHub.publish("big", SseFrame.data("p"))
+        let ds: Vec<SseDelivery> = SseHub.drain_pending()
+        let fifo_ok: bool = ds.len() == 38u64 && ds[0u64].conn == ConnId { slot: 0u32, gen: 1u32 } && ds[1u64].conn == ConnId { slot: 4u32, gen: 1u32 } && ds[37u64].conn == ConnId { slot: 78u32, gen: 1u32 }
+        let prev: u32 = 0u32
+        for k in 1u64..ds.len() {
+            if ds[k].conn.slot <= prev || (ds[k].conn.slot & 1u32) != 0u32 || ds[k].conn.slot == 2u32 || ds[k].conn.slot == 40u32 {
+                fifo_ok = false
+            }
+            prev = ds[k].conn.slot
+        }
+        c40 && c38 && fifo_ok
+    }
+    assert ok_compact && sse_hub_test_verify_compaction_and_tombstones()
+}

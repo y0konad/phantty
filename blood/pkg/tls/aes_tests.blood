@@ -1,0 +1,103 @@
+/// Cross-checks `tls.aes_gcm_seal`/`tls.aes_gcm_open` (backed by `std.crypto`) against the
+/// test-only scalar reference in `aes_soft_tests.blood` and `std.crypto`'s other seal paths. White-box S-box, 16-lane, and GHASH
+/// basis-pair tests live in `std/crypto/aes_gcm_tests.blood`.
+namespace tls
+
+test "GCM 1/4/8-way GHASH matches soft_gcm across boundary lengths and empty/non-empty AAD" {
+    provide { Arena } {
+        let keys = hex32("feffe9928665731c6d6a8f9467308308102132435465768798a9bacbdcedfe0f")
+        let aad = hex("50515253c0c1c2c3c4c5c6c7c8c9cacbcc")
+        let lengths: [u64; 18] = [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1023, 1024, 1025, 2048]
+        for size in [16u64, 32] {
+            for with_aad in [false, true] {
+                let aad_v: [u8] = aad.view_of()
+                let aad_len: u64 = if with_aad { aad_v.len } else { 0 }
+                let aad_slice: [u8] = aad_v[0..aad_len]
+                for n in lengths {
+                    let nonce: [u8; 12] = [0; 12]
+                    nonce[0] = size.to_u8()
+                    nonce[1] = if with_aad { 1 } else { 0 }
+                    put_be16(mut nonce, 10, n.to_u16())
+                    let msg = std.slice.new<u8>(n, 0)
+                    for i in 0..n { msg[i] = ((i * 131 + n * 17) & 0xff).to_u8() }
+                    let want = hex_bytes("cafe")
+                    let got = hex_bytes("cafe")
+                    let tag = soft_gcm(keys[0..size], nonce, aad_slice, msg, true, mut want)
+                    want.push_bytes(tag)
+                    aes_gcm_seal(keys[0..size], nonce, aad_slice, msg, mut got)
+                    assert got.view_of().eq(want.view_of())
+                    let opened = hex_bytes("cafe")
+                    aes_gcm_open(keys[0..size], nonce, aad_slice, got.view_of()[2..got.len()], mut opened)?
+                    assert opened.view_of()[2..opened.len()].eq(msg)
+                    assert opened.byte(0) == 0xca && opened.byte(1) == 0xfe
+                }
+            }
+        }
+    }
+}
+
+test "GCM counter batches across 224 and 480 bytes agree with the scalar reference" {
+    provide { Arena } {
+        let keys = hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+        let aad = hex("50515253c0c1c2c3c4c5c6c7c8c9cacbcc")
+        for size in [16u64, 32] {
+            for n in [223u64, 224, 225, 479, 480, 481] {
+                let nonce: [u8; 12] = [0; 12]
+                put_be16(mut nonce, 10, n.to_u16())
+                let msg = std.slice.new<u8>(n, 0x5a)
+                let want = hex_bytes("cafe")
+                let got = hex_bytes("cafe")
+                let tag = soft_gcm(keys[0..size], nonce, aad.view_of(), msg, true, mut want)
+                want.push_bytes(tag)
+                aes_gcm_seal(keys[0..size], nonce, aad.view_of(), msg, mut got)
+                assert got.view_of().eq(want.view_of())
+                let opened = hex_bytes("cafe")
+                aes_gcm_open(keys[0..size], nonce, aad.view_of(), got.view_of()[2..got.len()], mut opened)?
+                assert opened.view_of()[2..opened.len()].eq(msg)
+                assert opened.byte(0) == 0xca && opened.byte(1) == 0xfe
+            }
+        }
+    }
+}
+
+test "tls, one-shot, seal_into, hoisted, and scalar AES-GCM seals agree across the 4- and 8-way GHASH widths" {
+    let keys = hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let aad = hex("50515253c0c1c2c3c4c5c6c7c8c9cacbcc")
+    let av: [u8] = aad.view_of()
+    for size in [16u64, 32] {
+        let k: [u8] = keys[0..size]
+        let ak = std.crypto.AesGcmKey.new(k)?
+        let hoist = std.crypto.AesGcmHoisted.new()
+        for n in [64u64, 4096] {
+            let nonce: [u8; 12] = [0; 12]
+            nonce[0] = size.to_u8()
+            put_be16(mut nonce, 10, n.to_u16())
+            let msg: Vec<u8> = Vec.filled(n, 0u8)
+            for i in 0..n { msg[i] = ((i * 131 + n * 17) & 0xff).to_u8() }
+            let mv: [u8] = msg.view_of()
+            let want = std.bytes.Bytes.new()
+            std.crypto.aes_gcm_seal(k, nonce, av, mv, mut want)?
+            let wv: [u8] = want.view_of()
+            let soft = std.bytes.Bytes.new()
+            let tag = soft_gcm(k, nonce, av, mv, true, mut soft)
+            soft.push_bytes(tag)
+            assert soft.view_of().eq(wv)
+            let wrapped = std.bytes.Bytes.new()
+            aes_gcm_seal(k, nonce, av, mv, mut wrapped)
+            assert wrapped.view_of().eq(wv)
+            let into: Vec<u8> = Vec.filled(n + 16, 0xaau8)
+            ak.seal_into(nonce, av, mv, mut into)?
+            assert into.view_of().eq(wv)
+            let c1: u64 = n / 3
+            let c2: u64 = n - 5
+            for powers in [1u64, 4, 8] {
+                ak.prepare_hoisted(mut hoist, powers)
+                let hoisted = std.bytes.Bytes.new()
+                hoist.seal_spans(nonce, av, mv[0..c1], mv[c1..c2], mv[c2..n], mut hoisted)?
+                assert hoisted.view_of().eq(wv)
+            }
+        }
+        hoist.zeroize()
+        ak.wipe()
+    }
+}

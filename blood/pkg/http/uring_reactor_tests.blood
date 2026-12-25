@@ -1,0 +1,1079 @@
+/// Tests for the Linux `io_uring` HTTP/1.1 reactor (`uring_reactor.blood`):
+/// - Pure cross-platform checks for `user_data` packing, generation wraparound, CQE
+///   classification, stale-CQE filtering, and cancel-before-close slot transitions.
+/// - Virtual `Net` (`native_fd = None`) `Unavailable` fallback gating.
+/// - Live loopback HTTP/1.1 suite (keep-alive, pipelining including `> 4088 B` bursts, eager
+///   `Expect: 100-continue`, POST body, 404/405, `Connection: close`, large reply, idle timeout /
+///   `408`, `max_conns` `queue_at_cap` true/false, and clean `TickAction.Stop` drain) over
+///   `try_serve_router_uring` when the kernel permits `io_uring`, plus `serve_on` default routing
+///   (`io_uring` on Linux under host-backed `Net` + `Poll`, `Poll` fallback when unavailable or
+///   when a mock `Poll` or virtual `Net` is provided).
+namespace http
+
+priv layer UrMockNet: std.sys.Net {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(0) }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(42) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(0) }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(0) }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(0) }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { std.os.TcpConnectStart.Connected { fd: std.os.from_raw(0) } }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { () }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { Option.None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _spare: u64) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { () }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+priv layer UrTestApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/hello", 0u32)?
+        b.add(Method.Post, "/echo", 1u32)?
+        b.add(Method.Get, "/items/{id}", 2u32)?
+        b.add(Method.Get, "/big", 3u32)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let rid: u32 = req.route_id()
+        if rid == 0u32 {
+            Response.text(200u16, move "world")
+        } else if rid == 1u32 {
+            let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+            Response.text(200u16, move "echo:$body")
+        } else if rid == 2u32 {
+            let id: str = req.param(0u64) ?? ""
+            Response.text(200u16, move "item:$id")
+        } else {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+            for _i in 0..1024 {
+                buf.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            }
+            let text: str = std.bytes.to_str(buf.view_of()) ?? ""
+            Response.text(200u16, move text)
+        }
+    }
+}
+
+priv fn ur_probe_available(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    if !std.os.linux() { return false }
+    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+        .Some { value: nat } => std.sys.Uring.open(nat),
+        .None => Option.None,
+    }
+    match move opened {
+        .Some(r) => {
+            std.sys.Uring.close(move r)
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn ur_compile_test_router() -> Router needs { App } {
+    match (try compile_app()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            empty_router()
+        },
+    }
+}
+
+priv fn ur_test_read_until(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    needle: str,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll: std.sys.Poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        let text: str = std.bytes.to_str(buf.view_of()) ?? ""
+        if needle.len() > 0u64 && text.contains(needle) { return true }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let wait_ns: u64 = deadline_ns - now
+        let _ = std.sys.Poll.wait(mut poll, mut events, Option.Some(wait_ns))?
+        loop {
+            let step: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut buf, 4096u64)? }
+            match move step {
+                .Ok(n) => if n == 0u64 {
+                    let final_text: str = std.bytes.to_str(buf.view_of()) ?? ""
+                    return needle.len() == 0u64 || final_text.contains(needle)
+                },
+                .Err(err) => {
+                    let code: i32 = errno_of(err)
+                    if code == std.os.EAGAIN || code == std.os.EINTR { break }
+                    return false
+                },
+            }
+        }
+    }
+}
+
+priv fn ur_test_read_to_eof(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    ur_test_read_until(fd, mut buf, "", deadline_ns)?
+}
+
+priv fn ur_test_is_peer_closed(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.BrokenPipe | std.sys.IoKind.UnexpectedEof => true,
+        std.sys.IoKind.Other { code } => code == std.os.ECONNRESET || code == std.os.EPIPE,
+        _ => false,
+    }
+}
+
+priv fn ur_test_send_all(
+    fd: std.os.Fd,
+    data: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll: std.sys.Poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let sent: u64 = 0u64
+    while sent < data.len() {
+        let step: Result<u64, std.sys.IoError> = try { std.sys.Net.send_from(fd, data, sent)? }
+        match move step {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                sent += n
+            },
+            .Err(err) => {
+                let code: i32 = errno_of(err)
+                if code != std.os.EAGAIN && code != std.os.EINTR { return false }
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline_ns { return false }
+                let _ = std.sys.Poll.wait(mut poll, mut events, Option.Some(deadline_ns - now))?
+            },
+        }
+    }
+    true
+}
+
+priv fn ur_test_expect_closed(
+    fd: std.os.Fd,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll: std.sys.Poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        loop {
+            let step: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut buf, 256u64)? }
+            match move step {
+                .Ok(n) => if n == 0u64 { return buf.len() == 0u64 },
+                .Err(err) => {
+                    if ur_test_is_peer_closed(err) { return buf.len() == 0u64 }
+                    let code: i32 = errno_of(err)
+                    if code == std.os.EAGAIN || code == std.os.EINTR { break }
+                    return false
+                },
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let _ = std.sys.Poll.wait(mut poll, mut events, Option.Some(deadline_ns - now))?
+    }
+}
+
+priv fn ur_test_connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+    errdefer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+test "uring: user_data packing, gen wraparound, stale filter, and CQE classifiers" {
+    let tags = [http.uring.TAG_ACCEPT, http.uring.TAG_SEND, http.uring.TAG_CANCEL, http.uring.TAG_TIMEOUT, http.uring.TAG_POLL, 7]
+    let gens: [u64; 4] = [0, 1, 0x0123_4567, http.uring.GEN_MASK]
+    let slots: [u64; 4] = [0u64, 1u64, 4095u64, 0xffff_ffffu64]
+    for t in tags {
+        for g in gens {
+            for s in slots {
+                let ud: u64 = http.uring.user_data(t, g, s)
+                assert ud <= std.sys.URING_USER_DATA_MAX
+                assert http.uring.tag(ud) == t
+                assert http.uring.gen(ud) == g
+                assert http.uring.slot(ud) == s
+            }
+        }
+    }
+    // Overflow bits above each field's width are masked off; bits 61..63 remain zero.
+    let masked: u64 = http.uring.user_data(0xffu64, 0xffff_ffffu64, 0x1_0000_0007u64)
+    assert masked <= std.sys.URING_USER_DATA_MAX
+    assert http.uring.tag(masked) == 7u64
+    assert http.uring.gen(masked) == http.uring.GEN_MASK
+    assert http.uring.slot(masked) == 7u64
+
+    // Generation wraps skipping 0 and recovers from 0 or out-of-range.
+    let g = http.uring.GEN_MASK - 1
+    assert http.uring.next_gen(mut g) == http.uring.GEN_MASK - 1
+    assert http.uring.next_gen(mut g) == http.uring.GEN_MASK
+    assert http.uring.next_gen(mut g) == 1u64
+    assert http.uring.next_gen(mut g) == 2u64
+    let gz: u64 = 0u64
+    assert http.uring.next_gen(mut gz) == 1u64
+    assert gz == 2u64
+
+    // Transient CQE check.
+    assert http.uring.is_transient_cqe(-std.os.EAGAIN)
+    assert http.uring.is_transient_cqe(-std.os.EINTR)
+    assert !http.uring.is_transient_cqe(0)
+    assert !http.uring.is_transient_cqe(-std.os.EPIPE)
+    assert !http.uring.is_transient_cqe(http.uring.LINUX_ECANCELED)
+    assert !http.uring.is_transient_cqe(12)
+
+    // Stale-CQE filter.
+    assert ur_cqe_is_stale(4u64, true, 7u64, 4u64, 7u64)
+    assert ur_cqe_is_stale(4u64, false, 7u64, 2u64, 7u64)
+    assert ur_cqe_is_stale(4u64, true, 7u64, 2u64, 8u64)
+    assert !ur_cqe_is_stale(4u64, true, 7u64, 2u64, 7u64)
+
+    // Accept fatal error classification.
+    assert http.uring.accept_is_fatal(-std.os.EBADF, true)
+    assert http.uring.accept_is_fatal(-std.os.EINVAL, true)
+    assert http.uring.accept_is_fatal(-std.os.ENOSYS, true)
+    assert http.uring.accept_is_fatal(http.uring.LINUX_ENOTSOCK, true)
+    assert http.uring.accept_is_fatal(-std.os.EPERM, false)
+    assert !http.uring.accept_is_fatal(-std.os.EPERM, true)
+    assert http.uring.accept_is_fatal(http.uring.LINUX_EOPNOTSUPP, false)
+    assert !http.uring.accept_is_fatal(http.uring.LINUX_EOPNOTSUPP, true)
+    assert !http.uring.accept_is_fatal(-std.os.EMFILE, false)
+    assert !http.uring.accept_is_fatal(-std.os.ENFILE, false)
+    assert !http.uring.accept_is_fatal(-std.os.EAGAIN, false)
+
+    // Exit classification across all 8 states.
+    assert ur_classify_exit(false, false, false) == 0u8
+    assert ur_classify_exit(false, false, true) == 0u8
+    assert ur_classify_exit(false, true, false) == 1u8
+    assert ur_classify_exit(false, true, true) == 1u8
+    assert ur_classify_exit(true, true, false) == 1u8
+    assert ur_classify_exit(true, true, true) == 2u8
+    assert ur_classify_exit(true, false, true) == 2u8
+    assert ur_classify_exit(true, false, false) == 2u8
+
+    // Optional minimum helper.
+    assert min_opt_u64(Option.None, Option.None) is Option.None
+    assert min_opt_u64(Option.Some(10u64), Option.None) == Option.Some(10u64)
+    assert min_opt_u64(Option.None, Option.Some(5u64)) == Option.Some(5u64)
+    assert min_opt_u64(Option.Some(10u64), Option.Some(5u64)) == Option.Some(5u64)
+    assert min_opt_u64(Option.Some(3u64), Option.Some(9u64)) == Option.Some(3u64)
+}
+
+test "uring: cancel-before-close holds slot open until terminal RX and TX CQEs arrive" {
+    let slot: UrSlot = UrSlot { fd: 11, gen: 3u64, conn: Conn.open(Config {}, 0u64) }
+    assert ur_slot_inflight(slot) == 0u32 && !ur_slot_can_close(slot)
+
+    let rud = http.uring.user_data(http.uring.TAG_POLL, 5, 0)
+    ur_slot_arm_rx(mut slot, rud)
+    slot.tx_inflight = true
+    let tud = http.uring.user_data(http.uring.TAG_SEND, 6, 0)
+    slot.tx_ud = tud
+    assert ur_slot_inflight(slot) == 2u32
+    assert ur_rx_cancel_live(slot, rud) && !ur_rx_cancel_live(slot, http.uring.user_data(http.uring.TAG_POLL, 9, 0))
+    assert ur_tx_cancel_live(slot, tud) && !ur_tx_cancel_live(slot, http.uring.user_data(http.uring.TAG_SEND, 9, 0))
+
+    slot.closing = true
+    assert !ur_slot_can_close(slot)
+
+    assert ur_slot_request_rx_cancel(mut slot) == Option.Some(rud)
+    assert ur_slot_request_rx_cancel(mut slot) is Option.None
+    assert slot.rx_armed && !ur_slot_can_close(slot)
+
+    assert ur_slot_request_tx_cancel(mut slot) == Option.Some(tud)
+    assert ur_slot_request_tx_cancel(mut slot) is Option.None
+    assert slot.tx_inflight && !ur_slot_can_close(slot)
+
+    // Stale RX CQE is ignored; non-terminal CQE keeps rx_armed; terminal clears it.
+    let (m0, _) = ur_slot_on_rx_cqe(mut slot, http.uring.user_data(http.uring.TAG_POLL, 1, 0), false)
+    assert !m0 && slot.rx_armed
+    let (m1, wc1) = ur_slot_on_rx_cqe(mut slot, rud, true)
+    assert m1 && wc1 && slot.rx_armed && !ur_slot_can_close(slot)
+    let (m2, wc2) = ur_slot_on_rx_cqe(mut slot, rud, false)
+    assert m2 && wc2 && !slot.rx_armed && !slot.rx_cancel_pending
+    assert ur_slot_inflight(slot) == 1u32 && !ur_slot_can_close(slot)
+
+    // Only once TX also completes may the fd be closed.
+    slot.tx_inflight = false
+    slot.tx_cancel_pending = false
+    slot.tx_ud = 0u64
+    assert ur_slot_inflight(slot) == 0u32 && ur_slot_can_close(slot)
+}
+
+test "uring: virtual Net returns Unavailable with zero side effects" {
+    provide { UrMockNet, std.sys.Clock.Live, UrTestApp } {
+        let router: Router = ur_compile_test_router()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let ticked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let out: UringRunOutcome = try_serve_router_uring(
+            listener,
+            router,
+            ServeOptions { tick_ms: Option.Some(1u64), drain_ms: 50u64 },
+            |_ms: u64| -> TickAction {
+                let _ = ticked.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                TickAction.Stop
+            },
+        )?
+        assert out == UringRunOutcome.Unavailable
+        assert std.sync.Atomic.into_inner<u64>(move ticked) == 0u64
+    }
+}
+
+test "uring: live loopback HTTP/1.1 keep-alive, pipeline, POST, 404/405, big reply, and serve_on" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 64 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let uring_ok: bool = ur_probe_available(listener)
+
+        if uring_ok {
+            let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let checks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+            let outcome_ok: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let err_opt: Option<std.sys.IoError> = try {
+                scope {
+                    let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                        defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                        let dl: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+
+                        // 1. Keep-alive GET + POST on one socket.
+                        let c1: std.os.Fd = ur_test_connect(port)?
+                        defer { std.sys.Net.close(move c1) ?? () }
+                        let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+                        std.sys.Net.send(c1, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        if ur_test_read_until(c1, mut b1, "\r\n\r\nworld", dl)? {
+                            let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        }
+                        b1.clear()
+                        std.sys.Net.send(c1, b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nping-uring")?
+                        if ur_test_read_until(c1, mut b1, "\r\n\r\necho:ping-uring", dl)? {
+                            let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        }
+
+                        // 2. Pipelined GET + parameterized GET in one send.
+                        b1.clear()
+                        std.sys.Net.send(c1, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /items/42 HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        if ur_test_read_until(c1, mut b1, "item:42", dl)? {
+                            let t: str = std.bytes.to_str(b1.view_of()) ?? ""
+                            if t.contains("\r\n\r\nworld") && t.contains("\r\n\r\nitem:42") {
+                                let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+
+                        // 3. 404 and 405 responses + Connection: close clean EOF.
+                        let c2: std.os.Fd = ur_test_connect(port)?
+                        defer { std.sys.Net.close(move c2) ?? () }
+                        let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+                        std.sys.Net.send(c2, b"GET /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                        if ur_test_read_to_eof(c2, mut b2, dl)? {
+                            let t2: str = std.bytes.to_str(b2.view_of()) ?? ""
+                            if t2.starts_with("HTTP/1.1 404 ") && t2.contains("Connection: close\r\n") {
+                                let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+
+                        let c3: std.os.Fd = ur_test_connect(port)?
+                        defer { std.sys.Net.close(move c3) ?? () }
+                        let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+                        std.sys.Net.send(c3, b"DELETE /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                        if ur_test_read_to_eof(c3, mut b3, dl)? {
+                            let t3: str = std.bytes.to_str(b3.view_of()) ?? ""
+                            if t3.starts_with("HTTP/1.1 405 ") && t3.contains("Allow:") {
+                                let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+
+                        // 4. Large 64 KiB response to exercise full-buffer async SEND.
+                        let c4: std.os.Fd = ur_test_connect(port)?
+                        defer { std.sys.Net.close(move c4) ?? () }
+                        let b4: std.bytes.Bytes = std.bytes.Bytes.new()
+                        std.sys.Net.send(c4, b"GET /big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                        if ur_test_read_to_eof(c4, mut b4, dl)? {
+                            let t4: str = std.bytes.to_str(b4.view_of()) ?? ""
+                            if t4.starts_with("HTTP/1.1 200 ") && t4.contains("Content-Length: 65536\r\n") && b4.len() > 65_536u64 {
+                                let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+                    }
+                    let served_err: Option<std.sys.IoError> = provide { UrTestApp } {
+                        let router: Router = ur_compile_test_router()
+                        try {
+                            let out: UringRunOutcome = try_serve_router_uring(
+                                listener,
+                                router,
+                                ServeOptions { tick_ms: Option.Some(2u64), drain_ms: 200u64 },
+                                |_ms: u64| -> TickAction {
+                                    if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
+                                },
+                            )?
+                            if out == UringRunOutcome.Stopped {
+                                std.sync.Atomic.store(outcome_ok, true, std.sync.Ordering.Release)
+                            }
+                            Option.None
+                        } catch {
+                            err => Option.Some(err),
+                        }
+                    }
+                    let joined: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                    if served_err is .Some(err) { fail err }
+                    if joined is .Err(err) { fail err }
+                }
+                Option.None
+            } catch {
+                err => Option.Some(err),
+            }
+            let got_checks: u64 = std.sync.Atomic.into_inner<u64>(move checks)
+            let got_out: bool = std.sync.Atomic.into_inner<bool>(move outcome_ok)
+            let _ = std.sync.Atomic.into_inner<bool>(move done)
+            if err_opt is .Some(err) { fail err }
+            assert got_out && got_checks == 6u64
+            // Listener stays open and owned by the caller.
+            assert std.sys.Net.local_port(listener)? == port
+        }
+
+        // End-to-end serve_on sanity check (io_uring on Linux when available, Poll otherwise).
+        let done2: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let ok2: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let err2: Option<std.sys.IoError> = try {
+            scope {
+                let client2: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(done2, true, std.sync.Ordering.Release)
+                    let dl: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+                    let c: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move c) ?? () }
+                    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                    std.sys.Net.send(c, b"GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    if ur_test_read_to_eof(c, mut b, dl)? {
+                        let t: str = std.bytes.to_str(b.view_of()) ?? ""
+                        if t.starts_with("HTTP/1.1 200 ") && t.ends_with("\r\n\r\nworld") {
+                            let _ = ok2.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        }
+                    }
+                }
+                let s_err: Option<std.sys.IoError> = provide { UrTestApp } {
+                    try {
+                        serve_on(
+                            listener,
+                            ServeOptions { tick_ms: Option.Some(2u64), drain_ms: 200u64 },
+                            |_ms: u64| -> TickAction {
+                                if std.sync.Atomic.load(done2, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
+                            },
+                        )?
+                        Option.None
+                    } catch {
+                        std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+                        RouteConflict.Duplicate { .. }
+                            | RouteConflict.AmbiguousParam { .. }
+                            | RouteConflict.AmbiguousAffix { .. }
+                            | RouteConflict.DuplicateRouteId { .. }
+                            | RouteConflict.InvalidPattern { .. }
+                            | RouteConflict.BacktrackLimitExceeded { .. } => {
+                            assert false
+                            Option.None
+                        },
+                    }
+                }
+                let j2: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client2)
+                if s_err is .Some(err) { fail err }
+                if j2 is .Err(err) { fail err }
+            }
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let got_ok2: u64 = std.sync.Atomic.into_inner<u64>(move ok2)
+        let _ = std.sync.Atomic.into_inner<bool>(move done2)
+        if err2 is .Some(err) { fail err }
+        assert got_ok2 == 1u64
+        assert std.sys.Net.local_port(listener)? == port
+    }
+}
+
+test "uring: live idle timeout, partial 408 timeout, and max_conns queue_at_cap=true pause/re-arm" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        if !ur_probe_available(listener) { return }
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let checks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let err_opt: Option<std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                    let dl: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+
+                    // 1. max_conns = 1 with queue_at_cap = true: first holds the sole slot; second waits until first closes.
+                    let c2_opt: Option<std.os.Fd> = {
+                        let c1: std.os.Fd = ur_test_connect(port)?
+                        defer { std.sys.Net.close(move c1) ?? () }
+                        let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+                        std.sys.Net.send(c1, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        if ur_test_read_until(c1, mut b1, "\r\n\r\nworld", dl)? {
+                            let c2: std.os.Fd = ur_test_connect(port)?
+                            errdefer { std.sys.Net.close(move c2) ?? () }
+                            std.sys.Net.send(c2, b"GET /items/9 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                            Option.Some(move c2)
+                        } else {
+                            Option.None
+                        }
+                    }
+                    // c1 is now closed via its block defer; accept re-arms and serves c2.
+                    if move c2_opt is .Some(c2) {
+                        defer { std.sys.Net.close(move c2) ?? () }
+                        let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if ur_test_read_to_eof(c2, mut b2, dl)? {
+                            let t2: str = std.bytes.to_str(b2.view_of()) ?? ""
+                            if t2.starts_with("HTTP/1.1 200 ") && t2.ends_with("\r\n\r\nitem:9") {
+                                let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+                    }
+
+                    // 2. Partial request triggers 408 Request Timeout and clean close.
+                    let c3: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move c3) ?? () }
+                    std.sys.Net.send(c3, b"GET /hello HTTP/1.1\r\n")?
+                    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+                    if ur_test_read_to_eof(c3, mut b3, dl)? {
+                        let t3: str = std.bytes.to_str(b3.view_of()) ?? ""
+                        if t3.starts_with("HTTP/1.1 408 ") && t3.contains("Connection: close\r\n") {
+                            let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        }
+                    }
+
+                    // 3. Idle keep-alive with no bytes closes cleanly after idle_ms.
+                    let c4: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move c4) ?? () }
+                    let b4: std.bytes.Bytes = std.bytes.Bytes.new()
+                    if ur_test_read_to_eof(c4, mut b4, dl)? && b4.len() == 0u64 {
+                        let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    }
+                }
+                let s_err: Option<std.sys.IoError> = provide { UrTestApp } {
+                    let router: Router = ur_compile_test_router()
+                    let cfg: Config = Config { idle_ms: 80u64, linger_ms: 100u64, queue_at_cap: true }
+                    try {
+                        let out: UringRunOutcome = try_serve_router_uring(
+                            listener,
+                            router,
+                            ServeOptions { config: cfg, max_conns: 1u64, tick_ms: Option.Some(5u64), drain_ms: 200u64 },
+                            |_ms: u64| -> TickAction {
+                                if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
+                            },
+                        )?
+                        assert out == UringRunOutcome.Stopped
+                        Option.None
+                    } catch {
+                        err => Option.Some(err),
+                    }
+                }
+                let j: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if s_err is .Some(err) { fail err }
+                if j is .Err(err) { fail err }
+            }
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let got: u64 = std.sync.Atomic.into_inner<u64>(move checks)
+        let _ = std.sync.Atomic.into_inner<bool>(move done)
+        if err_opt is .Some(err) { fail err }
+        assert got == 3u64
+    }
+}
+
+test "uring: live max_conns default queue_at_cap=false closes excess immediately" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        if !ur_probe_available(listener) { return }
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let checks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let err_opt: Option<std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                    let dl: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+
+                    // First connection occupies the sole slot; excess connections are accepted and
+                    // closed promptly while c1 remains open (two in a row also checks re-arm).
+                    {
+                        let c1: std.os.Fd = ur_test_connect(port)?
+                        defer { std.sys.Net.close(move c1) ?? () }
+                        let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+                        std.sys.Net.send(c1, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        if ur_test_read_until(c1, mut b1, "\r\n\r\nworld", dl)? {
+                            let c2: std.os.Fd = ur_test_connect(port)?
+                            defer { std.sys.Net.close(move c2) ?? () }
+                            let close_dl: u64 = read_deadline(std.sys.Clock.now(), 1_500u64)
+                            if ur_test_expect_closed(c2, close_dl)? {
+                                let c2b: std.os.Fd = ur_test_connect(port)?
+                                defer { std.sys.Net.close(move c2b) ?? () }
+                                if ur_test_expect_closed(c2b, close_dl)? {
+                                    let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                }
+                            }
+                            b1.clear()
+                            std.sys.Net.send(c1, b"GET /items/3 HTTP/1.1\r\nHost: x\r\n\r\n")?
+                            if ur_test_read_until(c1, mut b1, "\r\n\r\nitem:3", dl)? {
+                                let _ = checks.fetch_add(2u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+                    }
+
+                    // After c1 closes, retry briefly until its FIN and async poll cancel free the
+                    // sole slot, then confirm the listener accepts and serves c3.
+                    while std.sys.Clock.now() < dl {
+                        let c3: std.os.Fd = ur_test_connect(port)?
+                        defer { std.sys.Net.close(move c3) ?? () }
+                        let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+                        let sent: bool = try {
+                            std.sys.Net.send(c3, b"GET /items/4 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                            true
+                        } catch {
+                            err => if ur_test_is_peer_closed(err) { false } else { fail err },
+                        }
+                        if sent && ur_test_read_to_eof(c3, mut b3, dl)? && b3.len() > 0u64 {
+                            let t3: str = std.bytes.to_str(b3.view_of()) ?? ""
+                            if t3.starts_with("HTTP/1.1 200 ") && t3.ends_with("\r\n\r\nitem:4") {
+                                let _ = checks.fetch_add(4u64, std.sync.Ordering.AcqRel)
+                            }
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                    }
+                }
+                let s_err: Option<std.sys.IoError> = provide { UrTestApp } {
+                    let router: Router = ur_compile_test_router()
+                    let cfg: Config = Config { idle_ms: 4_000u64, linger_ms: 100u64 }
+                    assert !cfg.queue_at_cap
+                    try {
+                        let out: UringRunOutcome = try_serve_router_uring(
+                            listener,
+                            router,
+                            ServeOptions { config: cfg, max_conns: 1u64, tick_ms: Option.Some(5u64), drain_ms: 200u64 },
+                            |_ms: u64| -> TickAction {
+                                if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
+                            },
+                        )?
+                        assert out == UringRunOutcome.Stopped
+                        Option.None
+                    } catch {
+                        err => Option.Some(err),
+                    }
+                }
+                let j: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if s_err is .Some(err) { fail err }
+                if j is .Err(err) { fail err }
+            }
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let got: u64 = std.sync.Atomic.into_inner<u64>(move checks)
+        let _ = std.sync.Atomic.into_inner<bool>(move done)
+        if err_opt is .Some(err) { fail err }
+        assert got == 7u64
+    }
+}
+
+test "uring: live > 4088 B pipelined burst and eager Expect 100-continue do not stall" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        if !ur_probe_available(listener) { return }
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let checks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let outcome_ok: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let err_opt: Option<std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+
+                    // 1. Pipelined burst straddling SERVE_READ (4088 B): req1 completes inside the
+                    // first read while req2's tail remains in the kernel socket buffer.
+                    let c1: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move c1) ?? () }
+                    let burst1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_200u64)
+                    burst1.push_str("GET /hello HTTP/1.1\r\nHost: x\r\nX-Pad: ")
+                    burst1.push_str(std.text.repeat("a", 4_030u64))
+                    burst1.push_str("\r\n\r\n")
+                    let req1_len: u64 = burst1.len()
+                    burst1.push_str("GET /items/42 HTTP/1.1\r\nHost: x\r\n\r\n")
+                    assert req1_len <= SERVE_READ && burst1.len() > SERVE_READ
+                    let dl1: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+                    if ur_test_send_all(c1, burst1, dl1)? {
+                        let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if ur_test_read_until(c1, mut b1, "item:42", dl1)? {
+                            let t1: str = std.bytes.to_str(b1.view_of()) ?? ""
+                            if t1.contains("\r\n\r\nworld") && t1.contains("\r\n\r\nitem:42") {
+                                let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+                    }
+
+                    // 2. Pipelined burst where req1 itself exceeds SERVE_READ (4088 B) + req2 tail.
+                    let burst2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_400u64)
+                    burst2.push_str("GET /hello HTTP/1.1\r\nHost: x\r\nX-Pad: ")
+                    burst2.push_str(std.text.repeat("p", 4_200u64))
+                    burst2.push_str("\r\n\r\n")
+                    assert burst2.len() > SERVE_READ
+                    burst2.push_str("GET /items/7 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    let dl2: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+                    if ur_test_send_all(c1, burst2, dl2)? {
+                        let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if ur_test_read_to_eof(c1, mut b2, dl2)? {
+                            let t2: str = std.bytes.to_str(b2.view_of()) ?? ""
+                            if t2.contains("\r\n\r\nworld") && t2.contains("\r\n\r\nitem:7") {
+                                let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+                    }
+
+                    // 3. Eager Expect: 100-continue with a 5000 B (> SERVE_READ) body in one send:
+                    // first read stops at 4088 B and emits 100 Continue; remaining body must drain
+                    // immediately once the 100 Continue SEND finishes.
+                    let c2: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move c2) ?? () }
+                    let req3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5_200u64)
+                    req3.push_str("POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n")
+                    req3.push_str(std.text.repeat("b", 4_996u64))
+                    req3.push_str("END!")
+                    let dl3: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+                    if ur_test_send_all(c2, req3, dl3)? {
+                        let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if ur_test_read_to_eof(c2, mut b3, dl3)? {
+                            let t3: str = std.bytes.to_str(b3.view_of()) ?? ""
+                            if t3.starts_with("HTTP/1.1 100 Continue\r\n\r\n")
+                                && t3.contains("HTTP/1.1 200 ")
+                                && t3.contains("Content-Length: 5005\r\n")
+                                && t3.contains("\r\n\r\necho:bbbb")
+                                && t3.ends_with("END!")
+                            {
+                                let _ = checks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+                    }
+                }
+                let s_err: Option<std.sys.IoError> = provide { UrTestApp } {
+                    let router: Router = ur_compile_test_router()
+                    let cfg: Config = Config { idle_ms: 10_000u64, linger_ms: 100u64 }
+                    try {
+                        let out: UringRunOutcome = try_serve_router_uring(
+                            listener,
+                            router,
+                            ServeOptions { config: cfg, tick_ms: Option.Some(2u64), drain_ms: 200u64 },
+                            |_ms: u64| -> TickAction {
+                                if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
+                            },
+                        )?
+                        if out == UringRunOutcome.Stopped {
+                            std.sync.Atomic.store(outcome_ok, true, std.sync.Ordering.Release)
+                        }
+                        Option.None
+                    } catch {
+                        err => Option.Some(err),
+                    }
+                }
+                let j: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if s_err is .Some(err) { fail err }
+                if j is .Err(err) { fail err }
+            }
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let got_checks: u64 = std.sync.Atomic.into_inner<u64>(move checks)
+        let got_out: bool = std.sync.Atomic.into_inner<bool>(move outcome_ok)
+        let _ = std.sync.Atomic.into_inner<bool>(move done)
+        if err_opt is .Some(err) { fail err }
+        assert got_out && got_checks == 3u64
+    }
+}
+
+@derive(Copy)
+priv struct UrPollCounts {
+    opens: u64 = 0u64
+    registers: u64 = 0u64
+    waits: u64 = 0u64
+    closes: u64 = 0u64
+}
+
+priv shareable service UrBasePoll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError }
+}
+
+priv layer UrBasePollFwd: UrBasePoll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { std.sys.Poll.deregister(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+}
+
+priv layer UrSpyPoll(spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>>): std.sys.Poll needs { UrBasePoll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let p: std.sys.Poller = UrBasePoll.open()?
+        std.sync.Shared.with_mutex<UrPollCounts, ()>(spy, |mut st: UrPollCounts| { st.opens += 1u64 })
+        p
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<UrPollCounts, ()>(spy, |mut st: UrPollCounts| { st.registers += 1u64 })
+        UrBasePoll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        UrBasePoll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        UrBasePoll.deregister(mut p, fd)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<UrPollCounts, ()>(spy, |mut st: UrPollCounts| { st.waits += 1u64 })
+        UrBasePoll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<UrPollCounts, ()>(spy, |mut st: UrPollCounts| { st.closes += 1u64 })
+        UrBasePoll.close(mut p)?
+    }
+}
+
+priv layer UrFailOpenPoll(spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>>): std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<UrPollCounts, ()>(spy, |mut st: UrPollCounts| { st.opens += 1u64 })
+        fail std.sys.io_of(std.os.EMFILE, "probe-open")
+    }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } { () }
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
+}
+
+test "uring: serve_on keeps mock Poll, virtual Net, and Poll.open failures on Poll without double-opening" {
+    // 1. Net.Live + Poll.Test stays on Poll and reuses the probed Poller (1 open, 1 close).
+    provide { std.sys.Net.Live, std.sys.Clock.Live, UrTestApp } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>> = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy)
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        provide { std.sys.Poll.Test } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy) } {
+                    serve_on(listener, ServeOptions { tick_ms: Option.None, drain_ms: 50u64 }, |_ms: u64| -> TickAction {
+                        let _ = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        TickAction.Stop
+                    })?
+                }
+            }
+        }
+        let c: UrPollCounts = std.sync.Shared.with_mutex<UrPollCounts, UrPollCounts>(spy, |mut st: UrPollCounts| -> UrPollCounts { st })
+        assert std.sync.Atomic.into_inner<u64>(move ticks) == 1u64
+        assert c.opens == 1u64 && c.registers == 1u64 && c.waits == 1u64 && c.closes == 1u64
+
+        // 2. Poll.open failure propagates immediately without entering io_uring.
+        let fail_spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>> = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move fail_spy)
+        let got_emfile: bool = provide { UrFailOpenPoll(fail_spy) } {
+            try {
+                serve_on(listener, ServeOptions { tick_ms: Option.None, drain_ms: 50u64 }, |_ms: u64| -> TickAction { TickAction.Stop })?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EMFILE,
+                _ => ?,
+            }
+        }
+        let fc: UrPollCounts = std.sync.Shared.with_mutex<UrPollCounts, UrPollCounts>(fail_spy, |mut st: UrPollCounts| -> UrPollCounts { st })
+        assert got_emfile && fc.opens == 1u64 && fc.closes == 0u64
+    }
+
+    // 3. Virtual Net (native_fd = None) + Poll.Test stays on Poll with 1 open and 1 close.
+    provide { UrMockNet, std.sys.Clock.Live, UrTestApp } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>> = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy)
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        provide { std.sys.Poll.Test } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy) } {
+                    serve_on(listener, ServeOptions { tick_ms: Option.None, drain_ms: 50u64 }, |_ms: u64| -> TickAction {
+                        let _ = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        TickAction.Stop
+                    })?
+                }
+            }
+        }
+        let c: UrPollCounts = std.sync.Shared.with_mutex<UrPollCounts, UrPollCounts>(spy, |mut st: UrPollCounts| -> UrPollCounts { st })
+        assert std.sync.Atomic.into_inner<u64>(move ticks) == 1u64
+        assert c.opens == 1u64 && c.registers == 1u64 && c.waits == 1u64 && c.closes == 1u64
+    }
+}
+
+test "uring: serve_on routes host-backed Net and Poll to io_uring when available and closes probe" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 32 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let uring_ok: bool = ur_probe_available(listener)
+        let spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>> = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy)
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let ok: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let err_opt: Option<std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                    let dl: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+                    let c: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move c) ?? () }
+                    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                    std.sys.Net.send(c, b"GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    if ur_test_read_to_eof(c, mut b, dl)? {
+                        let t: str = std.bytes.to_str(b.view_of()) ?? ""
+                        if t.starts_with("HTTP/1.1 200 ") && t.ends_with("\r\n\r\nworld") {
+                            let _ = ok.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        }
+                    }
+                }
+                let s_err: Option<std.sys.IoError> = provide { UrBasePollFwd, UrTestApp } {
+                    provide { UrSpyPoll(spy) } {
+                        try {
+                            serve_on(
+                                listener,
+                                ServeOptions { tick_ms: Option.Some(2u64), drain_ms: 200u64 },
+                                |_ms: u64| -> TickAction {
+                                    if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
+                                },
+                            )?
+                            Option.None
+                        } catch {
+                            std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+                            _ => { assert false; Option.None },
+                        }
+                    }
+                }
+                let j: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if s_err is .Some(err) { fail err }
+                if j is .Err(err) { fail err }
+            }
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let got_ok: u64 = std.sync.Atomic.into_inner<u64>(move ok)
+        let _ = std.sync.Atomic.into_inner<bool>(move done)
+        if err_opt is .Some(err) { fail err }
+        assert got_ok == 1u64
+        assert std.sys.Net.local_port(listener)? == port
+        let c: UrPollCounts = std.sync.Shared.with_mutex<UrPollCounts, UrPollCounts>(spy, |mut st: UrPollCounts| -> UrPollCounts { st })
+        if uring_ok {
+            assert c.opens == 1u64 && c.registers == 0u64 && c.waits == 0u64 && c.closes == 1u64
+        } else {
+            assert c.opens >= 1u64 && c.opens == c.closes && c.waits >= 1u64
+        }
+    }
+}
+
+test "uring: timeout cancel stays live until matching timeout CQE completes" {
+    let st: UringState = UringState {
+        cfg: Config {},
+        max_conns: 8u64,
+        slots: [],
+        free: [],
+        timers: std.sys.TimerHeap.new(),
+        rx_pool: [],
+        tx_pool: [],
+        pending_tx: [],
+        next_tx: [],
+        pending_rearm: [],
+        next_rearm: [],
+        pending_drain: [],
+        next_drain: [],
+        pending_cancel: [],
+        next_cancel: [],
+        timeout_armed: true,
+        timeout_gen: 7u64,
+        timeout_until_ns: 1_000_000u64,
+    }
+    let target = http.uring.user_data(http.uring.TAG_TIMEOUT, 7, 0)
+    assert ur_request_timeout_cancel(mut st) == Option.Some(target)
+    // Idempotent while cancel is already pending, and stays armed so deferred flushes keep it live.
+    assert ur_request_timeout_cancel(mut st) is Option.None
+    assert st.timeout_armed && st.timeout_cancel_pending
+    assert ur_timeout_cancel_live(st, target)
+    assert !ur_timeout_cancel_live(st, http.uring.user_data(http.uring.TAG_TIMEOUT, 8, 0))
+
+    // Stale timeout CQE is ignored.
+    ur_on_timeout_cqe(mut st, 6u64)
+    assert st.timeout_armed && st.timeout_cancel_pending && ur_timeout_cancel_live(st, target)
+
+    // Matching timeout CQE clears both flags.
+    ur_on_timeout_cqe(mut st, 7u64)
+    assert !st.timeout_armed && !st.timeout_cancel_pending && !ur_timeout_cancel_live(st, target)
+    assert ur_request_timeout_cancel(mut st) is Option.None
+}

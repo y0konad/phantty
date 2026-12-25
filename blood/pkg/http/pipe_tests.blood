@@ -1,0 +1,1941 @@
+/// Tests for shared-poller [[PipeLane]], [[http.PipeLane.Live]], [[Outcome.Pipe]], and
+/// `http.internal.register_leaf` rejecting `BodyPlan.Pipe` with `max_body` (`b1173e2`).
+namespace http
+
+priv shareable service PTestState {
+    fn set_up_port(p: u16);
+    fn up_port() -> u16;
+    fn set_dead_port(p: u16);
+    fn dead_port() -> u16;
+    fn set_raw_port(p: u16);
+    fn raw_port() -> u16;
+    fn mark_cancel_seen();
+    fn cancel_seen() -> u64;
+    fn mark_cancel_eof();
+    fn cancel_eof() -> u64;
+    fn note_close(code: u64);
+    fn last_code() -> u64;
+}
+
+priv layer PTestStateMem: PTestState {
+    let up: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let dead: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let raw: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let cseen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let ceof: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let code: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn set_up_port(p: u16) { up.store(p.to_u64(), std.sync.Ordering.Release) }
+    fn up_port() -> u16 { up.load(std.sync.Ordering.Acquire).to_u16() }
+    fn set_dead_port(p: u16) { dead.store(p.to_u64(), std.sync.Ordering.Release) }
+    fn dead_port() -> u16 { dead.load(std.sync.Ordering.Acquire).to_u16() }
+    fn set_raw_port(p: u16) { raw.store(p.to_u64(), std.sync.Ordering.Release) }
+    fn raw_port() -> u16 { raw.load(std.sync.Ordering.Acquire).to_u16() }
+    fn mark_cancel_seen() { cseen.store(1u64, std.sync.Ordering.Release) }
+    fn cancel_seen() -> u64 { cseen.load(std.sync.Ordering.Acquire) }
+    fn mark_cancel_eof() { ceof.store(1u64, std.sync.Ordering.Release) }
+    fn cancel_eof() -> u64 { ceof.load(std.sync.Ordering.Acquire) }
+    fn note_close(c: u64) { code.store(c, std.sync.Ordering.Release) }
+    fn last_code() -> u64 { code.load(std.sync.Ordering.Acquire) }
+}
+
+priv layer PTestUpEx: Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/echo", 1u32)?
+        b.add(Method.Get, "/empty", 2u32)?
+        b.add(Method.Get, "/big", 3u32)?
+    }
+    fn handle(meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        if meta.route_id == 1u32 {
+            let r0: Response = Response.text(200u16, "hello-pipe!")
+            let r1: Response = Response.with_added_header(move r0, "X-Up", "yes")
+            let r2: Response = Response.with_added_header(move r1, "Keep-Alive", "timeout=5")
+            let r3: Response = Response.with_added_header(move r2, "Proxy-Authenticate", "Basic")
+            Outcome.Reply(move r3)
+        } else if meta.route_id == 2u32 {
+            Outcome.Reply(Response.no_content())
+        } else {
+            Outcome.Reply(Response.text(200u16, "first-part-and-second-part"))
+        }
+    }
+}
+
+priv layer PTestProxyEx: Exchange needs { PTestState } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/echo", 1u32)?
+        b.add(Method.Get, "/transform", 2u32)?
+        b.add(Method.Get, "/empty", 3u32)?
+        b.add(Method.Get, "/abort", 4u32)?
+        b.add(Method.Get, "/early", 5u32)?
+        b.add(Method.Get, "/refused", 6u32)?
+        b.add(Method.Get, "/timeout", 7u32)?
+        b.add(Method.Get, "/raw-hbh", 8u32)?
+        b.add(Method.Get, "/raw-cancel", 9u32)?
+    }
+    fn handle(meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        let up: u16 = PTestState.up_port()
+        if meta.route_id == 1u32 {
+            Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${up}/echo"), flight: FlightId.new(1u64) }
+        } else if meta.route_id == 2u32 {
+            Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${up}/echo"), flight: FlightId.new(2u64) }
+        } else if meta.route_id == 3u32 {
+            Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${up}/empty"), flight: FlightId.new(3u64) }
+        } else if meta.route_id == 4u32 {
+            Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${up}/big"), flight: FlightId.new(4u64) }
+        } else if meta.route_id == 5u32 {
+            Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${up}/big"), flight: FlightId.new(5u64) }
+        } else if meta.route_id == 6u32 {
+            let dp: u16 = PTestState.dead_port()
+            Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${dp}/nope"), flight: FlightId.new(6u64) }
+        } else if meta.route_id == 7u32 {
+            let req: ClientRequest = ClientRequest.get("http://127.0.0.1:${up}/slow").with_timeout(ClientTimeout {
+                connect_ms: 500u64,
+                headers_ms: 80u64,
+                total_ms: 150u64,
+                idle_ms: 80u64,
+            })
+            Outcome.Pipe { upstream: move req, flight: FlightId.new(7u64) }
+        } else if meta.route_id == 8u32 {
+            let rp: u16 = PTestState.raw_port()
+            Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${rp}/hbh"), flight: FlightId.new(8u64) }
+        } else {
+            let rp: u16 = PTestState.raw_port()
+            Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${rp}/cancel"), flight: FlightId.new(9u64) }
+        }
+    }
+    fn on_send(_meta: RequestMeta, mut head: ResponseHead) {
+        if (try ResponseHead.with_header(move head, "X-Proxy-Send", "1")) is .Ok(h2) {
+            head = move h2
+        } else {
+            head = ResponseHead.new(500u16)
+        }
+    }
+    fn pipe_chunk(_meta: RequestMeta, flight: FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> PullStep {
+        if flight.raw() == 2u64 {
+            if chunk.len() > 0u64 {
+                out.push_str("P:")
+                out.push_bytes(chunk)
+            }
+            if done { PullStep.Done } else { PullStep.More }
+        } else if flight.raw() == 4u64 {
+            PullStep.Abort
+        } else if flight.raw() == 5u64 {
+            out.push_str("CUT")
+            PullStep.Done
+        } else {
+            if chunk.len() > 0u64 { out.push_bytes(chunk) }
+            if done { PullStep.Done } else { PullStep.More }
+        }
+    }
+    fn on_close(_meta: RequestMeta, reason: StreamCloseReason) {
+        let c: u64 = match reason {
+            StreamCloseReason.Closed => 1u64,
+            StreamCloseReason.IoError => 4u64,
+            StreamCloseReason.Overflow => 3u64,
+            _ => 9u64,
+        }
+        PTestState.note_close(c)
+    }
+}
+
+priv fn pt_read_all(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    while reply.len() < 4096u64 {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut reply, 4096u64 - reply.len())?
+        if got == 0u64 { break }
+    }
+    std.bytes.to_str(reply.view_of())?
+}
+
+priv fn pt_get(port: u16, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    pt_read_all(fd)?
+}
+
+priv fn pt_get_close(port: u16, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+    pt_read_all(fd)?
+}
+
+priv layer PTestDefaultEx: Exchange needs { PTestState } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/pass", 1u32)?
+    }
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        let up: u16 = PTestState.up_port()
+        Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${up}/echo"), flight: FlightId.new(1u64) }
+    }
+}
+
+priv fn pt_read_req_head(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while buf.len() < 2048u64 {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, 2048u64 - buf.len())?
+        if got == 0u64 { break }
+        let s: str = std.bytes.to_str(buf.view_of())?
+        if std.text.contains(s, "\r\n\r\n") { break }
+    }
+}
+
+priv fn pt_count_substr(hay: str, needle: str) -> u64 {
+    let parts: Vec<str> = std.text.split(hay, needle)
+    if parts.len() == 0u64 { 0u64 } else { parts.len() - 1u64 }
+}
+
+priv fn pt_sleep_ms(ms: u64) {
+    let f: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000u64)
+}
+
+test "PipeLane.Live splices Outcome.Pipe on the shared reactor poller with hop-by-hop stripping, transform, abort, early-done, 204, HEAD, 502, and 504" {
+    // 1. http.internal.register_leaf rejects BodyPlan.Pipe paired with max_body.
+    let rb: RouterBuilder = RouterBuilder.new()
+    let rejected_pipe_cap: bool = match (try {
+        let _ = http.internal.register_leaf(mut rb, Method.Post, "/up", 1u32, RouteKind.Reply, ParamEncoding.Strict, Option.Some(64u64), BodyPlan.Pipe)?
+    }) {
+        .Err(RouteConflict.InvalidPattern { .. }) => true,
+        .Err(_) | .Ok(()) => false,
+    }
+    assert rejected_pipe_cap
+
+    // 1b. pipe_chunk_size clamps large read_chunk_bytes below downstream queue headroom.
+    assert pipe_chunk_size(ClientReactorConfig.default().with_read_chunk_bytes(0u64)) == DEFAULT_PIPE_READ_CHUNK_BYTES
+    assert pipe_chunk_size(ClientReactorConfig.default().with_read_chunk_bytes(1_048_576u64)) == PIPE_MAX_READ_CHUNK_BYTES
+    assert PIPE_MAX_READ_CHUNK_BYTES + EXCHANGE_PULL_HIGH_WATER + 32u64 == EXCHANGE_PULL_MAX_QUEUE_BYTES
+
+    // 1c. client_state_stage_ready strips EGRESS_TOKEN_BIT so pool_slot_has_ready_event observes
+    // pending FIN/hangup events before cancels or opens run.
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let st: ClientReactorState = client_state_open_shared(ClientReactorConfig.default(), EGRESS_TOKEN_BIT)
+        let staged: Vec<std.sys.PollEvent> = [
+            std.sys.PollEvent { token: std.sys.Token { raw: EGRESS_TOKEN_BIT | slot_token(3u64, 7u32).raw }, readable: true, writable: false, hangup: false, error: false },
+            std.sys.PollEvent { token: std.sys.Token { raw: SIGNAL_TOKEN }, readable: true, writable: false, hangup: false, error: false },
+            std.sys.PollEvent { token: slot_token(1u64, 1u32), readable: true, writable: false, hangup: false, error: false },
+        ]
+        client_state_stage_ready(mut st, staged.view_of())
+        assert st.ready.len() == 1u64
+        assert pool_slot_has_ready_event(st, 3u64, 7u32)
+        assert !pool_slot_has_ready_event(st, 1u64, 1u32)
+        client_state_shutdown_no_poll(move st)
+    }
+
+    // 2. pipe_strip_hop_by_hop strips standard hop-by-hop, framing, and Connection-nominated headers (case-insensitive).
+    let ch: ClientHeaders = ClientHeaders.new()
+    ch.append("Connection", "X-Secret, x-extra")?
+    ch.append("X-Secret", "drop-1")?
+    ch.append("x-secret", "drop-2")?
+    ch.append("X-Extra", "drop-3")?
+    ch.append("Keep-Alive", "timeout=5")?
+    ch.append("Proxy-Authenticate", "Basic")?
+    ch.append("Proxy-Authorization", "tok")?
+    ch.append("TE", "trailers")?
+    ch.append("Trailer", "X-T")?
+    ch.append("Transfer-Encoding", "chunked")?
+    ch.append("Upgrade", "h2c")?
+    ch.append("Content-Length", "10")?
+    ch.append("X-Up", "keep")?
+    pipe_strip_hop_by_hop(mut ch)
+    assert ch.entries().len() == 1u64
+    assert ch.entries()[0].name == "X-Up"
+    client_headers_zeroize(mut ch)
+
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        http.LiteralLookup,
+        PTestStateMem,
+    } {
+        // Reserve an immediately-closed port for deterministic 502 connection refused.
+        let (dead_srv, dead_h): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+        let dp: u16 = dead_srv.port()
+        dead_srv.close()
+        dead_h.release()
+        PTestState.set_dead_port(dp)
+
+        // Channel handing the forked upstream server's ServerHandle back for shutdown.
+        let up_h_ch: std.sync.Channel<ServerHandle> = std.sync.Channel.new<ServerHandle>(1u64)
+        defer up_h_ch.close_drain(|move h: ServerHandle| { h.release() })
+        let raw_ready: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer raw_ready.close_drain(|move _: u16| {})
+
+        // Silent listener to exercise 504 Gateway Timeout on headers_ms = 80ms.
+        let (slow_srv, slow_h): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+        defer slow_h.release()
+        defer slow_srv.close()
+        let slow_port: u16 = slow_srv.port()
+
+        // Start proxy server on ephemeral port sharing its single Poller with PipeLane.Live.
+        let (px_srv, px_h): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 500u64 })?
+        defer px_h.release()
+        let px_port: u16 = px_srv.port()
+        let px_h_cli: ServerHandle = px_h.share()
+        defer px_h_cli.release()
+
+        let pcfg: PipeConfig = PipeConfig {
+            client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+            max_in_flight: 8u64,
+        }
+
+        let (up_ok, px_ok, cli_ok): (bool, bool, str) = scope {
+            let t_up = fork {
+                let r: Option<()> = try {
+                    let (up_srv, up_h): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 500u64 })?
+                    defer up_h.release()
+                    PTestState.set_up_port(up_srv.port())
+                    match up_h_ch.try_send(up_h.share()) {
+                        .Ok(_) => (),
+                        .Err(e) => match move e {
+                            .Full { item } | .Closed { item } => item.release(),
+                        },
+                    }
+                    provide { PTestUpEx, Ticker.None, SseHub.None, WorkerLane.None, PipeLane.None } {
+                        up_srv.run()?
+                    }
+                }
+                r is .Some(())
+            }
+            let t_raw = fork {
+                try {
+                    let rl: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 4 })?
+                    defer std.sys.Net.close_quiet(move rl)
+                    let rp: u16 = std.sys.Net.local_port(rl)?
+                    PTestState.set_raw_port(rp)
+                    let _ = raw_ready.try_send(rp)
+                    // Conn 1: raw response with Connection-nominated X-Secret header.
+                    {
+                        let s1: std.os.Fd = std.sys.Net.accept(rl)?
+                        defer std.sys.Net.close_quiet(move s1)
+                        pt_read_req_head(s1)?
+                        std.sys.Net.send(s1, "HTTP/1.1 200 OK\r\nConnection: X-Secret, Keep-Alive\r\nKeep-Alive: timeout=5\r\nX-Secret: drop-me\r\nX-Keep: yes\r\nContent-Length: 4\r\n\r\nwire")?
+                    }
+                    // Conn 2: stay silent until proxy cancels upstream leg on downstream disconnect.
+                    let s2: std.os.Fd = std.sys.Net.accept(rl)?
+                    defer std.sys.Net.close_quiet(move s2)
+                    pt_read_req_head(s2)?
+                    PTestState.mark_cancel_seen()
+                    let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let got: u64 = (try std.sys.Net.recv_upto(s2, mut sink, 64u64)).ok() ?? 0u64
+                    if got == 0u64 { PTestState.mark_cancel_eof() }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+            let t_cli = fork {
+                let up_h_opt: Option<ServerHandle> = (try up_h_ch.recv()).ok()
+                let _ = (try raw_ready.recv()).ok()
+                let ok: str = try {
+                    // Pass-through echo + on_send + hop-by-hop stripping (X-Secret nominated by Connection).
+                    let r_echo: str = pt_get(px_port, "/echo")?
+
+                    // Second request transforms chunk via pipe_chunk (and reuses upstream keep-alive).
+                    let r_tx: str = pt_get(px_port, "/transform")?
+
+                    // 204 No Content: no body, no Transfer-Encoding: chunked.
+                    let r_204: str = pt_get(px_port, "/empty")?
+
+                    // HEAD /echo: headers only, no body, no Transfer-Encoding: chunked.
+                    let fd_h: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), px_port), Option.None)?
+                    defer std.sys.Net.close_quiet(move fd_h)
+                    std.sys.Net.send(fd_h, "HEAD /echo HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                    let r_head: str = pt_read_all(fd_h)?
+
+                    // Early PullStep.Done truncates cleanly with 0\r\n\r\n and "CUT".
+                    let r_early: str = pt_get(px_port, "/early")?
+
+                    // PullStep.Abort drops without clean 0\r\n\r\n and records IoError (code 4).
+                    let r_abort: str = pt_get(px_port, "/abort")?
+                    let dl_a: u64 = std.sys.Clock.now() + 1_000_000_000u64
+                    while PTestState.last_code() != 4u64 && std.sys.Clock.now() < dl_a { pt_sleep_ms(1u64) }
+                    let abort_code: u64 = PTestState.last_code()
+
+                    // Connection refused -> 502 Bad Gateway.
+                    let r_502: str = pt_get(px_port, "/refused")?
+
+                    // Wire-level raw upstream with Connection: X-Secret nomination.
+                    let r_raw: str = pt_get(px_port, "/raw-hbh")?
+
+                    // Downstream disconnect mid-open cancels and closes upstream leg before shutdown.
+                    let saw_up: u64 = {
+                        let fd_c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), px_port), Option.None)?
+                        defer std.sys.Net.close_quiet(move fd_c)
+                        std.sys.Net.send(fd_c, "GET /raw-cancel HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                        let dl_s: u64 = std.sys.Clock.now() + 1_000_000_000u64
+                        while PTestState.cancel_seen() == 0u64 && std.sys.Clock.now() < dl_s { pt_sleep_ms(1u64) }
+                        PTestState.cancel_seen()
+                    }
+                    let dl_e: u64 = std.sys.Clock.now() + 1_000_000_000u64
+                    while PTestState.cancel_eof() == 0u64 && std.sys.Clock.now() < dl_e { pt_sleep_ms(1u64) }
+                    let saw_eof: u64 = PTestState.cancel_eof()
+
+                    // Silent upstream -> 504 Gateway Timeout via shared-poller TimerHeap deadline.
+                    PTestState.set_up_port(slow_port)
+                    let r_504: str = pt_get(px_port, "/timeout")?
+
+                    if !std.text.contains(r_echo, "200 OK") { "echo-st:${r_echo}" }
+                    else if !std.text.contains(r_echo, "X-Up: yes") { "echo-xup:${r_echo}" }
+                    else if !std.text.contains(r_echo, "X-Proxy-Send: 1") { "echo-xps:${r_echo}" }
+                    else if !std.text.contains(r_echo, "Transfer-Encoding: chunked") { "echo-te:${r_echo}" }
+                    else if !std.text.contains(r_echo, "Connection: close") { "echo-cc:${r_echo}" }
+                    else if std.text.contains(r_echo, "Keep-Alive") || std.text.contains(r_echo, "Proxy-Authenticate") { "echo-hbh:${r_echo}" }
+                    else if pt_count_substr(r_echo, "Date: ") != 1u64 { "echo-date:${r_echo}" }
+                    else if !std.text.contains(r_raw, "X-Keep: yes") || !std.text.contains(r_raw, "wire") || std.text.contains(r_raw, "X-Secret") || std.text.contains(r_raw, "drop-me") || std.text.contains(r_raw, "Keep-Alive") { "raw:${r_raw}" }
+                    else if saw_up != 1u64 || saw_eof != 1u64 { "cancel:${saw_up}/${saw_eof}" }
+                    else if !std.text.contains(r_echo, "hello-pipe!") { "echo-body:${r_echo}" }
+                    else if !std.text.contains(r_tx, "P:hello-pipe!") { "tx:${r_tx}" }
+                    else if !std.text.contains(r_204, "204 No Content") || std.text.contains(r_204, "Transfer-Encoding") { "204:${r_204}" }
+                    else if !std.text.contains(r_head, "200 OK") || std.text.contains(r_head, "hello-pipe!") { "head:${r_head}" }
+                    else if !std.text.contains(r_early, "CUT") || !std.text.contains(r_early, "0\r\n\r\n") { "early:${r_early}" }
+                    else if std.text.contains(r_abort, "0\r\n\r\n") { "abort:${r_abort}" }
+                    else if abort_code != 4u64 { "abort-code:${abort_code}" }
+                    else if !std.text.contains(r_502, "502 Bad Gateway") { "502:${r_502}" }
+                    else if !std.text.contains(r_504, "504 Gateway Timeout") { "504:${r_504}" }
+                    else { "ok" }
+                } catch {
+                    std.sys.IoError { .. } => "io-err",
+                    std.Malformed { .. } => "mal-err",
+                }
+                px_h_cli.shutdown()
+                // Unblock t_raw.accept if an earlier step failed before connecting twice.
+                let rp_end: u16 = PTestState.raw_port()
+                if rp_end != 0u16 {
+                    for _k in 0u64..2u64 {
+                        if (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), rp_end), Option.None)) is .Ok(tmp_fd) {
+                            std.sys.Net.close_quiet(move tmp_fd)
+                        }
+                    }
+                }
+                match move up_h_opt {
+                    .Some(uh) => { uh.shutdown(); uh.release() },
+                    .None => (),
+                }
+                ok
+            }
+            let po: bool = provide { PTestProxyEx, Ticker.None, SseHub.None, WorkerLane.None, http.PipeLane.Live(pcfg) } {
+                let r: Option<()> = try px_srv.run()
+                r is .Some(())
+            }
+            let co: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) { .Ok(v) => v, .Err { .. } => "join-err" }
+            let uo: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_up) { .Ok(v) => v, .Err { .. } => false }
+            let _ro: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_raw) { .Ok(v) => v, .Err { .. } => false }
+            (uo, po, co)
+        }
+        assert up_ok
+        assert px_ok
+        assert cli_ok == "ok"
+
+        // Single-reactor ownership: reject foreign reactor_id until released.
+        provide { std.sys.Poll.Test, PTestProxyEx, SseHub.None, WorkerLane.None, http.PipeLane.Live(pcfg) } {
+            let r1: Reactor = Reactor.open(Config {}, 1i32, 4u64)?
+            let r2: Reactor = Reactor.open(Config {}, 2i32, 4u64)?
+            let t1: NoTransport = NoTransport {}
+            let t2: NoTransport = NoTransport {}
+            let router: Router = compile_exchange()?
+            let s1: ExchangeSession = ExchangeSession.new()
+            let s2: ExchangeSession = ExchangeSession.new()
+            defer s1.close()
+            defer s2.close()
+            defer r1.close(mut t1)
+            defer r2.close(mut t2)
+            let now0: Now = Now { ms: 1u64, date: date_header(std.time.Timestamp { ns: 1793661304000000000 }) }
+            r1.ready.push(std.sys.PollEvent { token: std.sys.Token { raw: EGRESS_TOKEN_BIT | slot_token(0u64, 1u32).raw }, readable: true, writable: false, hangup: true, error: true })
+            r1.ready.push(std.sys.PollEvent { token: std.sys.Token { raw: SIGNAL_TOKEN }, readable: true, writable: false, hangup: false, error: false })
+            r1.dispatch_exchange(mut t1, router, s1, now0)?
+            assert r1.ready.len() == 1u64 && r1.ready[0].token.raw == SIGNAL_TOKEN
+            let foreign: bool = try { r2.dispatch_exchange(mut t2, router, s2, now0)?; false } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Invalid,
+            }
+            assert foreign
+            r1.release_pipe_lane()
+            r2.dispatch_exchange(mut t2, router, s2, now0)?
+            r2.release_pipe_lane()
+        }
+
+        // max_in_flight == 0 sheds Outcome.Pipe with 503 Service Unavailable.
+        let (s0, h0): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 200u64 })?
+        defer h0.release()
+        let p0: u16 = s0.port()
+        let h0_cli: ServerHandle = h0.share()
+        defer h0_cli.release()
+        let (s0_ok, r_503): (bool, str) = scope {
+            let tc = fork {
+                let rep: str = (try pt_get_close(p0, "/echo")).ok() ?? ""
+                h0_cli.shutdown()
+                rep
+            }
+            let so: bool = provide { PTestProxyEx, Ticker.None, SseHub.None, WorkerLane.None, http.PipeLane.Live(PipeConfig { max_in_flight: 0u64 }) } {
+                let r: Option<()> = try s0.run()
+                r is .Some(())
+            }
+            let co: str = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) { .Ok(v) => v, .Err { .. } => "" }
+            (so, co)
+        }
+        assert s0_ok && std.text.contains(r_503, "503 Service Unavailable")
+
+        // Default PipeConfig {} is fail-closed (cleartext/private IP returns 502 Bad Gateway).
+        let (s1, h1): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 200u64 })?
+        defer h1.release()
+        let p1: u16 = s1.port()
+        let h1_cli: ServerHandle = h1.share()
+        defer h1_cli.release()
+        let (s1_ok, r_ssrf): (bool, str) = scope {
+            let tc = fork {
+                let rep: str = (try pt_get(p1, "/pass")).ok() ?? ""
+                h1_cli.shutdown()
+                rep
+            }
+            let so: bool = provide { PTestDefaultEx, Ticker.None, SseHub.None, WorkerLane.None, http.PipeLane.Live(PipeConfig {}) } {
+                let r: Option<()> = try s1.run()
+                r is .Some(())
+            }
+            let co: str = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) { .Ok(v) => v, .Err { .. } => "" }
+            (so, co)
+        }
+        assert s1_ok && std.text.contains(r_ssrf, "502 Bad Gateway")
+
+        // Default Exchange.pipe_chunk (not overridden on PTestDefaultEx) passes chunks through verbatim.
+        let up2_ch: std.sync.Channel<ServerHandle> = std.sync.Channel.new<ServerHandle>(1u64)
+        defer up2_ch.close_drain(|move h: ServerHandle| { h.release() })
+        let (s2, h2): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 200u64 })?
+        defer h2.release()
+        let p2: u16 = s2.port()
+        let h2_cli: ServerHandle = h2.share()
+        defer h2_cli.release()
+        let (s2_ok, r_pass): (bool, str) = scope {
+            let tu = fork {
+                let r: Option<()> = try {
+                    let (us, uh): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 200u64 })?
+                    defer uh.release()
+                    PTestState.set_up_port(us.port())
+                    match up2_ch.try_send(uh.share()) {
+                        .Ok(_) => (),
+                        .Err(e) => match move e { .Full { item } | .Closed { item } => item.release() },
+                    }
+                    provide { PTestUpEx, Ticker.None, SseHub.None, WorkerLane.None, PipeLane.None } { us.run()? }
+                }
+                r is .Some(())
+            }
+            let tc = fork {
+                let uho: Option<ServerHandle> = (try up2_ch.recv()).ok()
+                let rep: str = (try pt_get(p2, "/pass")).ok() ?? ""
+                h2_cli.shutdown()
+                match move uho { .Some(uh) => { uh.shutdown(); uh.release() }, .None => () }
+                rep
+            }
+            let so: bool = provide { PTestDefaultEx, Ticker.None, SseHub.None, WorkerLane.None, http.PipeLane.Live(pcfg) } {
+                let r: Option<()> = try s2.run()
+                r is .Some(())
+            }
+            let co: str = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) { .Ok(v) => v, .Err { .. } => "" }
+            let uo: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move tu) { .Ok(v) => v, .Err { .. } => false }
+            (so && uo, co)
+        }
+        assert s2_ok && std.text.contains(r_pass, "hello-pipe!") && std.text.contains(r_pass, "0\r\n\r\n")
+    }
+}
+
+priv fn pipe_finish_pending_open_run() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let poll: std.sys.Poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let slot = pipe_state_new(PipeConfig { max_in_flight: 4u64 })
+    let c1: ConnId = ConnId { slot: 1u32, gen: 1u32 }
+    let c2: ConnId = ConnId { slot: 2u32, gen: 1u32 }
+    let ok: bool = pipe_op_claim(slot, 1u64)
+        && pipe_op_enqueue(slot, 1u64, c1, RequestMeta {}, ClientRequest.get("http://127.0.0.1:1/a"), FlightId.new(10u64), false, 1u8)
+        && pipe_op_enqueue(slot, 1u64, c2, RequestMeta {}, ClientRequest.get("http://127.0.0.1:1/x"), FlightId.new(20u64), false, 1u8)
+    // Finishing c1 before step removes flight 10 only, leaving c2's flight 20 queued and no pending_cancels.
+    pipe_op_finish(slot, 1u64, mut poll, c1, true, 0u64)
+    // Repeating finish_conn before step is a no-op.
+    pipe_op_finish(slot, 1u64, mut poll, c1, true, 0u64)
+    // A subsequent enqueue on the same c1 before step must survive (flight 30).
+    ok = ok && pipe_op_enqueue(slot, 1u64, c1, RequestMeta {}, ClientRequest.get("http://127.0.0.1:1/b"), FlightId.new(30u64), false, 1u8)
+    match move pipe_take(slot) {
+        .Some(inn) => {
+            ok = ok
+                && inn.pending_cancels.len() == 0u64
+                && inn.pending_opens.len() == 2u64
+                && inn.pending_opens[0u64].flight.raw() == 20u64
+                && inn.pending_opens[1u64].flight.raw() == 30u64
+            pipe_put(slot, move inn)
+        },
+        .None => ok = false,
+    }
+    pipe_op_release(slot, 1u64, mut poll)
+    pipe_state_drop(move slot)
+    ok
+}
+
+test "pipe_op_finish drops only the queued open for that conn without cancelling a later enqueue" {
+    let ok: bool = provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        pipe_finish_pending_open_run()?
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// #580: Stale reused keep-alive upstream retry & RFC 9110 safety controls
+// ---------------------------------------------------------------------------
+
+priv shareable service PStaleState {
+    fn set_eof_port(p: u16);
+    fn eof_port() -> u16;
+    fn set_fresh_drop_port(p: u16);
+    fn fresh_drop_port() -> u16;
+    fn set_healthy_port(p: u16);
+    fn healthy_port() -> u16;
+    fn inc_eof_accepts() -> u64;
+    fn eof_accepts() -> u64;
+    fn inc_eof_puts() -> u64;
+    fn eof_puts() -> u64;
+    fn inc_eof_posts() -> u64;
+    fn eof_posts() -> u64;
+    fn inc_fresh_accepts() -> u64;
+    fn fresh_accepts() -> u64;
+    fn inc_healthy_accepts() -> u64;
+    fn healthy_accepts() -> u64;
+    fn note_retry_conn_hdr(saw_keep_alive: bool);
+    fn retry_saw_keep_alive() -> u64;
+}
+
+priv layer PStaleStateMem: PStaleState {
+    let eof_p: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let fresh_p: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let healthy_p: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let eof_acc: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let eof_put: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let eof_post: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let fresh_acc: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let healthy_acc: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let retry_ka: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn set_eof_port(p: u16) { eof_p.store(p.to_u64(), std.sync.Ordering.Release) }
+    fn eof_port() -> u16 { eof_p.load(std.sync.Ordering.Acquire).to_u16() }
+    fn set_fresh_drop_port(p: u16) { fresh_p.store(p.to_u64(), std.sync.Ordering.Release) }
+    fn fresh_drop_port() -> u16 { fresh_p.load(std.sync.Ordering.Acquire).to_u16() }
+    fn set_healthy_port(p: u16) { healthy_p.store(p.to_u64(), std.sync.Ordering.Release) }
+    fn healthy_port() -> u16 { healthy_p.load(std.sync.Ordering.Acquire).to_u16() }
+    fn inc_eof_accepts() -> u64 { eof_acc.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 }
+    fn eof_accepts() -> u64 { eof_acc.load(std.sync.Ordering.Acquire) }
+    fn inc_eof_puts() -> u64 { eof_put.fetch_add(1, std.sync.Ordering.AcqRel) + 1 }
+    fn eof_puts() -> u64 { eof_put.load(std.sync.Ordering.Acquire) }
+    fn inc_eof_posts() -> u64 { eof_post.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 }
+    fn eof_posts() -> u64 { eof_post.load(std.sync.Ordering.Acquire) }
+    fn inc_fresh_accepts() -> u64 { fresh_acc.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 }
+    fn fresh_accepts() -> u64 { fresh_acc.load(std.sync.Ordering.Acquire) }
+    fn inc_healthy_accepts() -> u64 { healthy_acc.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 }
+    fn healthy_accepts() -> u64 { healthy_acc.load(std.sync.Ordering.Acquire) }
+    fn note_retry_conn_hdr(saw_keep_alive: bool) {
+        if saw_keep_alive { let _ = retry_ka.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    }
+    fn retry_saw_keep_alive() -> u64 { retry_ka.load(std.sync.Ordering.Acquire) }
+}
+
+priv layer PStaleProxyEx: Exchange needs { PStaleState } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/stale", 1u32)?
+        b.add(Method.Head, "/stale-head", 2u32)?
+        b.add(Method.Put, "/stale-put", 3u32)?
+        b.add(Method.Post, "/stale-post", 4u32)?
+        b.add(Method.Get, "/fresh-drop", 5u32)?
+        b.add(Method.Get, "/healthy", 6u32)?
+    }
+    fn handle(meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        let ep: u16 = PStaleState.eof_port()
+        if meta.route_id == 1u32 {
+            let r: ClientRequest = (try ClientRequest.get("http://127.0.0.1:${ep}/s").with_header("Authorization", "Bearer secret-tok")).ok()
+                ?? ClientRequest.get("http://127.0.0.1:${ep}/s")
+            Outcome.Pipe { upstream: move r, flight: FlightId.new(1u64) }
+        } else if meta.route_id == 2u32 {
+            Outcome.Pipe { upstream: ClientRequest.head("http://127.0.0.1:${ep}/s"), flight: FlightId.new(2u64) }
+        } else if meta.route_id == 3u32 {
+            let payload: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            Outcome.Pipe { upstream: ClientRequest.put("http://127.0.0.1:${ep}/put").with_text_body(payload), flight: FlightId.new(3u64) }
+        } else if meta.route_id == 4u32 {
+            let payload: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            Outcome.Pipe { upstream: ClientRequest.post("http://127.0.0.1:${ep}/post").with_text_body(payload), flight: FlightId.new(4u64) }
+        } else if meta.route_id == 5u32 {
+            let fp: u16 = PStaleState.fresh_drop_port()
+            Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${fp}/drop"), flight: FlightId.new(5u64) }
+        } else {
+            let hp: u16 = PStaleState.healthy_port()
+            Outcome.Pipe { upstream: ClientRequest.get("http://127.0.0.1:${hp}/ok"), flight: FlightId.new(6u64) }
+        }
+    }
+}
+
+priv fn pt_read_raw_req(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let mut_hdr_end: Option<u64> = Option.None
+    while buf.len() < 8192u64 {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, 8192u64 - buf.len())?
+        if got == 0u64 {
+            if buf.len() == 0u64 { return Option.None }
+            break
+        }
+        let s: str = std.bytes.to_str(buf.view_of())?
+        if (try s.find("\r\n\r\n")).ok() is .Some(pos) {
+            mut_hdr_end = Option.Some(pos + 4u64)
+            break
+        }
+    }
+    let .Some(hend) = mut_hdr_end else {
+        if buf.len() == 0u64 { return Option.None }
+        return Option.Some(std.bytes.to_str(buf.view_of())?)
+    }
+    let head_s: str = std.bytes.to_str(buf.view_range(0u64, hend))?
+    let mut_clen: u64 = 0u64
+    for line in std.text.split(head_s, "\r\n") {
+        let lower: str = std.text.lower(line)
+        if std.text.starts_with(lower, "content-length:") {
+            let lb: [u8] = line
+            let rest: str = pipe_trim_ascii_ws((try std.bytes.to_str(lb[15u64..lb.len()])).ok() ?? "")
+            mut_clen = (try std.num.parse_u64(rest)).ok() ?? 0u64
+        }
+    }
+    while buf.len() < hend + mut_clen {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, (hend + mut_clen) - buf.len())?
+        if got == 0u64 { break }
+    }
+    Option.Some(std.bytes.to_str(buf.view_of())?)
+}
+
+priv fn pt_send_req(port: u16, method: str, path: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let blen: u64 = body.len()
+    if blen > 0u64 {
+        std.sys.Net.send(fd, "${method} ${path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${body}")?
+    } else {
+        std.sys.Net.send(fd, "${method} ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+    }
+    pt_read_all(fd)?
+}
+
+test "PipeLane.Live retries stale reused keep-alive GET/HEAD once on a fresh pooled connection and never retries fresh 502, PUT, or POST" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        http.LiteralLookup,
+        PStaleStateMem,
+    } {
+        let eof_ready: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer eof_ready.close_drain(|move _: u16| {})
+        let fresh_ready: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer fresh_ready.close_drain(|move _: u16| {})
+        let healthy_ready: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer healthy_ready.close_drain(|move _: u16| {})
+        let stop_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+        let (px_srv, px_h): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 500u64 })?
+        defer px_h.release()
+        let px_port: u16 = px_srv.port()
+        let px_h_cli: ServerHandle = px_h.share()
+        defer px_h_cli.release()
+
+        let pcfg: PipeConfig = PipeConfig {
+            client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+            max_in_flight: 16u64,
+        }
+
+        let (px_ok, verdict): (bool, str) = scope {
+            // Upstream 1 (#580 repro): answers the 1st request on each connection, then closes
+            // immediately when the 2nd request arrives on that reused keep-alive connection.
+            let t_eof = fork {
+                try {
+                    let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 32 })?
+                    defer std.sys.Net.close_quiet(move l)
+                    let lp: u16 = std.sys.Net.local_port(l)?
+                    PStaleState.set_eof_port(lp)
+                    let _ = eof_ready.try_send(lp)
+                    while stop_flag.load(std.sync.Ordering.Acquire) == 0u64 {
+                        {
+                            let c: std.os.Fd = std.sys.Net.accept(l)?
+                            defer std.sys.Net.close_quiet(move c)
+                            if stop_flag.load(std.sync.Ordering.Acquire) != 0u64 { break }
+                            let conn_no: u64 = PStaleState.inc_eof_accepts()
+                            if pt_read_raw_req(c)? is .Some(req1) {
+                                let low1: str = std.text.lower(req1)
+                                PStaleState.note_retry_conn_hdr(std.text.contains(low1, "connection: keep-alive"))
+                                if std.text.starts_with(req1, "PUT ") { let _ = PStaleState.inc_eof_puts() }
+                                if std.text.starts_with(req1, "POST ") { let _ = PStaleState.inc_eof_posts() }
+                                if std.text.starts_with(req1, "HEAD ") {
+                                    std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")?
+                                } else if std.text.starts_with(req1, "PUT ") {
+                                    let parts: Vec<str> = std.text.split(req1, "\r\n\r\n")
+                                    let btxt: str = if parts.len() > 1u64 { parts[1u64] } else { "" }
+                                    let bl: u64 = btxt.len()
+                                    std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nContent-Length: ${bl}\r\n\r\n${btxt}")?
+                                } else {
+                                    let body1: str = "ok-${conn_no}"
+                                    let bl1: u64 = body1.len()
+                                    std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nContent-Length: ${bl1}\r\n\r\n${body1}")?
+                                }
+                                // Wait for 2nd request on this keep-alive socket and close immediately without replying!
+                                if pt_read_raw_req(c)? is .Some(req2) {
+                                    if std.text.starts_with(req2, "PUT ") { let _ = PStaleState.inc_eof_puts() }
+                                    if std.text.starts_with(req2, "POST ") { let _ = PStaleState.inc_eof_posts() }
+                                }
+                            }
+                        }
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+
+            // Upstream 2 (Control 1): fresh connection drops immediately without replying -> must NOT retry.
+            let t_fresh = fork {
+                try {
+                    let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 16 })?
+                    defer std.sys.Net.close_quiet(move l)
+                    let lp: u16 = std.sys.Net.local_port(l)?
+                    PStaleState.set_fresh_drop_port(lp)
+                    let _ = fresh_ready.try_send(lp)
+                    while stop_flag.load(std.sync.Ordering.Acquire) == 0u64 {
+                        {
+                            let c: std.os.Fd = std.sys.Net.accept(l)?
+                            defer std.sys.Net.close_quiet(move c)
+                            if stop_flag.load(std.sync.Ordering.Acquire) != 0u64 { break }
+                            let _ = PStaleState.inc_fresh_accepts()
+                            let _ = pt_read_raw_req(c)?
+                        }
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+
+            // Upstream 3 (Control 3): keeps a single TCP connection open across multiple requests.
+            let t_healthy = fork {
+                try {
+                    let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 16 })?
+                    defer std.sys.Net.close_quiet(move l)
+                    let lp: u16 = std.sys.Net.local_port(l)?
+                    PStaleState.set_healthy_port(lp)
+                    let _ = healthy_ready.try_send(lp)
+                    while stop_flag.load(std.sync.Ordering.Acquire) == 0u64 {
+                        {
+                            let c: std.os.Fd = std.sys.Net.accept(l)?
+                            defer std.sys.Net.close_quiet(move c)
+                            if stop_flag.load(std.sync.Ordering.Acquire) != 0u64 { break }
+                            let _ = PStaleState.inc_healthy_accepts()
+                            while stop_flag.load(std.sync.Ordering.Acquire) == 0u64 {
+                                let .Some(_) = pt_read_raw_req(c)? else { break }
+                                std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlive")?
+                            }
+                        }
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+
+            let t_cli = fork {
+                let _ = (try eof_ready.recv()).ok()
+                let _ = (try fresh_ready.recv()).ok()
+                let _ = (try healthy_ready.recv()).ok()
+                let res: str = try {
+                    let mut_bad: str = ""
+                    // 1. Six sequential GETs against stale-on-2nd-use upstream (#580 exact repro): all 6 must return 200 OK!
+                    for i in 1u64..7u64 {
+                        let rep: str = pt_send_req(px_port, "GET", "/stale", "")?
+                        if !std.text.contains(rep, "200 OK") || !std.text.contains(rep, "ok-${i}") {
+                            mut_bad = if std.text.contains(rep, "502 Bad Gateway") { "get-${i}:502" } else { "get-${i}:other" }
+                            break
+                        }
+                    }
+                    // 2. HEAD on stale reused connection also retries once and returns 200 OK.
+                    if mut_bad.len() == 0u64 {
+                        let rh: str = pt_send_req(px_port, "HEAD", "/stale-head", "")?
+                        if !std.text.contains(rh, "200 OK") { mut_bad = "head:${rh}" }
+                    }
+                    // Every retried connection must still send Connection: keep-alive so it enters the pool (7 accepts total for 6 GET + 1 HEAD).
+                    if mut_bad.len() == 0u64 {
+                        let acc: u64 = PStaleState.eof_accepts()
+                        let ka: u64 = PStaleState.retry_saw_keep_alive()
+                        if acc != 7 || ka != 7 {
+                            mut_bad = "pool-ka:acc=${acc}/ka=${ka}"
+                        }
+                    }
+                    // 3a. Control 2a: PUT with body on the pooled stale connection must NOT retry -> 502 with exactly 1 PUT seen upstream.
+                    if mut_bad.len() == 0 {
+                        let rput: str = pt_send_req(px_port, "PUT", "/stale-put", "put-payload-1535")?
+                        if !std.text.contains(rput, "502 Bad Gateway") || PStaleState.eof_puts() != 1 || PStaleState.eof_accepts() != 7 {
+                            mut_bad = "put-ctrl:puts=${PStaleState.eof_puts()}/acc=${PStaleState.eof_accepts()}/${rput}"
+                        }
+                    }
+                    // 3b. Re-warm one pooled socket, then POST with body on the stale connection must NOT retry -> 502 with exactly 1 POST seen upstream.
+                    if mut_bad.len() == 0 {
+                        let rwarm: str = pt_send_req(px_port, "GET", "/stale", "")?
+                        if !std.text.contains(rwarm, "200 OK") { mut_bad = "warm-post:${rwarm}" }
+                    }
+                    if mut_bad.len() == 0u64 {
+                        let rpost: str = pt_send_req(px_port, "POST", "/stale-post", "once-only")?
+                        if !std.text.contains(rpost, "502 Bad Gateway") || PStaleState.eof_posts() != 1u64 || PStaleState.eof_accepts() != 8u64 {
+                            mut_bad = "post-ctrl:posts=${PStaleState.eof_posts()}/acc=${PStaleState.eof_accepts()}/${rpost}"
+                        }
+                    }
+                    // 4. Control 1: Fresh connection drop (no pooled conn) returns 502 immediately after 1 accept (zero retry).
+                    if mut_bad.len() == 0u64 {
+                        let rfresh: str = pt_send_req(px_port, "GET", "/fresh-drop", "")?
+                        if !std.text.contains(rfresh, "502 Bad Gateway") || PStaleState.fresh_accepts() != 1u64 {
+                            mut_bad = "fresh-ctrl:acc=${PStaleState.fresh_accepts()}/${rfresh}"
+                        }
+                    }
+                    // 5. Control 3: Healthy keep-alive upstream serves 4 sequential GETs over 1 TCP connection.
+                    if mut_bad.len() == 0u64 {
+                        for j in 1u64..5u64 {
+                            let rlive: str = pt_send_req(px_port, "GET", "/healthy", "")?
+                            if !std.text.contains(rlive, "200 OK") || !std.text.contains(rlive, "live") {
+                                mut_bad = "healthy-${j}:${rlive}"
+                                break
+                            }
+                        }
+                        if mut_bad.len() == 0u64 && PStaleState.healthy_accepts() != 1u64 {
+                            mut_bad = "healthy-acc:${PStaleState.healthy_accepts()}"
+                        }
+                    }
+                    if mut_bad.len() == 0u64 { "ok" } else { mut_bad }
+                } catch {
+                    std.sys.IoError { .. } => "io-err",
+                    std.Malformed { .. } => "mal-err",
+                }
+                stop_flag.store(1u64, std.sync.Ordering.Release)
+                px_h_cli.shutdown()
+                for p in [PStaleState.eof_port(), PStaleState.fresh_drop_port(), PStaleState.healthy_port()] {
+                    if p != 0u16 {
+                        if (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), p), Option.None)) is .Ok(wfd) {
+                            std.sys.Net.close_quiet(move wfd)
+                        }
+                    }
+                }
+                res
+            }
+
+            let po: bool = provide { PStaleProxyEx, Ticker.None, SseHub.None, WorkerLane.None, http.PipeLane.Live(pcfg) } {
+                let r: Option<()> = try px_srv.run()
+                r is .Some(())
+            }
+            let co: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) { .Ok(v) => v, .Err { .. } => "join-err" }
+            let _eo: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_eof) { .Ok(v) => v, .Err { .. } => false }
+            let _fo: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_fresh) { .Ok(v) => v, .Err { .. } => false }
+            let _ho: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_healthy) { .Ok(v) => v, .Err { .. } => false }
+            (po, co)
+        }
+        assert px_ok
+        assert verdict == "ok"
+    }
+}
+
+@derive(Copy)
+priv enum PmSend { Ok, BrokenPipe, Reset, Aborted }
+
+priv enum PmRecv { Data { text: str }, Raw { bytes: Vec<u8> }, Eof, Reset, Aborted }
+
+priv struct PmConn {
+    sends: Vec<PmSend> = [],
+    send_at: u64 = 0u64,
+    recvs: Vec<PmRecv> = [],
+    recv_at: u64 = 0u64,
+    connect_advance_ns: u64 = 0u64,
+    closed: bool = false,
+}
+
+priv struct PmState {
+    conns: Vec<PmConn> = [],
+    dials: u64 = 0u64,
+    closed: u64 = 0u64,
+    sent: Vec<str> = [],
+}
+
+priv const PM_FD_BASE: i32 = 2001
+
+priv shareable service PmCtrl {
+    fn reset();
+    fn push(move conn: PmConn);
+    fn dials() -> u64;
+    fn closed_count() -> u64;
+    fn sent_count() -> u64;
+    fn sent_at(i: u64) -> str;
+    fn on_connect() -> (i32, u64) fails { std.sys.IoError };
+    fn on_send(raw: i32, text: str) fails { std.sys.IoError };
+    fn on_recv(raw: i32) -> PmRecv;
+    fn on_close(raw: i32);
+}
+
+priv layer PmCtrlMem: PmCtrl {
+    let st_mu: std.sync.Shared<std.sync.Mutex<PmState>> = std.sync.Shared.new_mutex<PmState>(PmState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<PmState, ()>(st_mu, |mut s: PmState| {
+            s.conns = []
+            s.dials = 0u64
+            s.closed = 0u64
+            s.sent = []
+        })
+    }
+    fn push(move conn: PmConn) {
+        let slot: Option<PmConn> = Option.Some(move conn)
+        std.sync.Shared.with_mutex<PmState, ()>(st_mu, |mut s: PmState| {
+            if std.mem.replace<Option<PmConn>>(mut slot, Option.None) is .Some(c) {
+                s.conns.push(move c)
+            }
+        })
+    }
+    fn dials() -> u64 { std.sync.Shared.with_mutex<PmState, u64>(st_mu, |mut s: PmState| -> u64 { s.dials }) }
+    fn closed_count() -> u64 { std.sync.Shared.with_mutex<PmState, u64>(st_mu, |mut s: PmState| -> u64 { s.closed }) }
+    fn sent_count() -> u64 { std.sync.Shared.with_mutex<PmState, u64>(st_mu, |mut s: PmState| -> u64 { s.sent.len() }) }
+    fn sent_at(i: u64) -> str {
+        std.sync.Shared.with_mutex<PmState, str>(st_mu, |mut s: PmState| -> str {
+            if i < s.sent.len() { s.sent[i].clone() } else { "" }
+        })
+    }
+    fn on_connect() -> (i32, u64) fails { std.sys.IoError } {
+        let (raw, adv): (i32, u64) = std.sync.Shared.with_mutex<PmState, (i32, u64)>(st_mu, |mut s: PmState| -> (i32, u64) {
+            let idx: u64 = s.dials
+            if idx >= s.conns.len() { return (-1, 0u64) }
+            s.dials += 1u64
+            (PM_FD_BASE + idx.to_i32(), s.conns[idx].connect_advance_ns)
+        })
+        if raw < 0 { fail std.sys.io_of(std.os.ECONNREFUSED, "no scripted conn") }
+        (raw, adv)
+    }
+    fn on_send(raw: i32, text: str) fails { std.sys.IoError } {
+        let step: PmSend = std.sync.Shared.with_mutex<PmState, PmSend>(st_mu, |mut s: PmState| -> PmSend {
+            s.sent.push(text.clone())
+            if raw < PM_FD_BASE { return PmSend.Ok }
+            let slot: u64 = (raw - PM_FD_BASE).to_u64()
+            if slot >= s.conns.len() { return PmSend.Ok }
+            let i: u64 = s.conns[slot].send_at
+            s.conns[slot].send_at += 1u64
+            if i < s.conns[slot].sends.len() { s.conns[slot].sends[i] } else { PmSend.Ok }
+        })
+        match step {
+            .Ok => (),
+            .BrokenPipe => fail std.sys.io(.BrokenPipe, "mock epipe"),
+            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
+            .Aborted => fail std.sys.io_of(std.os.ECONNABORTED, "mock connaborted"),
+        }
+    }
+    fn on_recv(raw: i32) -> PmRecv {
+        std.sync.Shared.with_mutex<PmState, PmRecv>(st_mu, |mut s: PmState| -> PmRecv {
+            if raw < PM_FD_BASE { return PmRecv.Eof }
+            let slot: u64 = (raw - PM_FD_BASE).to_u64()
+            if slot >= s.conns.len() { return PmRecv.Eof }
+            let i: u64 = s.conns[slot].recv_at
+            s.conns[slot].recv_at += 1u64
+            if i >= s.conns[slot].recvs.len() { return PmRecv.Eof }
+            match s.conns[slot].recvs[i] {
+                .Data { text } => .Data { text: text.clone() },
+                .Raw { bytes } => .Raw { bytes: bytes.clone() },
+                .Eof => .Eof,
+                .Reset => .Reset,
+                .Aborted => .Aborted,
+            }
+        })
+    }
+    fn on_close(raw: i32) {
+        std.sync.Shared.with_mutex<PmState, ()>(st_mu, |mut s: PmState| {
+            if raw >= PM_FD_BASE {
+                let slot: u64 = (raw - PM_FD_BASE).to_u64()
+                if slot < s.conns.len() && !s.conns[slot].closed {
+                    s.conns[slot].closed = true
+                    s.closed += 1u64
+                }
+            }
+        })
+    }
+}
+
+priv layer PmMockNet: std.sys.Net needs { PmCtrl, std.sys.Clock.TestControl } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let (raw, adv): (i32, u64) = PmCtrl.on_connect()?
+        if adv > 0u64 { std.sys.Clock.Test.advance(std.time.Duration { ns: adv.to_i64() }) }
+        std.os.from_raw(raw)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let (raw, adv): (i32, u64) = PmCtrl.on_connect()?
+        if adv > 0u64 { std.sys.Clock.Test.advance(std.time.Duration { ns: adv.to_i64() }) }
+        std.os.TcpConnectStart.Connected { fd: std.os.from_raw(raw) }
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let t: str = (try std.bytes.to_str(bytes)).ok() ?? ""
+        PmCtrl.on_send(fd.borrow().raw_fd(), t)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let t: str = (try std.bytes.to_str(tx.view_range(from, tx.len()))).ok() ?? ""
+        PmCtrl.on_send(fd.borrow().raw_fd(), t)?
+        tx.len() - from
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let sa: str = (try std.bytes.to_str(a)).ok() ?? ""
+        let sb: str = (try std.bytes.to_str(b)).ok() ?? ""
+        PmCtrl.on_send(fd.borrow().raw_fd(), "${sa}${sb}")?
+        a.len() + b.len()
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { Option.None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, _spare: u64) -> u64 fails { std.sys.IoError } {
+        match PmCtrl.on_recv(fd.borrow().raw_fd()) {
+            PmRecv.Data { text } => {
+                into.push_str(text)
+                text.len()
+            },
+            .Raw { bytes } => {
+                into.push_bytes(bytes)
+                bytes.len()
+            },
+            .Eof => 0u64,
+            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
+            .Aborted => fail std.sys.io_of(std.os.ECONNABORTED, "mock connaborted"),
+        }
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        PmCtrl.on_close(std.os.into_raw(move fd))
+    }
+}
+
+priv layer ExpandedPipe(size: u64): Exchange needs { R2Log } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/", 1)?
+    }
+
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        .Pipe { upstream: ClientRequest.get("http://127.0.0.1:8081/") }
+    }
+
+    fn pipe_chunk(_meta: RequestMeta, _flight: FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> PullStep {
+        let _ = R2Log.inc_pull()
+        if chunk.eq("a") || chunk.eq("x") {
+            for i in 0..size {
+                out.push_byte((i % 251).to_u8())
+            }
+        } else {
+            out.push_bytes(chunk)
+        }
+        if done || chunk.eq("x") { .Done } else { .More }
+    }
+
+    fn on_close(_meta: RequestMeta, reason: StreamCloseReason) {
+        R2Log.record_close(reason)
+    }
+}
+
+@derive(Copy)
+priv enum PipeClient { Read, Reset, Disconnect, Stall, CloseSession }
+
+priv fn PipeClient.finish(
+    client: PipeClient,
+    mut r: Reactor,
+    mut t: RsNet,
+    router: Router,
+    session: ExchangeSession,
+) -> Option<StreamCloseReason> needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Poll } fails { std.sys.IoError } {
+    match client {
+        .Read => {
+            for ms in 11..64 {
+                if t.peers[0].closed { break }
+                assert r.slots[0].conn.tx.len() <= EXCHANGE_PULL_MAX_QUEUE_BYTES
+                if t.peers[0].room > 0 { assert r.pending_work }
+                if r.pending_work {
+                    wt_idle_turn(mut r, mut t, router, session, ms)?
+                } else {
+                    t.peers[0].room = if ms == 11 { 131_072 } else { 1_048_576 }
+                    wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), ms)?
+                }
+            }
+            .Some(.Closed)
+        },
+        .Reset => {
+            t.peers[0].room = 1_048_576
+            wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), 11)?
+            assert r.pending_work
+            t.peers[0].reset = true
+            wt_idle_turn(mut r, mut t, router, session, 12)?
+            .Some(.IoError)
+        },
+        .Disconnect => {
+            t.peers[0].gone = true
+            wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Readable), 11)?
+            .Some(.PeerClosed)
+        },
+        .Stall => {
+            wt_idle_turn(mut r, mut t, router, session, 1_000_000)?
+            .Some(.WriteTimeout)
+        },
+        .CloseSession => .None,
+    }
+}
+
+test "pipe_chunk delivers expanded output byte for byte and propagates mid-chunk failures" {
+    let cap = EXCHANGE_PULL_MAX_QUEUE_BYTES
+    let cases: Vec<(PipeClient, u64, u8, str)> = [
+        (.Read, PIPE_MAX_READ_CHUNK_BYTES, 1, "a"),
+        (.Read, PIPE_MAX_READ_CHUNK_BYTES + 1, 1, "a"),
+        (.CloseSession, PIPE_MAX_READ_CHUNK_BYTES + 1, 1, "ab"),
+        (.Read, cap - 1, 1, "a"),
+        (.Read, cap, 1, "a"),
+        (.Read, cap + 1, 1, "a"),
+        (.Read, 1_048_576, 1, "a"),
+        (.Read, cap, 0, "a"),
+        (.Read, cap, 1, "xb"),
+        (.Read, 1_048_576, 1, "ab"),
+        (.Disconnect, cap, 1, "ab"),
+        (.Reset, 1_048_576, 1, "ab"),
+        (.Stall, cap, 1, "ab"),
+    ]
+    for (client, size, minor, source) in move cases {
+        let cfg = PipeConfig {
+            client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_read_chunk_bytes(1),
+        }
+        provide {
+            R2LogMem, PmCtrlMem, std.sys.Poll.Test, std.sys.Clock.Test, std.sys.Random.Live,
+            std.sys.TlsRoots.Empty, http.LiteralLookup, SseHub.None, WorkerLane.None,
+        } {
+            provide { PmMockNet, ExpandedPipe(size), http.PipeLane.Live(cfg) } {
+                PmCtrl.push(PmConn { recvs: [.Data("HTTP/1.1 200 OK\r\nContent-Length: ${source.len()}\r\n\r\n$source")] })
+                let router = compile_exchange()?
+                let session = ExchangeSession.new()
+                defer session.close()
+                let t = rs_net(1, 8192)
+                let r = Reactor.open(Config {}, RS_LISTENER, 1)?
+                defer r.close(mut t)
+                defer wt_release_lanes(mut r)
+                wt_submit(mut r, mut t, router, session, "GET / HTTP/1.$minor\r\nHost: x\r\n\r\n")?
+                for ms in 2..10 {
+                    if t.peers[0].room == 0 { break }
+                    if std.sys.test_poll_interest(r.poll, PM_FD_BASE) is .Some(_) {
+                        std.sys.test_poll_ready(mut r.poll, PM_FD_BASE, std.sys.ReadySet.of(.Readable).with(.Writable))?
+                    }
+                    wt_idle_turn(mut r, mut t, router, session, ms)?
+                }
+                assert R2Log.snapshot().closes == 0
+                assert t.peers[0].room == 0
+                assert !t.peers[0].closed
+                wt_idle_turn(mut r, mut t, router, session, 10)?
+                assert !r.pending_work
+                assert R2Log.snapshot().pull_calls == 1
+                if source == "xb" { assert PmCtrl.closed_count() == 1 }
+                let pending = std.sync.Mutex.with(session.state) { st =>
+                    let pipes = st.pipes.values_view()
+                    pipes.len() == 1 && pipes[0].pending is .Some(_)
+                }
+                assert pending == (size > PIPE_MAX_READ_CHUNK_BYTES)
+                let .Some(expected) = client.finish(mut r, mut t, router, session)? else { continue }
+                assert R2Log.snapshot().closes == 1
+                assert R2Log.snapshot().last_close == expected
+                if client is .Read {
+                    let suffix = if source == "xb" { "" } else { source[1..] }
+                    assert R2Log.snapshot().pull_calls == 1 + suffix.len()
+                    let wire = t.peers[0].got.view_of()
+                    let head = http.parse_reply_head(wire, false)?
+                    let payload = wire[head.body_start..]
+                    let body = std.bytes.Bytes.new()
+                    if minor == 1 {
+                        assert head.framing is .Chunked
+                        let decoder = ChunkedDecoder.new()
+                        assert decoder.feed(payload, mut body)? == payload.len()
+                        decoder.finish()?
+                    } else {
+                        assert head.framing is .UntilClose
+                        body.push_bytes(payload)
+                    }
+                    assert body.len() == size + suffix.len()
+                    for i in 0..size {
+                        assert body.view_of()[i] == (i % 251).to_u8()
+                    }
+                    assert body.view_of()[size..].eq(suffix)
+                } else {
+                    assert PmCtrl.closed_count() == 1
+                    if client is .Reset {
+                        assert t.peers[0].got.len() > cap
+                    } else {
+                        assert t.peers[0].got.len() == 8192
+                    }
+                }
+                assert t.peers[0].closes == 1
+                assert wt_session_idle(session)
+            }
+        }
+    }
+}
+
+test "Outcome.Pipe reframes a reply with a status above 599 and header bytes that are not UTF-8" {
+    let cfg = PipeConfig {
+        client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+    }
+    provide {
+        R2LogMem, PmCtrlMem, std.sys.Poll.Test, std.sys.Clock.Test, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, http.LiteralLookup, SseHub.None, WorkerLane.None,
+    } {
+        provide { PmMockNet, ExpandedPipe(0), http.PipeLane.Live(cfg) } {
+            let upstream = b"HTTP/1.1 999 Denied\r\nX-Name: caf\xe9\r\nTransfer-Encoding: chunked\r\nConnection: Transfer-Encoding\r\n\r\n2\r\nno\r\n0\r\n\r\n"
+            PmCtrl.push(PmConn { recvs: [.Raw { bytes: upstream.to_vec() }] })
+            let router = compile_exchange()?
+            let session = ExchangeSession.new()
+            defer session.close()
+            let t = rs_net(1, 8192)
+            let r = Reactor.open(Config {}, RS_LISTENER, 1)?
+            defer r.close(mut t)
+            defer wt_release_lanes(mut r)
+            wt_submit(mut r, mut t, router, session, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")?
+            for ms in 2..10 {
+                if t.peers[0].closed { break }
+                if std.sys.test_poll_interest(r.poll, PM_FD_BASE) is .Some(_) {
+                    std.sys.test_poll_ready(mut r.poll, PM_FD_BASE, std.sys.ReadySet.of(.Readable).with(.Writable))?
+                }
+                wt_idle_turn(mut r, mut t, router, session, ms)?
+            }
+            assert R2Log.snapshot().last_close == .Closed
+            let wire = t.peers[0].got.view_of()
+            let span = http.parse_reply_head_span(wire, false)?
+            assert span.status == 500 && span.framing is .Chunked
+            let headers = client_fetch_parse_headers(wire[span.head_start..span.head_end], .Get, "", 500)?
+            assert headers.get_bytes("X-Name") == .Some(b"caf\xe9")
+            assert headers.get_all("Transfer-Encoding") == ["chunked"]
+            assert headers.get_all("Connection") == ["close"]
+            assert wire[span.body_start..].eq("2\r\nno\r\n0\r\n\r\n")
+        }
+    }
+}
+
+priv fn pm_drain_exchange(
+    slot: std.sync.Mutex<Option<PipeInner>>,
+    mut poll: std.sys.Poller,
+    conn: ConnId,
+    fixed_now_ns: Option<u64>,
+) -> (u16, str) needs { PmCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError, std.Malformed } {
+    let mut_status: u16 = 0u16
+    let body_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let mut_done: bool = false
+    let mut_immediate: bool = true
+    for _turn in 0u64..8u64 {
+        let step_now: u64 = fixed_now_ns ?? std.sys.Clock.now()
+        let ready: Vec<std.sys.PollEvent> = []
+        if !mut_immediate {
+            let total_conns: u64 = PmCtrl.dials()
+            for idx in 0u64..total_conns {
+                let raw: i32 = PM_FD_BASE + idx.to_i32()
+                if std.sys.test_poll_interest(poll, raw) is .Some(_) {
+                    std.sys.test_poll_ready(mut poll, raw, std.sys.ReadySet.of(.Readable).with(.Writable))?
+                }
+            }
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(0))?
+        }
+        mut_immediate = false
+        let actions: Vec<PipeAction> = []
+        let _ = pipe_op_step(slot, 1u64, mut poll, ready.view_of(), step_now, mut actions)
+        let mut_need_refill: bool = false
+        for act in move actions {
+            match move act {
+                .OpenedHead { status, headers, has_body, .. } => {
+                    client_headers_zeroize(mut headers)
+                    mut_status = status
+                    if !has_body { mut_done = true } else { mut_need_refill = true }
+                },
+                .OpenFailed { status, .. } => {
+                    mut_status = status
+                    mut_done = true
+                },
+                .Chunk { chunk, done, .. } => {
+                    body_out.push_bytes(chunk.view_of())
+                    if done { mut_done = true } else { mut_need_refill = true }
+                },
+                .Abort { .. } => {
+                    mut_status = 599u16
+                    mut_done = true
+                },
+            }
+        }
+        if mut_done { break }
+        if mut_need_refill {
+            let aborts: Vec<ConnId> = []
+            mut_immediate = pipe_op_refill(slot, 1u64, mut poll, [conn], step_now, mut aborts)
+        }
+    }
+    (mut_status, std.bytes.to_str(body_out.view_of())?)
+}
+
+priv fn pm_pump_exchange(
+    slot: std.sync.Mutex<Option<PipeInner>>,
+    mut poll: std.sys.Poller,
+    conn: ConnId,
+    move req: ClientRequest,
+    flight_n: u64,
+    now_ns: u64,
+) -> (u16, str) needs { PmCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError, std.Malformed } {
+    let ok_enq: bool = pipe_op_enqueue(slot, 1u64, conn, RequestMeta {}, move req, FlightId.new(flight_n), false, 1u8)
+    assert ok_enq
+    pm_drain_exchange(slot, mut poll, conn, .Some(now_ns))?
+}
+
+test "PipeLane.Live retries stale write-side BrokenPipe and ECONNRESET once, stops after 1 retry, rejects partial-byte retry, and wipes on teardown" {
+    provide {
+        PmCtrlMem,
+        std.sys.Poll.Test,
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+    } {
+        provide { PmMockNet } {
+            PmCtrl.reset()
+            let poll: std.sys.Poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poll) }
+            let cfg: PipeConfig = PipeConfig {
+                client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+                max_in_flight: 8u64,
+            }
+            let slot = pipe_state_new(cfg)
+            defer pipe_state_drop(move slot)
+            assert pipe_op_claim(slot, 1u64)
+            let c1: ConnId = ConnId { slot: 1u32, gen: 1u32 }
+
+            // 1. Write-side BrokenPipe on reused GET retries once on fresh fd 2002 (with keep-alive),
+            //    and a 3rd GET reuses fd 2002 with zero extra dials.
+            PmCtrl.push(PmConn {
+                sends: [PmSend.Ok, PmSend.BrokenPipe],
+                recvs: [PmRecv.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw1" }],
+            })
+            PmCtrl.push(PmConn {
+                sends: [PmSend.Ok, PmSend.Ok, PmSend.Reset],
+                recvs: [
+                    PmRecv.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw2" },
+                    PmRecv.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw3" },
+                ],
+            })
+            let (st1, b1) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/a"), 1u64, 1000u64)?
+            assert st1 == 200u16 && b1 == "w1" && PmCtrl.dials() == 1u64
+
+            let req2: ClientRequest = (try ClientRequest.get("http://127.0.0.1:8081/b").with_header("Authorization", "Bearer tok-w2")).ok()
+                ?? ClientRequest.get("http://127.0.0.1:8081/b")
+            let (st2, b2) = pm_pump_exchange(slot, mut poll, c1, move req2, 2u64, 2000u64)?
+            assert st2 == 200u16 && b2 == "w2" && PmCtrl.dials() == 2u64
+            let retry_wire: str = std.text.lower(PmCtrl.sent_at(2u64))
+            assert std.text.contains(retry_wire, "connection: keep-alive") && std.text.contains(retry_wire, "authorization: bearer tok-w2")
+
+            let (st3, b3) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/c"), 3u64, 3000u64)?
+            assert st3 == 200u16 && b3 == "w3" && PmCtrl.dials() == 2u64
+
+            // 2a. Write-side ECONNRESET on reused PUT (vectored head+body send) must NOT retry -> 502 with dials staying 2.
+            let (st4, _b4) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.put("http://127.0.0.1:8081/p").with_text_body("put-body-1535"), 4, 4000)?
+            assert st4 == 502 && PmCtrl.dials() == 2
+
+            // 2b. Write-side ECONNRESET on reused GET retries once on fresh fd 2004.
+            PmCtrl.push(PmConn {
+                sends: [.Ok, .Reset],
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw4" }],
+            })
+            PmCtrl.push(PmConn {
+                sends: [PmSend.Ok, PmSend.Ok],
+                recvs: [
+                    .Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nr4" },
+                    .Eof,
+                ],
+            })
+            let (st4w, b4w) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/gw"), 41, 4100)?
+            assert st4w == 200 && b4w == "w4" && PmCtrl.dials() == 3
+            let (st4r, b4r) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/gr"), 42, 4200)?
+            assert st4r == 200 && b4r == "r4" && PmCtrl.dials() == 4
+
+            // 3. Retry-at-most-once: pooled fd 2004 drops with Eof AND fresh fd 2005 also drops with Eof -> 502 after 1 retry (does NOT dial fd 2006).
+            PmCtrl.push(PmConn { sends: [PmSend.Ok], recvs: [PmRecv.Eof] })
+            PmCtrl.push(PmConn {
+                sends: [PmSend.Ok, PmSend.Ok],
+                recvs: [
+                    PmRecv.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw5" },
+                    PmRecv.Data { text: "HTTP/1.1 20" },
+                    PmRecv.Reset,
+                ],
+            })
+            let (st5, _b5) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/d"), 5u64, 5000u64)?
+            assert st5 == 502 && PmCtrl.dials() == 5
+
+            // 4. Partial response bytes before reset on reused fd 2006 (saw_any_byte == true) is NEVER retried -> 502 with dials staying 6.
+            let (st6, b6) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/e"), 6u64, 6000u64)?
+            assert st6 == 200 && b6 == "w5" && PmCtrl.dials() == 6
+            let (st7, _b7) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/f"), 7u64, 7000u64)?
+            assert st7 == 502 && PmCtrl.dials() == 6
+
+            pipe_op_release(slot, 1u64, mut poll)
+            assert PmCtrl.closed_count() == 6
+        }
+    }
+}
+
+test "ClientReactorCore and PipeLane retry stale ECONNABORTED on write and read, never fresh, partial, PUT, DELETE, PATCH, or POST" {
+    // 0. Direct predicate contract for ECONNABORTED (Windows WSAECONNABORTED = 10053).
+    let aborted_err: FetchError = .Network { err: std.sys.io_of(std.os.ECONNABORTED, "win connaborted") }
+    assert is_retryable_stale(true, false, 0u8, .Get, aborted_err)
+    assert is_retryable_stale(true, false, 0u8, .Head, aborted_err)
+    assert !is_retryable_stale(false, false, 0u8, .Get, aborted_err)
+    assert !is_retryable_stale(true, true, 0u8, .Get, aborted_err)
+    assert !is_retryable_stale(true, false, 1u8, .Get, aborted_err)
+    for m in [Method.Put, Method.Post, Method.Delete, Method.Patch, Method.Options, Method.Trace, Method.Connect, Method.Query] {
+        assert !is_retryable_stale(true, false, 0, m, aborted_err)
+    }
+
+    provide {
+        PmCtrlMem,
+        std.sys.Poll.Test,
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+    } {
+        provide { PmMockNet } {
+            PmCtrl.reset()
+            let poll: std.sys.Poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poll) }
+            let cfg: PipeConfig = PipeConfig {
+                client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+                max_in_flight: 8u64,
+            }
+            let slot = pipe_state_new(cfg)
+            defer pipe_state_drop(move slot)
+            assert pipe_op_claim(slot, 1u64)
+            let c1: ConnId = ConnId { slot: 1u32, gen: 1u32 }
+
+            // 1. Write-side ECONNABORTED on reused GET retries once on fresh fd 2002.
+            PmCtrl.push(PmConn {
+                sends: [.Ok, .Aborted],
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na1" }],
+            })
+            // 2. Response-head read-side ECONNABORTED on reused fd 2002 retries once on fresh fd 2003.
+            PmCtrl.push(PmConn {
+                sends: [.Ok, .Ok],
+                recvs: [
+                    .Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na2" },
+                    .Aborted,
+                ],
+            })
+            // 3. Partial response bytes before ECONNABORTED on reused fd 2003 must NOT retry.
+            PmCtrl.push(PmConn {
+                sends: [.Ok, .Ok],
+                recvs: [
+                    .Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na3" },
+                    .Data { text: "HTTP/1.1 20" },
+                    .Aborted,
+                ],
+            })
+            // 4-5. Fresh (non-reused) ECONNABORTED on write or read must NOT retry.
+            PmCtrl.push(PmConn { sends: [.Aborted], recvs: [] })
+            PmCtrl.push(PmConn { sends: [.Ok], recvs: [.Aborted] })
+            // 6. Reused POST hitting ECONNABORTED must NOT retry.
+            PmCtrl.push(PmConn {
+                sends: [.Ok, .Aborted],
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na6" }],
+            })
+            // 7. Reused socket and fresh retry both hit ECONNABORTED -> stops after 1 retry (9th sentinel catches overrun).
+            PmCtrl.push(PmConn {
+                sends: [.Ok, .Ok],
+                recvs: [
+                    .Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na7" },
+                    .Aborted,
+                ],
+            })
+            PmCtrl.push(PmConn { sends: [.Ok], recvs: [.Aborted] })
+            PmCtrl.push(PmConn {
+                sends: [.Ok],
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na9" }],
+            })
+
+            let (st1, b1) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/1"), 1u64, 1000u64)?
+            assert st1 == 200u16 && b1 == "a1" && PmCtrl.dials() == 1u64
+            let (st2, b2) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/2"), 2u64, 2000u64)?
+            assert st2 == 200u16 && b2 == "a2" && PmCtrl.dials() == 2u64
+            let (st3, b3) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/3"), 3u64, 3000u64)?
+            assert st3 == 200u16 && b3 == "a3" && PmCtrl.dials() == 3u64
+            let (st4, _b4) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/4"), 4u64, 4000u64)?
+            assert st4 == 502u16 && PmCtrl.dials() == 3u64
+            let (st5, _b5) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/5"), 5u64, 5000u64)?
+            assert st5 == 502u16 && PmCtrl.dials() == 4u64
+            let (st6, _b6) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/6"), 6u64, 6000u64)?
+            assert st6 == 502u16 && PmCtrl.dials() == 5u64
+            let (st7, b7) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/7"), 7u64, 7000u64)?
+            assert st7 == 200u16 && b7 == "a6" && PmCtrl.dials() == 6u64
+            let (st8, _b8) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.post("http://127.0.0.1:8081/8").with_text_body("hi"), 8u64, 8000u64)?
+            assert st8 == 502u16 && PmCtrl.dials() == 6u64
+            let (st9, b9) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/9"), 9u64, 9000u64)?
+            assert st9 == 200u16 && b9 == "a7" && PmCtrl.dials() == 7u64
+            let (st10, _b10) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://127.0.0.1:8081/10"), 10u64, 10000u64)?
+            assert st10 == 502u16 && PmCtrl.dials() == 8u64
+
+            pipe_op_release(slot, 1u64, mut poll)
+            assert PmCtrl.closed_count() == 8u64
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PmDnsState {
+    calls: u64 = 0u64,
+    target_call: u64 = 0u64,
+    advance_ns: u64 = 0u64,
+}
+
+priv shareable service PmDnsCtrl {
+    fn reset();
+    fn set_advance_on_call(call_no: u64, advance_ns: u64);
+    fn calls() -> u64;
+    fn on_resolve() -> u64;
+}
+
+priv layer PmDnsCtrlMem: PmDnsCtrl {
+    let st_mu: std.sync.Shared<std.sync.Mutex<PmDnsState>> = std.sync.Shared.new_mutex<PmDnsState>(PmDnsState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<PmDnsState, ()>(st_mu, |mut s: PmDnsState| {
+            s.calls = 0u64
+            s.target_call = 0u64
+            s.advance_ns = 0u64
+        })
+    }
+    fn set_advance_on_call(call_no: u64, advance_ns: u64) {
+        std.sync.Shared.with_mutex<PmDnsState, ()>(st_mu, |mut s: PmDnsState| {
+            s.target_call = call_no
+            s.advance_ns = advance_ns
+        })
+    }
+    fn calls() -> u64 { std.sync.Shared.with_mutex<PmDnsState, u64>(st_mu, |mut s: PmDnsState| -> u64 { s.calls }) }
+    fn on_resolve() -> u64 {
+        std.sync.Shared.with_mutex<PmDnsState, u64>(st_mu, |mut s: PmDnsState| -> u64 {
+            s.calls += 1u64
+            if s.target_call != 0u64 && s.calls == s.target_call { s.advance_ns } else { 0u64 }
+        })
+    }
+}
+
+priv layer PmClockLookup: http.HostLookup needs { PmDnsCtrl, std.sys.Clock.TestControl } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let adv: u64 = PmDnsCtrl.on_resolve()
+        if adv > 0u64 {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: adv.to_i64() })
+        }
+        if host == "up.test" || host == "127.0.0.1" {
+            ["127.0.0.1"]
+        } else {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+    }
+}
+
+test "PipeLane.Live aborts stale GET retry with 504 without sending when deadline expires before/during DNS refresh or during reconnect" {
+    provide {
+        PmCtrlMem,
+        PmDnsCtrlMem,
+        std.sys.Poll.Test,
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+    } {
+        provide { PmMockNet, PmClockLookup } {
+            PmCtrl.reset()
+            PmDnsCtrl.reset()
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
+
+            let poll: std.sys.Poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poll) }
+            let cfg: PipeConfig = PipeConfig {
+                client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+                max_in_flight: 8u64,
+            }
+            let slot = pipe_state_new(cfg)
+            defer pipe_state_drop(move slot)
+            assert pipe_op_claim(slot, 1u64)
+            let c1: ConnId = ConnId { slot: 1u32, gen: 1u32 }
+
+            // 1. Deadline expires DURING synchronous DNS refresh on stale GET retry:
+            //    reused fd 2001 fails write with BrokenPipe -> DNS refresh (call #3) advances
+            //    clock by 50 ms past total_ms (10 ms) -> retry MUST abort with 504 without
+            //    dialling fd 2002 or sending the request a second time.
+            PmCtrl.push(PmConn {
+                sends: [PmSend.Ok, PmSend.BrokenPipe],
+                recvs: [PmRecv.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw1" }],
+            })
+            PmCtrl.push(PmConn {
+                sends: [PmSend.Ok, PmSend.Ok],
+                recvs: [
+                    PmRecv.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw2" },
+                    PmRecv.Eof,
+                ],
+            })
+            let t1: u64 = std.sys.Clock.now()
+            let (st1, b1) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://up.test:8081/warm1"), 1u64, t1)?
+            assert st1 == 200u16 && b1 == "w1" && PmCtrl.dials() == 1u64 && PmCtrl.sent_count() == 1u64 && PmDnsCtrl.calls() == 1u64
+
+            PmDnsCtrl.set_advance_on_call(3u64, 50_000_000u64)
+            let get1: ClientRequest = ClientRequest.get("http://up.test:8081/item?token=secret-p2")
+                .with_timeout(ClientTimeout { connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 10u64, idle_ms: 5_000u64 })
+            let t2: u64 = std.sys.Clock.now()
+            let (st2, _b2) = pm_pump_exchange(slot, mut poll, c1, move get1, 2, t2)?
+            assert st2 == 504u16
+            assert PmDnsCtrl.calls() == 3u64
+            assert PmCtrl.dials() == 1u64
+            assert PmCtrl.sent_count() == 2u64
+
+            // 2. Deadline ALREADY expired BEFORE DNS refresh:
+            //    warm fd 2002, send GET on reused fd 2002 (turn 1), advance clock past total_ms
+            //    before stale Eof arrives on turn 2 -> aborts with 504 BEFORE calling HostLookup,
+            //    with zero DNS refresh, zero fresh dial, and zero retry send.
+            PmDnsCtrl.set_advance_on_call(0u64, 0u64)
+            let t3: u64 = std.sys.Clock.now()
+            let (st3, b3) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://up.test:8081/warm2"), 3u64, t3)?
+            assert st3 == 200u16 && b3 == "w2" && PmCtrl.dials() == 2u64 && PmCtrl.sent_count() == 3u64 && PmDnsCtrl.calls() == 4u64
+
+            let get2: ClientRequest = ClientRequest.get("http://up.test:8081/pre-dns")
+                .with_timeout(ClientTimeout { connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 10u64, idle_ms: 5_000u64 })
+            let t4: u64 = std.sys.Clock.now()
+            assert pipe_op_enqueue(slot, 1, c1, RequestMeta {}, move get2, FlightId.new(4), false, 1)
+            let act_turn1: Vec<PipeAction> = []
+            let _ = pipe_op_step(slot, 1u64, mut poll, [], t4, mut act_turn1)
+            assert act_turn1.len() == 0u64
+            assert PmDnsCtrl.calls() == 5u64 && PmCtrl.dials() == 2u64 && PmCtrl.sent_count() == 4u64
+
+            // Advance clock past total_ms (10 ms) BEFORE stale Eof is dispatched on fd 2002.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 50_000_000 })
+            let fd2: i32 = PM_FD_BASE + 1
+            std.sys.test_poll_ready(mut poll, fd2, std.sys.ReadySet.of(.Readable))?
+            let ready2: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poll, mut ready2, Option.Some(0u64))?
+            let act_turn2: Vec<PipeAction> = []
+            let _ = pipe_op_step(slot, 1u64, mut poll, ready2.view_of(), t4, mut act_turn2)
+            assert act_turn2.len() == 1u64
+            let mut_st4: u16 = 0u16
+            for a in move act_turn2 {
+                match move a {
+                    PipeAction.OpenFailed { status, .. } => { mut_st4 = status },
+                    PipeAction.OpenedHead { headers, .. } => { client_headers_zeroize(mut headers) },
+                    PipeAction.Chunk { .. } | PipeAction.Abort { .. } => (),
+                }
+            }
+            assert mut_st4 == 504u16
+            assert PmDnsCtrl.calls() == 5u64
+            assert PmCtrl.dials() == 2u64
+            assert PmCtrl.sent_count() == 4u64
+
+            // 3. Deadline expires DURING fresh reconnect (connect_start advances clock past connect_ms):
+            //    fresh fd 2004 is closed immediately and retry aborts with 504 WITHOUT sending GET.
+            PmCtrl.push(PmConn {
+                sends: [PmSend.Ok, PmSend.BrokenPipe],
+                recvs: [PmRecv.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw3" }],
+            })
+            PmCtrl.push(PmConn {
+                sends: [PmSend.Ok],
+                recvs: [PmRecv.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno" }],
+                connect_advance_ns: 50_000_000u64,
+            })
+            let t5: u64 = std.sys.Clock.now()
+            let (st5, b5) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://up.test:8081/warm3"), 5u64, t5)?
+            assert st5 == 200u16 && b5 == "w3" && PmCtrl.dials() == 3u64 && PmCtrl.sent_count() == 5u64
+
+            let get3: ClientRequest = ClientRequest.get("http://up.test:8081/during-dial")
+                .with_timeout(ClientTimeout { connect_ms: 10u64, headers_ms: 5_000u64, total_ms: 5_000u64, idle_ms: 5_000u64 })
+            let t6: u64 = std.sys.Clock.now()
+            let (st6, _b6) = pm_pump_exchange(slot, mut poll, c1, move get3, 6, t6)?
+            assert st6 == 504u16
+            assert PmCtrl.dials() == 4u64
+            assert PmCtrl.sent_count() == 6u64
+            assert PmCtrl.closed_count() == 4u64
+
+            pipe_op_release(slot, 1u64, mut poll)
+            assert PmCtrl.closed_count() == 4u64
+        }
+    }
+}
+
+test "pipe: stale keep-alive retry after connect_ms gets fresh connect budget clamped by total_ms" {
+    provide {
+        PmCtrlMem,
+        PmDnsCtrlMem,
+        std.sys.Poll.Test,
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+    } {
+        provide { PmMockNet, PmClockLookup } {
+            PmCtrl.reset()
+            PmDnsCtrl.reset()
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
+
+            let poll: std.sys.Poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poll) }
+            let cfg: PipeConfig = PipeConfig {
+                client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+                max_in_flight: 8u64,
+            }
+            let slot = pipe_state_new(cfg)
+            defer pipe_state_drop(move slot)
+            assert pipe_op_claim(slot, 1u64)
+            let c1: ConnId = ConnId { slot: 1u32, gen: 1u32 }
+
+            // 1. Reused conn 1 goes stale after connect_ms but before headers_ms/total_ms:
+            //    fresh retry gets a new connect_ms budget (clamped by total_ms) and succeeds on conn 2.
+            PmCtrl.push(PmConn {
+                sends: [.Ok, .Ok],
+                recvs: [
+                    .Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw1" },
+                    .Eof,
+                ],
+            })
+            PmCtrl.push(PmConn {
+                sends: [.Ok, .Ok],
+                recvs: [
+                    .Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" },
+                    .Eof,
+                ],
+                connect_advance_ns: 5_000_000u64,
+            })
+            let t1: u64 = std.sys.Clock.now()
+            let (st1, b1) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://up.test:8081/warm1"), 1u64, t1)?
+            assert st1 == 200u16 && b1 == "w1" && PmCtrl.dials() == 1u64 && PmCtrl.sent_count() == 1u64
+
+            let retry_ok: ClientRequest = ClientRequest.get("http://up.test:8081/retry-ok")
+                .with_timeout(ClientTimeout { connect_ms: 10u64, headers_ms: 200u64, total_ms: 500u64, idle_ms: 5_000u64 })
+            let t2: u64 = std.sys.Clock.now()
+            assert pipe_op_enqueue(slot, 1u64, c1, RequestMeta {}, move retry_ok, FlightId.new(2u64), false, 1u8)
+            let act_t2: Vec<PipeAction> = []
+            let _ = pipe_op_step(slot, 1u64, mut poll, [], t2, mut act_t2)
+            assert act_t2.len() == 0u64
+            assert PmCtrl.dials() == 1u64 && PmCtrl.sent_count() == 2u64
+
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 50_000_000 })
+            std.sys.test_poll_ready(mut poll, PM_FD_BASE, std.sys.ReadySet.of(.Readable))?
+            let ready0: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poll, mut ready0, .Some(0))?
+            let act_retry: Vec<PipeAction> = []
+            let _ = pipe_op_step(slot, 1u64, mut poll, ready0.view_of(), std.sys.Clock.now(), mut act_retry)
+            assert act_retry.len() == 0u64
+            assert PmCtrl.dials() == 2u64 && PmCtrl.sent_count() == 3u64 && PmCtrl.closed_count() == 1u64
+
+            let (st2, b2) = pm_drain_exchange(slot, mut poll, c1, .None)?
+            assert st2 == 200u16 && b2 == "ok"
+            assert PmCtrl.dials() == 2u64 && PmCtrl.sent_count() == 3u64 && PmCtrl.closed_count() == 1u64
+
+            // 2. Fresh retry connect_ms stays clamped by remaining total_ms: conn 3 dials 50 ms,
+            //    exceeding the 30 ms remaining of total_ms (150 ms - 120 ms) by 20 ms -> 504 without sending the GET.
+            PmCtrl.push(PmConn {
+                sends: [.Ok],
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno" }],
+                connect_advance_ns: 50_000_000u64,
+            })
+            let retry_clamp: ClientRequest = ClientRequest.get("http://up.test:8081/retry-clamp")
+                .with_timeout(ClientTimeout { connect_ms: 100u64, headers_ms: 300u64, total_ms: 150u64, idle_ms: 5_000u64 })
+            let t3: u64 = std.sys.Clock.now()
+            assert pipe_op_enqueue(slot, 1u64, c1, RequestMeta {}, move retry_clamp, FlightId.new(3u64), false, 1u8)
+            let act_t3: Vec<PipeAction> = []
+            let _ = pipe_op_step(slot, 1u64, mut poll, [], t3, mut act_t3)
+            assert act_t3.len() == 0u64
+            assert PmCtrl.dials() == 2u64 && PmCtrl.sent_count() == 4u64
+
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 120_000_000 })
+            let fd2: i32 = PM_FD_BASE + 1
+            std.sys.test_poll_ready(mut poll, fd2, std.sys.ReadySet.of(.Readable))?
+            let ready_clamp: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poll, mut ready_clamp, .Some(0))?
+            let act_clamp: Vec<PipeAction> = []
+            let _ = pipe_op_step(slot, 1u64, mut poll, ready_clamp.view_of(), std.sys.Clock.now(), mut act_clamp)
+            assert act_clamp.len() == 1u64
+            let mut_st: u16 = 0u16
+            for a in move act_clamp {
+                match move a {
+                    .OpenFailed { status, .. } => { mut_st = status },
+                    .OpenedHead { headers, .. } => { client_headers_zeroize(mut headers) },
+                    .Chunk { .. } | .Abort { .. } => (),
+                }
+            }
+            assert mut_st == 504u16
+            assert PmCtrl.dials() == 3u64 && PmCtrl.sent_count() == 4u64 && PmCtrl.closed_count() == 3u64
+
+            // 3. DNS refresh exceeds connect_ms with total_ms == 0: stale conn anchors connect_ms
+            //    before DNS; 50 ms DNS exceeds 10 ms -> 504 without a retry dial or send.
+            PmCtrl.push(PmConn {
+                sends: [.Ok, .BrokenPipe],
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw3" }],
+            })
+            let t4: u64 = std.sys.Clock.now()
+            let (st4, b4) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://up.test:8081/warm3"), 4u64, t4)?
+            assert st4 == 200u16 && b4 == "w3"
+            let dials3: u64 = PmCtrl.dials()
+            let sent3: u64 = PmCtrl.sent_count()
+            let closed3: u64 = PmCtrl.closed_count()
+            let dns_before3: u64 = PmDnsCtrl.calls()
+            PmDnsCtrl.set_advance_on_call(dns_before3 + 2u64, 50_000_000u64)
+            let dns_stall: ClientRequest = ClientRequest.get("http://up.test:8081/dns-stall")
+                .with_timeout(ClientTimeout { connect_ms: 10u64, headers_ms: 5_000u64, total_ms: 0u64, idle_ms: 5_000u64 })
+            let t5: u64 = std.sys.Clock.now()
+            let (st5, _b5) = pm_pump_exchange(slot, mut poll, c1, move dns_stall, 5u64, t5)?
+            assert st5 == 504u16
+            assert PmDnsCtrl.calls() == dns_before3 + 2u64
+            assert PmCtrl.dials() == dials3
+            assert PmCtrl.sent_count() == sent3 + 1u64
+            assert PmCtrl.closed_count() == closed3 + 1u64
+            PmDnsCtrl.set_advance_on_call(0u64, 0u64)
+
+            // 4. Split budget: DNS 6 ms + dial 6 ms exceeds connect_ms 10 ms with total_ms 500 ms:
+            //    stale conn anchors connect_ms before DNS; DNS fits, fresh conn dials and times out -> 504.
+            PmCtrl.push(PmConn {
+                sends: [.Ok, .BrokenPipe],
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nw4" }],
+            })
+            PmCtrl.push(PmConn {
+                sends: [.Ok],
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno" }],
+                connect_advance_ns: 6_000_000u64,
+            })
+            let t6: u64 = std.sys.Clock.now()
+            let (st6, b6) = pm_pump_exchange(slot, mut poll, c1, ClientRequest.get("http://up.test:8081/warm4"), 6u64, t6)?
+            assert st6 == 200u16 && b6 == "w4"
+            let dials4: u64 = PmCtrl.dials()
+            let sent4: u64 = PmCtrl.sent_count()
+            let closed4: u64 = PmCtrl.closed_count()
+            let dns_before4: u64 = PmDnsCtrl.calls()
+            PmDnsCtrl.set_advance_on_call(dns_before4 + 2u64, 6_000_000u64)
+            let split: ClientRequest = ClientRequest.get("http://up.test:8081/split-budget")
+                .with_timeout(ClientTimeout { connect_ms: 10u64, headers_ms: 5_000u64, total_ms: 500u64, idle_ms: 5_000u64 })
+            let t7: u64 = std.sys.Clock.now()
+            let (st7, _b7) = pm_pump_exchange(slot, mut poll, c1, move split, 7u64, t7)?
+            assert st7 == 504u16
+            assert PmCtrl.dials() == dials4 + 1u64
+            assert PmCtrl.sent_count() == sent4 + 1u64
+            assert PmCtrl.closed_count() == closed4 + 2u64
+            PmDnsCtrl.set_advance_on_call(0u64, 0u64)
+
+            pipe_op_release(slot, 1u64, mut poll)
+            assert PmCtrl.closed_count() == closed4 + 2u64
+        }
+    }
+}

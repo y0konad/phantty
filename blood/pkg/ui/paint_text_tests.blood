@@ -1,0 +1,193 @@
+/// Contract tests for `View.paint_text` and `Scene.reserve_paint_text`:
+/// validation/rejection, `TextRun` encoding parity, `shift`/`fade_y`/`trim_cap`/`Pin`/`clip_children`,
+/// draw ordering (after `paint_rect`, before children), memo replay offset shifting, and zero node growth.
+namespace ui.paint_text_tests
+
+@derive(Copy)
+priv struct EmptyApp {}
+
+priv fn empty_app_draw(_s: EmptyApp, mut _v: ui.View<u64>) {}
+
+priv fn white() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+priv fn black() -> ui.Color { ui.Color.srgb(0u8, 0u8, 0u8, 1.0) }
+priv fn mono14() -> ui.Font { ui.Font.sized(14.0, ui.FACE_MONO) }
+
+priv fn step_encode<Msg: std.Clone + std.Storable>(
+    mut w: ui.Scene<Msg>,
+    draw: |EmptyApp, mut ui.View<Msg>| -> () from { draw },
+) -> ui.engine.FrameBuffers {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let app = EmptyApp {}
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, draw)
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    fb
+}
+
+priv fn run_text(bytes: [u8], r: ui.engine.TextRun) -> str {
+    let off = r.byte_off.to_u64()
+    let len = r.byte_len.to_u64()
+    std.text.from_utf8_lossy(bytes[off .. off + len])
+}
+
+test "View.paint_text rejects outside group, after child, and invalid inputs" {
+    let v = ui.View.new<u64>(16u64, 200.0, 100.0)
+    let good = ui.PaintText { at: ui.Rect.new(4.0, 2.0, 80.0, 18.0), color: white(), font: mono14() }
+    assert !v.paint_text("root", good)
+
+    v.stack("g", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 100.0 } }, |mut v| {
+        let nan: f32 = 0.0 / 0.0
+        assert !v.paint_text("nan_x", ui.PaintText { at: ui.Rect.new(nan, 0.0, 10.0, 10.0), ..good })
+        assert !v.paint_text("neg_w", ui.PaintText { at: ui.Rect.new(0.0, 0.0, -1.0, 10.0), ..good })
+        assert !v.paint_text("bad_a", ui.PaintText { color: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.5 }, ..good })
+        assert !v.paint_text("neg_pt", ui.PaintText { font: ui.Font { size_pt: -2.0, ..mono14() }, ..good })
+        assert !v.paint_text("nan_sc", ui.PaintText { font: ui.Font { scale: nan, ..mono14() }, ..good })
+        assert !v.paint_text("nan_sh", ui.PaintText { shift_x: nan, ..good })
+        assert !v.paint_text("neg_fade", ui.PaintText { fade_y: -0.5, ..good })
+        assert v.decl.paint_texts.len() == 0u64
+
+        // Empty, zero-alpha, zero-size, and zero-font-size are accepted without pushing a run.
+        let gen0 = v.edit_gen
+        assert v.paint_text("", good)
+        assert v.paint_text("clear", ui.PaintText { color: ui.Color.clear(), ..good })
+        assert v.paint_text("zw", ui.PaintText { at: ui.Rect.new(0.0, 0.0, 0.0, 10.0), ..good })
+        assert v.paint_text("zpt", ui.PaintText { font: ui.Font { scale: 0.0, size_pt: 0.0 }, ..good })
+        assert v.decl.paint_texts.len() == 0u64
+        assert v.edit_gen == gen0 + 4u64
+
+        // Valid mark succeeds before children, then fails once a child is emitted.
+        assert v.paint_text("ok", good)
+        assert v.decl.paint_texts.len() == 1u64
+        let st = v.style(ui.Style { font: mono14() })
+        v.text("child", "hi", st)
+        assert !v.paint_text("late", good)
+        assert v.decl.paint_texts.len() == 1u64
+    })
+}
+
+test "View.paint_text encodes TextRun fields, polarity, shift, pin, and draw order" {
+    let w = ui.Scene.new<u64>(160.0, 40.0)
+    w.reserve_paint_text(16u64)
+    assert w.sidecars.paint_texts == 16u64
+
+    let fb = step_encode(mut w, |_s, mut v| {
+        let dark_bg = v.style(ui.Style { bg: .Some(black()), clip_children: true })
+        v.stack("row", ui.Box { style: dark_bg, w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 40.0 } }, |mut v| {
+            assert v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 80.0, 20.0), fill: ui.Color.srgb(40u8, 40u8, 80u8, 1.0) })
+            assert v.paint_text("alpha", ui.PaintText {
+                at: ui.Rect.new(8.0, 4.0, 60.0, 18.0)
+                color: white()
+                font: ui.Font.aligned(14.0, ui.FACE_MONO, ui.TextAlign.Center)
+                trim_cap: true
+                shift_x: 1.5
+                shift_y: -9.0
+                fade_y: 2.0
+            })
+            assert v.paint_text("end", ui.PaintText {
+                at: ui.Rect.new(-4.0, 0.0, 24.0, 16.0)
+                color: ui.Color.srgb(10u8, 10u8, 10u8, 1.0)
+                font: ui.Font.body()
+                pin_x: .End
+                pin_y: .Center
+            })
+            let st = v.style(ui.Style { font: mono14() })
+            v.text("kid", "after", st)
+        })
+    })
+
+    // Only 2 retained nodes (row + kid), despite 2 paint_text marks.
+    assert w.slab.v.decl.len() == 2u64
+    assert fb.runs.len() == 3u64
+    let bytes = w.slab.v.decl.bytes.view_of()
+    let r0 = fb.runs[0u64]
+    let r1 = fb.runs[1u64]
+    let r2 = fb.runs[2u64]
+    assert run_text(bytes, r0) == "alpha"
+    assert run_text(bytes, r1) == "end"
+    assert run_text(bytes, r2) == "after"
+
+    let rect0 = std.simd.f32x4.to_array(r0.rect)
+    assert rect0[0u64] == 8.0 && rect0[1u64] == 4.0 && rect0[2u64] == 60.0 && rect0[3u64] == 18.0
+    assert r0.face == ui.FACE_MONO
+    assert (r0.align & 3u8) == 1u8 // Center
+    assert (r0.align & ui.engine.RUN_TRIM_CAP) != 0u8
+    assert (r0.align & ui.engine.RUN_ON_DARK) != 0u8
+    let sh0 = std.simd.f32x2.to_array(r0.shift)
+    assert sh0[0u64] == 1.5 && sh0[1u64] == -9.0
+    assert r0.fade_y == 2.0
+
+    // Pin.End on x in 160-pt box: 160 - 24 - 4 = 132; Pin.Center on y in 40-pt box: (40 - 16)/2 = 12.
+    let rect1 = std.simd.f32x4.to_array(r1.rect)
+    assert rect1[0u64] == 132.0 && rect1[1u64] == 12.0
+    assert r1.face == ui.FACE_REGULAR
+}
+
+test "View.paint_text handles 1000 dense runs with 1 retained node and memo replay shifts byte_off" {
+    let w = ui.Scene.new<u64>(400.0, 200.0)
+    let fb = step_encode(mut w, |_s, mut v| {
+        v.stack("grid", ui.Box { w: .Fixed { pt: 400.0 }, h: .Fixed { pt: 200.0 } }, |mut v| {
+            let f = mono14()
+            for i in 0u64..1000u64 {
+                let x = (i % 40u64).to_f32() * 8.0
+                let y = (i / 40u64).to_f32() * 8.0
+                let _ = v.paint_text("X", ui.PaintText { at: ui.Rect.new(x, y, 8.0, 8.0), color: white(), font: f })
+            }
+        })
+    })
+    assert w.slab.v.decl.len() == 1u64
+    assert w.slab.v.decl.styles.len() <= 2u64
+    assert fb.runs.len() == 1000u64
+
+    // Memo capture + replay shifts both node index and byte_off when prefix text grows.
+    let wm = ui.Scene.new<u64>(400.0, 200.0)
+    let _ = step_encode(mut wm, |_s, mut v| {
+        v.col("root", ui.Box { w: .Fixed { pt: 400.0 }, h: .Fixed { pt: 200.0 } }, |mut v| {
+            let st = v.style(ui.Style { font: mono14() })
+            v.text("pfx", "short", st)
+            if v.begin_memo("row", 1u64) is .Some(m) {
+                v.stack("inner", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 20.0 } }, |mut v| {
+                    let _ = v.paint_text("memo-hello", ui.PaintText {
+                        at: ui.Rect.new(2.0, 2.0, 100.0, 16.0)
+                        color: white()
+                        font: mono14()
+                    })
+                })
+                v.end_memo(move m)
+            }
+        })
+    })
+    wm.invalidate()
+    let fbm = step_encode(mut wm, |_s, mut v| {
+        v.col("root", ui.Box { w: .Fixed { pt: 400.0 }, h: .Fixed { pt: 200.0 } }, |mut v| {
+            let st = v.style(ui.Style { font: mono14() })
+            v.text("pfx", "much-longer-prefix-shifting-bytes", st)
+            v.text("extra", "extra-node-shifting-index", st)
+            if v.begin_memo("row", 1u64) is .Some(m) {
+                v.end_memo(move m)
+                assert false // must hit memo cache
+            }
+        })
+    })
+    assert fbm.runs.len() == 3u64
+    assert run_text(wm.slab.v.decl.bytes.view_of(), fbm.runs[2u64]) == "memo-hello"
+
+    // Light backdrop resolves RUN_ON_LIGHT; off-clip mark is culled; trim resets paint_texts cap.
+    let wl = ui.Scene.new<u64>(200.0, 100.0)
+    let fbl = step_encode(mut wl, |_s, mut v| {
+        let light_bg = v.style(ui.Style { bg: .Some(white()), clip_children: true })
+        v.stack("box", ui.Box { style: light_bg, w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 20.0 } }, |mut v| {
+            let _ = v.paint_text("dark", ui.PaintText { at: ui.Rect.new(2.0, 2.0, 40.0, 16.0), color: black(), font: mono14() })
+            let _ = v.paint_text("far", ui.PaintText { at: ui.Rect.new(500.0, 2.0, 40.0, 16.0), color: black(), font: mono14() })
+        })
+    })
+    assert fbl.runs.len() == 1u64
+    assert (fbl.runs[0u64].align & ui.engine.RUN_ON_LIGHT) != 0u8
+    assert run_text(wl.slab.v.decl.bytes.view_of(), fbl.runs[0u64]) == "dark"
+    wl.invalidate()
+    let _ = step_encode(mut wl, |_s, mut v| {
+        v.stack("box", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 20.0 } }, |mut _v| {})
+    })
+    wl.trim()
+    assert wl.sidecars.paint_texts == 0u64
+}

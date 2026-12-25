@@ -1,0 +1,8 @@
+/// @derive(http.Api) must refuse a string literal for route kind: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service KindStrApi {
+    @http.get(path: "/s", kind: "Reply")
+    fn show() -> str
+}

@@ -1,0 +1,2547 @@
+/// Unit tests for `session.blood`: key encoding, mouse forwarding vs Shift bypass, alt-scroll,
+/// selection + copy, find bar navigation/case sensitivity, safe paste confirmation, prompt jump,
+/// DEC 2026 sync-output timeout release, 60 s idle blink stop, debounced + in-band resize, and
+/// safe vs unsafe link hover/open.
+namespace ui.terminal
+
+priv fn set_feed_str(mut s: PaneState, text: str, now_ns: u64, mut actions: Vec<PaneAction>) {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    s.feed(bytes.view_of(), now_ns, mut actions)
+}
+
+priv fn set_collect_sent(actions: Vec<PaneAction>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for act in actions {
+        if act is PaneAction.SendBytes(b) {
+            out.push_bytes(b.view_of())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn set_key(key: vt.Key, text: str, mods: vt.KeyMods) -> PaneInput {
+    PaneInput.Key(vt.KeyEvent {
+        key,
+        mods,
+        action: vt.KeyAction.Press,
+        text: text.clone(),
+        shifted_key: .None,
+        base_layout_key: .None,
+    })
+}
+
+priv fn set_key_action(key: vt.Key, text: str, mods: vt.KeyMods, action: vt.KeyAction) -> PaneInput {
+    PaneInput.Key(vt.KeyEvent {
+        key,
+        mods,
+        action,
+        text: text.clone(),
+        shifted_key: .None,
+        base_layout_key: .None,
+    })
+}
+
+test "PaneState.handle_input encodes typed keys and Enter" {
+    let s: PaneState = PaneState.new(24u64, 80u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(set_key(.Char(104u32), "h", none), 10u64, mut actions)
+    s.handle_input(set_key(.Char(105u32), "i", none), 20u64, mut actions)
+    s.handle_input(set_key(.Enter, "", none), 30u64, mut actions)
+    assert set_collect_sent(actions) == "hi\r"
+}
+
+test "PaneState.feed drains emulator replies and notifications" {
+    let s: PaneState = PaneState.new(24u64, 80u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    // BEL, OSC 2 title, OSC 7 cwd, and CPR DSR (\x1b[6n -> \x1b[1;1R).
+    set_feed_str(mut s, "\x07\x1b]2;myterm\x07\x1b]7;file://host/tmp/work\x07\x1b[6n", 100u64, mut actions)
+    let saw_bell: bool = false
+    let saw_title: bool = false
+    let saw_cwd: bool = false
+    let saw_reply: bool = false
+    for act in move actions {
+        match move act {
+            .Bell => { saw_bell = true }
+            .TitleChanged(t) => { saw_title = t == "myterm" }
+            .CwdChanged(c) => { saw_cwd = c == "file://host/tmp/work" }
+            .SendBytes(b) => {
+                let txt: str = b.to_str() ?? ""
+                if txt == "\x1b[1;1R" { saw_reply = true }
+            }
+            _ => {}
+        }
+    }
+    assert saw_bell && saw_title && saw_cwd && saw_reply
+}
+
+test "PaneState mouse tracking forwards presses and Shift bypasses for local selection" {
+    let s: PaneState = PaneState.new(24u64, 80u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "hello world\x1b[?1000;1006h", 10u64, mut actions)
+    actions.clear()
+
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none }, 20u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[<0;1;1M"
+    assert s.selection is .None
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, mods: none }, 25u64, mut actions)
+
+    actions.clear()
+    let shift: vt.KeyMods = vt.KeyMods { shift: true, ..none }
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: shift }, 30u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, mods: shift }, 40u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, mods: shift }, 50u64, mut actions)
+    assert set_collect_sent(actions) == ""
+    assert s.selection is .Some(_)
+
+    s.handle_input(PaneInput.Copy, 60u64, mut actions)
+    let copied: str = ""
+    for act in move actions {
+        if act is PaneAction.CopyText(txt) { copied = txt }
+    }
+    assert copied == "hello"
+}
+
+test "PaneState alt screen scroll emits one arrow per line respecting app_cursor and 60-arrow cap" {
+    let s: PaneState = PaneState.new(24u64, 80u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?1049h\x1b[?1007h", 10u64, mut actions)
+    actions.clear()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.Scroll { delta_lines: 1i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 20u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[A"
+    actions.clear()
+    s.handle_input(PaneInput.Scroll { delta_lines: 3i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 25u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[A\x1b[A\x1b[A"
+    actions.clear()
+    s.handle_input(PaneInput.Scroll { delta_lines: -1i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 30u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[B"
+    actions.clear()
+    set_feed_str(mut s, "\x1b[?1h", 35u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Scroll { delta_lines: 2i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 40u64, mut actions)
+    assert set_collect_sent(actions) == "\x1bOA\x1bOA"
+    actions.clear()
+    s.handle_input(PaneInput.Scroll { delta_lines: -2i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 45u64, mut actions)
+    assert set_collect_sent(actions) == "\x1bOB\x1bOB"
+    actions.clear()
+    s.handle_input(PaneInput.Scroll { delta_lines: 200i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 50u64, mut actions)
+    assert set_collect_sent(actions).len() == 180u64
+}
+
+test "PaneState find bar supports next prev wrap and case sensitivity" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "Alpha beta\r\nalpha ALPHA\r\n", 10u64, mut actions)
+    s.handle_input(PaneInput.OpenFind, 20u64, mut actions)
+    s.set_find_query("alpha")
+    let count_icase: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert count_icase == 3u64
+
+    s.find_next(1i64)
+    let a1: u64 = match s.overlay { .Find(fb) => fb.active, _ => 99u64 }
+    assert a1 == 1u64
+    s.find_next(-1i64)
+    s.find_next(-1i64)
+    let a_wrap: u64 = match s.overlay { .Find(fb) => fb.active, _ => 99u64 }
+    assert a_wrap == 2u64
+
+    s.toggle_find_case()
+    let count_cs: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert count_cs == 1u64
+}
+
+test "PaneState safe paste prompts on newline control and bracket end and honors confirm cancel" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?2004h", 10u64, mut actions)
+    actions.clear()
+
+    // Empty paste requests clipboard.
+    s.handle_input(PaneInput.Paste(""), 15u64, mut actions)
+    assert actions.len() == 1u64 && (actions[0u64] is PaneAction.RequestPaste)
+    actions.clear()
+
+    // Safe single-line paste sends immediately with brackets.
+    s.handle_input(PaneInput.Paste("echo ok"), 20u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions) == "\x1b[200~echo ok\x1b[201~"
+    actions.clear()
+
+    // Multiline paste opens SafePaste overlay.
+    s.handle_input(PaneInput.Paste("line1\nline2"), 30u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_)
+    let lc: u64 = match s.overlay { .SafePaste(p) => p.line_count, _ => 0u64 }
+    assert lc == 2u64 && actions.len() == 0u64
+    s.cancel_overlay()
+    assert s.overlay is Overlay.None && actions.len() == 0u64
+
+    // Bracket-end + control triggers flags and confirm sends sanitized bracketed paste.
+    s.handle_input(PaneInput.Paste("x\x1b[201~y"), 40u64, mut actions)
+    let flags_ok: bool = match s.overlay {
+        .SafePaste(p) => p.has_control && p.has_bracket_end,
+        _ => false,
+    }
+    assert flags_ok
+    s.confirm_paste(mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions).len() > 0u64
+}
+
+test "PaneState prompt jump navigates OSC 133 marks" {
+    let s: PaneState = PaneState.new(4u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b]133;A\x07p0\r\n1\r\n2\r\n\x1b]133;A\x07p1\r\n4\r\n5\r\n\x1b]133;A\x07p2\r\n7\r\n", 10u64, mut actions)
+    assert s.term.viewport_offset() == 0u64
+    let top_before: u64 = s.term.scrollback_len() - s.term.viewport_offset()
+    s.handle_input(PaneInput.JumpPrompt(-1i64), 20u64, mut actions)
+    let top_mid: u64 = s.term.scrollback_len() - s.term.viewport_offset()
+    assert top_mid < top_before
+    s.handle_input(PaneInput.JumpPrompt(1i64), 30u64, mut actions)
+    let top_next: u64 = s.term.scrollback_len() - s.term.viewport_offset()
+    assert top_next > top_mid
+}
+
+test "PaneState DEC 2026 holds snapshot and releases after 1 second safety timeout" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "before", 100u64, mut actions)
+    assert s.snap.rows[0u64].runs.len() == 1u64
+    assert s.snap.rows[0u64].runs[0u64].text == "before"
+
+    // Begin synchronized update and write new text.
+    set_feed_str(mut s, "\x1b[?2026h\r\x1b[Kafter", 200u64, mut actions)
+    // Snapshot remains frozen at "before" while under 1 s.
+    assert s.snap.rows[0u64].runs[0u64].text == "before"
+    s.tick(500_000_000u64, mut actions)
+    assert s.snap.rows[0u64].runs[0u64].text == "before"
+
+    // Past 1 s timeout, tick releases snapshot.
+    s.tick(1_500_000_200u64, mut actions)
+    assert s.snap.rows[0u64].runs[0u64].text == "after"
+}
+
+test "PaneState cursor blinks at 530 ms and stops solid after 60 s idle" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    assert s.cursor_blink_on
+    s.tick(530_000_000u64, mut actions)
+    assert !s.cursor_blink_on
+    s.tick(1_060_000_000u64, mut actions)
+    assert s.cursor_blink_on
+    // After 60 s idle, even at an odd 530 ms multiple, cursor stays solid on.
+    s.tick(60_530_000_000u64, mut actions)
+    assert s.cursor_blink_on
+}
+
+test "PaneState debounces resize and emits ResizePty plus in-band resize report" {
+    let s: PaneState = PaneState.new(24u64, 80u64, .Dark)
+    s.set_metrics(CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }, 13.0)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?2048h", 10u64, mut actions)
+    actions.clear()
+
+    s.handle_input(PaneInput.Resize { width_pt: 500.0, height_pt: 200.0 }, 1_000u64, mut actions)
+    s.tick(10_000_000u64, mut actions)
+    assert actions.len() == 0u64 && s.term.cols() == 80u64
+
+    // Supersede before debounce fires.
+    s.handle_input(PaneInput.Resize { width_pt: 600.0, height_pt: 300.0 }, 20_000_000u64, mut actions)
+    s.tick(80_000_000u64, mut actions)
+    assert s.term.cols() == 60u64 && s.term.rows() == 15u64
+    let saw_resize: bool = false
+    let saw_inband: bool = false
+    for act in move actions {
+        match move act {
+            .ResizePty { size, pixels: _ } => { saw_resize = size.cols == 60u64 && size.rows == 15u64 }
+            .SendBytes(b) => {
+                let txt: str = b.to_str() ?? ""
+                if txt == "\x1b[48;15;60;300;600t" { saw_inband = true }
+            }
+            _ => {}
+        }
+    }
+    assert saw_resize && saw_inband
+}
+
+test "PaneState hovers and opens safe links and rejects unsafe URI schemes" {
+    let s: PaneState = PaneState.new(10u64, 80u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b]8;;https://opencode.ai\x1b\\ok\x1b]8;;\x1b\\ \x1b]8;;javascript:alert(1)\x1b\\bad\x1b]8;;\x1b\\", 10u64, mut actions)
+    actions.clear()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let cmd: vt.KeyMods = vt.KeyMods { super_key: true, ..none }
+
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, mods: none }, 20u64, mut actions)
+    assert s.hover is .Some(_)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, clicks: .Single, mods: cmd }, 30u64, mut actions)
+    assert actions.len() == 1u64
+    assert actions[0u64] is PaneAction.OpenLink(LinkTarget.Url("https://opencode.ai"))
+
+    actions.clear()
+    s.handle_input(PaneInput.PointerMove { col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, mods: none }, 40u64, mut actions)
+    assert s.hover is .None
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, clicks: .Single, mods: cmd }, 50u64, mut actions)
+    assert actions.len() == 0u64
+}
+
+test "PaneState routes interactive typing inside Find and Enter inside SafePaste" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "foo bar foo", 10u64, mut actions)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.OpenFind, 20u64, mut actions)
+    s.handle_input(set_key(.Char(102u32), "f", none), 21u64, mut actions)
+    s.handle_input(set_key(.Char(111u32), "o", none), 22u64, mut actions)
+    s.handle_input(set_key(.Char(120u32), "x", none), 23u64, mut actions)
+    s.handle_input(set_key(.Backspace, "", none), 24u64, mut actions)
+    s.handle_input(set_key(.Char(111u32), "o", none), 25u64, mut actions)
+    let matched: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert matched == 2u64 && actions.len() == 0u64
+    s.handle_input(set_key(.Enter, "", none), 26u64, mut actions)
+    let active: u64 = match s.overlay { .Find(fb) => fb.active, _ => 99u64 }
+    assert active == 1u64
+    s.handle_input(set_key(.Escape, "", none), 27u64, mut actions)
+    assert s.overlay is Overlay.None
+
+    s.handle_input(PaneInput.Paste("one
+two"), 30u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_)
+    s.mark_presented()
+    s.handle_input(set_key(.Enter, "", none), 31u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions) == "onetwo"
+}
+priv fn set_dispatch_host(
+    mut s: PaneState,
+    ev: ui.engine.HostEvent,
+    ctx: InputContext,
+    mut tracker: InputTracker,
+    mut actions: Vec<PaneAction>,
+) {
+    if translate_host_event(ev, s.metrics, s.term.size(), 0.0, 0.0, ctx, "", mut tracker) is .Some(inp) {
+        s.handle_input(inp, ev.t_ns, mut actions)
+    }
+}
+
+test "HostEvent sequence avoids double-typing, distinguishes Ctrl+J, and drops unbound Cmd unless Kitty" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let tracker: InputTracker = InputTracker.new()
+    let mac_ctx: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .MacOs }
+
+    // Paired EV_KEY('a') + EV_TEXT('a') emits 'a' exactly once.
+    set_dispatch_host(mut s, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 97i32, b: 0i32, t_ns: 1u64 }, mac_ctx, mut tracker, mut actions)
+    set_dispatch_host(mut s, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: 97i32, t_ns: 2u64 }, mac_ctx, mut tracker, mut actions)
+    assert set_collect_sent(actions) == "a"
+    actions.clear()
+
+    // Standalone EV_TEXT('é') sends UTF-8 'é'.
+    set_dispatch_host(mut s, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: 0xE9i32, t_ns: 3u64 }, mac_ctx, mut tracker, mut actions)
+    assert set_collect_sent(actions) == "é"
+    actions.clear()
+
+    // Ctrl+C -> 0x03, Ctrl+J (code 10) -> 0x0A, Enter -> 0x0D (macOS Ctrl is bit 8).
+    set_dispatch_host(mut s, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 8u32, a: 99i32, b: 0i32, t_ns: 4u64 }, mac_ctx, mut tracker, mut actions)
+    set_dispatch_host(mut s, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 8u32, a: 10i32, b: 0i32, t_ns: 5u64 }, mac_ctx, mut tracker, mut actions)
+    set_dispatch_host(mut s, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_ENTER, b: 0i32, t_ns: 6u64 }, mac_ctx, mut tracker, mut actions)
+    let got_ctrl: str = set_collect_sent(actions)
+    assert got_ctrl.len() == 3u64 && got_ctrl.byte(0u64) == 3u8 && got_ctrl.byte(1u64) == 10u8 && got_ctrl.byte(2u64) == 13u8
+    actions.clear()
+
+    // Unbound Cmd+K is dropped when Kitty keyboard protocol is off.
+    set_dispatch_host(mut s, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 107i32, b: 0i32, t_ns: 7u64 }, mac_ctx, mut tracker, mut actions)
+    assert set_collect_sent(actions) == ""
+
+    // With Kitty keyboard protocol enabled (CSI > 1 u), Cmd+K is forwarded.
+    set_feed_str(mut s, "\x1b[>1u", 8u64, mut actions)
+    actions.clear()
+    set_dispatch_host(mut s, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 107i32, b: 0i32, t_ns: 9u64 }, mac_ctx, mut tracker, mut actions)
+    assert set_collect_sent(actions).len() > 0u64
+    actions.clear()
+
+    // Paired EV_KEY('a') + EV_TEXT('a') inside FindBar appends 'a' once.
+    s.handle_input(PaneInput.OpenFind, 10u64, mut actions)
+    let find_ctx: InputContext = InputContext { overlay_open: true, has_selection: false, platform: .MacOs }
+    set_dispatch_host(mut s, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 97i32, b: 0i32, t_ns: 11u64 }, find_ctx, mut tracker, mut actions)
+    set_dispatch_host(mut s, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: 97i32, t_ns: 12u64 }, find_ctx, mut tracker, mut actions)
+    let q: str = match s.overlay { .Find(fb) => fb.query.clone(), _ => "" }
+    assert q == "a"
+}
+
+test "Find bar Ctrl+A on Linux/Windows and Cmd+A on macOS select and replace the query" {
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let tracker: InputTracker = InputTracker.new()
+    let none: vt.KeyMods = vt.KeyMods.none()
+
+    // Linux/Windows: physical Ctrl arrives as HostEvent.mods bit 0 (MOD_CMD -> mods.ctrl).
+    let lin: PaneState = PaneState.with_platform(10u64, 40u64, .Dark, .Other)
+    let lin_ctx: InputContext = InputContext { overlay_open: true, has_selection: false, platform: .Other }
+    set_feed_str(mut lin, "caféabc Z beta", 1u64, mut actions)
+    lin.handle_input(PaneInput.OpenFind, 2u64, mut actions)
+    lin.set_find_query("caféabc")
+    // Super+A (bit 3) and Ctrl+Shift+A (bits 0|1) do not select all on Other.
+    set_dispatch_host(mut lin, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 8u32, a: 97i32, b: 0i32, t_ns: 3u64 }, lin_ctx, mut tracker, mut actions)
+    set_dispatch_host(mut lin, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 3u32, a: 97i32, b: 0i32, t_ns: 4u64 }, lin_ctx, mut tracker, mut actions)
+    set_dispatch_host(mut lin, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: 120i32, t_ns: 5u64 }, lin_ctx, mut tracker, mut actions)
+    assert match lin.overlay { .Find(fb) => fb.query == "caféabcx", _ => false }
+    // Ctrl+A (bit 0) selects all; next typed char replaces, and following char appends.
+    set_dispatch_host(mut lin, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 97i32, b: 0i32, t_ns: 6u64 }, lin_ctx, mut tracker, mut actions)
+    set_dispatch_host(mut lin, ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, mods: 1u32, a: 97i32, b: 0i32, t_ns: 7u64 }, lin_ctx, mut tracker, mut actions)
+    set_dispatch_host(mut lin, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 2u32, a: 0i32, b: 90i32, t_ns: 8u64 }, lin_ctx, mut tracker, mut actions)
+    assert match lin.overlay { .Find(fb) => fb.query == "Z" && fb.matches.len() == 1u64, _ => false }
+    set_dispatch_host(mut lin, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: 33i32, t_ns: 9u64 }, lin_ctx, mut tracker, mut actions)
+    assert match lin.overlay { .Find(fb) => fb.query == "Z!", _ => false }
+
+    // Ctrl+A survives debounced terminal output refresh; Paste("") keeps selection pending and Paste(text) replaces.
+    let ctrl: vt.KeyMods = vt.KeyMods { ctrl: true, ..none }
+    lin.dirty = false
+    lin.handle_input(set_key(.Char(97u32), "", ctrl), 10u64, mut actions)
+    assert lin.find_all_selected() && lin.dirty
+    lin.dirty = false
+    lin.handle_input(set_key(.Char(97u32), "", ctrl), 10u64, mut actions)
+    assert !lin.dirty
+    set_feed_str(mut lin, " Z!", 11u64, mut actions)
+    assert lin.find_dirty
+    let _ = lin.tick(60_000_000u64, mut actions)
+    assert !lin.find_dirty
+    assert match lin.overlay { .Find(fb) => fb.matches.len() == 1u64 && fb.all_selected, _ => false }
+    actions.clear()
+    lin.handle_input(PaneInput.Paste(""), 60_000_001u64, mut actions)
+    assert actions.len() == 1u64 && (actions[0u64] is PaneAction.RequestPaste)
+    assert lin.find_all_selected()
+    lin.handle_input(PaneInput.Paste("beta"), 60_000_002u64, mut actions)
+    assert match lin.overlay { .Find(fb) => fb.query == "beta" && !fb.all_selected, _ => false }
+
+    // Ctrl+A + Backspace clears all; Ctrl+A + Delete clears all; Ctrl+A + Commit replaces.
+    lin.handle_input(set_key(.Char(97u32), "", ctrl), 14u64, mut actions)
+    lin.handle_input(set_key(.Backspace, "", none), 15u64, mut actions)
+    assert match lin.overlay { .Find(fb) => fb.query == "", _ => false }
+    lin.set_find_query("hello")
+    lin.handle_input(set_key(.Char(65u32), "", ctrl), 16u64, mut actions)
+    lin.handle_input(set_key(.Delete, "", none), 17u64, mut actions)
+    assert match lin.overlay { .Find(fb) => fb.query == "", _ => false }
+    lin.set_find_query("old")
+    lin.handle_input(set_key(.Char(97u32), "", ctrl), 18u64, mut actions)
+    lin.handle_input(PaneInput.Commit { text: "café", composed: true, repeat: false }, 19u64, mut actions)
+    assert match lin.overlay { .Find(fb) => fb.query == "café", _ => false }
+
+    // Navigation key clears the selection without deleting the query.
+    lin.handle_input(set_key(.Char(97u32), "", ctrl), 20u64, mut actions)
+    lin.handle_input(set_key(.Right, "", none), 21u64, mut actions)
+    lin.handle_input(set_key(.Char(33u32), "!", none), 22u64, mut actions)
+    assert match lin.overlay { .Find(fb) => fb.query == "café!", _ => false }
+
+    // Closing overlay clears selection state so reopen starts unselected; no bytes leaked to PTY.
+    lin.handle_input(set_key(.Char(97u32), "", ctrl), 23u64, mut actions)
+    lin.handle_input(set_key(.Escape, "", none), 24u64, mut actions)
+    assert !lin.find_all_selected()
+    assert set_collect_sent(actions) == ""
+
+    // macOS: Cmd+A (bit 0 -> mods.super_key) selects all without Kitty; Ctrl+A (bit 3) does not.
+    let mac: PaneState = PaneState.with_platform(10u64, 40u64, .Dark, .MacOs)
+    let mac_ctx: InputContext = InputContext { overlay_open: true, has_selection: false, platform: .MacOs }
+    let mac_tracker: InputTracker = InputTracker.new()
+    mac.handle_input(PaneInput.OpenFind, 30u64, mut actions)
+    mac.set_find_query("abc")
+    set_dispatch_host(mut mac, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 8u32, a: 97i32, b: 0i32, t_ns: 31u64 }, mac_ctx, mut mac_tracker, mut actions)
+    set_dispatch_host(mut mac, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: 100i32, t_ns: 32u64 }, mac_ctx, mut mac_tracker, mut actions)
+    assert match mac.overlay { .Find(fb) => fb.query == "abcd", _ => false }
+    set_dispatch_host(mut mac, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 97i32, b: 0i32, t_ns: 33u64 }, mac_ctx, mut mac_tracker, mut actions)
+    set_dispatch_host(mut mac, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 2u32, a: 0i32, b: 90i32, t_ns: 34u64 }, mac_ctx, mut mac_tracker, mut actions)
+    assert match mac.overlay { .Find(fb) => fb.query == "Z", _ => false }
+    assert set_collect_sent(actions) == ""
+}
+
+test "Find bar select-all updates dirty, supports Copy, clears on blur/pointer, and ignores modified chords" {
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let cmd: vt.KeyMods = vt.KeyMods { super_key: true, ..none }
+    let ctrl: vt.KeyMods = vt.KeyMods { ctrl: true, ..none }
+    let alt: vt.KeyMods = vt.KeyMods { alt: true, ..none }
+    let shift: vt.KeyMods = vt.KeyMods { shift: true, ..none }
+
+    let s: PaneState = PaneState.with_platform(10u64, 40u64, .Dark, .MacOs)
+    s.focused = true
+    set_feed_str(mut s, "alpha beta alpha", 1u64, mut actions)
+    s.handle_input(PaneInput.OpenFind, 2u64, mut actions)
+
+    // Empty query Cmd+A stays unselected and does not mark dirty.
+    s.dirty = false
+    s.handle_input(set_key(.Char(97u32), "", cmd), 3u64, mut actions)
+    assert !s.find_all_selected() && !s.dirty
+
+    // Non-empty query Cmd+A selects all and marks dirty; Copy copies the find query.
+    s.set_find_query("alpha")
+    s.dirty = false
+    s.handle_input(set_key(.Char(97u32), "", cmd), 4u64, mut actions)
+    assert s.find_all_selected() && s.dirty
+    actions.clear()
+    s.handle_input(PaneInput.Copy, 5u64, mut actions)
+    assert actions.len() == 1u64
+    assert match actions[0u64] { .CopyText(t) => t == "alpha", _ => false }
+
+    // Modified navigation/edit/dismiss chords are ignored while Find is open.
+    s.dirty = false
+    let blocked_mods: [vt.KeyMods; 3] = [cmd, ctrl, alt]
+    let blocked_keys: [vt.Key; 8] = [.Escape, .Enter, .Backspace, .Delete, .Left, .Right, .Home, .End]
+    let mi: u64 = 0u64
+    while mi < blocked_mods.len() {
+        let ki: u64 = 0u64
+        while ki < blocked_keys.len() {
+            s.handle_input(set_key(blocked_keys[ki], "", blocked_mods[mi]), 6u64 + mi * 10u64 + ki, mut actions)
+            ki += 1u64
+        }
+        mi += 1u64
+    }
+    assert match s.overlay { .Find(fb) => fb.query == "alpha" && fb.active == 0u64 && fb.all_selected, _ => false }
+    assert !s.dirty
+
+    // Shift+Enter still navigates backward to the previous match.
+    s.handle_input(set_key(.Enter, "", shift), 40u64, mut actions)
+    assert match s.overlay { .Find(fb) => fb.active == 1u64 && fb.all_selected, _ => false }
+
+    // Focus loss clears selection and marks dirty.
+    s.dirty = false
+    s.handle_input(PaneInput.Focus(false), 41u64, mut actions)
+    assert !s.find_all_selected() && s.dirty
+
+    // Even when already unfocused, Focus(false) clears a newly set selection.
+    s.handle_input(set_key(.Char(97u32), "", cmd), 42u64, mut actions)
+    assert s.find_all_selected()
+    s.dirty = false
+    s.handle_input(PaneInput.Focus(false), 43u64, mut actions)
+    assert !s.find_all_selected() && s.dirty
+
+    // PointerDown clears selection and marks dirty.
+    s.handle_input(set_key(.Char(97u32), "", cmd), 44u64, mut actions)
+    assert s.find_all_selected()
+    s.dirty = false
+    s.handle_input(PaneInput.PointerDown {
+        button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none,
+    }, 45u64, mut actions)
+    assert !s.find_all_selected() && s.dirty
+
+    // Plain arrow key clears selection and marks dirty; Copy does not copy unselected query.
+    s.handle_input(set_key(.Char(97u32), "", cmd), 46u64, mut actions)
+    s.dirty = false
+    s.handle_input(set_key(.Left, "", none), 47u64, mut actions)
+    assert !s.find_all_selected() && s.dirty
+    actions.clear()
+    s.handle_input(PaneInput.Copy, 48u64, mut actions)
+    assert actions.is_empty()
+}
+
+test "Scroll clamps i64.MIN and i64.MAX without overflowing" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?1000;1006h", 1u64, mut actions)
+    actions.clear()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.Scroll { delta_lines: std.i64.MIN, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 2u64, mut actions)
+    assert set_collect_sent(actions).len() > 0u64
+    actions.clear()
+    s.handle_input(PaneInput.Scroll { delta_lines: std.i64.MAX, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 3u64, mut actions)
+    assert set_collect_sent(actions).len() > 0u64
+}
+
+test "Forwarded mouse drag preserves held button, coalesces cell moves, and reports SGR pixel coords" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    s.set_metrics(CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 4.0, pad_y: 6.0, scale_factor: 2.0 }, 13.0)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?1002;1006h", 1u64, mut actions)
+    actions.clear()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let shift: vt.KeyMods = vt.KeyMods { shift: true, ..none }
+
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 15.0, y_pt: 30.0, clicks: .Single, mods: none }, 2u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[<0;2;2M"
+    actions.clear()
+    // Duplicate move within same cell is coalesced in non-pixel mode.
+    s.handle_input(PaneInput.PointerMove { col: 1u64, row: 1u64, x_pt: 18.0, y_pt: 32.0, mods: none }, 3u64, mut actions)
+    assert set_collect_sent(actions) == ""
+    // Moving to a new cell while holding Shift still forwards with the held Left button (32 + 4 = 36).
+    s.handle_input(PaneInput.PointerMove { col: 2u64, row: 1u64, x_pt: 25.0, y_pt: 30.0, mods: shift }, 4u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[<36;3;2M"
+    actions.clear()
+    // Release still forwards even if Shift is held.
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 2u64, row: 1u64, x_pt: 25.0, y_pt: 30.0, mods: shift }, 5u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[<4;3;2m"
+    assert s.drag is DragState.None
+    actions.clear()
+
+    // SGR pixel mode (?1016): (x_pt - pad_x) * scale = (15 - 4) * 2 = 22, (30 - 6) * 2 = 48.
+    set_feed_str(mut s, "\x1b[?1016h", 6u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 15.0, y_pt: 30.0, clicks: .Single, mods: none }, 7u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[<0;22;48M"
+    // Blur clears drag state.
+    s.handle_input(PaneInput.Focus(false), 8u64, mut actions)
+    assert s.drag is DragState.None
+}
+
+test "Local click jitter does not select and drag anchor cancels on screen change or eviction" {
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "hello world", 1u64, mut actions)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 0u64, x_pt: 10.0, y_pt: 0.0, clicks: .Single, mods: none }, 2u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 1u64, row: 0u64, x_pt: 11.0, y_pt: 1.0, mods: none }, 3u64, mut actions)
+    assert s.selection is .None
+    // Switching to alt screen cancels LocalSelecting drag.
+    set_feed_str(mut s, "\x1b[?1049h", 4u64, mut actions)
+    assert s.drag is DragState.None
+}
+
+test "DEC 2026 hold freezes snapshot across scroll, find_next, and link hit-testing; palette syncs on release" {
+    let s: PaneState = PaneState.new(4u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        set_feed_str(mut s, "hit line\r\n", i, mut actions)
+        i += 1u64
+    }
+    set_feed_str(mut s, "https://old.example", 10u64, mut actions)
+    s.set_find_query("hit")
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.Scroll { delta_lines: -100i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 11u64, mut actions)
+    let snap_gen_before: u64 = s.snap.generation
+    let orig_fg: vt.Rgb = s.snap_palette.get(.Foreground)
+
+    // Begin DEC 2026 hold and overwrite link + change OSC 10 foreground.
+    set_feed_str(mut s, "\x1b[?2026h\r\x1b[Khttps://new.example\x1b]10;#112233\x07", 20u64, mut actions)
+    // Link hit-testing reads frozen snapshot (old.example, not new.example).
+    s.handle_input(PaneInput.PointerMove { col: 2u64, row: 3u64, x_pt: 20.0, y_pt: 60.0, mods: none }, 21u64, mut actions)
+    assert s.hover is .Some(HoverLink { target: LinkTarget.Url("https://old.example"), .. })
+    // Scroll and find_next must not break the hold.
+    s.handle_input(PaneInput.Scroll { delta_lines: 2i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 22u64, mut actions)
+    s.find_next(1i64)
+    assert s.snap.generation == snap_gen_before
+    assert s.snap_palette.get(.Foreground) == orig_fg
+
+    // Releasing DEC 2026 refreshes snapshot and palette.
+    set_feed_str(mut s, "\x1b[?2026l", 30u64, mut actions)
+    assert s.snap_palette.get(.Foreground) == vt.Rgb.new(0x11u8, 0x22u8, 0x33u8)
+
+    // OSC 110 resets foreground back to theme default.
+    set_feed_str(mut s, "\x1b]110\x07", 40u64, mut actions)
+    assert s.snap_palette.get(.Foreground) == orig_fg
+}
+
+test "Link hit-testing is cluster-accurate after ZWJ emoji and wide CJK characters" {
+    let s: PaneState = PaneState.new(4u64, 60u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    // "界" (2 cols) + " " (1) + "👩‍💻" (2 cols) + " " (1) + "https://opencode.ai" (starts at col 6).
+    set_feed_str(mut s, "界 👩‍💻 https://opencode.ai", 1u64, mut actions)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.PointerMove { col: 6u64, row: 0u64, x_pt: 60.0, y_pt: 5.0, mods: none }, 2u64, mut actions)
+    assert s.hover is .Some(HoverLink { start_col: 6u64, target: LinkTarget.Url("https://opencode.ai"), .. })
+    s.handle_input(PaneInput.PointerMove { col: 5u64, row: 0u64, x_pt: 50.0, y_pt: 5.0, mods: none }, 3u64, mut actions)
+    assert s.hover is .None
+}
+
+test "Find bar coalesces re-search during feed and preserves active match by position" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "tok a\r\ntok b\r\n", 10u64, mut actions)
+    s.set_find_query("tok")
+    s.find_next(1i64)
+    // Feed a third match; find stays coalesced (dirty) until 50 ms tick.
+    set_feed_str(mut s, "tok c\r\n", 20u64, mut actions)
+    assert s.find_dirty
+    let before_tick: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert before_tick == 2u64
+    s.tick(60_000_000u64, mut actions)
+    assert !s.find_dirty
+    let ok: bool = match s.overlay {
+        .Find(fb) => fb.matches.len() == 3u64 && fb.active == 1u64 && fb.matches[1u64].abs_row == 1u64,
+        _ => false,
+    }
+    assert ok
+}
+
+test "SafePaste open dialog is never bypassed by a subsequent safe paste" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.handle_input(PaneInput.Paste("line1\nline2"), 10u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_)
+    assert actions.len() == 0u64
+    s.handle_input(PaneInput.Paste("safe"), 20u64, mut actions)
+    assert actions.len() == 0u64
+    let pending: str = match s.overlay { .SafePaste(p) => p.text.clone(), _ => "" }
+    assert pending == "safe"
+}
+
+test "default_option_as_alt enables Both on non-macOS and preserves None on macOS" {
+    assert default_option_as_alt(.MacOs) == vt.OptionAsAlt.None
+    assert default_option_as_alt(.Other) == vt.OptionAsAlt.Both
+
+    let lin: PaneState = PaneState.with_platform(10u64, 40u64, .Dark, .Other)
+    let mac: PaneState = PaneState.with_platform(10u64, 40u64, .Dark, .MacOs)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let tracker: InputTracker = InputTracker.new()
+    let lin_ctx: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .Other }
+    let mac_ctx: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .MacOs }
+
+    // Alt+b via EV_TEXT (ALT = bit 4) emits ESC b on Other and preserves plain character on MacOs.
+    set_dispatch_host(mut lin, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 4u32, a: 0i32, b: 98i32, t_ns: 1u64 }, lin_ctx, mut tracker, mut actions)
+    assert set_collect_sent(actions) == "\x1bb"
+    actions.clear()
+    set_dispatch_host(mut mac, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 4u32, a: 0i32, b: 98i32, t_ns: 2u64 }, mac_ctx, mut tracker, mut actions)
+    assert set_collect_sent(actions) == "b"
+}
+
+test "uncomposed single-scalar Commit routes through encode_key_into while composed and multi-scalar stay raw" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    // Legacy mode still emits exact UTF-8.
+    s.handle_input(PaneInput.Commit { text: "a", composed: false }, 1u64, mut actions)
+    s.handle_input(PaneInput.Commit { text: "A", composed: false }, 2u64, mut actions)
+    assert set_collect_sent(actions) == "aA"
+    actions.clear()
+
+    // Kitty report-all (flag 8): uncomposed single scalar uses CSI-u; composed and multi-scalar stay raw.
+    set_feed_str(mut s, "\x1b[>8u", 3u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Commit { text: "a", composed: false }, 4u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[97u"
+    actions.clear()
+    s.handle_input(PaneInput.Commit { text: "A", composed: false }, 5u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[97;2u"
+    actions.clear()
+    s.handle_input(PaneInput.Commit { text: "あ", composed: true }, 6u64, mut actions)
+    assert set_collect_sent(actions) == "あ"
+    actions.clear()
+    s.handle_input(PaneInput.Commit { text: "ab", composed: false }, 7u64, mut actions)
+    assert set_collect_sent(actions) == "ab"
+    actions.clear()
+
+    // Kitty report-all + report-text (flag 24).
+    set_feed_str(mut s, "\x1b[>24u", 8u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Commit { text: "a", composed: false }, 9u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[97;;97u"
+    actions.clear()
+
+    // Inside Find overlay both uncomposed and composed commits append once.
+    s.handle_input(PaneInput.OpenFind, 10u64, mut actions)
+    s.handle_input(PaneInput.Commit { text: "a", composed: false }, 11u64, mut actions)
+    s.handle_input(PaneInput.Commit { text: "b", composed: true }, 12u64, mut actions)
+    let q: str = match s.overlay { .Find(fb) => fb.query.clone(), _ => "" }
+    assert q == "ab" && actions.len() == 0u64
+}
+
+test "uncomposed repeated Commit uses Kitty key repeat while composed Commit stays raw" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[>10u", 1u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Commit { text: "j", composed: false, repeat: false }, 2u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[106u"
+    actions.clear()
+    s.handle_input(PaneInput.Commit { text: "j", composed: false, repeat: true }, 3u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[106;1:2u"
+    actions.clear()
+    s.handle_input(PaneInput.Commit { text: "あ", composed: true, repeat: true }, 4u64, mut actions)
+    assert set_collect_sent(actions) == "あ"
+    actions.clear()
+}
+
+priv fn set_step_sync_paste(mut s: PaneState, inp: PaneInput, clip: str, now_ns: u64, mut sent: std.bytes.Bytes) {
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.handle_input(inp, now_ns, mut actions)
+    for act in move actions {
+        match move act {
+            .SendBytes(b) => sent.push_bytes(b.view_of()),
+            .RequestPaste => {
+                if clip.len() > 0u64 {
+                    let follow: Vec<PaneAction> = Vec.new<PaneAction>()
+                    s.handle_input(PaneInput.Paste(clip.clone()), now_ns, mut follow)
+                    for fa in move follow {
+                        if fa is PaneAction.SendBytes(fb) {
+                            sent.push_bytes(fb.view_of())
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+test "synchronous RequestPaste dispatch orders pasted text before a subsequent Enter" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let sent: std.bytes.Bytes = std.bytes.Bytes.new()
+    set_step_sync_paste(mut s, PaneInput.Paste(""), "hello", 1u64, mut sent)
+    set_step_sync_paste(mut s, set_key(.Enter, "", none), "hello", 2u64, mut sent)
+    assert (sent.to_str() ?? "") == "hello\r"
+
+    sent.clear()
+    set_step_sync_paste(mut s, PaneInput.Paste("old\n2"), "", 3u64, mut sent)
+    assert s.overlay is Overlay.SafePaste(_)
+    set_step_sync_paste(mut s, PaneInput.Paste(""), "new\n2", 4u64, mut sent)
+    s.mark_presented()
+    set_step_sync_paste(mut s, set_key(.Enter, "", none), "", 5u64, mut sent)
+    assert (sent.to_str() ?? "") == "new\r2"
+}
+
+test "DEC 2026 hold keeps selection/Copy on frozen snapshot, clears hover on release, and defers Find" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "old https://old.example", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 5u64, row: 0u64, x_pt: 50.0, y_pt: 0.0, mods: none }, 11u64, mut actions)
+    assert s.hover is .Some(_)
+    s.handle_input(PaneInput.OpenFind, 12u64, mut actions)
+    s.set_find_query("needle")
+    assert match s.overlay { .Find(fb) => fb.matches.len() == 0u64, _ => false }
+
+    // Begin DEC 2026 hold and overwrite row 0 with "new" + hidden "needle".
+    set_feed_str(mut s, "\x1b[?2026h\rnew\r\nneedle", 20u64, mut actions)
+    actions.clear()
+    // Hover stays valid during hold.
+    assert s.hover is .Some(_)
+    // Find refresh is deferred even past the 50 ms debounce while held.
+    s.dirty = false
+    s.tick(100_000_000u64, mut actions)
+    assert s.find_dirty
+    assert !s.dirty
+    assert match s.overlay { .Find(fb) => fb.matches.len() == 0u64, _ => false }
+
+    // Double-click col 0 and Copy during hold -> copies frozen "old", NOT "new".
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Double, mods: none }, 110_000_000u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, mods: none }, 120_000_000u64, mut actions)
+    s.handle_input(PaneInput.Copy, 130_000_000u64, mut actions)
+    let copied: str = ""
+    for act in actions {
+        if act is PaneAction.CopyText(txt) { copied = txt.clone() }
+    }
+    assert copied == "old"
+
+    // Releasing DEC 2026 updates snapshot to "new", clears stale hover, and refreshes deferred Find.
+    set_feed_str(mut s, "\x1b[?2026l", 140_000_000u64, mut actions)
+    assert s.snap.rows[0u64].runs.len() >= 1u64 && s.snap.rows[0u64].runs[0u64].text.starts_with("new")
+    assert s.hover is .None
+    assert !s.find_dirty
+    assert match s.overlay { .Find(fb) => fb.matches.len() == 1u64, _ => false }
+}
+
+priv fn set_collect_copied(actions: Vec<PaneAction>) -> str {
+    let copied: str = ""
+    for act in actions {
+        if act is PaneAction.CopyText(txt) {
+            copied = txt.clone()
+        }
+    }
+    copied
+}
+
+priv fn set_pane_with_scrollback(rows: u64, cols: u64, sb_rows: u64) -> PaneState {
+    let s: PaneState = PaneState.new(rows, cols, .Dark)
+    let sb: vt.Scrollback = if sb_rows == 0u64 {
+        vt.Scrollback.Disabled
+    } else {
+        vt.Scrollback.Bytes(sb_rows * vt.row_budget_bytes(cols))
+    }
+    let term: vt.Terminal = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize.new(rows, cols),
+        scrollback: sb,
+        color_scheme: .Dark,
+    })
+    term.snapshot_into(mut s.snap)
+    term.clear_dirty()
+    s.term = move term
+    s
+}
+
+test "SafePaste requires mark_presented before Enter confirms and resets on replacement" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let sent: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // (a) Safe Paste + Enter in one batch sends paste before CR.
+    set_step_sync_paste(mut s, PaneInput.Paste(""), "echo hi", 1u64, mut sent)
+    set_step_sync_paste(mut s, set_key(.Enter, "", none), "", 2u64, mut sent)
+    assert (sent.to_str() ?? "") == "echo hi\r"
+    sent.clear()
+
+    // (b) Unsafe Paste + Enter BEFORE mark_presented stays open and sends 0 bytes.
+    set_step_sync_paste(mut s, PaneInput.Paste("a\nb"), "", 3u64, mut sent)
+    set_step_sync_paste(mut s, set_key(.Enter, "", none), "", 4u64, mut sent)
+    assert sent.len() == 0u64
+    assert match s.overlay { .SafePaste(p) => p.text == "a\nb" && !p.presented, _ => false }
+
+    // (c) mark_presented, then replacement Paste + Enter BEFORE second mark_presented stays open.
+    s.mark_presented()
+    assert match s.overlay { .SafePaste(p) => p.presented, _ => false }
+    set_step_sync_paste(mut s, PaneInput.Paste("c\nd"), "", 5u64, mut sent)
+    set_step_sync_paste(mut s, set_key(.Enter, "", none), "", 6u64, mut sent)
+    assert sent.len() == 0u64
+    assert match s.overlay { .SafePaste(p) => p.text == "c\nd" && !p.presented, _ => false }
+
+    // (d) Second mark_presented, then Enter sends replacement and closes.
+    s.mark_presented()
+    set_step_sync_paste(mut s, set_key(.Enter, "", none), "", 7u64, mut sent)
+    assert (sent.to_str() ?? "") == "c\rd"
+    assert s.overlay is Overlay.None
+
+    // Escape cancels immediately even before mark_presented.
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.handle_input(PaneInput.Paste("x\ny"), 8u64, mut actions)
+    s.handle_input(set_key(.Escape, "", none), 9u64, mut actions)
+    assert s.overlay is Overlay.None && actions.len() == 0u64
+}
+
+test "Find query edit and case toggle defer search and scroll during DEC 2026 hold" {
+    let s: PaneState = PaneState.new(3u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let alt: vt.KeyMods = vt.KeyMods { alt: true, ..none }
+    set_feed_str(mut s, "Alpha\r\nalpha\r\nl2\r\nl3\r\nl4\r\nl5", 10u64, mut actions)
+    let off_before: u64 = s.term.viewport_offset()
+    assert off_before == 0u64
+
+    // Begin hold and feed unpublished match far above / at bottom.
+    set_feed_str(mut s, "\x1b[?2026h\r\nALPHA", 20u64, mut actions)
+    s.handle_input(PaneInput.OpenFind, 21u64, mut actions)
+    s.dirty = false
+    s.handle_input(set_key(.Char(97u32), "a", none), 22u64, mut actions)
+    s.handle_input(set_key(.Char(108u32), "l", none), 23u64, mut actions)
+    s.handle_input(set_key(.Char(120u32), "x", none), 24u64, mut actions)
+    s.handle_input(set_key(.Backspace, "", none), 25u64, mut actions)
+    assert s.find_dirty && s.dirty
+    assert s.term.viewport_offset() == off_before
+    assert match s.overlay { .Find(fb) => fb.query == "al" && fb.matches.len() == 0u64 && !fb.case_sensitive, _ => false }
+
+    // set_find_query and toggle_find_case (via Alt+C) stay deferred and do not scroll.
+    s.dirty = false
+    s.set_find_query("alpha")
+    assert s.find_dirty && s.dirty && s.term.viewport_offset() == off_before
+    assert match s.overlay { .Find(fb) => fb.query == "alpha" && fb.matches.len() == 0u64, _ => false }
+    s.dirty = false
+    s.handle_input(set_key(.Char(99u32), "c", alt), 26u64, mut actions)
+    assert s.find_dirty && s.dirty && s.term.viewport_offset() == off_before
+    assert match s.overlay { .Find(fb) => fb.case_sensitive && fb.matches.len() == 0u64, _ => false }
+
+    // Release hold -> deferred Find runs with case_sensitive = true and matches only "alpha".
+    set_feed_str(mut s, "\x1b[?2026l", 30u64, mut actions)
+    assert !s.find_dirty
+    assert match s.overlay { .Find(fb) => fb.query == "alpha" && fb.case_sensitive && fb.matches.len() == 1u64, _ => false }
+}
+
+test "held selection re-anchors by RowId on scrollback eviction and clears when evicted or screen changes" {
+    let s: PaneState = set_pane_with_scrollback(4u64, 20u64, 2u64)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    // 6 rows total (max_total_rows = 6): sb=[r0, r1], vp=[r2, r3, r4, r5].
+    set_feed_str(mut s, "r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5", 10u64, mut actions)
+    assert s.term.total_rows() == 6u64
+
+    // Start hold, double-click "r2" (vp row 0, abs_row 2), then emit 2 lines evicting r0 and r1.
+    set_feed_str(mut s, "\x1b[?2026h", 20u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Double, mods: none }, 21u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, mods: none }, 22u64, mut actions)
+    set_feed_str(mut s, "\r\nr6\r\nr7\x1b[?2026l", 30u64, mut actions)
+    // r2 shifted from abs_row 2 to abs_row 0; selection must follow r2, not stick to r4!
+    assert match s.selection { .Some(sel) => sel.anchor.abs_row == 0u64 && sel.focus.abs_row == 0u64, _ => false }
+    assert s.term.selected_text() == "r2"
+
+    // Now select r4 (vp row 0, abs_row 2) during a hold and emit enough lines to evict it completely.
+    set_feed_str(mut s, "\x1b[?2026h", 40u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Double, mods: none }, 41u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, mods: none }, 42u64, mut actions)
+    set_feed_str(mut s, "\r\nr8\r\nr9\r\nr10\x1b[?2026l", 50u64, mut actions)
+    assert s.selection is .None
+    assert s.term.selected_text() == ""
+
+    // Screen change during hold also clears held selection.
+    set_feed_str(mut s, "\x1b[?2026h", 60u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Double, mods: none }, 61u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, mods: none }, 62u64, mut actions)
+    set_feed_str(mut s, "\x1b[?1049h\x1b[?2026l", 70u64, mut actions)
+    assert s.selection is .None
+    assert s.term.selected_text() == ""
+}
+
+test "Copy preserves full offscreen pre-hold selection text across DEC 2026 hold" {
+    let s: PaneState = PaneState.new(3u64, 20u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5", 10u64, mut actions)
+
+    // Scroll to top, press at L0, scroll to bottom, drag to L5 (spans outside 3-row viewport).
+    s.handle_input(PaneInput.Scroll { delta_lines: 100i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 11u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none }, 12u64, mut actions)
+    s.handle_input(PaneInput.Scroll { delta_lines: -100i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 13u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 1u64, row: 2u64, x_pt: 10.0, y_pt: 40.0, mods: none }, 14u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 2u64, x_pt: 10.0, y_pt: 40.0, mods: none }, 15u64, mut actions)
+    let want: str = "L0\nL1\nL2\nL3\nL4\nL5"
+    assert s.term.selected_text() == want
+
+    // Start hold and wipe/overwrite the terminal buffer.
+    set_feed_str(mut s, "\x1b[?2026h\x1b[3J\x1b[2J\x1b[HOVERWRITTEN", 20u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Copy, 21u64, mut actions)
+    assert set_collect_copied(actions) == want
+
+    // Replacing selection during hold switches Copy to the frozen snapshot selection.
+    actions.clear()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 2u64, x_pt: 0.0, y_pt: 40.0, clicks: .Double, mods: none }, 22u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 2u64, x_pt: 0.0, y_pt: 40.0, mods: none }, 23u64, mut actions)
+    s.handle_input(PaneInput.Copy, 24u64, mut actions)
+    assert set_collect_copied(actions) == "L5"
+}
+
+test "Resize with unchanged grid emits ResizePty and CSI 48 when scale factor changes pixel size" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let m1: CellMetrics = CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0, scale_factor: 1.0 }
+    s.set_metrics(m1, 13.0)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?2048h", 10u64, mut actions)
+    actions.clear()
+
+    // Initial pixel size sync.
+    s.handle_input(PaneInput.Resize { width_pt: 400.0, height_pt: 200.0 }, 1_000u64, mut actions)
+    s.tick(60_000_000u64, mut actions)
+    assert actions.len() >= 1u64
+    actions.clear()
+
+    // Identical grid and pixel size is suppressed.
+    s.handle_input(PaneInput.Resize { width_pt: 400.0, height_pt: 200.0 }, 70_000_000u64, mut actions)
+    s.tick(130_000_000u64, mut actions)
+    assert actions.len() == 0u64
+
+    // Backing scale 1.0 -> 2.0 with unchanged (10, 40) grid emits updated pixel size and CSI 48.
+    s.set_metrics(CellMetrics { scale_factor: 2.0, ..m1 }, 13.0)
+    s.handle_input(PaneInput.Resize { width_pt: 400.0, height_pt: 200.0 }, 140_000_000u64, mut actions)
+    s.tick(200_000_000u64, mut actions)
+    let saw_resize: bool = false
+    let saw_inband: bool = false
+    for act in move actions {
+        match move act {
+            .ResizePty { size, pixels } => {
+                saw_resize = size == vt.GridSize.new(10u64, 40u64) && pixels == .Some(vt.PixelSize.new(800u32, 400u32))
+            }
+            .SendBytes(b) => {
+                if (b.to_str() ?? "") == "\x1b[48;10;40;400;800t" {
+                    saw_inband = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert saw_resize && saw_inband
+}
+
+test "UTF-8 scalar helpers delegate cleanly to std and clamp out-of-range limits" {
+    // se_decode_scalar (#94): valid 1-4 byte scalars, lim clamping, truncated prefix, and at >= lim.
+    assert se_decode_scalar("a", 0u64, 1u64) == (97u32, 1u64)
+    assert se_decode_scalar("é", 0u64, 2u64) == (0xE9u32, 2u64)
+    assert se_decode_scalar("é", 0u64, 100u64) == (0xE9u32, 2u64)
+    assert se_decode_scalar("€", 0u64, 3u64) == (0x20ACu32, 3u64)
+    assert se_decode_scalar("🦀", 0u64, 4u64) == (0x1F980u32, 4u64)
+    assert se_decode_scalar("é", 0u64, 1u64) == (0xFFFDu32, 1u64)
+    assert se_decode_scalar("€", 0u64, 2u64) == (0xFFFDu32, 2u64)
+    assert se_decode_scalar("a", 1u64, 1u64) == (0xFFFDu32, 0u64)
+    assert se_decode_scalar("a", 5u64, 10u64) == (0xFFFDu32, 0u64)
+
+    // se_push_scalar_str (#96): ASCII, multibyte, emoji, and surrogate/overflow replacement.
+    assert se_push_scalar_str("hi", 33u32) == "hi!"
+    assert se_push_scalar_str("caf", 0xE9u32) == "café"
+    assert se_push_scalar_str("", 0x1F980u32) == "🦀"
+    assert se_push_scalar_str("x", 0xD800u32) == "x\u{FFFD}"
+    assert se_push_scalar_str("x", 0x110000u32) == "x\u{FFFD}"
+
+    // se_text_has_byte (#97): empty, missing, and long (> 64 byte) tail match.
+    assert !se_text_has_byte("", 0xF0u8)
+    assert !se_text_has_byte("plain ascii text", 0xF0u8)
+    let long: str = ""
+    let i: u64 = 0u64
+    while i < 80u64 {
+        long.push("a")
+        i += 1u64
+    }
+    assert !se_text_has_byte(long, 0xF0u8)
+    long.push("🇺🇸")
+    assert se_text_has_byte(long, 0xF0u8)
+
+    // se_pop_last_grapheme (#98): empty, ASCII, 2-byte, 3-byte, 4-byte, and grapheme clusters.
+    assert se_pop_last_grapheme("") == ""
+    assert se_pop_last_grapheme("a") == ""
+    assert se_pop_last_grapheme("ab") == "a"
+    assert se_pop_last_grapheme("é") == ""
+    assert se_pop_last_grapheme("a€") == "a"
+    assert se_pop_last_grapheme("a🦀") == "a"
+    assert se_pop_last_grapheme("ae\u{0301}") == "a"
+    assert se_pop_last_grapheme("a\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}") == "a"
+}
+
+test "PaneState idle scrollback compression waits 3 s, throttles to 20 ms, handles clock underflow, and exposes stats" {
+    // 80 cols => 409 rows/page (PAGE_CELLS = 32768). Feed 2500 lines => ~6 pages so old pages are eligible.
+    let s: PaneState = PaneState.new(10u64, 80u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let bulk: str = std.text.with_capacity(2500u64 * 48u64)
+    let i: u64 = 0u64
+    while i < 2500u64 {
+        bulk.push("repeatable log line padding for zstd compression ")
+        std.text.push_u64(mut bulk, i)
+        bulk.push("\r\n")
+        i += 1u64
+    }
+    let t0: u64 = 10_000_000_000u64
+    set_feed_str(mut s, bulk, t0, mut actions)
+    assert s.scrollback_stats().cold_pages == 0u64
+
+    // Clock underflow (now_ns < last_activity_ns) and before 3 s must not compress.
+    s.tick(t0 - 1_000u64, mut actions)
+    assert s.scrollback_stats().cold_pages == 0u64
+    s.tick(t0 + IDLE_COMPRESS_NS - 1u64, mut actions)
+    assert s.scrollback_stats().cold_pages == 0u64
+
+    // At 3 s idle, compresses up to 2 pages in one tick.
+    let t_go: u64 = t0 + IDLE_COMPRESS_NS
+    s.tick(t_go, mut actions)
+    let first_cold: u64 = s.scrollback_stats().cold_pages
+    assert first_cold >= 1u64 && first_cold <= 2u64
+    assert s.last_tick_compressed_pages() == first_cold
+
+    // Throttled inside 20 ms window.
+    s.tick(t_go + 10_000_000u64, mut actions)
+    assert s.scrollback_stats().cold_pages == first_cold
+    assert s.last_tick_compressed_pages() == 0u64
+
+    // After 20 ms, compresses additional eligible pages.
+    s.tick(t_go + 25_000_000u64, mut actions)
+    assert s.scrollback_stats().cold_pages > first_cold
+
+    // Drain remaining pages via tick so the idle pass finishes and trims the heap once.
+    let step: u64 = 2u64
+    while step < 20u64 {
+        s.tick(t_go + step * 25_000_000u64, mut actions)
+        step += 1u64
+    }
+    let rep: vt.CompressReport = s.compress_now(64u64)
+    assert rep.pages_compressed == 0u64 && !rep.has_more
+    assert s.last_tick_compressed_pages() == 0u64
+    let st: vt.ScrollbackStats = s.scrollback_stats()
+    assert st.cold_pages >= 3u64 && st.saved_bytes > 0u64 && st.decode_failures == 0u64
+
+    // clear_scrollback drops history and marks compression pending for free-list pruning.
+    s.clear_scrollback()
+    assert s.term.scrollback_len() == 0u64
+}
+
+test "PaneState drag-selection edge auto-scroll scrolls up and down at 50 ms cadence and extends selection" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    s.set_metrics(CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }, 13.0)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let buf: str = std.text.with_capacity(2048u64)
+    let i: u64 = 0u64
+    while i < 50u64 {
+        buf.push("row-")
+        std.text.push_u64(mut buf, i)
+        if i + 1u64 < 50u64 { buf.push("\r\n") }
+        i += 1u64
+    }
+    set_feed_str(mut s, buf, 100u64, mut actions)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    // Resize records view_h_pt = 200.0 (matching 10 * 20).
+    s.handle_input(PaneInput.Resize { width_pt: 400.0, height_pt: 200.0 }, 200u64, mut actions)
+    assert s.term.viewport_offset() == 0u64
+
+    // Start drag near bottom row, move into top edge (y_pt = 2.0 => depth ~0.93 => 3 lines).
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 4u64, row: 8u64, x_pt: 40.0, y_pt: 165.0, clicks: .Single, mods: none }, 1_000_000u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 2.0, mods: none }, 2_000_000u64, mut actions)
+
+    // First tick scrolls immediately by 3 lines up and updates selection focus.
+    s.tick(10_000_000u64, mut actions)
+    assert s.term.viewport_offset() == 3u64
+    assert s.selection is .Some(_)
+
+    // Inside 50 ms interval: no additional scroll.
+    s.tick(40_000_000u64, mut actions)
+    assert s.term.viewport_offset() == 3u64
+
+    // Move to mild top-edge proximity (y_pt = 25.0 => depth ~0.17 => 1 line) and tick after 50 ms.
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 25.0, mods: none }, 50_000_000u64, mut actions)
+    s.tick(60_000_000u64, mut actions)
+    assert s.term.viewport_offset() == 4u64
+
+    // Move into bottom edge (y_pt = 199.0 => 3 lines down) and tick after 50 ms.
+    s.handle_input(PaneInput.PointerMove { col: 3u64, row: 9u64, x_pt: 30.0, y_pt: 199.0, mods: none }, 100_000_000u64, mut actions)
+    s.tick(110_000_000u64, mut actions)
+    assert s.term.viewport_offset() == 1u64
+
+    // Releasing mouse stops edge auto-scroll.
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 3u64, row: 9u64, x_pt: 30.0, y_pt: 199.0, mods: none }, 120_000_000u64, mut actions)
+    s.tick(200_000_000u64, mut actions)
+    assert s.term.viewport_offset() == 1u64
+}
+
+test "PaneState Shift-click extends existing selection both normally and under DEC 2026 hold" {
+    let s: PaneState = PaneState.new(5u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "alpha beta gamma", 10u64, mut actions)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let shift: vt.KeyMods = vt.KeyMods { shift: true, ..none }
+
+    // Initial selection on "alpha" (cols 0..4).
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none }, 20u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 0.0, mods: none }, 25u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 0.0, mods: none }, 30u64, mut actions)
+    assert s.term.selected_text() == "alpha"
+
+    // Shift-click at col 9 extends anchor (0,0) -> focus (0,9) = "alpha beta" and enters LocalSelecting { moved: true }.
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 9u64, row: 0u64, x_pt: 90.0, y_pt: 0.0, clicks: .Single, mods: shift }, 40u64, mut actions)
+    assert s.drag is DragState.LocalSelecting { moved: true, .. }
+    assert s.term.selected_text() == "alpha beta"
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 9u64, row: 0u64, x_pt: 90.0, y_pt: 0.0, mods: shift }, 45u64, mut actions)
+
+    // Under DEC 2026 hold, overwrite live buffer and Shift-click col 15 -> extends on frozen snapshot!
+    set_feed_str(mut s, "\x1b[?2026h\x1b[2J\x1b[HREPLACED_TEXT_00", 50u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 15u64, row: 0u64, x_pt: 150.0, y_pt: 0.0, clicks: .Single, mods: shift }, 60u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 15u64, row: 0u64, x_pt: 150.0, y_pt: 0.0, mods: shift }, 65u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Copy, 70u64, mut actions)
+    assert set_collect_copied(actions) == "alpha beta gamma"
+}
+
+test "PaneState OpenFind pre-fills from short single-line selection and respects DEC 2026 hold" {
+    let s: PaneState = PaneState.new(5u64, 240u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let long_line: str = std.text.with_capacity(220u64)
+    let k: u64 = 0u64
+    while k < 210u64 {
+        long_line.push("z")
+        k += 1u64
+    }
+    let content: str = std.text.concat("foo bar foo\r\nline two\r\n", long_line)
+    set_feed_str(mut s, content, 10u64, mut actions)
+    let none: vt.KeyMods = vt.KeyMods.none()
+
+    // Select "foo" (cols 0..2).
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none }, 20u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 2u64, row: 0u64, x_pt: 20.0, y_pt: 0.0, mods: none }, 25u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 2u64, row: 0u64, x_pt: 20.0, y_pt: 0.0, mods: none }, 30u64, mut actions)
+
+    s.handle_input(PaneInput.OpenFind, 35u64, mut actions)
+    let ok_short: bool = match s.overlay {
+        .Find(fb) => fb.query == "foo" && fb.matches.len() == 2u64,
+        _ => false,
+    }
+    assert ok_short && !s.find_dirty
+    s.cancel_overlay()
+
+    // Under DEC 2026 hold, OpenFind pre-fills query from frozen published selection and sets find_dirty without peeking live rows.
+    set_feed_str(mut s, "\x1b[?2026h\x1b[2J\x1b[Hbar foo bar", 40u64, mut actions)
+    s.handle_input(PaneInput.OpenFind, 45u64, mut actions)
+    let ok_held: bool = match s.overlay {
+        .Find(fb) => fb.query == "foo" && fb.matches.len() == 0u64,
+        _ => false,
+    }
+    assert ok_held && s.find_dirty
+    // Releasing hold flushes the deferred search.
+    set_feed_str(mut s, "\x1b[?2026l", 50u64, mut actions)
+    let ok_after: bool = match s.overlay {
+        .Find(fb) => fb.query == "foo" && fb.matches.len() == 1u64,
+        _ => false,
+    }
+    assert ok_after && !s.find_dirty
+    s.cancel_overlay()
+
+    // Multiline selection does NOT pre-fill.
+    set_feed_str(mut s, "\x1b[2J\x1b[Haaa\r\nbbb\r\n", 60u64, mut actions)
+    set_feed_str(mut s, long_line, 61u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none }, 70u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 2u64, row: 1u64, x_pt: 20.0, y_pt: 20.0, mods: none }, 75u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 2u64, row: 1u64, x_pt: 20.0, y_pt: 20.0, mods: none }, 80u64, mut actions)
+    s.handle_input(PaneInput.OpenFind, 85u64, mut actions)
+    assert match s.overlay { .Find(fb) => fb.query == "", _ => false }
+    s.cancel_overlay()
+
+    // Single-line selection > 200 bytes does NOT pre-fill.
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 2u64, x_pt: 0.0, y_pt: 40.0, clicks: .Single, mods: none }, 90u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 209u64, row: 2u64, x_pt: 2000.0, y_pt: 40.0, mods: none }, 95u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 209u64, row: 2u64, x_pt: 2000.0, y_pt: 40.0, mods: none }, 100u64, mut actions)
+    s.handle_input(PaneInput.OpenFind, 105u64, mut actions)
+    assert match s.overlay { .Find(fb) => fb.query == "", _ => false }
+}
+
+test "PaneState strips trailing newlines on unbracketed paste while keeping SafePaste for multiline" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    assert !s.term.modes().bracketed_paste
+
+    // Single line with trailing LF sends stripped text immediately without executing.
+    s.handle_input(PaneInput.Paste("echo hi\n"), 10u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions) == "echo hi"
+    actions.clear()
+
+    // Trailing CRLF/LF run also strips cleanly.
+    s.handle_input(PaneInput.Paste("ls -la\r\n\n"), 15u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions) == "ls -la"
+    actions.clear()
+
+    // Multiline paste with trailing newline still prompts SafePaste, and confirming strips trailing newline.
+    s.handle_input(PaneInput.Paste("echo a\necho b\n"), 20u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_)
+    assert actions.len() == 0u64
+    s.confirm_paste(mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions) == "echo a\recho b"
+    actions.clear()
+
+    // With bracketed paste enabled, trailing newline is preserved and still triggers SafePaste.
+    set_feed_str(mut s, "\x1b[?2004h", 30u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("echo hi\n"), 35u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_)
+    s.confirm_paste(mut actions)
+    assert set_collect_sent(actions) == "\x1b[200~echo hi\n\x1b[201~"
+}
+
+test "PaneState.selected_html emits sanitized bold/color spans without javascript URIs and respects DEC 2026 hold" {
+    let s: PaneState = PaneState.new(5u64, 60u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    assert s.selected_html() is .None
+    set_feed_str(mut s, "\x1b[1;38;2;255;0;0mhi\x1b[0m \x1b]8;;javascript:alert(1)\x07click\x1b]8;;\x07 <b>", 10u64, mut actions)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none }, 20u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 11u64, row: 0u64, x_pt: 110.0, y_pt: 0.0, mods: none }, 25u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 11u64, row: 0u64, x_pt: 110.0, y_pt: 0.0, mods: none }, 30u64, mut actions)
+    let .Some(html) = s.selected_html() else { assert false; return }
+    assert html.contains("<pre>") && html.contains("</pre>")
+    assert html.contains("<span style=\"") && html.contains("font-weight:bold") && html.contains("#ff0000")
+    assert html.contains("click") && !html.contains("javascript:")
+    assert html.contains("&lt;b&gt;") && !html.contains("<b>")
+
+    // Under DEC 2026 hold, pre-hold cached HTML is preserved even when live buffer changes.
+    set_feed_str(mut s, "\x1b[?2026h\x1b[2J\x1b[HSECRET", 40u64, mut actions)
+    let .Some(held_html) = s.selected_html() else { assert false; return }
+    assert held_html == html
+    // A brand new selection created during hold returns .None rather than peeking live cells.
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Double, mods: none }, 45u64, mut actions)
+    assert s.selected_html() is .None
+}
+
+test "PaneState password_input suppresses IME preedit while allowing committed text" {
+    let s: PaneState = PaneState.new(5u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    assert !s.is_password_input()
+    s.handle_input(PaneInput.Preedit { text: "かな", cursor: 6u64 }, 10u64, mut actions)
+    assert s.ime is ImeState.Preedit { .. }
+
+    // Enabling password_input clears active preedit and ignores incoming preedit events.
+    s.set_password_input(true)
+    assert s.is_password_input() && (s.ime is ImeState.Inactive)
+    s.handle_input(PaneInput.Preedit { text: "にほん", cursor: 9u64 }, 20u64, mut actions)
+    assert s.ime is ImeState.Inactive
+
+    // Committed text still flows normally.
+    s.handle_input(PaneInput.Commit { text: "pw!", composed: false }, 30u64, mut actions)
+    assert set_collect_sent(actions) == "pw!"
+
+    // Disabling re-enables preedit.
+    s.set_password_input(false)
+    s.handle_input(PaneInput.Preedit { text: "あ", cursor: 3u64 }, 40u64, mut actions)
+    assert s.ime is ImeState.Preedit { .. }
+}
+
+test "PaneState edge auto-scroll ignores stationary clicks, double/triple/Shift-clicks, and invalid resize height" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    s.set_metrics(CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }, 13.0)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let buf: str = std.text.with_capacity(2048u64)
+    let i: u64 = 0u64
+    while i < 50u64 {
+        buf.push("word-one word-two row-")
+        std.text.push_u64(mut buf, i)
+        if i + 1u64 < 50u64 { buf.push("\r\n") }
+        i += 1u64
+    }
+    set_feed_str(mut s, buf, 100u64, mut actions)
+    s.handle_input(PaneInput.Resize { width_pt: 400.0, height_pt: 200.0 }, 200u64, mut actions)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let shift: vt.KeyMods = vt.KeyMods { shift: true, ..none }
+
+    // 1. Stationary single-click in top 30 pt does NOT scroll or select on tick(+100ms).
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 2u64, row: 0u64, x_pt: 20.0, y_pt: 2.0, clicks: .Single, mods: none }, 1_000_000u64, mut actions)
+    s.tick(101_000_000u64, mut actions)
+    assert s.term.viewport_offset() == 0u64
+    assert s.selection is .None
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 2u64, row: 0u64, x_pt: 20.0, y_pt: 2.0, mods: none }, 102_000_000u64, mut actions)
+
+    // 2. Double-click near top edge selects word but does NOT scroll on tick(+100ms).
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 2u64, row: 0u64, x_pt: 20.0, y_pt: 2.0, clicks: .Double, mods: none }, 200_000_000u64, mut actions)
+    assert s.drag is DragState.LocalSelecting { moved: true, drag_moved_ptr: false, .. }
+    s.tick(300_000_000u64, mut actions)
+    assert s.term.viewport_offset() == 0u64
+    assert s.selection is .Some(_)
+
+    // 3. Shift-click near top edge extends selection but does NOT scroll on tick(+100ms).
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 2u64, row: 0u64, x_pt: 20.0, y_pt: 2.0, mods: none }, 301_000_000u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 10u64, row: 0u64, x_pt: 100.0, y_pt: 2.0, clicks: .Single, mods: shift }, 400_000_000u64, mut actions)
+    assert s.drag is DragState.LocalSelecting { moved: true, drag_moved_ptr: false, .. }
+    s.tick(500_000_000u64, mut actions)
+    assert s.term.viewport_offset() == 0u64
+
+    // 4. Actual PointerMove in top 30 pt DOES scroll on tick(+60ms).
+    s.handle_input(PaneInput.PointerMove { col: 12u64, row: 0u64, x_pt: 120.0, y_pt: 2.0, mods: shift }, 510_000_000u64, mut actions)
+    assert s.drag is DragState.LocalSelecting { moved: true, drag_moved_ptr: true, .. }
+    s.tick(570_000_000u64, mut actions)
+    assert s.term.viewport_offset() > 0u64
+    let off_after_drag: u64 = s.term.viewport_offset()
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 12u64, row: 0u64, x_pt: 120.0, y_pt: 2.0, mods: shift }, 571_000_000u64, mut actions)
+
+    // 5. Triple-click near top edge does NOT scroll on tick(+100ms).
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 2.0, clicks: .Triple, mods: none }, 600_000_000u64, mut actions)
+    s.tick(700_000_000u64, mut actions)
+    assert s.term.viewport_offset() == off_after_drag
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 2.0, mods: none }, 701_000_000u64, mut actions)
+
+    // 6. Non-positive and non-finite Resize height_pt invalidates view_h_pt to 0.0, disabling edge auto-scroll.
+    s.handle_input(PaneInput.Resize { width_pt: 400.0, height_pt: 0.0 }, 800_000_000u64, mut actions)
+    assert s.view_h_pt == 0.0
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 4u64, row: 5u64, x_pt: 40.0, y_pt: 100.0, clicks: .Single, mods: none }, 810_000_000u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 2.0, mods: none }, 820_000_000u64, mut actions)
+    // Tick before the 50 ms resize debounce fires: edge auto-scroll must NOT advance viewport_offset.
+    s.tick(840_000_000u64, mut actions)
+    assert s.term.viewport_offset() == off_after_drag
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 2.0, mods: none }, 845_000_000u64, mut actions)
+    // After the debounced resize settles (and view_h_pt stays 0.0), dragging in the edge still must NOT scroll.
+    s.tick(860_000_000u64, mut actions)
+    assert s.view_h_pt == 0.0
+    let off_after_resize: u64 = s.term.viewport_offset()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 2.0, clicks: .Single, mods: none }, 870_000_000u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 1.0, mods: none }, 875_000_000u64, mut actions)
+    s.tick(900_000_000u64, mut actions)
+    assert s.term.viewport_offset() == off_after_resize
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 1.0, mods: none }, 901_000_000u64, mut actions)
+
+    s.handle_input(PaneInput.Resize { width_pt: 400.0, height_pt: 200.0 }, 910_000_000u64, mut actions)
+    assert s.view_h_pt == 200.0
+    let nan: f32 = 0.0 / 0.0
+    s.handle_input(PaneInput.Resize { width_pt: 400.0, height_pt: nan }, 920_000_000u64, mut actions)
+    assert s.view_h_pt == 0.0
+}
+
+test "PaneState rearms idle scrollback compression after grid resize and Find viewport moves" {
+    let s: PaneState = PaneState.new(10u64, 80u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let bulk: str = std.text.with_capacity(2600u64 * 56u64)
+    let i: u64 = 0u64
+    while i < 2600u64 {
+        if i == 5u64 || i == 2590u64 {
+            bulk.push("NEEDLE_HIT repeatable log padding for zstd ")
+        } else {
+            bulk.push("repeatable log line padding for zstd comp ")
+        }
+        std.text.push_u64(mut bulk, i)
+        bulk.push("\r\n")
+        i += 1u64
+    }
+    let t0: u64 = 10_000_000_000u64
+    set_feed_str(mut s, bulk, t0, mut actions)
+
+    // Drain initial idle compression until compress_pending becomes false.
+    let t_cur: u64 = t0 + IDLE_COMPRESS_NS
+    let step: u64 = 0u64
+    while step < 25u64 {
+        s.tick(t_cur, mut actions)
+        t_cur += 25_000_000u64
+        step += 1u64
+    }
+    assert s.scrollback_stats().cold_pages >= 3u64
+    assert !s.compress_pending
+
+    // 1. Grid resize materializes cold pages and must rearm compress_pending.
+    se_apply_resize(mut s, vt.GridSize.new(10u64, 70u64), mut actions)
+    assert s.compress_pending
+    step = 0u64
+    while step < 25u64 {
+        s.tick(t_cur, mut actions)
+        t_cur += 25_000_000u64
+        step += 1u64
+    }
+    assert s.scrollback_stats().cold_pages >= 3u64
+    assert !s.compress_pending
+
+    // 2. Decompress directly without rearming; idle tick stays at 0 cold pages until set_find_query scrolls.
+    s.term.decompress_all_scrollback()
+    assert s.scrollback_stats().cold_pages == 0u64
+    t_cur += IDLE_COMPRESS_NS
+    s.tick(t_cur, mut actions)
+    assert s.scrollback_stats().cold_pages == 0u64
+
+    s.set_find_query("NEEDLE_HIT")
+    assert s.term.viewport_offset() > 0u64
+    assert s.compress_pending
+    t_cur += 25_000_000u64
+    step = 0u64
+    while step < 25u64 {
+        s.tick(t_cur, mut actions)
+        t_cur += 25_000_000u64
+        step += 1u64
+    }
+    assert s.scrollback_stats().cold_pages >= 1u64
+    assert !s.compress_pending
+
+    // 3. find_next jumping to the second match near the bottom also rearms compress_pending.
+    s.term.decompress_all_scrollback()
+    s.find_next(1i64)
+    assert s.compress_pending
+}
+
+test "PaneState extracts HTML lazily, snapshots across split DEC 2026 entry, and keeps offscreen Shift-click anchor" {
+    let s: PaneState = PaneState.new(5u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let buf: str = std.text.with_capacity(1024u64)
+    let i: u64 = 0u64
+    while i < 20u64 {
+        if i == 0u64 {
+            buf.push("\x1b[1mrow-0\x1b[0m\r\n")
+        } else {
+            buf.push("row-")
+            std.text.push_u64(mut buf, i)
+            if i + 1u64 < 20u64 { buf.push("\r\n") }
+        }
+        i += 1u64
+    }
+    set_feed_str(mut s, buf, 10u64, mut actions)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let shift: vt.KeyMods = vt.KeyMods { shift: true, ..none }
+
+    // Scroll to very top, select "row-0" at abs_row 0.
+    s.handle_input(PaneInput.Scroll { delta_lines: 100i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 15u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none }, 20u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 0.0, mods: none }, 25u64, mut actions)
+    // PointerMove must NOT eagerly populate published_selection_html.
+    assert s.published_selection_html is .None
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 0.0, mods: none }, 30u64, mut actions)
+    let .Some(live_html) = s.selected_html() else { assert false; return }
+    assert live_html.contains("row-0") && live_html.contains("font-weight:bold")
+
+    // Scroll back to bottom so anchor abs_row 0 is offscreen.
+    s.handle_input(PaneInput.Scroll { delta_lines: -100i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 35u64, mut actions)
+    assert s.term.viewport_offset() == 0u64
+
+    // Enter DEC 2026 hold split across two feed chunks and mutate live viewport.
+    set_feed_str(mut s, "\x1b[?202", 40u64, mut actions)
+    set_feed_str(mut s, "6h\x1b[2J\x1b[HSECRET", 41u64, mut actions)
+    let .Some(held_html) = s.selected_html() else { assert false; return }
+    assert held_html == live_html
+
+    // Shift-click bottom row during hold must extend from offscreen anchor abs_row 0 instead of clearing.
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 4u64, row: 4u64, x_pt: 40.0, y_pt: 80.0, clicks: .Single, mods: shift }, 45u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 4u64, row: 4u64, x_pt: 40.0, y_pt: 80.0, mods: shift }, 46u64, mut actions)
+    let ext_ok: bool = match s.selection {
+        .Some(sel) => sel.anchor.abs_row == 0u64 && sel.focus.abs_row == 19u64,
+        .None => false,
+    }
+    assert ext_ok
+
+    // OpenFind skips huge (> 4 row) selection immediately without pre-filling.
+    s.handle_input(PaneInput.OpenFind, 47u64, mut actions)
+    assert match s.overlay { .Find(fb) => fb.query == "", _ => false }
+    s.cancel_overlay()
+
+    // Releasing hold remaps the extended selection using the preserved anchor RowId.
+    set_feed_str(mut s, "\x1b[?2026l", 50u64, mut actions)
+    let after_ok: bool = match s.selection {
+        .Some(sel) => sel.anchor.abs_row == 0u64 && sel.focus.abs_row == 19u64,
+        .None => false,
+    }
+    assert after_ok
+}
+
+test "OpenFind pre-fills a cached 60-byte single logical line soft-wrapped across 6 rows" {
+    let s: PaneState = PaneState.new(10u64, 10u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let line60: str = "abcdefghij0123456789klmnopqrstUVWXYZabcd1234567890efghijklmn"
+    assert line60.len() == 60u64
+    set_feed_str(mut s, line60, 1u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: vt.KeyMods.none() }, 2u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 9u64, row: 5u64, x_pt: 90.0, y_pt: 100.0, mods: vt.KeyMods.none() }, 3u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 9u64, row: 5u64, x_pt: 90.0, y_pt: 100.0, mods: vt.KeyMods.none() }, 4u64, mut actions)
+    s.handle_input(PaneInput.OpenFind, 5u64, mut actions)
+    assert match s.overlay { .Find(fb) => fb.query == line60, _ => false }
+}
+
+test "feed skips redraw on no-op DSR/DA1/OSC11 queries while emitting replies and dirtying on visual changes" {
+    let s: PaneState = PaneState.new(6u64, 20u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "hello", 1u64, mut actions)
+    assert s.dirty
+    s.dirty = false
+    actions.clear()
+
+    // Pure status/color queries leave pixels unchanged -> dirty stays false, replies still emit.
+    set_feed_str(mut s, "\x1b[6n\x1b[c\x1b]11;?\x07", 2u64, mut actions)
+    assert !s.dirty && !s.has_pending_snapshot() && actions.len() == 3u64
+    actions.clear()
+
+    // Cursor shape change while hidden stays visually invisible -> no redraw.
+    set_feed_str(mut s, "\x1b[?25l", 3u64, mut actions)
+    assert s.dirty
+    s.dirty = false
+    set_feed_str(mut s, "\x1b[5 q", 4u64, mut actions)
+    assert !s.dirty
+
+    // Cursor show, shape while visible, move, reverse video, alt screen, title, and palette each mark dirty.
+    let seqs: Vec<str> = [
+        "\x1b[?25h",
+        "\x1b[3 q",
+        "\x1b[2;3H",
+        "\x1b[?5h",
+        "\x1b[?5l",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b]0;hi\x07",
+        "\x1b]11;#112233\x07",
+    ]
+    for seq in seqs {
+        s.dirty = false
+        set_feed_str(mut s, seq, 5u64, mut actions)
+        assert s.dirty
+    }
+}
+
+test "feed_deferred coalesces snapshots across reads, emits replies immediately, and respects DEC 2026" {
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "init", 1u64, mut actions)
+    let gen0: u64 = s.snap.generation
+    s.dirty = false
+    actions.clear()
+
+    s.feed_deferred(std.bytes.of_str("\rfirst\x1b[6n"), 2u64, mut actions)
+    assert s.has_pending_snapshot() && !s.dirty && s.snap.generation == gen0 && actions.len() == 1u64
+    actions.clear()
+
+    s.feed_deferred(std.bytes.of_str("\rsecond"), 3u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen0
+
+    s.flush_snapshot()
+    assert !s.has_pending_snapshot() && s.dirty && s.snap.generation != gen0
+    assert s.snap.rows[0u64].runs[0u64].text == "second"
+
+    // DEC 2026 hold suppresses flush_snapshot until ESU.
+    s.dirty = false
+    let gen1: u64 = s.snap.generation
+    s.feed_deferred(std.bytes.of_str("\x1b[?2026h\rhidden"), 10u64, mut actions)
+    assert !s.has_pending_snapshot()
+    s.flush_snapshot()
+    assert !s.dirty && s.snap.generation == gen1
+
+    s.feed_deferred(std.bytes.of_str("\x1b[?2026l"), 11u64, mut actions)
+    assert s.has_pending_snapshot() && s.snap.generation == gen1
+    s.flush_snapshot()
+    assert !s.has_pending_snapshot() && s.dirty && s.snap.rows[0u64].runs[0u64].text == "hidden"
+
+    // Deferred no-op query stays clean without queueing a snapshot.
+    s.dirty = false
+    s.feed_deferred(std.bytes.of_str("\x1b[6n"), 12u64, mut actions)
+    assert !s.has_pending_snapshot() && !s.dirty && actions.len() == 1u64
+
+    // Deferred update followed by a separate DEC 2026 begin flushes the pre-hold frame first.
+    s.dirty = false
+    s.feed_deferred(std.bytes.of_str("\rbefore"), 20u64, mut actions)
+    s.feed_deferred(std.bytes.of_str("\x1b[?2026h\rduring"), 21u64, mut actions)
+    assert s.snap.rows[0u64].runs[0u64].text == "before"
+    s.feed_deferred(std.bytes.of_str("\x1b[?2026l"), 22u64, mut actions)
+    s.flush_snapshot()
+    assert s.snap.rows[0u64].runs[0u64].text == "during"
+
+    // Empty DEC 2026 hold with a Find query edit marks dirty when released.
+    s.handle_input(PaneInput.OpenFind, 30u64, mut actions)
+    s.set_find_query("nope")
+    s.dirty = false
+    set_feed_str(mut s, "\x1b[?2026h", 31u64, mut actions)
+    s.set_find_query("dur")
+    s.dirty = false
+    set_feed_str(mut s, "\x1b[?2026l", 32u64, mut actions)
+    assert s.dirty && match s.overlay { .Find(fb) => fb.matches.len() == 1u64, _ => false }
+    s.cancel_overlay()
+
+    // TermSink event queue overflow (>= 768 BELs) still dirties on palette/title/cwd mutations.
+    s.dirty = false
+    actions.clear()
+    let storm: std.bytes.Bytes = std.bytes.Bytes.with_capacity(900u64)
+    let bi: u64 = 0u64
+    while bi < 800u64 {
+        storm.push_byte(0x07u8)
+        bi += 1u64
+    }
+    storm.push_str("\x1b]11;#223344\x07\x1b]2;ovf\x07")
+    s.feed(storm.view_of(), 40u64, mut actions)
+    assert s.dirty
+
+    // handle_input flushes a pending deferred snapshot before operating on selection/copy.
+    s.dirty = false
+    s.feed_deferred(std.bytes.of_str("\rfresh"), 50u64, mut actions)
+    assert s.has_pending_snapshot()
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, mods: vt.KeyMods.none() }, 51u64, mut actions)
+    assert !s.has_pending_snapshot() && s.snap.rows[0u64].runs[0u64].text.starts_with("fresh")
+}
+
+test "SafePaste requires fresh Press for Enter and Escape" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+
+    s.handle_input(PaneInput.Paste("a\nb"), 10u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_)
+    s.mark_presented()
+
+    // Repeat and Release Enter while presented stay open and send nothing.
+    s.handle_input(set_key_action(.Enter, "", none, vt.KeyAction.Repeat), 11u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+    s.handle_input(set_key_action(.Enter, "", none, vt.KeyAction.Release), 12u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+
+    // Repeat Escape stays open.
+    s.handle_input(set_key_action(.Escape, "", none, vt.KeyAction.Repeat), 13u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+
+    // Fresh Press Enter confirms.
+    s.handle_input(set_key_action(.Enter, "", none, vt.KeyAction.Press), 14u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions) == "a\rb"
+    actions.clear()
+
+    // Reopen: Repeat Escape stays open, fresh Press Escape cancels with no bytes.
+    s.handle_input(PaneInput.Paste("c\nd"), 20u64, mut actions)
+    s.mark_presented()
+    s.handle_input(set_key_action(.Escape, "", none, vt.KeyAction.Repeat), 21u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+    s.handle_input(set_key_action(.Escape, "", none, vt.KeyAction.Press), 22u64, mut actions)
+    assert s.overlay is Overlay.None && actions.len() == 0u64
+}
+
+test "SafePaste modal blocks mouse links find copy prompt and preedit input" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let cmd: vt.KeyMods = vt.KeyMods { super_key: true, ..none }
+    let ctrl: vt.KeyMods = vt.KeyMods { ctrl: true, ..none }
+
+    set_feed_str(mut s, "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ hello", 10u64, mut actions)
+    actions.clear()
+
+    // Local selection over "hello" so Copy would emit CopyText if unblocked.
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 8u64, row: 0u64, x_pt: 80.0, y_pt: 5.0, mods: none }, 12u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 8u64, row: 0u64, x_pt: 80.0, y_pt: 5.0, mods: none }, 13u64, mut actions)
+    assert s.selection is .Some(_)
+    actions.clear()
+
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+    s.mark_presented()
+
+    // Cmd-click and Ctrl-click over the detected link emit no OpenLink.
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 5.0, clicks: .Single, mods: cmd }, 21u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 5.0, clicks: .Single, mods: ctrl }, 22u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+
+    // PointerMove, Scroll, Preedit, OpenFind, Copy, and JumpPrompt are swallowed; Paste("") requests a paste.
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 5.0, mods: none }, 23u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    s.handle_input(PaneInput.Scroll { delta_lines: 1i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 5.0 }, 24u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    s.handle_input(PaneInput.Preedit { text: "ab", cursor: 1u64 }, 25u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_) && s.ime is ImeState.Inactive
+    s.handle_input(PaneInput.OpenFind, 26u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    s.handle_input(PaneInput.Copy, 27u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    s.handle_input(PaneInput.JumpPrompt(1i64), 28u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    s.handle_input(PaneInput.Paste(""), 29u64, mut actions)
+    assert actions.len() == 1u64 && actions[0u64] is PaneAction.RequestPaste && s.overlay is Overlay.SafePaste(_)
+
+    // Enable mouse tracking; forwarded mouse input and raw Mouse events stay blocked.
+    set_feed_str(mut s, "\x1b[?1000;1006h", 30u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 5.0, clicks: .Single, mods: none }, 31u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    s.handle_input(PaneInput.PointerMove { col: 1u64, row: 0u64, x_pt: 10.0, y_pt: 5.0, mods: none }, 32u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    s.handle_input(PaneInput.Scroll { delta_lines: -1i64, mods: none, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 5.0 }, 33u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    s.handle_input(PaneInput.Mouse(vt.MouseEvent { button: .Left, action: .Press, mods: none, col: 0u64, row: 0u64, px_x: 0u32, px_y: 0u32 }), 34u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 5.0, mods: none }, 35u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+
+    // Commit is swallowed while clearing any active IME state.
+    s.ime = ImeState.Preedit { text: "x", cursor: 1u64 }
+    s.handle_input(PaneInput.Commit { text: "x", composed: false }, 36u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_) && s.ime is ImeState.Inactive
+}
+
+test "SafePaste admits resize close local focus and drag cleanup without PTY bytes" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+
+    // Focus reporting enabled, forwarded mouse tracking for an in-progress drag.
+    set_feed_str(mut s, "\x1b[?1004h\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    assert s.drag is DragState.ForwardedMouse { .. }
+    actions.clear()
+
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+
+    // Resize still updates pending_resize.
+    s.handle_input(PaneInput.Resize { width_pt: 800.0, height_pt: 400.0 }, 21u64, mut actions)
+    assert s.pending_resize is .Some(_)
+    assert actions.len() == 0u64
+
+    // PointerUp clears the pre-existing forwarded drag without sending release bytes.
+    assert s.drag is DragState.ForwardedMouse { .. }
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 22u64, mut actions)
+    assert s.drag is DragState.None && actions.len() == 0u64
+
+    // Focus(false) updates local state without emitting focus-reporting bytes.
+    assert s.focused
+    s.dirty = false
+    s.handle_input(PaneInput.Focus(false), 23u64, mut actions)
+    assert !s.focused && s.dirty && actions.len() == 0u64
+
+    // CloseOverlay cancels the dialog and flushes the deferred mouse release and focus-out.
+    s.handle_input(PaneInput.CloseOverlay, 24u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions) == "\x1b[<0;2;2m\x1b[O"
+}
+
+test "Find Backspace deletes one extended grapheme cluster" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.OpenFind, 1u64, mut actions)
+
+    s.set_find_query("ab")
+    s.handle_input(set_key(.Backspace, "", none), 2u64, mut actions)
+    assert match s.overlay { .Find(fb) => fb.query == "a", _ => false }
+
+    s.set_find_query("e\u{0301}")
+    s.handle_input(set_key(.Backspace, "", none), 3u64, mut actions)
+    assert match s.overlay { .Find(fb) => fb.query == "", _ => false }
+
+    s.set_find_query("a\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}")
+    s.handle_input(set_key(.Backspace, "", none), 4u64, mut actions)
+    assert match s.overlay { .Find(fb) => fb.query == "a", _ => false }
+}
+
+test "SafePaste cancels local drag and suspends edge auto-scroll" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let buf: str = std.text.with_capacity(2048u64)
+    let i: u64 = 0u64
+    while i < 50u64 {
+        buf.push("word-one word-two row-")
+        std.text.push_u64(mut buf, i)
+        if i + 1u64 < 50u64 { buf.push("\r\n") }
+        i += 1u64
+    }
+    set_feed_str(mut s, buf, 10u64, mut actions)
+    s.handle_input(PaneInput.Resize { width_pt: 400.0, height_pt: 200.0 }, 20u64, mut actions)
+    s.tick(100_000_000u64, mut actions)
+    actions.clear()
+
+    // Disable blink timers, then drain the idle scrollback compression armed by feeding 50 rows
+    // (and by the resize), stepping timestamps strictly forward past the 100 ms initial tick.
+    s.focused = false
+    s.cursor_blink_on = true
+    let t: u64 = 4_000_000_000u64
+    let step: u64 = 0u64
+    let drained: bool = false
+    while step < 16u64 && !drained {
+        s.tick(t, mut actions)
+        t += 100_000_000u64
+        step += 1u64
+        if s.next_tick_deadline_ns(t) is .None { drained = true }
+    }
+    assert s.next_tick_deadline_ns(t) is .None
+
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 4u64, row: 1u64, x_pt: 40.0, y_pt: 100.0, clicks: .Single, mods: none }, t + 1_000_000u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 2.0, mods: none }, t + 10_000_000u64, mut actions)
+    assert s.drag is DragState.LocalSelecting { moved: true, drag_moved_ptr: true, .. }
+    assert s.next_tick_deadline_ns(t + 15_000_000u64) is .Some(_)
+    let held: DragState = s.drag
+
+    s.handle_input(PaneInput.Paste("a\nb"), t + 20_000_000u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && s.drag is DragState.None
+    assert s.last_edge_scroll_ns is .None && s.last_mouse_cell is .None
+    actions.clear()
+
+    // No timer (in particular no 50 ms edge-scroll deadline) while SafePaste is open.
+    let now: u64 = t + 30_000_000u64
+    assert s.next_tick_deadline_ns(now) is .None
+
+    // Even a directly injected LocalSelecting drag must not scroll or schedule a deadline.
+    s.drag = held
+    assert s.next_tick_deadline_ns(now) is .None
+    let off_before: u64 = s.term.viewport_offset()
+    s.tick(now + EDGE_SCROLL_INTERVAL_NS, mut actions)
+    assert s.term.viewport_offset() == off_before
+}
+
+test "SafePaste clears canceled IME preedit and blocks find query replacement" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.ime = ImeState.Preedit { text: "pre", cursor: 3u64 }
+    s.handle_input(PaneInput.Paste("a\nb"), 10u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_)
+    assert s.ime is ImeState.Inactive
+
+    s.ime = ImeState.Preedit { text: "x", cursor: 1u64 }
+    s.dirty = false
+    s.handle_input(PaneInput.Preedit { text: "cd", cursor: 1u64 }, 20u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    assert match s.ime { .Preedit { text, .. } => text == "x", _ => false }
+
+    s.handle_input(PaneInput.Preedit { text: "", cursor: 0u64 }, 21u64, mut actions)
+    assert actions.len() == 0u64 && s.overlay is Overlay.SafePaste(_)
+    assert s.ime is ImeState.Inactive && s.dirty
+
+    s.set_find_query("needle")
+    assert match s.overlay { .SafePaste(p) => p.text == "a\nb", _ => false }
+}
+
+test "SafePaste PointerUp requires the held button without emitting PTY bytes" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    assert s.drag is DragState.ForwardedMouse { button: .Left }
+    actions.clear()
+
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+
+    // Mismatched button leaves the forwarded drag intact.
+    s.handle_input(PaneInput.PointerUp { button: .Right, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 21u64, mut actions)
+    assert s.drag is DragState.ForwardedMouse { button: .Left }
+    assert actions.len() == 0u64
+
+    // Matching button clears the drag with zero PTY bytes.
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 22u64, mut actions)
+    assert s.drag is DragState.None && s.last_mouse_cell is .None
+    assert actions.len() == 0u64
+}
+
+test "SafePaste clears hover and replacement clears hover and IME preedit" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ hello", 10u64, mut actions)
+    actions.clear()
+
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, mods: none }, 11u64, mut actions)
+    assert s.hover is .Some(_)
+    s.ime = ImeState.Preedit { text: "pre", cursor: 3u64 }
+    s.handle_input(PaneInput.Paste("a\nb"), 12u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && s.hover is .None && s.ime is ImeState.Inactive
+    assert actions.len() == 0u64
+
+    // Replacing an open SafePaste re-clears a re-armed hover and IME preedit.
+    s.hover = .Some(HoverLink { row: 0u64, start_col: 0u64, end_col: 4u64, target: LinkTarget.Url("https://example.com") })
+    s.ime = ImeState.Preedit { text: "x", cursor: 1u64 }
+    s.dirty = false
+    s.handle_input(PaneInput.Paste("c\nd"), 13u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && s.hover is .None && s.ime is ImeState.Inactive && s.dirty
+    assert actions.len() == 0u64
+    assert match s.overlay { .SafePaste(p) => p.text == "c\nd", _ => false }
+}
+
+test "SafePaste reconciles deferred DEC 1004 focus on close and cancel" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1004h", 10u64, mut actions)
+    actions.clear()
+
+    // Focus loss while open emits nothing until Escape closes the dialog.
+    assert s.focused
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+    assert !s.focused && actions.len() == 0u64
+    s.handle_input(set_key(.Escape, "", none), 22u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[O"
+    actions.clear()
+
+    // Focus gain while open flushes focus-in before the confirmed paste bytes.
+    s.handle_input(PaneInput.Focus(false), 23u64, mut actions)
+    actions.clear()
+    assert !s.focused
+    s.handle_input(PaneInput.Paste("a\nb"), 24u64, mut actions)
+    s.handle_input(PaneInput.Focus(true), 25u64, mut actions)
+    assert s.focused && actions.len() == 0u64
+    s.mark_presented()
+    s.handle_input(set_key(.Enter, "", none), 26u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[Ia\rb"
+    actions.clear()
+
+    // Bouncing focus while open back to the entry state emits no spurious focus bytes.
+    s.handle_input(PaneInput.Paste("a\nb"), 27u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 28u64, mut actions)
+    s.handle_input(PaneInput.Focus(true), 29u64, mut actions)
+    assert actions.len() == 0u64
+    s.handle_input(PaneInput.CloseOverlay, 30u64, mut actions)
+    assert s.overlay is Overlay.None && actions.len() == 0u64
+    actions.clear()
+
+    // Replacing an open SafePaste preserves the original entry focus.
+    s.handle_input(PaneInput.Paste("a\nb"), 31u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 32u64, mut actions)
+    s.handle_input(PaneInput.Paste("c\nd"), 33u64, mut actions)
+    assert actions.len() == 0u64
+    s.handle_input(PaneInput.CloseOverlay, 34u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[O"
+    actions.clear()
+
+    // Direct cancel_overlay emits nothing immediately; the next handle_input or tick flushes.
+    s.handle_input(PaneInput.Focus(true), 35u64, mut actions)
+    actions.clear()
+    assert s.focused
+    s.handle_input(PaneInput.Paste("a\nb"), 36u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 37u64, mut actions)
+    s.cancel_overlay()
+    assert s.overlay is Overlay.None && actions.len() == 0u64
+    s.handle_input(PaneInput.Copy, 38u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[O"
+    actions.clear()
+
+    s.handle_input(PaneInput.Focus(true), 39u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 40u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 41u64, mut actions)
+    s.cancel_overlay()
+    s.tick(42u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[O"
+    actions.clear()
+
+    // Direct Focus right after cancel_overlay must not emit a stale focus-out.
+    s.handle_input(PaneInput.Focus(true), 43u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 44u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 45u64, mut actions)
+    s.cancel_overlay()
+    actions.clear()
+    s.handle_input(PaneInput.Focus(true), 46u64, mut actions)
+    assert s.focused && set_collect_sent(actions) == "\x1b[I"
+}
+
+test "SafePaste defers forwarded mouse release until close and drops it when tracking stops" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    assert s.drag is DragState.ForwardedMouse { button: .Left }
+    actions.clear()
+
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 21u64, mut actions)
+    assert s.drag is DragState.None && actions.len() == 0u64
+    s.handle_input(PaneInput.CloseOverlay, 22u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[<0;2;2m"
+    actions.clear()
+
+    // Disabling mouse tracking while open (even if re-enabled before close) drops the release.
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 30u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 31u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 32u64, mut actions)
+    assert s.drag is DragState.None && actions.len() == 0u64
+    set_feed_str(mut s, "\x1b[?1000l", 33u64, mut actions)
+    set_feed_str(mut s, "\x1b[?1000h", 34u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 35u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste DEC 1004 disabled at focus loss enables while open without focus bytes" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    assert s.focused
+    s.handle_input(PaneInput.Paste("a\nb"), 10u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 11u64, mut actions)
+    assert !s.focused && actions.len() == 0u64
+    set_feed_str(mut s, "\x1b[?1004h", 12u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 13u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste DEC 1004 disable and re-enable while open drops pending focus" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?1004h", 10u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+    set_feed_str(mut s, "\x1b[?1004l", 22u64, mut actions)
+    set_feed_str(mut s, "\x1b[?1004h", 23u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 24u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste focus gain after late DEC 1004 enable emits focus in on close" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    assert s.focused
+    s.handle_input(PaneInput.Paste("a\nb"), 10u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 11u64, mut actions)
+    set_feed_str(mut s, "\x1b[?1004h", 12u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Focus(true), 13u64, mut actions)
+    assert s.focused && actions.len() == 0u64
+    s.handle_input(PaneInput.CloseOverlay, 14u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[I"
+}
+
+test "SafePaste deferred feed toggling mouse tracking drops held release" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1000h\x1b[?1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    assert s.drag is DragState.ForwardedMouse { button: .Left }
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 21u64, mut actions)
+    assert s.drag is DragState.None && actions.len() == 0u64
+    s.feed_deferred(std.bytes.of_str("x\x1b[?1000l"), 22u64, mut actions)
+    s.feed_deferred(std.bytes.of_str("\x1b[?1000h"), 23u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 24u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste modal blur before PointerUp still emits held mouse release on close" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1000h\x1b[?1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    assert s.drag is DragState.ForwardedMouse { button: .Left }
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+    assert s.drag is DragState.None && actions.len() == 0u64
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 22u64, mut actions)
+    assert actions.len() == 0u64
+    s.handle_input(PaneInput.CloseOverlay, 23u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[<0;2;2m"
+}
+
+test "SafePaste deferred mouse release remaps DECDWL pointer columns" {
+    let s: PaneState = PaneState.new(5u64, 20u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b#6AB", 10u64, mut actions)
+    assert s.snap.rows[0u64].line_size is vt.LineSize.DoubleWidth
+    set_feed_str(mut s, "\x1b[?1000h\x1b[?1006h", 11u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 2u64, row: 0u64, x_pt: 24.0, y_pt: 10.0, clicks: .Single, mods: none }, 12u64, mut actions)
+    assert set_collect_sent(actions) == "\x1b[<0;2;1M"
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 13u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 2u64, row: 0u64, x_pt: 24.0, y_pt: 10.0, mods: none }, 14u64, mut actions)
+    assert actions.len() == 0u64
+    s.handle_input(PaneInput.CloseOverlay, 15u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[<0;2;1m"
+}
+
+test "SafePaste next_tick_deadline_ns reports immediate unflushed reconciliation after cancel" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?1004h", 10u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+    s.cursor_blink_on = true
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+    let now: u64 = 30u64
+    assert s.next_tick_deadline_ns(now) is .None
+    s.cancel_overlay()
+    assert s.next_tick_deadline_ns(now) == .Some(now)
+    s.tick(now, mut actions)
+    assert set_collect_sent(actions) == "\x1b[O"
+    assert s.next_tick_deadline_ns(now) is .None
+}
+
+test "SafePaste single-buffer DEC 1004 toggle in feed drops pending focus" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?1004h", 10u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+    set_feed_str(mut s, "\x1b[?1004l\x1b[?1004h", 22u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 23u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste single-buffer DEC 1004 toggle in feed_deferred drops pending focus" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?1004h", 10u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+    s.feed_deferred(std.bytes.of_str("\x1b[?1004l\x1b[?1004h"), 22u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 23u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste single-buffer DEC 1004 toggle in feed_local drops pending focus" {
+    provide { KittyTransferSys } {
+        let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+        let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+        set_feed_str(mut s, "\x1b[?1004h", 10u64, mut actions)
+        actions.clear()
+        s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+        s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+        s.feed_local(std.bytes.of_str("\x1b[?1004l\x1b[?1004h"), 22u64, KittyTransferLimits.none(), mut actions)
+        actions.clear()
+        s.handle_input(PaneInput.CloseOverlay, 23u64, mut actions)
+        assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+    }
+}
+
+test "SafePaste single-buffer DEC 1004 toggle in feed_local kitty limits drops pending focus" {
+    provide { KittyTransferSys } {
+        let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+        let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+        set_feed_str(mut s, "\x1b[?1004h", 10u64, mut actions)
+        actions.clear()
+        s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+        s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+        s.feed_local(std.bytes.of_str("\x1b[?1004l\x1b[?1004h"), 22u64, KittyTransferLimits.local_with_tmpdir(.None), mut actions)
+        actions.clear()
+        s.handle_input(PaneInput.CloseOverlay, 23u64, mut actions)
+        assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+    }
+}
+
+test "SafePaste single-buffer DEC 1000 toggle in feed drops pending release" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 21u64, mut actions)
+    assert s.drag is DragState.None && actions.len() == 0u64
+    set_feed_str(mut s, "\x1b[?1000l\x1b[?1000h", 22u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 23u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste single-buffer DEC 1000 toggle in feed_deferred with leading byte drops pending release" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 21u64, mut actions)
+    s.feed_deferred(std.bytes.of_str("x\x1b[?1000l\x1b[?1000h"), 22u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 23u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste single-buffer DEC 1000 toggle drops active forwarded mouse drag" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    assert s.drag is DragState.ForwardedMouse { button: .Left }
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    assert s.drag is DragState.ForwardedMouse { button: .Left } && actions.len() == 0u64
+    set_feed_str(mut s, "\x1b[?1000l\x1b[?1000h", 21u64, mut actions)
+    assert s.drag is DragState.None
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 22u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 23u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste single-buffer DEC 1000 toggle drops resize-held mouse" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    s.set_metrics(CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }, 13.0)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Resize { width_pt: 200.0, height_pt: 100.0 }, 21u64, mut actions)
+    s.tick(100_000_000u64, mut actions)
+    assert s.drag is DragState.None && s.safepaste_held_mouse is .Some(.Left)
+    set_feed_str(mut s, "\x1b[?1000l\x1b[?1000h", 101_000_000u64, mut actions)
+    assert s.safepaste_held_mouse is .None
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 102_000_000u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 103_000_000u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste single-buffer RIS drops pending focus" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?1004h", 10u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+    set_feed_str(mut s, "\x1bc\x1b[?1004h", 22u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 23u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste grid-changing resize defers held forwarded mouse release" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    s.set_metrics(CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }, 13.0)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    assert s.drag is DragState.ForwardedMouse { button: .Left }
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Resize { width_pt: 200.0, height_pt: 100.0 }, 21u64, mut actions)
+    s.tick(100_000_000u64, mut actions)
+    assert s.term.cols() == 20u64 && s.term.rows() == 5u64
+    assert s.drag is DragState.None && s.safepaste_held_mouse is .Some(.Left)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 101_000_000u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 102_000_000u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[<0;2;2m"
+}
+
+test "SafePaste resize-held mouse survives focus loss and emits one release" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    s.set_metrics(CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }, 13.0)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Resize { width_pt: 200.0, height_pt: 100.0 }, 21u64, mut actions)
+    s.tick(100_000_000u64, mut actions)
+    assert s.drag is DragState.None && s.safepaste_held_mouse is .Some(.Left)
+    s.handle_input(PaneInput.Focus(false), 101_000_000u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 102_000_000u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 103_000_000u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[<0;2;2m"
+}
+
+test "SafePaste Kitty APC split across mode finals completes while pending invalidation drops stale focus" {
+    provide { KittyTransferSys } {
+        let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+        let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+        set_feed_str(mut s, "\x1b[?1004h", 10u64, mut actions)
+        actions.clear()
+        s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+        s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+        assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+        assert !s.focused && s.safepaste_focus_pending
+        let seq: str = "\x1b_Ga=T,f=32,s=1,v=1,i=7,p=1,c=1,r=1;lcrpAA==\x1b\\\x1b[?1004l\x1b[?1004h"
+        s.feed_local(std.bytes.of_str(seq), 22u64, KittyTransferLimits.local_with_tmpdir(.None), mut actions)
+        assert s.term.kitty_image_count() == 1u64
+        assert s.term.modes().focus_events && !s.safepaste_focus_pending
+        actions.clear()
+        s.handle_input(PaneInput.CloseOverlay, 23u64, mut actions)
+        assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+    }
+}
+
+test "SafePaste mode reset then re-enable leaves focus and mouse tracking enabled" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1004h\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+    set_feed_str(mut s, "\x1b[?1004l\x1b[?1004h", 22u64, mut actions)
+    assert s.term.modes().focus_events && !s.safepaste_focus_pending
+    set_feed_str(mut s, "\x1b[?1000l\x1b[?1000h", 23u64, mut actions)
+    assert s.term.modes().mouse_tracking is vt.MouseTracking.Normal
+    assert s.safepaste_held_mouse is .None && s.drag is DragState.None
+    actions.clear()
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 24u64, mut actions)
+    s.handle_input(PaneInput.CloseOverlay, 25u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "SafePaste duplicate unfocused Focus keeps forwarded mouse held release and emits one release and focus out" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    set_feed_str(mut s, "\x1b[?1004h\x1b[?1000;1006h", 10u64, mut actions)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, clicks: .Single, mods: none }, 11u64, mut actions)
+    assert s.drag is DragState.ForwardedMouse { button: .Left }
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+    s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+    assert !s.focused && s.safepaste_focus_pending && s.safepaste_entry_focused
+    assert s.safepaste_held_mouse is .Some(.Left) && actions.len() == 0u64
+    s.handle_input(PaneInput.Focus(false), 22u64, mut actions)
+    assert !s.focused && s.safepaste_focus_pending && s.safepaste_entry_focused
+    assert s.safepaste_held_mouse is .Some(.Left) && actions.len() == 0u64
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 10.0, y_pt: 15.0, mods: none }, 23u64, mut actions)
+    assert actions.len() == 0u64
+    s.handle_input(PaneInput.CloseOverlay, 24u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == "\x1b[<0;2;2m\x1b[O"
+}
+
+test "SafePaste cross-call DEC 1004 split catches l while parser is mid-CSI" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b[?1004h", 10u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("a\nb"), 20u64, mut actions)
+    s.handle_input(PaneInput.Focus(false), 21u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_) && actions.len() == 0u64
+    set_feed_str(mut s, "\x1b[?1004", 22u64, mut actions)
+    assert s.term.modes().focus_events && s.safepaste_focus_pending
+    set_feed_str(mut s, "l\x1b[?1004h", 23u64, mut actions)
+    assert s.term.modes().focus_events && !s.safepaste_focus_pending
+    actions.clear()
+    s.handle_input(PaneInput.CloseOverlay, 24u64, mut actions)
+    assert s.overlay is Overlay.None && set_collect_sent(actions) == ""
+}
+
+test "PaneState.set_custom_theme, cursor_blink_enabled, copy_on_select, and published_cwd" {
+    let s: PaneState = PaneState.with_scrollback(4u64, 12u64, .Dark, 64u64, .MacOs)
+    let custom_bg: Srgb = Srgb { r: 17u8, g: 23u8, b: 31u8 }
+    let custom_fg: Srgb = Srgb { r: 240u8, g: 241u8, b: 242u8 }
+    let base: Theme = Theme.dark()
+    let custom: Theme = Theme { fg: custom_fg, bg: custom_bg, ..base }
+    s.set_custom_theme(move custom, .Dark)
+    assert s.theme.bg == custom_bg && s.theme.fg == custom_fg
+    assert s.theme_kind() is ThemeKind.Dark
+
+    // OSC 7 updates published_cwd.
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "hello\x1b]7;file://host/tmp/work\x07", 10u64, mut actions)
+    assert s.published_cwd() == "file://host/tmp/work"
+
+    // Disabling cursor_blink_enabled holds cursor solid-on and emits no blink deadline.
+    s.cursor_blink_enabled = false
+    s.cursor_blink_on = false
+    assert s.next_tick_deadline_ns(20u64) == .Some(20u64)
+    s.tick(20u64, mut actions)
+    assert s.cursor_blink_on
+    assert s.next_tick_deadline_ns(21u64) is .None
+
+    // scrollback_lines = 0 disables scrollback history.
+    let s0: PaneState = PaneState.with_scrollback(2u64, 12u64, .Dark, 0u64, .MacOs)
+    set_feed_str(mut s0, "a\r\nb\r\nc\r\nd\r\n", 1u64, mut actions)
+    assert s0.snap.scroll.scrollback_len == 0u64
+    s.tick(600_000_000u64, mut actions)
+    assert s.cursor_blink_on
+
+    // copy_on_select emits CopyText on mouse-up after selecting text.
+    s.copy_on_select = true
+    actions.clear()
+    let none_mods: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 2.0, y_pt: 2.0, mods: none_mods, clicks: ClickKind.Double }, 30u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 2.0, y_pt: 2.0, mods: none_mods }, 31u64, mut actions)
+    let copied: str = ""
+    for a in actions {
+        if a is PaneAction.CopyText(txt) { copied = txt.clone() }
+    }
+    assert copied == "hello"
+
+    // During a DEC 2026 sync hold, snap_theme stays frozen with snap_palette until release.
+    let sh: PaneState = PaneState.new(2u64, 12u64, .Dark)
+    let hold_actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut sh, "\x1b[?2026h", 5u64, mut hold_actions)
+    let hold_bg: Srgb = Srgb { r: 99u8, g: 88u8, b: 77u8 }
+    let hold_base: Theme = Theme.light()
+    sh.set_custom_theme(move Theme { bg: hold_bg, ..hold_base }, .Light)
+    assert sh.snap_theme.bg != hold_bg
+    set_feed_str(mut sh, "\x1b[?2026l", 6u64, mut hold_actions)
+    assert sh.snap_theme.bg == hold_bg
+}
+
+test "text_has_ri_bytes matches only regional indicators" {
+    assert !text_has_ri_bytes("")
+    assert !text_has_ri_bytes("plain ascii")
+    assert !text_has_ri_bytes("\u{1F600}\u{1F680}")
+    assert !text_has_ri_bytes("\u{1F1E5}")
+    assert text_has_ri_bytes("\u{1F1E6}")
+    assert text_has_ri_bytes("\u{1F1FF}")
+    assert !text_has_ri_bytes("\u{1F200}")
+    assert text_has_ri_bytes("a\u{1F600}b\u{1F1FA}c")
+}
+
+test "se_refresh_snapshot skips unchanged metadata clones and reuses palette overrides" {
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let title_a: str = "alpha-window-title-exceeding-inline-str"
+    let cwd_a: str = "file:///workspace/alpha/long/directory/path"
+    set_feed_str(mut s, "\x1b]2;${title_a}\x07\x1b]7;${cwd_a}\x07\x1b]4;1;rgb:11/22/33\x07hi", 1u64, mut actions)
+    assert s.snap_title == title_a
+    assert s.snap_cwd == cwd_a
+    assert s.snap_palette.overrides.len() > 1u64
+    assert s.snap_palette.overrides[1u64] == .Some(vt.Rgb { r: 0x11u8, g: 0x22u8, b: 0x33u8 })
+    let cap_after_first: u64 = s.snap_palette.overrides.cap()
+
+    // Warm refresh with unchanged palette, title, and cwd performs zero heap allocations.
+    s.term.feed_str("!")
+    let a0: u64 = std.perf.heap_allocs()
+    se_refresh_snapshot(mut s)
+    let a1: u64 = std.perf.heap_allocs()
+    assert a1 == a0
+    assert s.snap_title == title_a
+    assert s.snap_cwd == cwd_a
+
+    // Updating an existing OSC 4 override via se_refresh_snapshot reuses snap_palette.overrides
+    // with zero heap allocations.
+    s.term.feed_str("\x1b]4;1;rgb:44/55/66\x07")
+    let a2: u64 = std.perf.heap_allocs()
+    se_refresh_snapshot(mut s)
+    let a3: u64 = std.perf.heap_allocs()
+    assert a3 == a2
+    assert s.snap_palette.overrides[1u64] == .Some(vt.Rgb { r: 0x44u8, g: 0x55u8, b: 0x66u8 })
+    assert s.snap_palette.overrides.cap() == cap_after_first
+
+    // Updating title, cwd, and OSC 4 via feed propagates cleanly.
+    let title_b: str = "beta-window-title-exceeding-inline-str"
+    let cwd_b: str = "file:///workspace/beta/long/directory/path"
+    set_feed_str(mut s, "\x1b]2;${title_b}\x07\x1b]7;${cwd_b}\x07\x1b]4;1;rgb:77/88/99\x07?", 2u64, mut actions)
+    assert s.snap_title == title_b
+    assert s.snap_cwd == cwd_b
+    assert s.snap_palette.overrides[1u64] == .Some(vt.Rgb { r: 0x77u8, g: 0x88u8, b: 0x99u8 })
+}

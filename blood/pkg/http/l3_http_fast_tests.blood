@@ -1,0 +1,502 @@
+namespace http
+
+@budget(max_heap_allocs: 0)
+fn slice_path_no_alloc(rx: [u8], head: RequestHead) -> [u8] from { rx } {
+    path_bytes(rx, head)
+}
+
+fn must_parse_head(raw: [u8]) -> RequestHead {
+    let scan: u64 = 0
+    match next_head(raw, mut scan) {
+        HeadStep.Whole { head, end: _ } => head,
+        _ => {
+            assert false
+            RequestHead {
+                method: Method.Get,
+                target: std.bytes.Span { off: 0, len: 0 },
+                path_len: 0,
+                minor: 1,
+                headers: std.bytes.Span { off: 0, len: 0 },
+                header_count: 0,
+                content_length: 0,
+                chunked: false,
+                keep_alive: true,
+            }
+        }
+    }
+}
+
+test "l3: IDLE_CAP stays locked at 2048" {
+    assert IDLE_CAP == 2048
+}
+
+test "l3: http.path_bytes is zero-alloc and matches http.path across RFC 9112 forms" {
+    let r1: [u8] = b"GET /assets/app.js HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let h1: RequestHead = must_parse_head(r1)
+    assert slice_path_no_alloc(r1, h1).eq(b"/assets/app.js")
+    assert path(r1, h1) == "/assets/app.js"
+
+    let r2: [u8] = b"GET /api/v1/items?limit=50&cursor=abc HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let h2: RequestHead = must_parse_head(r2)
+    assert slice_path_no_alloc(r2, h2).eq(b"/api/v1/items")
+    assert path(r2, h2) == "/api/v1/items"
+
+    let r3: [u8] = b"GET /?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let h3: RequestHead = must_parse_head(r3)
+    assert slice_path_no_alloc(r3, h3).eq(b"/")
+    assert path(r3, h3) == "/"
+
+    let r4: [u8] = b"OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let h4: RequestHead = must_parse_head(r4)
+    assert slice_path_no_alloc(r4, h4).eq(b"*")
+    assert path(r4, h4) == "*"
+
+    let r5: [u8] = b"GET http://example.com:8080/dir/file.bin?x=1 HTTP/1.1\r\nHost: example.com:8080\r\n\r\n"
+    let h5: RequestHead = must_parse_head(r5)
+    assert slice_path_no_alloc(r5, h5).eq(b"/dir/file.bin")
+    assert path(r5, h5) == "/dir/file.bin"
+
+    let r6: [u8] = b"GET http://example.com HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let h6: RequestHead = must_parse_head(r6)
+    assert slice_path_no_alloc(r6, h6).eq(b"/")
+    assert path(r6, h6) == "/"
+
+    let r7: [u8] = b"GET http://example.com?query=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let h7: RequestHead = must_parse_head(r7)
+    assert slice_path_no_alloc(r7, h7).eq(b"/")
+    assert path(r7, h7) == "/"
+
+    let bogus: RequestHead = RequestHead {
+        method: Method.Get,
+        target: std.bytes.Span { off: 100, len: 10 },
+        path_len: 10,
+        minor: 1,
+        headers: std.bytes.Span { off: 0, len: 0 },
+        header_count: 0,
+        content_length: 0,
+        chunked: false,
+        keep_alive: true,
+    }
+    assert slice_path_no_alloc(b"short", bogus).eq(b"")
+}
+
+test "l3: inline TimerEntry heap preserves exact ms ordering and zero stale nodes under churn" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    assert h.next() == Option.None
+    assert h.pop_due(0) == Option.None
+
+    // Insert 32 slots in scrambled order with duplicate deadlines and boundary timestamps.
+    for i: u64 in 0..32 {
+        let due: u64 = ((i * 17 + 11) % 32) * 10 + 100
+        h.set(i, Option.Some(due))
+    }
+    assert h.next() == Option.Some(100)
+
+    // Decrease a leaf to become the new minimum (sift_up), increase root (sift_down), and no-op set.
+    h.set(29, Option.Some(5))
+    assert h.next() == Option.Some(5)
+    h.set(29, Option.Some(5))
+    assert h.next() == Option.Some(5)
+    h.set(29, Option.Some(900))
+    assert h.next() == Option.Some(100)
+
+    // Cancel every even slot (root, internal, leaf) and verify cancelled slots never pop.
+    for i: u64 in 0..16 {
+        h.set(i * 2, Option.None)
+        // Cancelling an already-untimed slot is a clean no-op.
+        h.set(i * 2, Option.None)
+    }
+
+    // Re-arm two cancelled slots at exact boundaries (0 and u64.MAX).
+    h.set(4, Option.Some(0))
+    h.set(8, Option.Some(std.u64.MAX))
+    assert h.next() == Option.Some(0)
+    assert h.pop_due(0) == Option.Some(4)
+
+    let prev: u64 = 0
+    let popped: u64 = 0
+    while h.next() is Option.Some(due) {
+        if due == std.u64.MAX { break }
+        assert due >= prev
+        prev = due
+        let got: Option<u64> = h.pop_due(due)
+        assert got is Option.Some { .. }
+        if got is Option.Some(s) {
+            assert (s & 1) == 1
+        }
+        popped = popped + 1
+    }
+    assert popped == 16
+    assert h.next() == Option.Some(std.u64.MAX)
+    assert h.pop_due(std.u64.MAX - 1) == Option.None
+    assert h.pop_due(std.u64.MAX) == Option.Some(8)
+    assert h.next() == Option.None
+    assert h.pop_due(std.u64.MAX) == Option.None
+}
+
+test "l3: RequestHead.header_mask tracks conditional/range/encoding bits in walk_head while keeping Conn at 128 bytes" {
+    assert std.mem.size_of<Conn>() == 128
+
+    let plain: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: keep-alive\r\n\r\n")
+    assert plain.header_mask == 0
+
+    let ranged: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nRange: bytes=0-9\r\nIf-Range: \"v1\"\r\n\r\n")
+    assert ranged.header_mask == (HDR_RANGE | HDR_IF_RANGE)
+
+    let cond: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nAccept-Encoding: zstd, gzip\r\nIf-None-Match: \"v1\"\r\nIf-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n")
+    assert cond.header_mask == (HDR_ACCEPT_ENCODING | HDR_IF_NONE_MATCH | HDR_IF_MODIFIED_SINCE)
+}
+
+fn header_in_opt(rx: [u8], lines: std.bytes.Span, name: str) -> Option<str> {
+    let span: std.bytes.Span = try { header_in(rx, lines, name)? } catch { NotFound {} => return .None }
+    let off: u64 = span.off.to_u64()
+    .Some(text(rx, off, off + span.len.to_u64()) ?? "<bad>")
+}
+
+fn header_opt(rx: [u8], head: RequestHead, name: str) -> Option<str> {
+    let span: std.bytes.Span = try { header(rx, head, name)? } catch { NotFound {} => return .None }
+    let off: u64 = span.off.to_u64()
+    .Some(text(rx, off, off + span.len.to_u64()) ?? "<bad>")
+}
+
+@budget(max_heap_allocs: 0)
+fn header_span_no_alloc(rx: [u8], head: RequestHead, name: str) -> u32 {
+    let span: std.bytes.Span = try { header(rx, head, name)? } catch { NotFound {} => return 0 }
+    span.len
+}
+
+test "l3: header_in candidate filter matches across SIMD boundaries, first-match, OWS, and edge cases" {
+    // 48-header request matching the many-headers layout (final mixed-case target field).
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("GET /headers HTTP/1.1\r\nhOsT: localhost\r\n")
+    buf.push_str("cOoKiE: locale=en; theme=dark\r\n")
+    buf.push_str("aCcEpT: text/plain\r\nuSeR-AgEnT: Bench/1.0\r\n")
+    for i in 0..43 {
+        buf.push_str("x-TrAcE-${i}: 7d69a0b17d69a0b17d69a0b17d69a0b1\r\n")
+    }
+    buf.push_str("x-ReQuEsT-Id:  \t req-42 \t \r\n\r\n")
+    let raw: [u8] = buf.view_of()
+    let scan: u64 = 0
+    let step: HeadStep = next_head(raw, mut scan, ConnLimits { max_headers: 64 })
+    let .Whole { head, end: _ } = step else { assert false; return }
+    assert head.header_count == 48
+    assert header_opt(raw, head, "X-Request-Id") == .Some("req-42")
+    assert header_opt(raw, head, "x-request-id") == .Some("req-42")
+    assert header_opt(raw, head, "Host") == .Some("localhost")
+    assert header_opt(raw, head, "User-Agent") == .Some("Bench/1.0")
+    assert header_opt(raw, head, "X-Missing") == .None
+    assert header_opt(raw, head, "Content-Type") == .None
+    assert header_span_no_alloc(raw, head, "X-Request-Id") == 6
+
+    // Exact offset sweep across 16/32/64/128-byte SIMD chunk boundaries and first-match duplicates.
+    for pad in 0..140 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("P: ")
+        for _ in 0..pad { b.push_str("a") }
+        b.push_str("\r\nY-Key: wrong\r\nX-Key:   first\t\r\nX-Key: second\r\n")
+        let v: [u8] = b.view_of()
+        let lines = std.bytes.Span { off: 0, len: v.len.to_u32() }
+        assert header_in_opt(v, lines, "x-key") == .Some("first")
+        assert header_in_opt(v, lines, "y-key") == .Some("wrong")
+        assert header_in_opt(v, lines, "z-key") == .None
+    }
+
+    // Two matches inside one 32-byte lane, plus bare LF (not CRLF) and leading blank line.
+    let dup_lane: [u8] = b"a:1\r\nx:one\r\nx:two\r\n"
+    assert header_in_opt(dup_lane, std.bytes.Span { off: 0, len: dup_lane.len.to_u32() }, "X") == .Some("one")
+
+    let bare_lf: [u8] = b"A: 1\nX-Key: bad\r\nX-Key: good\r\n"
+    assert header_in_opt(bare_lf, std.bytes.Span { off: 0, len: bare_lf.len.to_u32() }, "X-Key") == .Some("good")
+
+    let lead_lf: [u8] = b"\nX-Key: bad\r\n"
+    assert header_in_opt(lead_lf, std.bytes.Span { off: 0, len: lead_lf.len.to_u32() }, "X-Key") == .None
+
+    let lead_crlf: [u8] = b"\r\nX-Key: ok\r\n"
+    assert header_in_opt(lead_crlf, std.bytes.Span { off: 0, len: lead_crlf.len.to_u32() }, "X-Key") == .Some("ok")
+
+    // Empty values, all-OWS values, and missing trailing CRLF at end of span.
+    let empty_val: [u8] = b"A: 1\r\nX-Empty:\r\nX-Ows:  \t  \r\nX-Tail: end"
+    let ev_span = std.bytes.Span { off: 0, len: empty_val.len.to_u32() }
+    assert header_in_opt(empty_val, ev_span, "x-empty") == .Some("")
+    assert header_in_opt(empty_val, ev_span, "x-ows") == .Some("")
+    assert header_in_opt(empty_val, ev_span, "x-tail") == .Some("end")
+
+    let bare_empty: [u8] = b"X-Key:"
+    assert header_in_opt(bare_empty, std.bytes.Span { off: 0, len: bare_empty.len.to_u32() }, "X-Key") == .Some("")
+
+    // Non-zero span offset must not leak headers before or after `lines`.
+    let windowed: [u8] = b"X-Key: before\r\nA: 1\r\nB: 2\r\nX-Key: after\r\n"
+    assert header_in_opt(windowed, std.bytes.Span { off: 15, len: 12 }, "X-Key") == .None
+    assert header_in_opt(windowed, std.bytes.Span { off: 15, len: 12 }, "b") == .Some("2")
+
+    // ASCII case-folding boundaries: non-letters differing only in bit 0x20 must not match.
+    let punct: [u8] = b"X-`: 1\r\nX-{: 2\r\nX-\x11: 3\r\nX-1: 4\r\n"
+    let ps = std.bytes.Span { off: 0, len: punct.len.to_u32() }
+    assert header_in_opt(punct, ps, "X-@") == .None
+    assert header_in_opt(punct, ps, "X-[") == .None
+    assert header_in_opt(punct, ps, "X-1") == .Some("4")
+
+    // Rejected names and out-of-bounds spans.
+    let crlf_name: [u8] = b"A\r\nB: 1\r\n"
+    assert header_in_opt(crlf_name, std.bytes.Span { off: 0, len: crlf_name.len.to_u32() }, "A\r\nB") == .None
+    assert header_in_opt(b"A:B: 1\r\n", std.bytes.Span { off: 0, len: 8 }, "A:B") == .None
+    assert header_in_opt(b"A: 1\r\n", std.bytes.Span { off: 0, len: 0 }, "A") == .None
+    assert header_in_opt(b"Host", std.bytes.Span { off: 0, len: 4 }, "Host") == .None
+    assert header_in_opt(b"A: 1\r\n", std.bytes.Span { off: 0, len: 99 }, "A") == .None
+
+    // Target-authority Host override remains intact for absolute-form requests.
+    let abs: [u8] = b"GET http://auth.example:8080/p HTTP/1.1\r\nHost: other.example\r\nX-Tag: v\r\n\r\n"
+    let abs_head: RequestHead = must_parse_head(abs)
+    assert header_opt(abs, abs_head, "Host") == .Some("auth.example:8080")
+    assert header_opt(abs, abs_head, "host") == .Some("auth.example:8080")
+    assert header_opt(abs, abs_head, "X-Tag") == .Some("v")
+}
+
+priv fn assert_reject(raw: [u8], want_status: u16, want_at: u64) {
+    let got: Rejected = try {
+        let _ = parse_head(raw, raw.len)?
+        Rejected { status: 0, at: 0 }
+    } catch { Rejected { status, at } => Rejected { status, at } }
+    assert got.status == want_status
+    assert got.at == want_at
+}
+
+test "l3: parse_head special-header inline dispatch matches slow and edge paths" {
+    // False positives sharing a special length and/or first letter never take the special-header path.
+    for field in ["Accept: text/html", "User-Agent: ua/1", "Cookie: a=b", "Referer: http://x/", "Cache-Control: no-cache", "Authorization: Bearer x"] {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("GET /x HTTP/1.1\r\nHost: a\r\n${field}\r\n\r\n")
+        let raw: [u8] = b.view_of()
+        let h: RequestHead = must_parse_head(raw)
+        assert h.header_mask == 0
+        assert h.keep_alive
+        assert h.content_length == 0
+        assert !h.chunked
+    }
+
+    // Same-length, same-first-letter non-matches that pass SPECIAL_HDR_FIRST parse as ordinary headers.
+    for field in ["Head: 1", "Retry: 1", "Content-Id: 1", "Content-Origin: 1", "Accept-Language: en", "Transfer-Custom-X: 1", "If-Modified-Other: 1"] {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("GET /x HTTP/1.1\r\nHost: a\r\n${field}\r\n\r\n")
+        let raw: [u8] = b.view_of()
+        let h: RequestHead = must_parse_head(raw)
+        assert h.header_mask == 0
+        assert h.keep_alive
+        assert h.content_length == 0
+        assert !h.chunked
+    }
+
+    // Host: plain reg-name fast path, slow-path forms (:port, IPv6), and invalid values.
+    let plain_host: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    assert plain_host.keep_alive
+    let ported: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: example.com:8080\r\n\r\n")
+    assert ported.keep_alive
+    let ipv6: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n")
+    assert ipv6.keep_alive
+    assert_reject(b"GET /x HTTP/1.1\r\nHost:\r\n\r\n", 400, 22)
+    assert_reject(b"GET /x HTTP/1.1\r\nHost: example.com:0\r\n\r\n", 400, 35)
+    assert_reject(b"GET /x HTTP/1.1\r\nHost: example.com:99999\r\n\r\n", 400, 39)
+    assert_reject(b"GET /x HTTP/1.1\r\nHost: bad host\r\n\r\n", 400, 26)
+    assert_reject(b"GET /x HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 400, 26)
+    assert_reject(b"GET /x HTTP/1.1\r\nHost: a,b\r\n\r\n", 400, 24)
+    assert_reject(b"GET /x HTTP/1.1\r\nHost: example.com,other\r\n\r\n", 400, 34)
+    assert_reject(b"GET /x HTTP/1.1\r\nHost: example.com,aaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n", 400, 34)
+    assert_reject(b"GET /x HTTP/1.1\r\nHost: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,other\r\n\r\n", 400, 55)
+
+    // Connection: single-token fast path and comma-separated token fallback.
+    let ka: RequestHead = must_parse_head(b"GET /x HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\n")
+    assert ka.keep_alive
+    let ka_ows: RequestHead = must_parse_head(b"GET /x HTTP/1.0\r\nHost: a\r\nConnection: \tKeEp-AlIvE \t\r\n\r\n")
+    assert ka_ows.keep_alive
+    let cl: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: \tCLOSE \t\r\n\r\n")
+    assert !cl.keep_alive
+    let multi: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, close\r\n\r\n")
+    assert !multi.keep_alive
+    let rev: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: close, keep-alive\r\n\r\n")
+    assert !rev.keep_alive
+    let two: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n")
+    assert !two.keep_alive
+    assert_reject(b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: host\r\n\r\n", 400, 38)
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nConnection: content-length\r\n\r\n", 400, 39)
+
+    // Content-Length: OWS-padded fast parse, matching duplicate, conflict, and invalid/empty values.
+    let cl_ok: RequestHead = must_parse_head(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: \t42 \t\r\n\r\n")
+    assert cl_ok.content_length == 42
+    let cl_dup: RequestHead = must_parse_head(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 42\r\nContent-Length: 42\r\n\r\n")
+    assert cl_dup.content_length == 42
+    let cl_max: RequestHead = must_parse_head(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\n")
+    assert cl_max.content_length == std.u64.MAX
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 42\r\nContent-Length: 43\r\n\r\n", 400, 63)
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: nope\r\n\r\n", 400, 43)
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n", 400, 42)
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: \t\r\n\r\n", 400, 44)
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551616\r\n\r\n", 400, 43)
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: \t nope\r\n\r\n", 400, 45)
+
+    // Content-Length and Transfer-Encoding conflicts reject in either order.
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n", 400, 46)
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n", 400, 55)
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: nope\r\n\r\n", 400, 71)
+
+    // Rare special headers take note_special_header and keep their flags and limits.
+    let range: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nRange: bytes=0-9\r\nIf-Range: \"v1\"\r\n\r\n")
+    assert range.header_mask == (HDR_RANGE | HDR_IF_RANGE)
+    let cond: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nIf-None-Match: \"v1\"\r\nIf-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n")
+    assert cond.header_mask == (HDR_IF_NONE_MATCH | HDR_IF_MODIFIED_SINCE)
+    let expect: RequestHead = must_parse_head(b"POST /x HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n\r\n")
+    assert expect.expect_continue
+    let expect_ows: RequestHead = must_parse_head(b"POST /x HTTP/1.1\r\nHost: a\r\nExpect: \t100-continue \t\r\n\r\n")
+    assert expect_ows.expect_continue
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nExpect: nope\r\n\r\n", 417, 35)
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nExpect: \t nope \r\n\r\n", 417, 37)
+    let te: RequestHead = must_parse_head(b"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert te.chunked
+    let te_ows: RequestHead = must_parse_head(b"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \tchunked \t\r\n\r\n")
+    assert te_ows.chunked
+    assert_reject(b"POST /x HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", 400, 27)
+    assert_reject(b"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:\r\n\r\n", 400, 27)
+    let up: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n\r\n")
+    assert !up.upgrade
+    let up_ok: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n")
+    assert up_ok.upgrade
+    let up_ows: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: \twebsocket \t\r\n\r\n")
+    assert up_ows.upgrade
+
+    // Accept-Encoding name matching is case-insensitive; same-length Accept-Language is not.
+    let ae: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\naCcEpT-eNcOdInG: gzip\r\n\r\n")
+    assert ae.header_mask == HDR_ACCEPT_ENCODING
+    let al: RequestHead = must_parse_head(b"GET /x HTTP/1.1\r\nHost: a\r\nAccept-Language: en\r\n\r\n")
+    assert al.header_mask == 0
+}
+
+test "l3: parse_head 32B header window and fused query scan edge cases" {
+    // Short head < 32 bytes (walk_head limit 25) takes scan_header_line_slow.
+    let short: [u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    assert short.len() == 27
+    let short_head: RequestHead = parse_head(short, short.len())?
+    assert short_head.header_count == 1
+    assert header_opt(short, short_head, "Host") == .Some("a")
+
+    // Exact limit == 32 boundary (walk_head limit 32).
+    let edge: [u8] = b"GET / HTTP/1.1\r\nHost: 12345678\r\n\r\n"
+    assert edge.len() == 34
+    let edge_head: RequestHead = parse_head(edge, edge.len())?
+    assert edge_head.header_count == 1
+    assert header_opt(edge, edge_head, "Host") == .Some("12345678")
+
+    // Unclamped last-header window with an exact 26-byte Host (base = pos, rsh = 5, rlen = 26;
+    // limit = 49, so limit - 16 = 33 >= 32 and sh = 0; edge already covers clamping).
+    let host26: [u8] = b"GET / HTTP/1.1\r\nHost:aaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n"
+    let host26_head: RequestHead = parse_head(host26, host26.len())?
+    assert header_opt(host26, host26_head, "Host") == .Some("aaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+    // 40-byte Host overflows the 32-byte window: scan_header_line_slow + check_host_value.
+    let host40: [u8] = b"GET / HTTP/1.1\r\nHost: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n"
+    let host40_head: RequestHead = parse_head(host40, host40.len())?
+    assert header_opt(host40, host40_head, "Host") == .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+    // Long >35-byte name and >32-byte value take the slow line, then a short Host takes the fast window.
+    let mixed: [u8] = b"GET / HTTP/1.1\r\nX-Aaaaaaaa-Bbbbbbbb-Cccccccc-Dddddddd: vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\r\nHost: localhost\r\n\r\n"
+    let mixed_head: RequestHead = parse_head(mixed, mixed.len())?
+    assert mixed_head.header_count == 2
+    assert header_opt(mixed, mixed_head, "X-Aaaaaaaa-Bbbbbbbb-Cccccccc-Dddddddd") == .Some("vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv")
+    assert header_opt(mixed, mixed_head, "Host") == .Some("localhost")
+
+    // Host percent-escapes inside the 32-byte window defer to check_host_slow.
+    let pct_ok: [u8] = b"GET / HTTP/1.1\r\nHost: ex%20ample\r\n\r\n"
+    let pct_head: RequestHead = parse_head(pct_ok, pct_ok.len())?
+    assert header_opt(pct_ok, pct_head, "Host") == .Some("ex%20ample")
+    assert_reject(b"GET / HTTP/1.1\r\nHost: ex%ZZample\r\n\r\n", 400, 24)
+
+    // Bad bytes inside the 32-byte window reject at their exact offset.
+    assert_reject(b"GET / HTTP/1.1\r\nHost: a\r\nX-Bad: a\x7fb\r\n\r\n", 400, 33)
+    assert_reject(b"GET / HTTP/1.1\r\nHost: a\r\nX-Bad: a\x00b\r\n\r\n", 400, 33)
+    assert_reject(b"GET / HTTP/1.1\r\nHost: a\r\nX-Bad: a\nb\r\n\r\n", 400, 33)
+    assert_reject(b"GET / HTTP/1.1\r\nHost: a\r\nX\rbad: a\r\n\r\n", 400, 26)
+    assert_reject(b"GET / HTTP/1.1\r\nHost: a\r\nX\tbad: a\r\n\r\n", 400, 26)
+
+    // Valid HTAB is allowed in a field value and trimmed as OWS around Host.
+    let tab: [u8] = b"GET / HTTP/1.1\r\nHost: a\r\nX-Test: a\tb\r\n\r\n"
+    let tab_head: RequestHead = parse_head(tab, tab.len())?
+    assert header_opt(tab, tab_head, "X-Test") == .Some("a\tb")
+    let host_tab: [u8] = b"GET / HTTP/1.1\r\nHost: \ta\t\r\n\r\n"
+    let host_tab_head: RequestHead = parse_head(host_tab, host_tab.len())?
+    assert header_opt(host_tab, host_tab_head, "Host") == .Some("a")
+
+    // next_head on a 32-byte truncated buffer ending with a bare CR (split CRLF) waits for more;
+    // a bare LF at byte 31 is refused at 31.
+    let split_cr: [u8] = b"GET / HTTP/1.1\r\nHost: a\r\nX: abc\r"
+    assert split_cr.len() == 32
+    let scan_cr: u64 = 0
+    assert next_head(split_cr, mut scan_cr) is .More
+    let bare_lf: [u8] = b"GET / HTTP/1.1\r\nHost: a\r\nX: abc\n"
+    assert bare_lf.len() == 32
+    let scan_lf: u64 = 0
+    assert next_head(bare_lf, mut scan_lf) is .Refused { status: 400u16, at: 31u64 }
+
+    // next_head returns Whole for a complete head >= 32 B and with Content-Length and no body.
+    let full: [u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let scan_full: u64 = 0
+    let full_step: HeadStep = next_head(full, mut scan_full)
+    let .Whole { head: full_head, end: full_end } = full_step else { assert false; return }
+    assert full_end == full.len()
+    assert full_head.header_count == 1
+    assert header_opt(full, full_head, "Host") == .Some("example.com")
+    let cl10: [u8] = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n"
+    let scan_cl: u64 = 0
+    let cl_step: HeadStep = next_head(cl10, mut scan_cl)
+    let .Whole { head: cl_head, end: cl_end } = cl_step else { assert false; return }
+    assert cl_end == cl10.len()
+    assert cl_head.content_length == 10
+
+    // Fused request-line target and '?' scan boundaries.
+    let q1: [u8] = b"GET /?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let q1_head: RequestHead = parse_head(q1, q1.len())?
+    assert path_bytes(q1, q1_head).eq(b"/")
+    assert query_text(q1, q1_head) == "a=1"
+    let q2: [u8] = b"GET /a?b?c HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let q2_head: RequestHead = parse_head(q2, q2.len())?
+    assert path_bytes(q2, q2_head).eq(b"/a")
+    assert query_text(q2, q2_head) == "b?c"
+    let q31: [u8] = b"GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: a\r\n\r\n"
+    let q31_head: RequestHead = parse_head(q31, q31.len())?
+    assert path_bytes(q31, q31_head).eq(b"/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert query_text(q31, q31_head) == ""
+    let q35: [u8] = b"GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?k=v HTTP/1.1\r\nHost: a\r\n\r\n"
+    let q35_head: RequestHead = parse_head(q35, q35.len())?
+    assert path_bytes(q35, q35_head).eq(b"/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert query_text(q35, q35_head) == "k=v"
+    let pct_target: [u8] = b"GET /a%20b?k=v HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let pct_target_head: RequestHead = parse_head(pct_target, pct_target.len())?
+    assert path_bytes(pct_target, pct_target_head).eq(b"/a%20b")
+    assert query_text(pct_target, pct_target_head) == "k=v"
+
+    // tz == 0 in the fused window: '%' is the first disallowed byte.
+    let tz0: [u8] = b"GET /%20?k=v HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let tz0_head: RequestHead = parse_head(tz0, tz0.len())?
+    assert path_bytes(tz0, tz0_head).eq(b"/%20")
+    assert tz0_head.target.len == 8
+
+    // '?' after ' ' inside the same 32-byte window is masked out by the query bitmask.
+    let q_after_sp: [u8] = b"GET /a HTTP/1.1\r\nHost: a\r\nX: ?\r\nY: 1234\r\n\r\n"
+    let q_after_sp_head: RequestHead = parse_head(q_after_sp, q_after_sp.len())?
+    assert path_bytes(q_after_sp, q_after_sp_head).eq(b"/a")
+    assert q_after_sp_head.path_len == q_after_sp_head.target.len
+
+    // '?' at lane 30 with tz == 31 (space at lane 31).
+    let q_lane30: [u8] = b"GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa? HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let q_lane30_head: RequestHead = parse_head(q_lane30, q_lane30.len())?
+    assert path_bytes(q_lane30, q_lane30_head).len() == 31
+    assert path_bytes(q_lane30, q_lane30_head).eq(b"/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert q_lane30_head.target.len == 32
+
+    // um == 0 with '?' inside the first 32 bytes: fallback scans from after + 33 for the space
+    // while the query scan still starts at after + 1.
+    let q_um0: [u8] = b"GET /a?bcccccccccccccccccccccccccccccc HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let q_um0_head: RequestHead = parse_head(q_um0, q_um0.len())?
+    assert path_bytes(q_um0, q_um0_head).eq(b"/a")
+    assert q_um0_head.target.len == 34
+
+    // Empty/OWS-only Host when win_ok && v0 == v1 rejects at the trimmed value start (`v0`).
+    assert_reject(b"GET / HTTP/1.1\r\nX-Pad: 123456789\r\nHost:   \r\n\r\n", 400, 42)
+}

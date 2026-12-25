@@ -1,0 +1,7 @@
+/// @derive(http.Api) must refuse an operation without a route or mount attribute: derive_attr.
+namespace http.refusals
+
+@derive(http.Api)
+pub service MissingRoute {
+    fn orphan() -> str
+}
