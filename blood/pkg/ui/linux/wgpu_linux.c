@@ -779,7 +779,15 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
 
     WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
     aopts.backendType = WGPUBackendType_Vulkan;
-    aopts.powerPreference = WGPUPowerPreference_HighPerformance;
+    // Like port, leave the Vulkan power preference undefined so the compositor's
+    // already-active adapter is used (no discrete-GPU wake cost on launch).
+    // PHANTTY_GPU_POWER=high|low overrides it for testing.
+    const char *pp_env = getenv("PHANTTY_GPU_POWER");
+    if (pp_env && strcmp(pp_env, "high") == 0) {
+        aopts.powerPreference = WGPUPowerPreference_HighPerformance;
+    } else if (pp_env && strcmp(pp_env, "low") == 0) {
+        aopts.powerPreference = WGPUPowerPreference_LowPower;
+    }
     aopts.compatibleSurface = g->surface;
     AdapterWait *aw = calloc(1, sizeof(*aw));
     if (!aw) { ui_gpu_destroy(g); return NULL; }

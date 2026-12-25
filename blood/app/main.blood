@@ -648,6 +648,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let open: bool = true
     let first_frame: bool = true
     let last_present_ns: u64 = 0u64
+    let last_present_skipped: bool = false
     let rx_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
 
     while open {
@@ -665,7 +666,13 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         let wait_ms: u64 = if app.panes[app.active].has_pending_snapshot() || slots[app.active].sess.has_pending_tx() {
             0u64
         } else if frame_work {
-            if gate_rem_ns > 0u64 { (gate_rem_ns + 999_999u64) / 1_000_000u64 } else { 0u64 }
+            if last_present_skipped {
+                50u64
+            } else if gate_rem_ns > 0u64 {
+                (gate_rem_ns + 999_999u64) / 1_000_000u64
+            } else {
+                0u64
+            }
         } else {
             idle_wait_ms(app.panes[app.active], now_ns)
         }
@@ -909,9 +916,11 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             }
             if submitted && us == 0u64 {
                 app.panes[app.active].dirty = true
+                last_present_skipped = true
             } else {
                 first_frame = false
                 last_present_ns = now_step_ns
+                last_present_skipped = false
             }
             if was_first_frame && trace_on {
                 write_err("startup_ms=${(std.sys.Clock.now() - run_start_ns) / 1_000_000u64} present_ns=${present_ns}\n")
