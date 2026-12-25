@@ -25,15 +25,34 @@ priv struct Cli {
     config_path: Option<str> = .None,
 }
 
+/// Linear per-tab resources kept outside `App` (which must be `Discard` for `ui.Scene`).
+priv struct Slot {
+    sess: ui.terminal.LocalSession,
+    wake: Option<ui.FdWake>,
+    fd: i32,
+}
+
+/// Drawable state. Only the panes and window metrics live here.
 priv struct App {
-    pane: ui.terminal.PaneState,
+    panes: Vec<ui.terminal.PaneState>,
+    active: u64,
     win_w: f32,
     win_h: f32,
 }
 
 priv fn draw(app: App, mut v: ui.View<u8>) {
-    v.stack("phantty_root", ui.Box.fill()) { mut v =>
-        ui.terminal.view_pane(app.pane, mut v)
+    v.col("phantty_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("tabbar", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            for i in 0..app.panes.len() {
+                let raw_title: str = app.panes[i].published_title()
+                let title: str = if raw_title.len() > 0u64 { raw_title.clone() } else { "shell".clone() }
+                let label: str = if i == app.active { "* ${title}" } else { "  ${title}" }
+                v.text("tab_${i}", label, ui.StyleId.none())
+            }
+        }
+        v.stack("pane_stack", ui.Box.fill()) { mut v =>
+            ui.terminal.view_pane(app.panes[app.active], mut v)
+        }
     }
 }
 
@@ -42,7 +61,7 @@ priv fn on(mut _app: App, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> 
 }
 
 priv fn help_text() -> str {
-    "phantty 0.2.0-blood\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n"
+    "phantty 0.2.0-blood\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n"
 }
 
 priv fn themes_text() -> str {
@@ -169,6 +188,124 @@ priv fn idle_wait_ms(pane: ui.terminal.PaneState, now_ns: u64) -> u64 {
     }
 }
 
+priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, mut actions: Vec<ui.terminal.PaneAction>, now_ns: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc }
+{
+    let rounds: u64 = 0u64
+    while actions.len() > 0u64 && rounds < MAX_ACTIONS_PER_TURN {
+        rounds += 1u64
+        let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+        for act in move drained {
+            match move act {
+                .SendBytes(bytes) => {
+                    let sent: u64 = try {
+                        slot.sess.send(bytes.view_of())?
+                    } catch {
+                        _ => 0u64,
+                    }
+                    let _ = sent
+                }
+                .ResizePty { size, pixels } => {
+                    let done: bool = try {
+                        slot.sess.resize(size, pixels)?
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                    let _ = done
+                }
+                .TitleChanged(title) => {
+                    let _ = sh.set_title(title)
+                }
+                .CopyText(text) => {
+                    let _ = sh.clipboard_write(text)
+                }
+                .RequestPaste => {
+                    if sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
+                        pane.handle_input(ui.terminal.PaneInput.Paste(clip), now_ns, mut actions)
+                    }
+                }
+                .Bell => {}
+                .OpenLink(_) => {}
+                .OscExt(_) => {}
+                .CwdChanged(_) => {}
+                .TmuxControl(_) => {}
+            }
+        }
+    }
+}
+
+priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64, kitty_limits: ui.terminal.KittyTransferLimits)
+    needs { ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc }
+{
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let got: u64 = 0u64
+    let reads: u64 = 0u64
+    while reads < MAX_READS_PER_FRAME && got < MAX_BYTES_PER_FRAME {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
+        let n: u64 = try {
+            match slot.sess.poll_read(mut chunk)? {
+                .Ready(k) => k,
+                .Pending => 0u64,
+                .Eof => 0u64,
+            }
+        } catch {
+            _ => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        pane.feed_local(chunk.view_of(), now_ns, kitty_limits, mut actions)
+        got += n
+        reads += 1u64
+    }
+    pane.tick(now_ns, mut actions)
+    if pane.has_pending_snapshot() {
+        pane.flush_snapshot()
+    }
+    dispatch_actions(sh, mut pane, mut slot, mut actions, now_ns)
+}
+
+priv fn open_tab(
+    sh: ui.Window,
+    metrics: ui.terminal.CellMetrics,
+    size: vt.GridSize,
+    font_size: f32,
+    scrollback: u64,
+    theme_kind_val: ui.terminal.ThemeKind,
+    platform: ui.terminal.HostPlatform,
+    program: str,
+    command: Option<str>,
+) -> Option<Slot> needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let spawn_args: Vec<str> = Vec.new<str>()
+    match command {
+        .Some(cmd) => {
+            spawn_args.push("-c")
+            spawn_args.push(cmd.clone())
+        }
+        .None => {}
+    }
+    let session: ui.terminal.LocalSession = try {
+        ui.terminal.LocalSession.spawn(program, spawn_args.view_of(), "", size)?
+    } catch {
+        _ => {
+            return .None
+        },
+    }
+    let fd: i32 = match session.wait_handle().as_raw_fd() {
+        .Some(f) => f,
+        .None => -1i32,
+    }
+    let wake: Option<ui.FdWake> = if fd >= 0i32 { sh.watch_fd(fd, EV_PTY_WAKE) } else { .None }
+    .Some(Slot { sess: move session, wake: move wake, fd })
+}
+
+priv fn new_pane(metrics: ui.terminal.CellMetrics, size: vt.GridSize, font_size: f32, scrollback: u64, theme_kind_val: ui.terminal.ThemeKind, platform: ui.terminal.HostPlatform) -> ui.terminal.PaneState {
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(size.rows, size.cols, theme_kind_val, scrollback, platform)
+    pane.set_metrics(metrics, font_size)
+    pane
+}
+
 priv fn run(cfg: Config, command: Option<str>) -> u8
     needs {
         ui.WindowHost,
@@ -202,8 +339,6 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
         ..measured
     }
     let size: vt.GridSize = metrics.grid_for(win_w, win_h)
-    let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(size.rows, size.cols, theme_kind_val, cfg.scrollback, platform)
-    pane.set_metrics(metrics, cfg.font_size)
 
     let shell_env: Option<str> = std.sys.Env.var("SHELL")
     let env_shell: str = match shell_env {
@@ -211,33 +346,17 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
         .None => "/bin/bash",
     }
     let program: str = if cfg.shell.len() > 0u64 { cfg.shell.clone() } else { env_shell }
-    let spawn_args: Vec<str> = Vec.new<str>()
-    match command {
-        .Some(cmd) => {
-            spawn_args.push("-c")
-            spawn_args.push(cmd.clone())
-        }
-        .None => {}
-    }
-    let session: ui.terminal.LocalSession = try {
-        ui.terminal.LocalSession.spawn(program, spawn_args.view_of(), "", size)?
-    } catch {
-        _ => {
-            sh.close()
-            return 1u8
-        },
-    }
-    let sess: ui.terminal.LocalSession = move session
     let kitty_limits: ui.terminal.KittyTransferLimits = ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))
 
-    // Watch the PTY master fd: the host wakes `poll` when output arrives, so the
-    // UI thread sleeps in the kernel when idle (0% CPU) and reacts on the next
-    // tick, with no reader thread and no coalescing delay.
-    let pty_fd: i32 = match sess.wait_handle().as_raw_fd() {
-        .Some(fd) => fd,
-        .None => -1i32,
+    let first_slot: Option<Slot> = open_tab(sh, metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform, program, command)
+    let .Some(s0) = move first_slot else {
+        sh.close()
+        return 1u8
     }
-    let wake: Option<ui.FdWake> = if pty_fd >= 0i32 { sh.watch_fd(pty_fd, EV_PTY_WAKE) } else { .None }
+    let slots: Vec<Slot> = Vec.new<Slot>()
+    slots.push(move s0)
+    let panes: Vec<ui.terminal.PaneState> = Vec.new<ui.terminal.PaneState>()
+    panes.push(new_pane(metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform))
 
     let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
         EVENT_BUF_CAP,
@@ -245,102 +364,31 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
     )
     let scene: ui.Scene<u8> = ui.Scene.open<u8>(512u64, win_w, win_h)
     scene.prefer(.Instant)
-    let app: App = App { pane: move pane, win_w, win_h }
-    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let app: App = App { panes: move panes, active: 0u64, win_w, win_h }
     let tracker: ui.terminal.InputTracker = ui.terminal.InputTracker.new()
     let open: bool = true
     let first_frame: bool = true
 
     while open {
         let now_ns: u64 = std.sys.Clock.now()
-        // Drain PTY output first so a fresh prompt paints in this same turn.
-        // Bounded per frame: at most MAX_READS_PER_FRAME * RX_CAP (~1 MiB), so a
-        // flood cannot starve input and presentation.
-        let got: u64 = 0u64
-        let reads: u64 = 0u64
-        while reads < MAX_READS_PER_FRAME && got < MAX_BYTES_PER_FRAME {
-            let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
-            let n: u64 = try {
-                match sess.poll_read(mut chunk)? {
-                    .Ready(k) => k,
-                    .Pending => 0u64,
-                    .Eof => 0u64,
-                }
-            } catch {
-                _ => 0u64,
-            }
-            if n == 0u64 {
-                break
-            }
-            app.pane.feed_local(chunk.view_of(), now_ns, kitty_limits, mut actions)
-            got += n
-            reads += 1u64
+        // Pump every tab (bounded per frame) before handling input; the active
+        // tab's fresh prompt paints in this same turn.
+        let t_i: u64 = 0u64
+        while t_i < app.panes.len() {
+            pump_tab(sh, mut app.panes[t_i], mut slots[t_i], now_ns, kitty_limits)
+            t_i += 1u64
         }
 
-        app.pane.tick(now_ns, mut actions)
-
-        let rounds: u64 = 0u64
-        while actions.len() > 0u64 && rounds < MAX_ACTIONS_PER_TURN {
-            rounds += 1u64
-            let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
-            for act in move drained {
-                match move act {
-                    .SendBytes(bytes) => {
-                        let sent: u64 = try {
-                            sess.send(bytes.view_of())?
-                        } catch {
-                            _ => 0u64,
-                        }
-                        let _ = sent
-                    }
-                    .ResizePty { size, pixels } => {
-                        let done: bool = try {
-                            sess.resize(size, pixels)?
-                            true
-                        } catch {
-                            _ => false,
-                        }
-                        let _ = done
-                    }
-                    .TitleChanged(title) => {
-                        let _ = sh.set_title(title)
-                    }
-                    .CopyText(text) => {
-                        let _ = sh.clipboard_write(text)
-                    }
-                    .RequestPaste => {
-                        if sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
-                            app.pane.handle_input(ui.terminal.PaneInput.Paste(clip), now_ns, mut actions)
-                        }
-                    }
-                    .Bell => {}
-                    .OpenLink(_) => {}
-                    .OscExt(_) => {}
-                    .CwdChanged(_) => {}
-                    .TmuxControl(_) => {}
-                }
-            }
-        }
-
-        if app.pane.has_pending_snapshot() {
-            app.pane.flush_snapshot()
-        }
-
-        let wait_ms: u64 = if got > 0u64 || actions.len() > 0u64 || app.pane.has_pending_snapshot() || app.pane.has_pending_media_sync() || first_frame || sess.has_pending_tx() {
+        let wait_ms: u64 = if app.panes[app.active].dirty || app.panes[app.active].has_pending_snapshot() || app.panes[app.active].has_pending_media_sync() || first_frame || slots[app.active].sess.has_pending_tx() {
             0u64
         } else {
-            idle_wait_ms(app.pane, now_ns)
+            idle_wait_ms(app.panes[app.active], now_ns)
         }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut(mut ev_buf, 0u64, EVENT_BUF_CAP)
         let count: u64 = sh.poll(wait_ms, mut into)
 
-        // Re-arm the one-shot PTY watch after draining, before handling new host events.
-        if wake is .Some(w) {
-            let _ = ui.FdWake.rearm(w)
-        }
-
-        for i in 0..count {
-            let ev: ui.engine.HostEvent = ev_buf.get(i)
+        for j in 0..count {
+            let ev: ui.engine.HostEvent = ev_buf.get(j)
             if ev.kind == ui.engine.EV_QUIT {
                 open = false
                 break
@@ -348,25 +396,111 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
             if ev.kind == EV_PTY_WAKE {
                 continue
             }
+            if ev.kind == ui.engine.EV_KEY {
+                let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, platform)
+                if mods.ctrl && mods.shift && !mods.alt && !mods.super_key {
+                    if ev.a == ui.engine.HOST_KEY_RIGHT {
+                        if app.panes.len() > 1u64 {
+                            app.active = (app.active + 1u64) % app.panes.len()
+                        }
+                        continue
+                    }
+                    if ev.a == ui.engine.HOST_KEY_LEFT {
+                        if app.panes.len() > 1u64 {
+                            app.active = if app.active == 0u64 { app.panes.len() - 1u64 } else { app.active - 1u64 }
+                        }
+                        continue
+                    }
+                    if ev.a == 116i32 || ev.a == 84i32 {
+                        let no_cmd: Option<str> = .None
+                        let nt: Option<Slot> = open_tab(sh, metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform, program, no_cmd)
+                        match move nt {
+                            .Some(ft) => {
+                                slots.push(move ft)
+                                app.panes.push(new_pane(metrics, size, cfg.font_size, cfg.scrollback, theme_kind_val, platform))
+                                app.active = app.panes.len() - 1u64
+                            }
+                            .None => {}
+                        }
+                        continue
+                    }
+                    if ev.a == 113i32 || ev.a == 81i32 {
+                        if app.panes.len() > 1u64 {
+                            let idx: u64 = app.active
+                            let old_slots: Vec<Slot> = std.mem.replace(mut slots, Vec.new<Slot>())
+                            let kept_slots: Vec<Slot> = Vec.new<Slot>()
+                            let old_panes: Vec<ui.terminal.PaneState> = std.mem.replace(mut app.panes, Vec.new<ui.terminal.PaneState>())
+                            let kept_panes: Vec<ui.terminal.PaneState> = Vec.new<ui.terminal.PaneState>()
+                            let n: u64 = 0u64
+                            for sl in move old_slots {
+                                if n == idx {
+                                    match move sl.wake {
+                                        .Some(w) => w.close(),
+                                        .None => {}
+                                    }
+                                    let _ = sl.sess.kill_and_close()
+                                } else {
+                                    kept_slots.push(move sl)
+                                }
+                                n += 1u64
+                            }
+                            let m: u64 = 0u64
+                            for pn in move old_panes {
+                                if m != idx {
+                                    kept_panes.push(move pn)
+                                }
+                                m += 1u64
+                            }
+                            let placeholder: Vec<Slot> = std.mem.replace(mut slots, move kept_slots)
+                            for ph in move placeholder {
+                                let _ = ph.sess.kill_and_close()
+                            }
+                            app.panes = move kept_panes
+                            if app.active >= app.panes.len() {
+                                app.active = app.panes.len() - 1u64
+                            }
+                        }
+                        continue
+                    }
+                    if ev.a >= 49i32 && ev.a <= 57i32 {
+                        let digit_idx: u64 = (ev.a - 49i32).to_u64()
+                        if digit_idx < app.panes.len() {
+                            app.active = digit_idx
+                        }
+                        continue
+                    }
+                }
+            }
             let ev_mono_ns: u64 = std.sys.Clock.now()
             let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: ev_mono_ns, ..ev }
             let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
-                overlay_open: !(app.pane.overlay is ui.terminal.Overlay.None),
-                has_selection: app.pane.selection is .Some(_),
+                overlay_open: !(app.panes[app.active].overlay is ui.terminal.Overlay.None),
+                has_selection: app.panes[app.active].selection is .Some(_),
                 platform,
             }
-            if ui.terminal.translate_host_event(ev_mono, app.pane.metrics, app.pane.term.size(), 0.0, 0.0, ctx, "", mut tracker) is .Some(inp) {
-                app.pane.handle_input(inp, ev_mono_ns, mut actions)
+            if ui.terminal.translate_host_event(ev_mono, app.panes[app.active].metrics, app.panes[app.active].term.size(), 0.0, 0.0, ctx, "", mut tracker) is .Some(inp) {
+                let input_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                app.panes[app.active].handle_input(inp, ev_mono_ns, mut input_actions)
+                dispatch_actions(sh, mut app.panes[app.active], mut slots[app.active], mut input_actions, ev_mono_ns)
             }
         }
 
-        if app.pane.has_pending_media_sync() {
-            app.pane.sync_gpu_media(mut sh)
+        // Re-arm every one-shot PTY watch after draining.
+        let r_i: u64 = 0u64
+        while r_i < slots.len() {
+            if slots[r_i].wake is .Some(w) {
+                let _ = ui.FdWake.rearm(w)
+            }
+            r_i += 1u64
         }
 
-        let need_draw: bool = app.pane.dirty || first_frame
+        if app.panes[app.active].has_pending_media_sync() {
+            app.panes[app.active].sync_gpu_media(mut sh)
+        }
+
+        let need_draw: bool = app.panes[app.active].dirty || first_frame
         if need_draw {
-            app.pane.dirty = false
+            app.panes[app.active].dirty = false
             first_frame = false
             scene.invalidate()
             let kind: ui.engine.FrameKind = scene.step_host_with(app, mut sh, draw)
@@ -374,13 +508,17 @@ priv fn run(cfg: Config, command: Option<str>) -> u8
         }
     }
 
-    if wake is .Some(w) {
-        w.close()
+    if app.panes[app.active].has_pending_media_sync() {
+        app.panes[app.active].release_gpu_media(mut sh)
     }
-    if app.pane.has_pending_media_sync() {
-        app.pane.release_gpu_media(mut sh)
+    let all_slots: Vec<Slot> = move slots
+    for sl in move all_slots {
+        match move sl.wake {
+            .Some(w) => w.close(),
+            .None => {}
+        }
+        let _ = sl.sess.kill_and_close()
     }
-    let _ = sess.kill_and_close()
     sh.close()
     0u8
 }
