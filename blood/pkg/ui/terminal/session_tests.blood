@@ -1305,6 +1305,25 @@ test "PaneState strips trailing newlines on unbracketed paste while keeping Safe
     assert set_collect_sent(actions) == "\x1b[200~echo hi\n\x1b[201~"
 }
 
+test "PaneState bypasses SafePaste overlay when safe_paste is false while still sanitizing" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    s.safe_paste = false
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+
+    // Unbracketed multiline paste sends immediately without opening SafePaste.
+    s.handle_input(PaneInput.Paste("echo a\necho b\n"), 10u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions) == "echo a\recho b"
+    actions.clear()
+
+    // Bracketed multiline paste with embedded ESC[201~ sends sanitized bytes without prompting.
+    set_feed_str(mut s, "\x1b[?2004h", 20u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.Paste("line1\nline2\x1b[201~bad\n"), 25u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions) == "\x1b[200~line1\nline2 [201~bad\n\x1b[201~"
+}
+
 test "PaneState.selected_html emits sanitized bold/color spans without javascript URIs and respects DEC 2026 hold" {
     let s: PaneState = PaneState.new(5u64, 60u64, .Dark)
     let actions: Vec<PaneAction> = Vec.new<PaneAction>()

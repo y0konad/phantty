@@ -128,6 +128,7 @@ pub fn config_clone(c: Config) -> Config {
         scrollback: c.scrollback,
         shell: c.shell.clone(),
         background_opacity: c.background_opacity,
+        confirm_paste: c.confirm_paste,
     }
     let i: u64 = 0u64
     while i < c.palette.len() {
@@ -154,6 +155,7 @@ pub struct Config {
     scrollback: u64 = 10000u64,
     shell: str = "",
     background_opacity: f32 = 0.75,
+    confirm_paste: bool = false,
 }
 
 pub fn default_config() -> Config {
@@ -185,6 +187,17 @@ priv fn parse_u64_or(v: str, fallback: u64) -> u64 {
     } catch {
         _ => fallback,
     }
+}
+
+priv fn parse_bool_or(v: str, fallback: bool) -> bool {
+    let s: str = strip_quotes(v)
+    if s == "true" || s == "1" || s == "yes" || s == "on" {
+        return true
+    }
+    if s == "false" || s == "0" || s == "no" || s == "off" {
+        return false
+    }
+    fallback
 }
 
 /// Applies `text` over `base`; unknown keys are ignored so phantty configs load as-is.
@@ -244,6 +257,8 @@ pub fn parse_into(text: str, move base: Config) -> Config {
             } else {
                 cfg.background_opacity = parse_f32_or(val, cfg.background_opacity)
             }
+        } else if key == "confirm-paste" {
+            cfg.confirm_paste = parse_bool_or(val, cfg.confirm_paste)
         }
         // line-trim, cursor-style, background/foreground/cursor-color, palette,
         // selection-* are accepted phantty keys and intentionally ignored for now.
@@ -324,4 +339,13 @@ test "palette and color keys land in config" {
     assert p0.0 == 1u8
     assert p0.1.r == 170u8
     assert cfg.background is .Some(_)
+}
+
+test "confirm-paste defaults to false and parses booleans" {
+    let def = default_config()
+    assert !def.confirm_paste
+    let on = parse_into("confirm-paste = true\n", default_config())
+    assert on.confirm_paste
+    let off = parse_into("confirm-paste = false\n", on)
+    assert !off.confirm_paste
 }

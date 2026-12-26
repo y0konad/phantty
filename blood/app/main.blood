@@ -11,6 +11,7 @@ priv const EV_PTY_WAKE: u32 = 0x4002u32
 priv const MAX_ACTIONS_PER_TURN: u64 = 16u64
 priv const MAX_READS_PER_FRAME: u64 = 16u64
 priv const MAX_BYTES_PER_FRAME: u64 = 1_048_576u64
+priv const TOAST_DURATION_NS: u64 = 1_400_000_000u64
 
 priv enum Action {
     Run,
@@ -43,6 +44,10 @@ priv struct App {
     pad_x: f32,
     pad_y: f32,
     bg_alpha: f32,
+    mono_face: u8,
+    font_size: f32,
+    toast_label: str,
+    toast_until_ns: u64,
 }
 
 priv fn last_path_component(p: str) -> str {
@@ -134,36 +139,71 @@ priv fn draw(app: App, mut v: ui.View<u8>) {
         i += 1u64
     }
     let fits: bool = full_sum <= budget
-    v.col("phantty_root", ui.Box {
-        w: .Fill,
-        h: .Fill,
-        style: black,
-        pad: ui.Insets { left: app.pad_x, top: app.pad_y, right: app.pad_x, bottom: app.pad_y },
-    }) { mut v =>
-        v.row("tabbar", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: ch }, gap: 0.0, align: ui.Align.Center, style: none }) { mut v =>
-            for ti in 0..n {
-                let short: str = tab_short_title(app.panes[ti].published_cwd(), app.panes[ti].published_title())
-                let num_len: u64 = "${ti + 1u64}".len()
-                let active: bool = ti == app.active
-                let expanded: bool = fits || active
-                let wcols: u64 = if expanded { 3u64 + num_len + short.len() } else { num_len + 2u64 }
-                let slot_w: f32 = wcols.to_f32() * cw
-                let slot_style: ui.StyleId = if active { active_bg } else { none }
-                v.row("tab_${ti}", ui.Box { w: ui.Sizing.Fixed { pt: slot_w }, h: .Fill, gap: 0.0, align: ui.Align.Center, style: slot_style }) { mut v =>
-                    v.row("rail_${ti}", ui.Box { w: ui.Sizing.Fixed { pt: 2.0 }, h: .Fill, style: railst }) { mut _rv => }
-                    v.text("tabnum_${ti}", " ${ti + 1u64}", tint_text)
-                    if expanded {
-                        let label_style: ui.StyleId = if active { white_text } else { dim_text }
-                        v.text("tabtitle_${ti}", " ${short} ", label_style)
+    v.stack("window_stack", ui.Box.fill()) { mut v =>
+        v.col("phantty_root", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            style: black,
+            pad: ui.Insets { left: app.pad_x, top: app.pad_y, right: app.pad_x, bottom: app.pad_y },
+        }) { mut v =>
+            v.row("tabbar", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: ch }, gap: 0.0, align: ui.Align.Center, style: none }) { mut v =>
+                for ti in 0..n {
+                    let short: str = tab_short_title(app.panes[ti].published_cwd(), app.panes[ti].published_title())
+                    let num_len: u64 = "${ti + 1u64}".len()
+                    let active: bool = ti == app.active
+                    let expanded: bool = fits || active
+                    let wcols: u64 = if expanded { 3u64 + num_len + short.len() } else { num_len + 2u64 }
+                    let slot_w: f32 = wcols.to_f32() * cw
+                    let slot_style: ui.StyleId = if active { active_bg } else { none }
+                    v.row("tab_${ti}", ui.Box { w: ui.Sizing.Fixed { pt: slot_w }, h: .Fill, gap: 0.0, align: ui.Align.Center, style: slot_style }) { mut v =>
+                        v.row("rail_${ti}", ui.Box { w: ui.Sizing.Fixed { pt: 2.0 }, h: .Fill, style: railst }) { mut _rv => }
+                        v.text("tabnum_${ti}", " ${ti + 1u64}", tint_text)
+                        if expanded {
+                            let label_style: ui.StyleId = if active { white_text } else { dim_text }
+                            v.text("tabtitle_${ti}", " ${short} ", label_style)
+                        }
                     }
                 }
+                if n > 1u64 {
+                    v.text("tabcount", " ${app.active + 1u64}/${n} ", dim_text)
+                }
             }
-            if n > 1u64 {
-                v.text("tabcount", " ${app.active + 1u64}/${n} ", dim_text)
+            v.stack("pane_stack", ui.Box.fill()) { mut v =>
+                ui.terminal.view_pane(app.panes[app.active], mut v)
             }
         }
-        v.stack("pane_stack", ui.Box.fill()) { mut v =>
-            ui.terminal.view_pane(app.panes[app.active], mut v)
+        if app.toast_label.len() > 0u64 {
+            v.col("copied_toast_wrap", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 0.0 },
+                }),
+                w: .Fill,
+                h: .Hug,
+                align: ui.Align.End,
+            }) { mut v =>
+                let box_st: ui.StyleId = v.style(ui.Style {
+                    pad: ui.Insets.xy(12.0, 6.0),
+                    bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)),
+                    border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+                    border_w: 1.0,
+                    radius: 0.0,
+                    corners: ui.CornerShape.Sharp,
+                    overlay: true,
+                    blocks_input: false,
+                })
+                let txt_st: ui.StyleId = v.style(ui.Style {
+                    color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+                    font: ui.Font { scale: 1.0, face: app.mono_face, size_pt: app.font_size, explicit_face: true },
+                })
+                v.row("copied_toast_box", ui.Box {
+                    style: box_st,
+                    w: .Hug,
+                    h: .Hug,
+                    align: ui.Align.Center,
+                }) { mut v =>
+                    v.text("copied_toast_text", app.toast_label, txt_st)
+                }
+            }
         }
     }
 }
@@ -181,7 +221,8 @@ priv fn themes_text() -> str {
 }
 
 priv fn show_config_output(cfg: Config) -> str {
-    "font-family = \"${cfg.font_family}\"\nfont-size = ${cfg.font_size}\ntheme = ${cfg.theme}\nwindow-width = ${cfg.window_width}\nwindow-height = ${cfg.window_height}\nwindow-padding-x = ${cfg.pad_x}\nwindow-padding-y = ${cfg.pad_y}\nscrollback-limit = ${cfg.scrollback}\nshell = \"${cfg.shell}\"\nbackground-opacity = ${cfg.background_opacity}\n"
+    let cp: str = if cfg.confirm_paste { "true" } else { "false" }
+    "font-family = \"${cfg.font_family}\"\nfont-size = ${cfg.font_size}\ntheme = ${cfg.theme}\nwindow-width = ${cfg.window_width}\nwindow-height = ${cfg.window_height}\nwindow-padding-x = ${cfg.pad_x}\nwindow-padding-y = ${cfg.pad_y}\nscrollback-limit = ${cfg.scrollback}\nshell = \"${cfg.shell}\"\nbackground-opacity = ${cfg.background_opacity}\nconfirm-paste = ${cp}\n"
 }
 
 priv fn write_out(text: str) -> bool needs { std.sys.Stdio } {
@@ -300,20 +341,32 @@ priv fn measure_metrics(sh: ui.Window, defaults: ui.terminal.CellMetrics, font_s
     }
 }
 
-priv fn idle_wait_ms(pane: ui.terminal.PaneState, now_ns: u64) -> u64 {
+priv fn show_toast(mut app: App, label: str, now_ns: u64) {
+    app.toast_label = label.clone()
+    app.toast_until_ns = now_ns + TOAST_DURATION_NS
+    app.panes[app.active].dirty = true
+}
+
+priv fn idle_wait_ms(pane: ui.terminal.PaneState, toast_until_ns: u64, now_ns: u64) -> u64 {
     let ms: u64 = IDLE_WAIT_MS
     match pane.next_tick_deadline_ns(now_ns) {
         .Some(dl) => {
             let rem: u64 = if dl > now_ns { (dl - now_ns + 999_999u64) / 1_000_000u64 } else { 0u64 }
-            if rem < ms { rem } else { ms }
+            if rem < ms { ms = rem }
         }
-        .None => ms,
+        .None => {}
     }
+    if toast_until_ns > 0u64 {
+        let rem: u64 = if toast_until_ns > now_ns { (toast_until_ns - now_ns + 999_999u64) / 1_000_000u64 } else { 0u64 }
+        if rem < ms { ms = rem }
+    }
+    ms
 }
 
-priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, mut actions: Vec<ui.terminal.PaneAction>, now_ns: u64)
+priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, mut actions: Vec<ui.terminal.PaneAction>, now_ns: u64) -> bool
     needs { ui.WindowHost, pty.PtySys, std.os.Libc }
 {
+    let copied: bool = false
     let rounds: u64 = 0u64
     while actions.len() > 0u64 && rounds < MAX_ACTIONS_PER_TURN {
         rounds += 1u64
@@ -341,7 +394,9 @@ priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slo
                     let _ = sh.set_title(title)
                 }
                 .CopyText(text) => {
-                    let _ = sh.clipboard_write(text)
+                    if text.len() > 0u64 && sh.clipboard_write(text) {
+                        copied = true
+                    }
                 }
                 .RequestPaste => {
                     if sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
@@ -356,9 +411,10 @@ priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slo
             }
         }
     }
+    copied
 }
 
-priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64, kitty_limits: ui.terminal.KittyTransferLimits, mut chunk: std.bytes.Bytes) -> u64
+priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64, kitty_limits: ui.terminal.KittyTransferLimits, mut chunk: std.bytes.Bytes) -> (u64, bool)
     needs { ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Clock, std.sys.Stdio }
 {
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
@@ -386,11 +442,11 @@ priv fn pump_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot,
         got += n
         reads += 1u64
     }
-    dispatch_actions(sh, mut pane, mut slot, mut actions, now_ns)
-    read_time
+    let copied: bool = dispatch_actions(sh, mut pane, mut slot, mut actions, now_ns)
+    (read_time, copied)
 }
 
-priv fn finish_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64)
+priv fn finish_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, now_ns: u64) -> bool
     needs { ui.WindowHost, pty.PtySys, std.os.Libc }
 {
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
@@ -398,7 +454,7 @@ priv fn finish_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slo
     if pane.has_pending_snapshot() {
         pane.flush_snapshot()
     }
-    dispatch_actions(sh, mut pane, mut slot, mut actions, now_ns)
+    let copied: bool = dispatch_actions(sh, mut pane, mut slot, mut actions, now_ns)
     if slot.sess.has_pending_tx() {
         let _ = try {
             slot.sess.flush_tx()?
@@ -407,9 +463,31 @@ priv fn finish_tab(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slo
             _ => 0u64,
         }
     }
+    copied
 }
 
-priv fn spawn_session(program: str, command: Option<str>, size: vt.GridSize) -> Option<ui.terminal.LocalSession> needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+priv fn grid_pixels(size: vt.GridSize, metrics: ui.terminal.CellMetrics) -> Option<vt.PixelSize> {
+    if !std.f32.is_finite(metrics.cell_w) || !std.f32.is_finite(metrics.cell_h)
+        || !(metrics.cell_w > 0.0) || !(metrics.cell_h > 0.0)
+    {
+        return .None
+    }
+    let scale: f32 = if std.f32.is_finite(metrics.scale_factor) && metrics.scale_factor > 0.0 {
+        metrics.scale_factor
+    } else {
+        1.0
+    }
+    let w_f: f32 = size.cols.to_f32() * metrics.cell_w * scale
+    let h_f: f32 = size.rows.to_f32() * metrics.cell_h * scale
+    if !std.f32.is_finite(w_f) || !std.f32.is_finite(h_f) || !(w_f > 0.0) || !(h_f > 0.0) {
+        return .None
+    }
+    let w: u32 = if w_f >= 65535.0 { 65535u32 } else { w_f.to_u32() }
+    let h: u32 = if h_f >= 65535.0 { 65535u32 } else { h_f.to_u32() }
+    if w == 0u32 || h == 0u32 { .None } else { .Some(vt.PixelSize.new(w, h)) }
+}
+
+priv fn spawn_session(program: str, command: Option<str>, size: vt.GridSize, pixels: Option<vt.PixelSize>) -> Option<ui.terminal.LocalSession> needs { pty.PtySys, std.os.Libc, std.sys.Env } {
     let spawn_args: Vec<str> = Vec.new<str>()
     match command {
         .Some(cmd) => {
@@ -430,16 +508,25 @@ priv fn spawn_session(program: str, command: Option<str>, size: vt.GridSize) -> 
         ("TERM_PROGRAM_VERSION", "0.2.0-blood"),
     ]
     try {
-        .Some(ui.terminal.LocalSession.spawn_with_env(program, spawn_args.view_of(), home, size, extra_env, .None)?)
+        let sess: ui.terminal.LocalSession = ui.terminal.LocalSession.spawn_with_env(program, spawn_args.view_of(), home, size, extra_env, .None)?
+        if pixels is .Some(_) {
+            let _ = try {
+                sess.resize(size, pixels)?
+                true
+            } catch {
+                _ => false,
+            }
+        }
+        .Some(move sess)
     } catch {
         _ => .None,
     }
 }
 
-priv fn open_tab(sh: ui.Window, program: str, command: Option<str>, size: vt.GridSize) -> Option<Slot>
+priv fn open_tab(sh: ui.Window, program: str, command: Option<str>, size: vt.GridSize, pixels: Option<vt.PixelSize>) -> Option<Slot>
     needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env }
 {
-    let sess_opt: Option<ui.terminal.LocalSession> = spawn_session(program, command, size)
+    let sess_opt: Option<ui.terminal.LocalSession> = spawn_session(program, command, size, pixels)
     let .Some(session) = move sess_opt else {
         return .None
     }
@@ -451,10 +538,12 @@ priv fn open_tab(sh: ui.Window, program: str, command: Option<str>, size: vt.Gri
     .Some(Slot { sess: move session, wake: move wake, fd })
 }
 
-priv fn new_pane(metrics: ui.terminal.CellMetrics, size: vt.GridSize, font_size: f32, scrollback: u64, theme_kind_val: ui.terminal.ThemeKind, platform: ui.terminal.HostPlatform, mono_face: u8, bold_face: u8) -> ui.terminal.PaneState {
+priv fn new_pane(metrics: ui.terminal.CellMetrics, size: vt.GridSize, font_size: f32, scrollback: u64, theme_kind_val: ui.terminal.ThemeKind, platform: ui.terminal.HostPlatform, mono_face: u8, bold_face: u8, confirm_paste: bool) -> ui.terminal.PaneState {
     let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(size.rows, size.cols, theme_kind_val, scrollback, platform)
     pane.set_metrics(metrics, font_size)
     pane.set_faces(mono_face, bold_face, mono_face, mono_face)
+    pane.copy_on_select = true
+    pane.safe_paste = confirm_paste
     pane
 }
 
@@ -572,7 +661,8 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     }
     let est_metrics: ui.terminal.CellMetrics = estimate_metrics(font_px(cfg.font_size))
     let est_size: vt.GridSize = window_grid(win_w, win_h, est_metrics, cfg.pad_x, cfg.pad_y)
-    let early_opt: Option<ui.terminal.LocalSession> = spawn_session(program, spawn_cmd, est_size)
+    let est_pixels: Option<vt.PixelSize> = grid_pixels(est_size, est_metrics)
+    let early_opt: Option<ui.terminal.LocalSession> = spawn_session(program, spawn_cmd, est_size, est_pixels)
     let .Some(early_session) = move early_opt else {
         write_err("phantty: failed to start shell\n")
         return 1u8
@@ -622,16 +712,19 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let slots: Vec<Slot> = Vec.new<Slot>()
     slots.push(Slot { sess: move early_session, wake: move wake0, fd: early_fd })
     let panes: Vec<ui.terminal.PaneState> = Vec.new<ui.terminal.PaneState>()
-    let p0: ui.terminal.PaneState = new_pane(metrics, size, start_font_size, cfg.scrollback, theme_kind_val, platform, mono_face, bold_face)
+    let p0: ui.terminal.PaneState = new_pane(metrics, size, start_font_size, cfg.scrollback, theme_kind_val, platform, mono_face, bold_face, cfg.confirm_paste)
     apply_theme(mut p0, cfg, theme_kind_val)
-    // Apply the measured grid to the already-running shell right now (no debounce).
-    if size != est_size {
-        let init_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
-        let rw0: f32 = win_w - cfg.pad_x * 2.0
-        let ch0: f32 = if metrics.cell_h > 0.0 { metrics.cell_h } else { 20.0 }
-        let rh0: f32 = win_h - cfg.pad_y * 2.0 - ch0
-        p0.resize_now(if rw0 > 1.0 { rw0 } else { 1.0 }, if rh0 > 1.0 { rh0 } else { 1.0 }, mut init_actions)
-        dispatch_actions(sh, mut p0, mut slots[0], mut init_actions, std.sys.Clock.now())
+    // Apply the measured grid and pixel dimensions to the already-running shell right now.
+    // Note: p0 was already constructed with `size`, so `p0.resize_now` alone would skip
+    // emitting `ResizePty` when `grid_changed` is false; sync `slots[0].sess` directly.
+    let measured_pixels: Option<vt.PixelSize> = grid_pixels(size, metrics)
+    if size != est_size || measured_pixels != est_pixels {
+        let _ = try {
+            slots[0].sess.resize(size, measured_pixels)?
+            true
+        } catch {
+            _ => false,
+        }
     }
     panes.push(move p0)
     trace_mark(trace_on, run_start_ns, "pane_init")
@@ -643,8 +736,22 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let scene: ui.Scene<u8> = ui.Scene.open<u8>(512u64, win_w, win_h)
     scene.prefer(.Instant)
     let start_bg_alpha: f32 = if std.f32.is_finite(cfg.background_opacity) && cfg.background_opacity >= 0.0 && cfg.background_opacity <= 1.0 { cfg.background_opacity } else { 1.0 }
-    let app: App = App { panes: move panes, active: 0u64, win_w, win_h, pad_x: cfg.pad_x, pad_y: cfg.pad_y, bg_alpha: start_bg_alpha }
+    let app: App = App {
+        panes: move panes,
+        active: 0u64,
+        win_w,
+        win_h,
+        pad_x: cfg.pad_x,
+        pad_y: cfg.pad_y,
+        bg_alpha: start_bg_alpha,
+        mono_face,
+        font_size: start_font_size,
+        toast_label: "",
+        toast_until_ns: 0u64,
+    }
     let tracker: ui.terminal.InputTracker = ui.terminal.InputTracker.new()
+    let ptr_x_pt: f32 = 0.0
+    let ptr_y_pt: f32 = 0.0
     let open: bool = true
     let first_frame: bool = true
     let last_present_ns: u64 = 0u64
@@ -674,7 +781,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                 0u64
             }
         } else {
-            idle_wait_ms(app.panes[app.active], now_ns)
+            idle_wait_ms(app.panes[app.active], app.toast_until_ns, now_ns)
         }
         let trace_poll_start: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut(mut ev_buf, 0u64, EVENT_BUF_CAP)
@@ -703,13 +810,17 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                     app.win_w = nw
                     app.win_h = nh
                     write_last_size(nw, nh)
-                    let ch_now: f32 = if app.panes[app.active].metrics.cell_h > 0.0 { app.panes[app.active].metrics.cell_h } else { 20.0 }
-                    let rw: f32 = nw - app.pad_x * 2.0
-                    let rh: f32 = nh - app.pad_y * 2.0 - ch_now
-                    let rz_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
                     let rz_now: u64 = std.sys.Clock.now()
-                    app.panes[app.active].resize_now(if rw > 1.0 { rw } else { 1.0 }, if rh > 1.0 { rh } else { 1.0 }, mut rz_actions)
-                    dispatch_actions(sh, mut app.panes[app.active], mut slots[app.active], mut rz_actions, rz_now)
+                    let rw: f32 = nw - app.pad_x * 2.0
+                    let r_idx: u64 = 0u64
+                    while r_idx < app.panes.len() {
+                        let ch_now: f32 = if app.panes[r_idx].metrics.cell_h > 0.0 { app.panes[r_idx].metrics.cell_h } else { 20.0 }
+                        let rh: f32 = nh - app.pad_y * 2.0 - ch_now
+                        let rz_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                        app.panes[r_idx].resize_now(if rw > 1.0 { rw } else { 1.0 }, if rh > 1.0 { rh } else { 1.0 }, mut rz_actions)
+                        let _ = dispatch_actions(sh, mut app.panes[r_idx], mut slots[r_idx], mut rz_actions, rz_now)
+                        r_idx += 1u64
+                    }
                     scene.input_with(mut app, ui.Input.Resize { width: nw, height: nh }, draw, on)
                     app.panes[app.active].dirty = true
                 }
@@ -721,26 +832,30 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                     if ev.a == ui.engine.HOST_KEY_RIGHT {
                         if app.panes.len() > 1u64 {
                             app.active = (app.active + 1u64) % app.panes.len()
+                            app.panes[app.active].dirty = true
                         }
                         continue
                     }
                     if ev.a == ui.engine.HOST_KEY_LEFT {
                         if app.panes.len() > 1u64 {
                             app.active = if app.active == 0u64 { app.panes.len() - 1u64 } else { app.active - 1u64 }
+                            app.panes[app.active].dirty = true
                         }
                         continue
                     }
                     if ev.a == 116i32 || ev.a == 84i32 {
                         let no_cmd: Option<str> = .None
                         let newsize: vt.GridSize = window_grid(app.win_w, app.win_h, cur_metrics, cur_cfg.pad_x, cur_cfg.pad_y)
-                        let nt: Option<Slot> = open_tab(sh, program, no_cmd, newsize)
+                        let newpx: Option<vt.PixelSize> = grid_pixels(newsize, cur_metrics)
+                        let nt: Option<Slot> = open_tab(sh, program, no_cmd, newsize, newpx)
                         match move nt {
                             .Some(ft) => {
                                 slots.push(move ft)
-                                let np: ui.terminal.PaneState = new_pane(cur_metrics, newsize, cur_font_size, cur_scrollback, cur_theme, platform, cur_mono, cur_bold)
+                                let np: ui.terminal.PaneState = new_pane(cur_metrics, newsize, cur_font_size, cur_scrollback, cur_theme, platform, cur_mono, cur_bold, cur_cfg.confirm_paste)
                                 apply_theme(mut np, cur_cfg, cur_theme)
                                 app.panes.push(move np)
                                 app.active = app.panes.len() - 1u64
+                                app.panes[app.active].dirty = true
                             }
                             .None => {}
                         }
@@ -781,6 +896,14 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                             if app.active >= app.panes.len() {
                                 app.active = app.panes.len() - 1u64
                             }
+                            app.panes[app.active].dirty = true
+                        }
+                        continue
+                    }
+                    if ev.a == 97i32 || ev.a == 65i32 {
+                        let all: str = vt.format_terminal_plain(app.panes[app.active].term, cur_scrollback)
+                        if all.len() > 0u64 && sh.clipboard_write(all) {
+                            show_toast(mut app, "COPIED ALL", std.sys.Clock.now())
                         }
                         continue
                     }
@@ -794,15 +917,28 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                         let nt_theme: ui.terminal.ThemeKind = theme_kind(reloaded.theme)
                         app.pad_x = reloaded.pad_x
                         app.pad_y = reloaded.pad_y
+                        app.mono_face = new_mono
+                        app.font_size = new_px
                         let new_a: f32 = reloaded.background_opacity
                         app.bg_alpha = if std.f32.is_finite(new_a) && new_a >= 0.0 && new_a <= 1.0 { new_a } else { 1.0 }
 
+                        let reload_now: u64 = std.sys.Clock.now()
+                        let r_rw: f32 = app.win_w - app.pad_x * 2.0
+                        let r_ch: f32 = if nm.cell_h > 0.0 { nm.cell_h } else { 20.0 }
+                        let r_rh: f32 = app.win_h - app.pad_y * 2.0 - r_ch
                         let q: u64 = 0u64
                         while q < app.panes.len() {
                             app.panes[q].set_faces(new_mono, new_bold, new_mono, new_mono)
                             app.panes[q].set_metrics(nm, new_px)
                             app.panes[q].set_theme(nt_theme)
                             apply_theme(mut app.panes[q], reloaded, nt_theme)
+                            app.panes[q].safe_paste = reloaded.confirm_paste
+                            if !reloaded.confirm_paste && (app.panes[q].overlay is ui.terminal.Overlay.SafePaste(_)) {
+                                app.panes[q].cancel_overlay()
+                            }
+                            let rz_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                            app.panes[q].resize_now(if r_rw > 1.0 { r_rw } else { 1.0 }, if r_rh > 1.0 { r_rh } else { 1.0 }, mut rz_actions)
+                            let _ = dispatch_actions(sh, mut app.panes[q], mut slots[q], mut rz_actions, reload_now)
                             app.panes[q].dirty = true
                             q += 1u64
                         }
@@ -817,22 +953,43 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                         let digit_idx: u64 = (ev.a - 49i32).to_u64()
                         if digit_idx < app.panes.len() {
                             app.active = digit_idx
+                            app.panes[app.active].dirty = true
                         }
                         continue
                     }
                 }
             }
             let ev_mono_ns: u64 = std.sys.Clock.now()
+            let pane_ch: f32 = if app.panes[app.active].metrics.cell_h > 0.0 { app.panes[app.active].metrics.cell_h } else { 20.0 }
+            let pane_ox: f32 = app.pad_x
+            let pane_oy: f32 = app.pad_y + pane_ch
             let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: ev_mono_ns, ..ev }
+            if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+                let lx: f32 = (ev.a.to_f32() / 16.0) - pane_ox
+                let ly: f32 = (ev.b.to_f32() / 16.0) - pane_oy
+                ptr_x_pt = lx
+                ptr_y_pt = ly
+                if ev.kind == ui.engine.EV_DOWN && ly < 0.0 {
+                    continue
+                }
+                ev_mono = ui.engine.HostEvent {
+                    a: (lx * 16.0).to_i32(),
+                    b: (ly * 16.0).to_i32(),
+                    t_ns: ev_mono_ns,
+                    ..ev
+                }
+            }
             let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
                 overlay_open: !(app.panes[app.active].overlay is ui.terminal.Overlay.None),
                 has_selection: app.panes[app.active].selection is .Some(_),
                 platform,
             }
-            if ui.terminal.translate_host_event(ev_mono, app.panes[app.active].metrics, app.panes[app.active].term.size(), 0.0, 0.0, ctx, "", mut tracker) is .Some(inp) {
+            if ui.terminal.translate_host_event(ev_mono, app.panes[app.active].metrics, app.panes[app.active].term.size(), ptr_x_pt, ptr_y_pt, ctx, "", mut tracker) is .Some(inp) {
                 let input_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
                 app.panes[app.active].handle_input(inp, ev_mono_ns, mut input_actions)
-                dispatch_actions(sh, mut app.panes[app.active], mut slots[app.active], mut input_actions, ev_mono_ns)
+                if dispatch_actions(sh, mut app.panes[app.active], mut slots[app.active], mut input_actions, ev_mono_ns) {
+                    show_toast(mut app, "COPIED", ev_mono_ns)
+                }
             }
         }
 
@@ -840,11 +997,15 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         let pump_now: u64 = std.sys.Clock.now()
         let drain_rounds: u64 = 0u64
         let round_got: bool = true
+        let pump_copied: bool = false
         while drain_rounds < DRAIN_ROUNDS && round_got {
             round_got = false
             let t_i: u64 = 0u64
             while t_i < app.panes.len() {
-                let rt: u64 = pump_tab(sh, mut app.panes[t_i], mut slots[t_i], pump_now, kitty_limits, mut rx_chunk)
+                let (rt, tab_copied): (u64, bool) = pump_tab(sh, mut app.panes[t_i], mut slots[t_i], pump_now, kitty_limits, mut rx_chunk)
+                if tab_copied {
+                    pump_copied = true
+                }
                 if rt > 0u64 {
                     round_got = true
                     if first_byte_ns == 0u64 {
@@ -860,8 +1021,13 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         let flush_start: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
         let f_i: u64 = 0u64
         while f_i < app.panes.len() {
-            finish_tab(sh, mut app.panes[f_i], mut slots[f_i], pump_now)
+            if finish_tab(sh, mut app.panes[f_i], mut slots[f_i], pump_now) {
+                pump_copied = true
+            }
             f_i += 1u64
+        }
+        if pump_copied {
+            show_toast(mut app, "COPIED", pump_now)
         }
         let trace_flush_ns: u64 = if trace_on { std.sys.Clock.now() - flush_start } else { 0u64 }
 
@@ -883,8 +1049,13 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         }
         let trace_media_ns: u64 = if trace_on { std.sys.Clock.now() - media_start } else { 0u64 }
 
-        let need_draw: bool = app.panes[app.active].dirty || first_frame
         let now_step_ns: u64 = std.sys.Clock.now()
+        if app.toast_label.len() > 0u64 && now_step_ns >= app.toast_until_ns {
+            app.toast_label = ""
+            app.toast_until_ns = 0u64
+            app.panes[app.active].dirty = true
+        }
+        let need_draw: bool = app.panes[app.active].dirty || first_frame
         let elapsed_present: u64 = if last_present_ns == 0u64 {
             PRESENT_GATE_NS
         } else if now_step_ns >= last_present_ns {
@@ -918,6 +1089,9 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                 app.panes[app.active].dirty = true
                 last_present_skipped = true
             } else {
+                if submitted {
+                    app.panes[app.active].mark_presented()
+                }
                 first_frame = false
                 last_present_ns = now_step_ns
                 last_present_skipped = false
@@ -1008,4 +1182,39 @@ test "cli parses -e and --config and rejects unknown args" {
     assert bad.action is .Invalid { .. }
     let ver = parse_argv(["--version"])
     assert ver.action is .Version
+}
+
+test "new_pane respects confirm_paste=false and bypasses SafePaste on multiline paste" {
+    let metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    let size: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    let p_off: ui.terminal.PaneState = new_pane(metrics, size, 13.0, 1000u64, .Dark, .Other, ui.FACE_MONO, ui.FACE_MONO, false)
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    p_off.handle_input(ui.terminal.PaneInput.Paste("line1\nline2\nline3\nline4\nline5"), 10u64, mut actions)
+    assert p_off.overlay is ui.terminal.Overlay.None
+    assert actions.len() == 1u64
+    let sent_ok: bool = false
+    for act in move actions {
+        match move act {
+            .SendBytes(b) => {
+                sent_ok = (b.to_str() ?? "") == "line1\rline2\rline3\rline4\rline5"
+            }
+            _ => {}
+        }
+    }
+    assert sent_ok
+
+    let p_on: ui.terminal.PaneState = new_pane(metrics, size, 13.0, 1000u64, .Dark, .Other, ui.FACE_MONO, ui.FACE_MONO, true)
+    let actions2: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    p_on.handle_input(ui.terminal.PaneInput.Paste("line1\nline2"), 10u64, mut actions2)
+    assert p_on.overlay is ui.terminal.Overlay.SafePaste(_)
+    assert actions2.len() == 0u64
+}
+
+test "new_pane enables copy_on_select and idle_wait_ms honors toast deadline" {
+    let metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    let size: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    let p: ui.terminal.PaneState = new_pane(metrics, size, 13.0, 1000u64, .Dark, .Other, ui.FACE_MONO, ui.FACE_MONO, false)
+    assert p.copy_on_select
+    let w: u64 = idle_wait_ms(p, 150_000_000u64, 100_000_000u64)
+    assert w <= 50u64
 }

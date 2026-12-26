@@ -5,8 +5,8 @@ namespace ui.terminal
 
 priv const se_BLINK_PERIOD_NS: u64 = 530_000_000u64
 priv const se_BLINK_IDLE_STOP_NS: u64 = 60_000_000_000u64
-/// Maximum duration a DEC 2026 synchronized-output hold defers snapshot publication (1 s).
-pub const SYNC_HOLD_MAX_NS: u64 = 50_000_000u64
+/// Maximum duration a DEC 2026 synchronized-output hold defers snapshot publication (200 ms).
+pub const SYNC_HOLD_MAX_NS: u64 = 200_000_000u64
 priv const se_RESIZE_DEBOUNCE_NS: u64 = 50_000_000u64
 priv const se_FIND_DEBOUNCE_NS: u64 = 50_000_000u64
 priv const se_DEFAULT_SCROLLBACK_LINES: u64 = 10_000u64
@@ -187,6 +187,10 @@ pub struct PaneState {
     pub dim_alpha: f32 = 0.0,
     pub cursor_blink_enabled: bool = true,
     pub copy_on_select: bool = false,
+    /// When `true`, multi-line pastes or pastes containing control bytes / `ESC[201~` open the
+    /// modal `SafePaste` confirmation dialog. When `false`, pastes are still sanitized via
+    /// `vt.encode_paste_into` and sent directly without prompting.
+    pub safe_paste: bool = true,
     /// When `true`, rows with RTL or Arabic-Indic scalars reorder visually via `vt.bidi_reorder_line`
     /// with `L4` bracket mirroring during rendering and pointer-column mapping (disabled by default
     /// so multi-pane TUIs and apps performing their own visual reordering remain untouched until
@@ -3250,6 +3254,14 @@ pub fn PaneState.handle_input(
             // `\r`/`\n` again when `!bracketed_paste`.
             let bracketed: bool = state.term.modes().bracketed_paste
             let candidate: str = if bracketed { text.clone() } else { se_strip_trailing_newlines(text) }
+            if !state.safe_paste {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                vt.encode_paste_into(candidate, bracketed, mut out)
+                if out.len() > 0u64 {
+                    actions.push(PaneAction.SendBytes(move out))
+                }
+                return
+            }
             match vt.check_paste(candidate) {
                 .Safe => {
                     let out: std.bytes.Bytes = std.bytes.Bytes.new()
