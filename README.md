@@ -40,4 +40,4 @@ CLI: `-e <cmd>`, `--config <ruta>`, `+show-config`, `+list-themes`, `-v`.
 
 ## Versiones
 
-SemVer (`MAJOR.MINOR.PATCH`) con tags `vX.Y.Z`. Version actual: `1.1.0`.
+SemVer (`MAJOR.MINOR.PATCH`) con tags `vX.Y.Z`. Version actual: `1.1.1`.

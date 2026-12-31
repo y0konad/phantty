@@ -3,7 +3,7 @@ namespace phantty
 
 priv const EVENT_BUF_CAP: u64 = 32u64
 priv const RX_CAP: u64 = 65_536u64
-priv const IDLE_WAIT_MS: u64 = 500u64
+priv const IDLE_WAIT_MS: u64 = 2000u64
 /// Foreground identity probe cadence (Rust FFI component); idle never schedules a probe.
 priv const IDENT_PROBE_NS: u64 = 200_000_000u64
 priv const PRESENT_GATE_NS: u64 = 0u64
@@ -226,7 +226,7 @@ priv fn on(mut _app: App, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> 
 }
 
 priv fn help_text() -> str {
-    "phantty 1.1.0\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
+    "phantty 1.1.1\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
 }
 
 priv fn themes_text() -> str {
@@ -545,7 +545,7 @@ priv fn spawn_session(program: str, command: Option<str>, size: vt.GridSize, pix
     }
     let extra_env: [(str, str)] = [
         ("TERM_PROGRAM", "phantty"),
-        ("TERM_PROGRAM_VERSION", "1.1.0"),
+        ("TERM_PROGRAM_VERSION", "1.1.1"),
     ]
     try {
         let sess: ui.terminal.LocalSession = ui.terminal.LocalSession.spawn_with_env(program, spawn_args.view_of(), home, size, extra_env, .None)?
@@ -887,7 +887,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             0u64
         } else if frame_work {
             if last_present_skipped {
-                50u64
+                250u64
             } else if gate_rem_ns > 0u64 {
                 (gate_rem_ns + 999_999u64) / 1_000_000u64
             } else {
@@ -1148,22 +1148,6 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             break
         }
 
-        // Foreground tab identity via the Rust component: at most every 200 ms and only after activity.
-        let ident_active: bool = had_ui_event || round_got || pump_copied
-        if ident_due_ns > 0u64 && now_ns >= ident_due_ns {
-            ident_due_ns = 0u64
-            ident_probed_ns = now_ns
-            refresh_tab_labels(mut app, slots)
-        } else if ident_active {
-            if now_ns >= ident_probed_ns + IDENT_PROBE_NS {
-                ident_probed_ns = now_ns
-                ident_due_ns = 0u64
-                refresh_tab_labels(mut app, slots)
-            } else {
-                ident_due_ns = ident_probed_ns + IDENT_PROBE_NS
-            }
-        }
-
         // Re-arm one-shot PTY watches strictly after draining to Pending.
         let r_i: u64 = 0u64
         while r_i < slots.len() {
@@ -1232,7 +1216,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             if was_first_frame && trace_on {
                 write_err("startup_ms=${(std.sys.Clock.now() - run_start_ns) / 1_000_000u64} present_ns=${present_ns}\n")
             }
-            if first_byte_ns > 0u64 {
+            if first_byte_ns > 0u64 && !last_present_skipped {
                 if trace_on {
                     let lat: u64 = std.sys.Clock.now() - first_byte_ns
                     write_err("latency_ns=${lat} t_ms=${(std.sys.Clock.now() - run_start_ns) / 1_000_000u64} poll_ns=${trace_poll_ns} flush_ns=${trace_flush_ns} media_ns=${trace_media_ns} step_ns=${step_ns} present_ns=${present_ns}\n")
@@ -1242,6 +1226,24 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         } else {
             let _ = trace_poll_ns
             let _ = now_step_ns
+        }
+
+        // Foreground tab identity via the Rust component, after present and with a fresh clock:
+        // at most every 200 ms and only after activity, so idle never wakes for it.
+        let probe_now: u64 = std.sys.Clock.now()
+        let ident_active: bool = had_ui_event || round_got || pump_copied
+        if ident_due_ns > 0u64 && probe_now >= ident_due_ns {
+            ident_due_ns = 0u64
+            ident_probed_ns = probe_now
+            refresh_tab_labels(mut app, slots)
+        } else if ident_active {
+            if probe_now >= ident_probed_ns + IDENT_PROBE_NS {
+                ident_probed_ns = probe_now
+                ident_due_ns = 0u64
+                refresh_tab_labels(mut app, slots)
+            } else {
+                ident_due_ns = ident_probed_ns + IDENT_PROBE_NS
+            }
         }
     }
 

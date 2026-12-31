@@ -1,6 +1,6 @@
 [package]
 name = "phantty_rs"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 license = "MIT"
 description = "Rust component of phantty: foreground process identity for tab labels, linked into the Blood binary"

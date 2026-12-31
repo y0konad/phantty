@@ -1,7 +1,7 @@
 /// phantty configuration: flat `key = value` file, compatible with the phantty config.
 namespace phantty
 
-pub const VERSION: str = "phantty 1.1.0"
+pub const VERSION: str = "phantty 1.1.1"
 
 priv fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
     match std.enc.hex_nibble(hi) {

@@ -731,6 +731,13 @@ static WGPUInstance acquire_instance(void) {
     pthread_mutex_lock(&g_instance_mu);
     if (!g_instance) {
         WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        // Vulkan only: the adapter request below already asks for Vulkan, and leaving the
+        // default (all backends) loads the GL/EGL stack for nothing at startup.
+        WGPUInstanceExtras ex;
+        memset(&ex, 0, sizeof(ex));
+        ex.chain.sType = WGPUSType_InstanceExtras;
+        ex.backends = WGPUInstanceBackend_Vulkan;
+        idesc.nextInChain = &ex.chain;
         g_instance = wgpuCreateInstance(&idesc);
     }
     WGPUInstance instance = g_instance;
