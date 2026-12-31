@@ -213,7 +213,7 @@ priv fn on(mut _app: App, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> 
 }
 
 priv fn help_text() -> str {
-    "phantty 1.0.0\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
+    "phantty 1.0.1\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
 }
 
 priv fn themes_text() -> str {
@@ -505,7 +505,7 @@ priv fn spawn_session(program: str, command: Option<str>, size: vt.GridSize, pix
     }
     let extra_env: [(str, str)] = [
         ("TERM_PROGRAM", "phantty"),
-        ("TERM_PROGRAM_VERSION", "1.0.0"),
+        ("TERM_PROGRAM_VERSION", "1.0.1"),
     ]
     try {
         let sess: ui.terminal.LocalSession = ui.terminal.LocalSession.spawn_with_env(program, spawn_args.view_of(), home, size, extra_env, .None)?

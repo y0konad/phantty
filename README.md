@@ -2,7 +2,7 @@
 
 Emulador de terminal para Linux (Wayland) escrito en Blood (GPU via wgpu) sobre los paquetes de Blood vendorizados en `blood/pkg/`. La version original en Rust (CPU, sin GPU) queda en el tag `v0.1.0-rust`.
 
-## Hecho en Blood (1.0.0)
+## Hecho en Blood (1.0.1)
 
 Todo el codigo propio del terminal vive en `blood/app/` (`main.blood` + `config.blood`) sobre los paquetes vendorizados de `blood/pkg/` (`ui`, `ui.terminal`, `vt`, `pty`, con parches locales):
 
