@@ -417,6 +417,20 @@ static void pop_scopes(UiGpu *g, bool *failed) {
     if (is_device_lost(g)) *failed = true;
 }
 
+// Creates an optional pipeline inside its own error scope; on failure wgpu may still return a
+// non-null invalid handle, so release it and answer NULL (callers skip those primitives).
+static WGPURenderPipeline create_checked_pso(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs, const WGPUBlendState *blend) {
+    bool failed = false;
+    push_scopes(g);
+    WGPURenderPipeline p = blend ? make_pso_with_blend(g, pl, vs, fs, *blend) : make_pso(g, pl, vs, fs);
+    pop_scopes(g, &failed);
+    if (failed || !p) {
+        if (p) wgpuRenderPipelineRelease(p);
+        return NULL;
+    }
+    return p;
+}
+
 // wgpu returns a non-null invalid encoder handle on OOM or device loss; check its error scopes
 // before recording or finishing so invalid encoders are never passed to wgpuCommandEncoderFinish.
 static WGPUCommandEncoder create_encoder_checked(UiGpu *g) {
@@ -1475,18 +1489,18 @@ uint64_t ui_gpu_render_scene(
             .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
             .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
         };
-        g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", vib_blend);
+        g->vibrancy_pso = create_checked_pso(g, g->frame_pl, "quad_vs", "vibrancy_fs", &vib_blend);
     }
     if ((base_t + ov_t) > 0u && !g->tri_pso) {
-        g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
+        g->tri_pso = create_checked_pso(g, g->frame_pl, "tri_vs", "tri_fs", NULL);
         if (!g->tri_pso) { base_t = ov_t = 0u; }
     }
     if ((base_s + ov_s) > 0u && !g->stroke_pso) {
-        g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
+        g->stroke_pso = create_checked_pso(g, g->frame_pl, "stroke_vs", "stroke_fs", NULL);
         if (!g->stroke_pso) { base_s = ov_s = 0u; }
     }
     if ((base_i + ov_i) > 0u && !g->image_pso) {
-        g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
+        g->image_pso = create_checked_pso(g, g->image_pl, "image_vs", "image_fs", NULL);
         if (!g->image_pso) { base_i = ov_i = 0u; }
     }
 

@@ -931,6 +931,10 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                     if ev.a == 113i32 || ev.a == 81i32 {
                         let idx: u64 = app.active
                         close_tab(mut sh, mut app, mut slots, idx)
+                        if app.panes.len() == 0u64 {
+                            open = false
+                            break
+                        }
                         continue
                     }
                     if ev.a == 97i32 || ev.a == 65i32 {
