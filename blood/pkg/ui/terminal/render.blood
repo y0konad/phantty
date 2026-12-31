@@ -8,7 +8,8 @@ namespace ui.terminal
 priv const rn_CANVAS_KEY_BASE: u64 = 100_000u64
 priv const rn_CURSOR_KEY_BASE: u64 = 200_000u64
 priv const rn_IME_KEY_BASE: u64 = 300_000u64
-priv const rn_MIN_THUMB_H: f32 = 24.0
+priv const rn_SCROLLBAR_TRACK_W: f32 = 1.0
+priv const rn_SCROLLBAR_THUMB_W: f32 = 2.0
 priv const rn_BAR_WIDTH: f32 = 2.0
 priv const rn_UNDERLINE_THICKNESS: f32 = 2.0
 priv const rn_HOLLOW_BORDER_W: f32 = 1.5
@@ -2210,29 +2211,40 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
             rn_emit_kitty_layer(mut v, state, "term_kitty_fg", true, allow_fg_overlay, pad_x, pad_y, grid_w, grid_h)
         }
 
-        // Scrollbar thumb when scrollback is non-empty.
-        let sb: u64 = state.snap.scroll.scrollback_len
-        let vp_rows: u64 = state.snap.scroll.viewport_rows
-        if sb > 0u64 && vp_rows > 0u64 {
-            let total: f64 = (sb + vp_rows).to_f64()
-            let track_h: f32 = vp_rows.to_f32() * ch
-            if total > 0.0 && track_h > 0.0 {
-                let frac: f32 = (vp_rows.to_f64() / total).to_f32()
-                let raw_thumb: f32 = track_h * frac
-                let thumb_h: f32 = if raw_thumb < rn_MIN_THUMB_H {
-                    if track_h < rn_MIN_THUMB_H { track_h } else { rn_MIN_THUMB_H }
+        // Auto-hide thin scrollbar (identical to pi): 1 pt full-height track (#1E1E24) +
+        // 2 pt sharp thumb (#4A4A56), hidden when idle and revealed only while scrolling or hovered.
+        if state.scrollbar_visible {
+            let sb: u64 = state.snap.scroll.scrollback_len
+            let vp_rows: u64 = state.snap.scroll.viewport_rows
+            if se_scrollbar_geom_for(state.metrics, sb, vp_rows, state.snap.scroll.viewport_offset) is .Some(geom) {
+                let is_dark: bool = state.theme_kind is ThemeKind.Dark
+                let track_fill: ui.Color = if is_dark {
+                    ui.Color.srgb(30u8, 30u8, 36u8, 1.0)
                 } else {
-                    raw_thumb
+                    srgb_to_ui(state.snap_theme.fg, 0.12)
                 }
-                let clamped_off: u64 = if state.snap.scroll.viewport_offset > sb { sb } else { state.snap.scroll.viewport_offset }
-                let pos_frac: f32 = ((sb - clamped_off).to_f64() / sb.to_f64()).to_f32()
-                let travel: f32 = if track_h > thumb_h { track_h - thumb_h } else { 0.0 }
+                let thumb_fill: ui.Color = if is_dark {
+                    if state.scrollbar_active {
+                        ui.Color.srgb(104u8, 104u8, 120u8, 1.0)
+                    } else {
+                        ui.Color.srgb(74u8, 74u8, 86u8, 1.0)
+                    }
+                } else {
+                    srgb_to_ui(state.snap_theme.fg, if state.scrollbar_active { 0.50 } else { 0.35 })
+                }
                 v.col("term_scrollbar", ui.Box.fill()) { mut v =>
                     v.decorative()
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(-4.0, pad_y + pos_frac * travel, 6.0, thumb_h),
-                        fill: srgb_to_ui(state.snap_theme.fg, 0.28),
-                        radius: 3.0,
+                        at: ui.Rect.new(-4.0, geom.track_top, rn_SCROLLBAR_TRACK_W, geom.track_h),
+                        fill: track_fill,
+                        radius: 0.0,
+                        pin_x: ui.Pin.End,
+                        pin_y: ui.Pin.Start,
+                    })
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(-3.5, geom.thumb_top, rn_SCROLLBAR_THUMB_W, geom.thumb_h),
+                        fill: thumb_fill,
+                        radius: 0.0,
                         pin_x: ui.Pin.End,
                         pin_y: ui.Pin.Start,
                     })

@@ -1036,3 +1036,86 @@ test "rn_bidi_row_map preserves trailing directional marks attached to pinned cl
         assert b6.rtl[2]
     }
 }
+
+test "pi-style scrollbar auto-hides when idle, reveals thin track+thumb on scroll/hover, and supports drag" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    s.focused = false
+    s.cursor_blink_on = true
+    let k: u64 = 0u64
+    while k < 30u64 {
+        rnt_feed(mut s, "scrollback line\r\n")
+        k += 1u64
+    }
+    assert s.term.scrollback_len() > 0u64
+    // Hidden by default when idle even with scrollback present.
+    assert !s.scrollbar_visible && !s.scrollbar_active
+
+    let w_idle: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 400.0, 220.0)
+    w_idle.prefer(.Instant)
+    let sh_idle: ui.Window = ui.Window.headless(.Dark)
+    let text: ui.OutlineText = ui.OutlineText { advance: 8.4 }
+    let app_idle: RntApp = RntApp { pane: move s }
+    let _ = w_idle.step_with(app_idle, mut sh_idle, text, rnt_app_draw)
+    let idle_quads: u64 = sh_idle.core.fb.quads.len()
+    let s2: PaneState = move app_idle.pane
+    w_idle.close()
+
+    // Scrolling reveals the scrollbar and schedules the 1s hide deadline.
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let t0: u64 = 10_000_000_000u64
+    s2.handle_input(PaneInput.Scroll { delta_lines: 5i64, mods: vt.KeyMods.none(), col: 0u64, row: 0u64, x_pt: 20.0, y_pt: 20.0 }, t0, mut actions)
+    s2.flush_snapshot()
+    assert s2.scrollbar_visible && !s2.scrollbar_active
+
+    // Rendering while visible emits 2 additional quads (1 pt track + 2 pt thumb) compared to hidden at same offset.
+    let w_vis: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 400.0, 220.0)
+    w_vis.prefer(.Instant)
+    let sh_vis: ui.Window = ui.Window.headless(.Dark)
+    let app_vis: RntApp = RntApp { pane: move s2 }
+    let _ = w_vis.step_with(app_vis, mut sh_vis, text, rnt_app_draw)
+    let vis_quads: u64 = sh_vis.core.fb.quads.len()
+    let s3: PaneState = move app_vis.pane
+    w_vis.close()
+
+    // Still visible just before 1s, hides cleanly at 1s and stops emitting the 2 scrollbar quads.
+    s3.tick(t0 + SCROLLBAR_HIDE_DELAY_NS - 1u64, mut actions)
+    assert s3.scrollbar_visible
+    s3.tick(t0 + SCROLLBAR_HIDE_DELAY_NS, mut actions)
+    assert !s3.scrollbar_visible
+
+    let w_hid: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 400.0, 220.0)
+    w_hid.prefer(.Instant)
+    let sh_hid: ui.Window = ui.Window.headless(.Dark)
+    let app_hid: RntApp = RntApp { pane: move s3 }
+    let _ = w_hid.step_with(app_hid, mut sh_hid, text, rnt_app_draw)
+    assert vis_quads == sh_hid.core.fb.quads.len() + 2u64
+    let _ = idle_quads
+    let s3: PaneState = move app_hid.pane
+    w_hid.close()
+
+    // Hovering right scrollbar edge reveals it and holds it open past 1s.
+    s3.set_viewport_size(400.0, 220.0)
+    let t1: u64 = 20_000_000_000u64
+    s3.handle_input(PaneInput.PointerMove { col: 39u64, row: 2u64, x_pt: 396.0, y_pt: 40.0, mods: vt.KeyMods.none() }, t1, mut actions)
+    assert s3.scrollbar_visible && s3.scrollbar_active
+    s3.tick(t1 + SCROLLBAR_HIDE_DELAY_NS * 3u64, mut actions)
+    assert s3.scrollbar_visible && s3.scrollbar_active
+
+    // Clicking and dragging near the top scrolls to top of scrollback without selecting text.
+    let top_y: f32 = s3.metrics.pad_y + 2.0
+    let bot_y: f32 = s3.metrics.pad_y + 10.0 * s3.metrics.cell_h - 1.0
+    s3.handle_input(PaneInput.PointerDown { button: .Left, col: 39u64, row: 0u64, x_pt: 396.0, y_pt: top_y, clicks: .Single, mods: vt.KeyMods.none() }, t1 + 10u64, mut actions)
+    assert s3.drag is DragState.ScrollbarDrag
+    assert s3.selection is .None
+    assert s3.term.viewport_offset() == s3.term.scrollback_len()
+
+    // Dragging to bottom scrolls back to live bottom; releasing outside starts 1s hide timer.
+    s3.handle_input(PaneInput.PointerMove { col: 39u64, row: 9u64, x_pt: 396.0, y_pt: bot_y, mods: vt.KeyMods.none() }, t1 + 20u64, mut actions)
+    assert s3.term.viewport_offset() == 0u64
+    let t_rel: u64 = t1 + 30u64
+    s3.handle_input(PaneInput.PointerUp { button: .Left, col: 5u64, row: 5u64, x_pt: 50.0, y_pt: 90.0, mods: vt.KeyMods.none() }, t_rel, mut actions)
+    assert s3.drag is DragState.None
+    assert s3.scrollbar_visible && !s3.scrollbar_active
+    s3.tick(t_rel + SCROLLBAR_HIDE_DELAY_NS, mut actions)
+    assert !s3.scrollbar_visible
+}

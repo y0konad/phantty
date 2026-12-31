@@ -713,6 +713,10 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     slots.push(Slot { sess: move early_session, wake: move wake0, fd: early_fd })
     let panes: Vec<ui.terminal.PaneState> = Vec.new<ui.terminal.PaneState>()
     let p0: ui.terminal.PaneState = new_pane(metrics, size, start_font_size, cfg.scrollback, theme_kind_val, platform, mono_face, bold_face, cfg.confirm_paste)
+    let init_ch: f32 = if metrics.cell_h > 0.0 { metrics.cell_h } else { 20.0 }
+    let init_rw: f32 = win_w - cfg.pad_x * 2.0
+    let init_rh: f32 = win_h - cfg.pad_y * 2.0 - init_ch
+    p0.set_viewport_size(if init_rw > 1.0 { init_rw } else { 1.0 }, if init_rh > 1.0 { init_rh } else { 1.0 })
     apply_theme(mut p0, cfg, theme_kind_val)
     // Apply the measured grid and pixel dimensions to the already-running shell right now.
     // Note: p0 was already constructed with `size`, so `p0.resize_now` alone would skip
@@ -852,6 +856,10 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                             .Some(ft) => {
                                 slots.push(move ft)
                                 let np: ui.terminal.PaneState = new_pane(cur_metrics, newsize, cur_font_size, cur_scrollback, cur_theme, platform, cur_mono, cur_bold, cur_cfg.confirm_paste)
+                                let tab_ch: f32 = if cur_metrics.cell_h > 0.0 { cur_metrics.cell_h } else { 20.0 }
+                                let tab_rw: f32 = app.win_w - app.pad_x * 2.0
+                                let tab_rh: f32 = app.win_h - app.pad_y * 2.0 - tab_ch
+                                np.set_viewport_size(if tab_rw > 1.0 { tab_rw } else { 1.0 }, if tab_rh > 1.0 { tab_rh } else { 1.0 })
                                 apply_theme(mut np, cur_cfg, cur_theme)
                                 app.panes.push(move np)
                                 app.active = app.panes.len() - 1u64
@@ -1217,4 +1225,189 @@ test "new_pane enables copy_on_select and idle_wait_ms honors toast deadline" {
     assert p.copy_on_select
     let w: u64 = idle_wait_ms(p, 150_000_000u64, 100_000_000u64)
     assert w <= 50u64
+}
+
+test "clear and ED remove visible Kitty placements and clear rendered media draws" {
+    let metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    let size: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    let p: ui.terminal.PaneState = new_pane(metrics, size, 13.0, 1000u64, .Dark, .Other, ui.FACE_MONO, ui.FACE_MONO, false)
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+
+    // Place two visible images on the primary screen (like repeated `ff` runs).
+    let seq1: str = "\x1b[2;5H\x1b_Ga=T,i=1,f=32,s=1,v=1,c=8,r=4,C=1,q=2;AAAAAA==\x1b\\"
+    let seq2: str = "\x1b[10;5H\x1b_Ga=T,i=2,f=32,s=1,v=1,c=8,r=4,C=1,q=2;AAAAAA==\x1b\\"
+    p.feed(seq1[0u64..seq1.len()], 10u64, mut actions)
+    p.feed(seq2[0u64..seq2.len()], 20u64, mut actions)
+    assert p.term.kitty_placement_count() == 2u64
+    assert p.media.draws.len() == 2u64
+
+    // ED 0 below both images (row 16) preserves both placements.
+    let ed_below: str = "\x1b[17;1H\x1b[J"
+    p.feed(ed_below[0u64..ed_below.len()], 25u64, mut actions)
+    assert p.term.kitty_placement_count() == 2u64
+    assert p.media.draws.len() == 2u64
+
+    // ED 0 from row 8 erases only the lower image (rows 9..13), keeping the upper one (rows 1..5).
+    let ed_mid: str = "\x1b[9;1H\x1b[J"
+    p.feed(ed_mid[0u64..ed_mid.len()], 28u64, mut actions)
+    assert p.term.kitty_placement_count() == 1u64
+    assert p.media.draws.len() == 1u64
+
+    // ED 1 up to row 0 (above upper image at rows 1..5) keeps it.
+    let ed1_above: str = "\x1b[1;1H\x1b[1J"
+    p.feed(ed1_above[0u64..ed1_above.len()], 29u64, mut actions)
+    assert p.term.kitty_placement_count() == 1u64
+    assert p.media.draws.len() == 1u64
+
+    // `clear` (CSI H CSI 2 J CSI 3 J) removes the remaining visible image and clears media.draws.
+    let clear_seq: str = "\x1b[H\x1b[2J\x1b[3J"
+    p.feed(clear_seq[0u64..clear_seq.len()], 30u64, mut actions)
+    assert p.term.kitty_placement_count() == 0u64
+    assert p.media.draws.len() == 0u64
+    // Uploaded images are retained so placement-only `a=p` reuse still works.
+    assert p.term.kitty_image_count() == 2u64
+
+    // Scroll image 1 into scrollback, place image 2 on live screen, then run Ctrl+L (CSI H CSI 2 J).
+    let re_place: str = "\x1b[1;1H\x1b_Ga=p,i=1,c=8,r=4,C=1,q=2\x1b\\"
+    p.feed(re_place[0u64..re_place.len()], 40u64, mut actions)
+    let scroll: str = "\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
+    p.feed(scroll[0u64..scroll.len()], 45u64, mut actions)
+    let place_live: str = "\x1b[3;5H\x1b_Ga=p,i=2,c=8,r=4,C=1,q=2\x1b\\"
+    p.feed(place_live[0u64..place_live.len()], 50u64, mut actions)
+    assert p.term.kitty_placement_count() == 2u64
+    let ctrl_l: str = "\x1b[H\x1b[2J"
+    p.feed(ctrl_l[0u64..ctrl_l.len()], 60u64, mut actions)
+    assert p.term.kitty_placement_count() == 1u64
+    assert p.media.draws.len() == 0u64
+    let ed3: str = "\x1b[3J"
+    p.feed(ed3[0u64..ed3.len()], 70u64, mut actions)
+    assert p.term.kitty_placement_count() == 0u64
+
+    // Alt-screen ED 2 only clears alt-screen placements and preserves primary placements.
+    let p_primary: str = "\x1b[2;5H\x1b_Ga=p,i=1,c=8,r=4,C=1,q=2\x1b\\"
+    p.feed(p_primary[0u64..p_primary.len()], 80u64, mut actions)
+    let enter_alt: str = "\x1b[?1049h\x1b[2;5H\x1b_Ga=p,i=2,c=8,r=4,C=1,q=2\x1b\\"
+    p.feed(enter_alt[0u64..enter_alt.len()], 90u64, mut actions)
+    assert p.term.kitty_placement_count() == 2u64
+    assert p.media.draws.len() == 1u64
+    let alt_ed2: str = "\x1b[2J"
+    p.feed(alt_ed2[0u64..alt_ed2.len()], 100u64, mut actions)
+    assert p.term.kitty_placement_count() == 1u64
+    assert p.media.draws.len() == 0u64
+    let leave_alt: str = "\x1b[?1049l"
+    p.feed(leave_alt[0u64..leave_alt.len()], 110u64, mut actions)
+    assert p.media.draws.len() == 1u64
+}
+
+test "pi-style scrollbar auto-hides when idle, paints thin track+thumb while active, and supports hover/drag" {
+    let metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    let size: vt.GridSize = vt.GridSize.new(10u64, 40u64)
+    let p: ui.terminal.PaneState = new_pane(metrics, size, 13.0, 1000u64, .Dark, .Other, ui.FACE_MONO, ui.FACE_MONO, false)
+    p.set_viewport_size(400.0, 200.0)
+    p.focused = false
+    p.cursor_blink_on = true
+
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let line: str = "scrollback line\r\n"
+    let k: u64 = 0u64
+    while k < 30u64 {
+        p.feed(line[0u64..line.len()], 100u64, mut actions)
+        k += 1u64
+    }
+    assert p.term.scrollback_len() > 0u64
+    assert !p.scrollbar_visible && !p.scrollbar_active
+
+    // Render idle: no scrollbar quads emitted.
+    let app_idle: App = App {
+        panes: Vec.new<ui.terminal.PaneState>(),
+        active: 0u64,
+        win_w: 416.0,
+        win_h: 230.0,
+        pad_x: 8.0,
+        pad_y: 5.0,
+        bg_alpha: 0.75,
+        mono_face: ui.FACE_MONO,
+        font_size: 13.0,
+        toast_label: "",
+        toast_until_ns: 0u64,
+    }
+    app_idle.panes.push(move p)
+    let sc1: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 416.0, 230.0)
+    sc1.prefer(.Instant)
+    let sh1: ui.Window = ui.Window.headless(.Dark)
+    let ot: ui.OutlineText = ui.OutlineText { advance: 8.4 }
+    let _ = sc1.step_with(app_idle, mut sh1, ot, draw)
+    let idle_quads: u64 = sh1.core.fb.quads.len()
+    sc1.close()
+
+    // Scroll up -> scrollbar appears and paints 2 thin rects (1pt track + 2pt thumb).
+    let t0: u64 = 10_000_000_000u64
+    app_idle.panes[0u64].handle_input(
+        ui.terminal.PaneInput.Scroll { delta_lines: 5i64, mods: vt.KeyMods.none(), col: 0u64, row: 0u64, x_pt: 20.0, y_pt: 20.0 },
+        t0,
+        mut actions,
+    )
+    app_idle.panes[0u64].flush_snapshot()
+    assert app_idle.panes[0u64].scrollbar_visible && !app_idle.panes[0u64].scrollbar_active
+
+    let sc2: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 416.0, 230.0)
+    sc2.prefer(.Instant)
+    let sh2: ui.Window = ui.Window.headless(.Dark)
+    let _ = sc2.step_with(app_idle, mut sh2, ot, draw)
+    let vis_quads: u64 = sh2.core.fb.quads.len()
+    sc2.close()
+
+    // Auto-hides after 1s inactivity and stops emitting the 2 scrollbar rects at the same scroll offset.
+    app_idle.panes[0u64].tick(t0 + ui.terminal.SCROLLBAR_HIDE_DELAY_NS - 1u64, mut actions)
+    assert app_idle.panes[0u64].scrollbar_visible
+    app_idle.panes[0u64].tick(t0 + ui.terminal.SCROLLBAR_HIDE_DELAY_NS, mut actions)
+    assert !app_idle.panes[0u64].scrollbar_visible
+
+    let sc3: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 416.0, 230.0)
+    sc3.prefer(.Instant)
+    let sh3: ui.Window = ui.Window.headless(.Dark)
+    let _ = sc3.step_with(app_idle, mut sh3, ot, draw)
+    assert vis_quads == sh3.core.fb.quads.len() + 2u64
+    let _ = idle_quads
+    sc3.close()
+
+    // Hovering right edge reveals it and keeps it visible past 1s; drag scrolls without selecting.
+    let t1: u64 = 20_000_000_000u64
+    app_idle.panes[0u64].handle_input(
+        ui.terminal.PaneInput.PointerMove { col: 39u64, row: 2u64, x_pt: 396.0, y_pt: 40.0, mods: vt.KeyMods.none() },
+        t1,
+        mut actions,
+    )
+    assert app_idle.panes[0u64].scrollbar_visible && app_idle.panes[0u64].scrollbar_active
+    app_idle.panes[0u64].tick(t1 + ui.terminal.SCROLLBAR_HIDE_DELAY_NS * 2u64, mut actions)
+    assert app_idle.panes[0u64].scrollbar_visible
+
+    let top_y: f32 = metrics.pad_y + 2.0
+    let bot_y: f32 = metrics.pad_y + 10.0 * metrics.cell_h - 1.0
+    app_idle.panes[0u64].handle_input(
+        ui.terminal.PaneInput.PointerDown { button: .Left, col: 39u64, row: 0u64, x_pt: 396.0, y_pt: top_y, clicks: .Single, mods: vt.KeyMods.none() },
+        t1 + 10u64,
+        mut actions,
+    )
+    assert app_idle.panes[0u64].drag is ui.terminal.DragState.ScrollbarDrag
+    assert app_idle.panes[0u64].selection is .None
+    assert app_idle.panes[0u64].term.viewport_offset() == app_idle.panes[0u64].term.scrollback_len()
+
+    app_idle.panes[0u64].handle_input(
+        ui.terminal.PaneInput.PointerMove { col: 39u64, row: 9u64, x_pt: 396.0, y_pt: bot_y, mods: vt.KeyMods.none() },
+        t1 + 20u64,
+        mut actions,
+    )
+    assert app_idle.panes[0u64].term.viewport_offset() == 0u64
+
+    let t_rel: u64 = t1 + 30u64
+    app_idle.panes[0u64].handle_input(
+        ui.terminal.PaneInput.PointerUp { button: .Left, col: 5u64, row: 5u64, x_pt: 50.0, y_pt: 90.0, mods: vt.KeyMods.none() },
+        t_rel,
+        mut actions,
+    )
+    assert app_idle.panes[0u64].drag is ui.terminal.DragState.None
+    assert app_idle.panes[0u64].scrollbar_visible && !app_idle.panes[0u64].scrollbar_active
+    app_idle.panes[0u64].tick(t_rel + ui.terminal.SCROLLBAR_HIDE_DELAY_NS, mut actions)
+    assert !app_idle.panes[0u64].scrollbar_visible
 }

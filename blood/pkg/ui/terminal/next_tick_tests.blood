@@ -150,3 +150,33 @@ test "next_tick_deadline_ns avoids u64 overflow, respects sync_output, and check
     s.drag_last_y_pt = 98.0
     assert s.next_tick_deadline_ns(1_000u64) == .None
 }
+
+test "next_tick_deadline_ns tracks auto-hide scrollbar timer and suppresses it while hovered" {
+    let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
+    s.focused = false
+    s.cursor_blink_on = true
+    ntt_feed(mut s, "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n", 1_000u64)
+    s.snap_dirty = false
+    s.compress_pending = false
+    assert s.next_tick_deadline_ns(1_000u64) == .None
+
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let t0: u64 = 10_000_000_000u64
+    s.handle_input(PaneInput.Scroll { delta_lines: 2i64, mods: vt.KeyMods.none(), col: 0u64, row: 0u64, x_pt: 10.0, y_pt: 10.0 }, t0, mut actions)
+    s.flush_snapshot()
+    s.compress_pending = false
+    assert s.next_tick_deadline_ns(t0) == .Some(t0 + SCROLLBAR_HIDE_DELAY_NS)
+
+    // Hovering right edge keeps scrollbar open with no hide deadline.
+    s.set_viewport_size(200.0, 100.0)
+    s.handle_input(PaneInput.PointerMove { col: 19u64, row: 1u64, x_pt: 196.0, y_pt: 20.0, mods: vt.KeyMods.none() }, t0 + 100u64, mut actions)
+    assert s.next_tick_deadline_ns(t0 + 100u64) == .None
+
+    // Leaving right edge schedules 1s hide deadline; firing tick clears it back to None.
+    let t1: u64 = t0 + 500u64
+    s.handle_input(PaneInput.PointerMove { col: 2u64, row: 1u64, x_pt: 20.0, y_pt: 20.0, mods: vt.KeyMods.none() }, t1, mut actions)
+    assert s.next_tick_deadline_ns(t1) == .Some(t1 + SCROLLBAR_HIDE_DELAY_NS)
+    s.tick(t1 + SCROLLBAR_HIDE_DELAY_NS, mut actions)
+    assert !s.scrollbar_visible
+    assert s.next_tick_deadline_ns(t1 + SCROLLBAR_HIDE_DELAY_NS) == .None
+}

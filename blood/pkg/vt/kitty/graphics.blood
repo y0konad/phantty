@@ -2611,13 +2611,14 @@ priv fn kg_placement_hits_row(p: KittyPlacement, target_abs_row: u64) -> bool {
     }
 }
 
-priv fn kg_placement_visible(
+priv fn kg_placement_hits_rect(
     p: KittyPlacement,
-    live_top_abs: u64,
-    live_bottom_abs: u64,
-    grid_cols: u64,
+    r0: u64,
+    r1: u64,
+    c0: u64,
+    c1: u64,
 ) -> bool {
-    if live_bottom_abs <= live_top_abs || grid_cols == 0u64 {
+    if r0 >= r1 || c0 >= c1 {
         return false
     }
     match p.anchor {
@@ -2627,11 +2628,19 @@ priv fn kg_placement_visible(
             let pc: u64 = p_col.to_u64()
             let p_bottom: u64 = if p_rows > std.u64.MAX - p_abs { std.u64.MAX } else { p_abs + p_rows }
             let p_right: u64 = if p_cols > std.u64.MAX - pc { std.u64.MAX } else { pc + p_cols }
-            p_abs < live_bottom_abs && p_bottom > live_top_abs && pc < grid_cols && p_right > 0u64
+            p_abs < r1 && p_bottom > r0 && pc < c1 && p_right > c0
         },
-        .Virtual => false,
-        .Relative { .. } => false,
+        .Virtual | .Relative { .. } => false,
     }
+}
+
+priv fn kg_placement_visible(
+    p: KittyPlacement,
+    live_top_abs: u64,
+    live_bottom_abs: u64,
+    grid_cols: u64,
+) -> bool {
+    kg_placement_hits_rect(p, live_top_abs, live_bottom_abs, 0u64, grid_cols)
 }
 
 priv fn kg_exec_delete(
@@ -3560,6 +3569,84 @@ pub fn KittyGraphicsStore.prune_before_abs_row(mut st: KittyGraphicsStore, min_a
     if kg_apply_placement_removals(mut st, mut removed, mut affected, false) {
         st.rev += 1u64
     }
+}
+
+/// Removes `.Absolute` placements on `alt_screen` intersecting the region erased by
+/// `ED` (`CSI Ps J`, modes 0, 1, or 2) and cascades removal to `.Relative` descendants,
+/// keeping stored images, virtual placements, scrollback placements above the live screen,
+/// and the other screen intact. Allocates no heap memory when nothing is removed.
+pub fn KittyGraphicsStore.erase_display(
+    mut st: KittyGraphicsStore,
+    alt_screen: bool,
+    live_top_abs: u64,
+    live_rows: u64,
+    cursor_row: u64,
+    cursor_col: u64,
+    left: u64,
+    end_col: u64,
+    mode: u64,
+) -> bool {
+    let n: u64 = st.placements.len()
+    if n == 0u64 || live_rows == 0u64 || left >= end_col || mode > 2u64 {
+        return false
+    }
+    let live_bottom_abs: u64 = if live_rows > std.u64.MAX - live_top_abs {
+        std.u64.MAX
+    } else {
+        live_top_abs + live_rows
+    }
+    let cursor_abs: u64 = if cursor_row > std.u64.MAX - live_top_abs {
+        std.u64.MAX
+    } else {
+        live_top_abs + cursor_row
+    }
+    let cursor_next_abs: u64 = if cursor_abs < std.u64.MAX {
+        cursor_abs + 1u64
+    } else {
+        std.u64.MAX
+    }
+    let row_start_col: u64 = if cursor_col > left { cursor_col } else { left }
+    let row_end_col: u64 = if cursor_col < end_col {
+        let next_col: u64 = cursor_col + 1u64
+        if next_col < end_col { next_col } else { end_col }
+    } else {
+        end_col
+    }
+
+    let removed: Vec<bool> = Vec.new<bool>()
+    let any: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let p: KittyPlacement = st.placements[i]
+        let drop_it: bool = if p.alt_screen != alt_screen {
+            false
+        } else if mode == 2u64 {
+            kg_placement_hits_rect(p, live_top_abs, live_bottom_abs, left, end_col)
+        } else if mode == 0u64 {
+            kg_placement_hits_rect(p, cursor_abs, cursor_next_abs, row_start_col, end_col)
+                || kg_placement_hits_rect(p, cursor_next_abs, live_bottom_abs, left, end_col)
+        } else {
+            kg_placement_hits_rect(p, live_top_abs, cursor_abs, left, end_col)
+                || kg_placement_hits_rect(p, cursor_abs, cursor_next_abs, left, row_end_col)
+        }
+        if drop_it {
+            if !any {
+                removed = Vec.filled<bool>(n, false)
+                any = true
+            }
+            removed[i] = true
+        }
+        i += 1u64
+    }
+    if !any {
+        return false
+    }
+    let affected: Vec<u32> = Vec.new<u32>()
+    if kg_apply_placement_removals(mut st, mut removed, mut affected, false) {
+        st.rev += 1u64
+        return true
+    }
+    false
 }
 
 /// Collects `(placement_idx, abs_row, col)` for every `.Absolute` placement on `alt_screen`.

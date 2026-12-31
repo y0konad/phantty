@@ -207,6 +207,50 @@ test "Kitty graphics pruning on ED 3, clear_scrollback, eviction, and sb=0 defer
     assert sb0.kitty_placement_count() == 0u64
 }
 
+test "Kitty graphics cleared by ED 0, ED 1, ED 2, and clear while keeping uploads and scrollback" {
+    let t: Terminal = pw_term(10u64, 40u64, .Lines(40u64))
+    // Place image 1 at top (will become scrollback).
+    t.feed_str("\x1b_Ga=T,i=1,f=32,s=1,v=1,c=4,r=2,C=1;AAAAAA==\x1b\\")
+    let i: u64 = 0u64
+    while i < 15u64 {
+        t.feed_str("\r\n")
+        i += 1u64
+    }
+    // Place image 2 on live row 1 (rows 1..3) and image 3 on live row 6 (rows 6..8).
+    t.feed_str("\x1b[2;3H\x1b_Ga=T,i=2,f=32,s=1,v=1,c=4,r=2,C=1;AAAAAA==\x1b\\")
+    t.feed_str("\x1b[7;3H\x1b_Ga=T,i=3,f=32,s=1,v=1,c=4,r=2,C=1;AAAAAA==\x1b\\")
+    assert t.kitty_placement_count() == 3u64
+
+    // ED 0 from row 5 (below image 2, above image 3) erases only image 3.
+    t.feed_str("\x1b[6;1H\x1b[J")
+    assert t.kitty_placement_count() == 2u64
+
+    // ED 1 up to row 0 (above image 2 at row 1) keeps both scrollback image 1 and live image 2.
+    t.feed_str("\x1b[1;1H\x1b[1J")
+    assert t.kitty_placement_count() == 2u64
+
+    // ED 2 (Ctrl+L) clears visible live image 2, keeps scrollback image 1 and uploaded images.
+    t.feed_str("\x1b[H\x1b[2J")
+    assert t.kitty_placement_count() == 1u64
+    assert t.kitty_image_count() == 3u64
+
+    // Re-place uploaded image 2 via a=p, then run full `clear` (CSI H CSI 2 J CSI 3 J).
+    t.feed_str("\x1b[2;3H\x1b_Ga=p,i=2,c=4,r=2,C=1\x1b\\")
+    assert t.kitty_placement_count() == 2u64
+    t.feed_str("\x1b[H\x1b[2J\x1b[3J")
+    assert t.kitty_placement_count() == 0u64
+    assert t.kitty_image_count() == 3u64
+
+    // Alt-screen ED 2 only clears alt-screen placements and preserves primary placements.
+    t.feed_str("\x1b[2;3H\x1b_Ga=p,i=2,c=4,r=2,C=1\x1b\\")
+    t.feed_str("\x1b[?1049h\x1b[2;3H\x1b_Ga=p,i=3,c=4,r=2,C=1\x1b\\")
+    assert t.kitty_placement_count() == 2u64
+    t.feed_str("\x1b[2J")
+    assert t.kitty_placement_count() == 1u64
+    t.feed_str("\x1b[?1049l")
+    assert t.kitty_placements_sorted(false).len() == 1u64
+}
+
 test "Custom glyph protocol end-to-end including width=2 PUA advance and RIS reset" {
     let t: Terminal = pw_term(4u64, 20u64, .Disabled)
     t.feed_str("\x1b_25a1;s\x1b\\")

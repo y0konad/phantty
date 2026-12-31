@@ -3016,6 +3016,26 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
                 s.all_dirty = false
                 s.mark_all_dirty()
             }
+            if mode <= 2u64 && sink.kitty.placement_count() > 0u64 {
+                let alt_screen: bool = modes.screen is .Alternate
+                let live_top_abs: u64 = if alt_screen {
+                    0u64
+                } else {
+                    wrap_add_u64(s.evicted_rows, s.scrollback_len())
+                }
+                if sink.kitty.erase_display(
+                    alt_screen,
+                    live_top_abs,
+                    s.rows,
+                    s.cursor.row,
+                    s.cursor.col,
+                    left,
+                    end_col,
+                    mode,
+                ) {
+                    s.generation = wrap_add_u64(s.generation, 1u64)
+                }
+            }
         },
         'K' => {
             s.cursor.pending_wrap = false

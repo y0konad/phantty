@@ -27,6 +27,10 @@ pub const EDGE_SCROLL_MARGIN_PT: f32 = 30.0
 pub const EDGE_SCROLL_INTERVAL_NS: u64 = 50_000_000u64
 /// Maximum number of lines scrolled per drag-selection edge auto-scroll step.
 pub const EDGE_SCROLL_MAX_LINES: u64 = 3u64
+/// Inactivity delay before the transient auto-hide scrollbar hides (1 s, matching pi).
+pub const SCROLLBAR_HIDE_DELAY_NS: u64 = 1_000_000_000u64
+/// Right-edge hit/hover target width in logical points for revealing and dragging the scrollbar.
+priv const se_SCROLLBAR_HIT_W_PT: f32 = 12.0
 
 /// Active find-bar overlay state.
 @derive(Eq, Show)
@@ -72,6 +76,7 @@ pub enum DragState {
     ForwardedMouse {
         button: vt.MouseButton,
     },
+    ScrollbarDrag,
 }
 
 /// Mouse release deferred while the modal `SafePaste` confirmation dialog is open, replayed
@@ -139,7 +144,12 @@ pub struct PaneState {
     theme: Theme,
     priv theme_kind: ThemeKind,
     metrics: CellMetrics,
+    priv view_w_pt: f32,
     priv view_h_pt: f32,
+    scrollbar_visible: bool = false,
+    scrollbar_active: bool = false,
+    priv scrollbar_hide_at_ns: Option<u64> = .None,
+    priv scrollbar_grab_offset_pt: f32 = 0.0,
     selection: Option<vt.Selection>,
     sel_line_range: Option<(u64, u64)>,
     selection_from_hold: bool,
@@ -311,6 +321,7 @@ pub fn PaneState.with_scrollback(
     term.snapshot_into(mut snap)
     term.clear_dirty()
     let metrics: CellMetrics = CellMetrics.default_mono()
+    let view_w_pt: f32 = se_default_view_w(metrics, safe_cols)
     let view_h_pt: f32 = se_default_view_h(metrics, safe_rows)
     PaneState {
         term: move term,
@@ -331,6 +342,7 @@ pub fn PaneState.with_scrollback(
         theme,
         theme_kind,
         metrics,
+        view_w_pt,
         view_h_pt,
         selection: .None,
         sel_line_range: .None,
@@ -384,10 +396,172 @@ pub fn PaneState.with_scrollback(
     }
 }
 
+priv fn se_default_view_w(metrics: CellMetrics, cols: u64) -> f32 {
+    let cw: f32 = if std.f32.is_finite(metrics.cell_w) && metrics.cell_w > 0.0 { metrics.cell_w } else { 8.4 }
+    let px: f32 = if std.f32.is_finite(metrics.pad_x) && metrics.pad_x > 0.0 { metrics.pad_x } else { 0.0 }
+    cols.to_f32() * cw + px * 2.0
+}
+
 priv fn se_default_view_h(metrics: CellMetrics, rows: u64) -> f32 {
     let ch: f32 = if std.f32.is_finite(metrics.cell_h) && metrics.cell_h > 0.0 { metrics.cell_h } else { 18.0 }
     let py: f32 = if std.f32.is_finite(metrics.pad_y) && metrics.pad_y > 0.0 { metrics.pad_y } else { 0.0 }
     rows.to_f32() * ch + py * 2.0
+}
+
+/// Geometry of the vertical scrollbar track and thumb in pane-local logical points.
+@derive(Copy)
+priv struct ScrollbarGeom {
+    track_top: f32,
+    track_h: f32,
+    thumb_top: f32,
+    thumb_h: f32,
+    scrollback_len: u64,
+}
+
+priv fn se_scrollbar_geom_for(
+    metrics: CellMetrics,
+    sb: u64,
+    vp_rows: u64,
+    viewport_offset: u64,
+) -> Option<ScrollbarGeom> {
+    if sb == 0u64 || vp_rows == 0u64 {
+        return .None
+    }
+    let ch: f32 = if std.f32.is_finite(metrics.cell_h) && metrics.cell_h > 0.0 { metrics.cell_h } else { 18.0 }
+    let pad_y: f32 = if std.f32.is_finite(metrics.pad_y) && metrics.pad_y > 0.0 { metrics.pad_y } else { 0.0 }
+    let total: f64 = (sb + vp_rows).to_f64()
+    let track_h: f32 = vp_rows.to_f32() * ch
+    if !(total > 0.0) || !(track_h > 0.0) {
+        return .None
+    }
+    let min_thumb: f32 = if track_h < ch * 2.0 { track_h } else { ch * 2.0 }
+    let frac: f32 = (vp_rows.to_f64() / total).to_f32()
+    let raw_thumb: f32 = track_h * frac
+    let thumb_h: f32 = if raw_thumb < min_thumb {
+        min_thumb
+    } else if raw_thumb > track_h {
+        track_h
+    } else {
+        raw_thumb
+    }
+    let clamped_off: u64 = if viewport_offset > sb { sb } else { viewport_offset }
+    let pos_frac: f32 = ((sb - clamped_off).to_f64() / sb.to_f64()).to_f32()
+    let travel: f32 = if track_h > thumb_h { track_h - thumb_h } else { 0.0 }
+    .Some(ScrollbarGeom {
+        track_top: pad_y,
+        track_h,
+        thumb_top: pad_y + pos_frac * travel,
+        thumb_h,
+        scrollback_len: sb,
+    })
+}
+
+priv fn se_scrollbar_has_overflow(state: PaneState) -> bool {
+    !state.term.is_alt_screen() && state.term.scrollback_len() > 0u64 && state.term.rows() > 0u64
+}
+
+priv fn se_hide_scrollbar(mut state: PaneState) {
+    let changed: bool = state.scrollbar_visible || state.scrollbar_active
+    state.scrollbar_visible = false
+    state.scrollbar_active = false
+    state.scrollbar_hide_at_ns = .None
+    if changed {
+        state.dirty = true
+    }
+}
+
+priv fn se_mark_scrollbar_activity(mut state: PaneState, now_ns: u64) {
+    if !se_scrollbar_has_overflow(state) {
+        se_hide_scrollbar(mut state)
+        return
+    }
+    if !state.scrollbar_visible {
+        state.scrollbar_visible = true
+        state.dirty = true
+    }
+    if state.scrollbar_active || (state.drag is DragState.ScrollbarDrag) {
+        state.scrollbar_hide_at_ns = .None
+    } else {
+        state.scrollbar_hide_at_ns = .Some(se_sat_add_u64(now_ns, SCROLLBAR_HIDE_DELAY_NS))
+    }
+}
+
+priv fn se_set_scrollbar_active(mut state: PaneState, active: bool, now_ns: u64) {
+    if active != state.scrollbar_active {
+        state.scrollbar_active = active
+        se_mark_scrollbar_activity(mut state, now_ns)
+        state.dirty = true
+    }
+}
+
+priv fn se_live_scrollbar_geom(state: PaneState) -> Option<ScrollbarGeom> {
+    if state.term.is_alt_screen() {
+        return .None
+    }
+    se_scrollbar_geom_for(
+        state.metrics,
+        state.term.scrollback_len(),
+        state.term.rows(),
+        state.term.viewport_offset(),
+    )
+}
+
+priv fn se_point_in_scrollbar(state: PaneState, x_pt: f32, y_pt: f32) -> bool {
+    if !(state.overlay is Overlay.None) || !se_scrollbar_has_overflow(state) {
+        return false
+    }
+    let vw: f32 = state.view_w_pt
+    if !std.f32.is_finite(vw) || !(vw > 0.0) || !std.f32.is_finite(x_pt) || !std.f32.is_finite(y_pt) {
+        return false
+    }
+    let hit_left: f32 = if vw > se_SCROLLBAR_HIT_W_PT { vw - se_SCROLLBAR_HIT_W_PT } else { 0.0 }
+    if x_pt < hit_left || x_pt > vw {
+        return false
+    }
+    match se_live_scrollbar_geom(state) {
+        .Some(g) => y_pt >= g.track_top && y_pt < g.track_top + g.track_h,
+        .None => false,
+    }
+}
+
+priv fn se_scroll_scrollbar_to_pointer(mut state: PaneState, y_pt: f32, grab_offset_pt: f32, now_ns: u64) {
+    let .Some(g) = se_live_scrollbar_geom(state) else { return }
+    let travel: f32 = if g.track_h > g.thumb_h { g.track_h - g.thumb_h } else { 0.0 }
+    let raw_off: f32 = y_pt - g.track_top - grab_offset_pt
+    let clamped: f32 = if raw_off < 0.0 { 0.0 } else if raw_off > travel { travel } else { raw_off }
+    let pos_frac: f64 = if travel > 0.0 { clamped.to_f64() / travel.to_f64() } else { 1.0 }
+    let want_off_f: f64 = (1.0 - pos_frac) * g.scrollback_len.to_f64() + 0.5
+    let want_off: u64 = if want_off_f <= 0.0 {
+        0u64
+    } else if want_off_f >= g.scrollback_len.to_f64() {
+        g.scrollback_len
+    } else {
+        want_off_f.to_u64()
+    }
+    let cur: u64 = state.term.viewport_offset()
+    if want_off != cur {
+        if want_off == 0u64 {
+            state.term.scroll(vt.ScrollTarget.Bottom)
+        } else if want_off >= g.scrollback_len {
+            state.term.scroll(vt.ScrollTarget.Top)
+        } else {
+            let max_step: u64 = 1_000_000_000u64
+            let delta: i64 = if want_off > cur {
+                let diff: u64 = want_off - cur
+                if diff > max_step { max_step.to_i64() } else { diff.to_i64() }
+            } else {
+                let diff: u64 = cur - want_off
+                if diff > max_step { 0i64 - max_step.to_i64() } else { 0i64 - diff.to_i64() }
+            }
+            state.term.scroll(vt.ScrollTarget.Delta(delta))
+        }
+        if state.term.viewport_offset() != cur {
+            state.hover = .None
+            state.compress_pending = true
+            se_request_snapshot(mut state)
+        }
+    }
+    se_mark_scrollbar_activity(mut state, now_ns)
 }
 
 priv fn se_clone_theme(t: Theme) -> Theme {
@@ -480,8 +654,23 @@ pub fn PaneState.set_faces(mut state: PaneState, mono: u8, bold: u8, italic: u8,
     state.dirty = true
 }
 
+/// Records the rendered pane viewport dimensions (in logical points) without triggering a PTY resize.
+pub fn PaneState.set_viewport_size(mut state: PaneState, width_pt: f32, height_pt: f32) {
+    if std.f32.is_finite(width_pt) && width_pt > 0.0 {
+        state.view_w_pt = width_pt
+    }
+    if std.f32.is_finite(height_pt) && height_pt > 0.0 {
+        state.view_h_pt = height_pt
+    }
+}
+
 /// Applies a resize immediately (bypassing the 50 ms input debounce) and emits the PTY action.
 pub fn PaneState.resize_now(mut state: PaneState, width_pt: f32, height_pt: f32, mut actions: Vec<PaneAction>) {
+    if std.f32.is_finite(width_pt) && width_pt > 0.0 {
+        state.view_w_pt = width_pt
+    } else {
+        state.view_w_pt = 0.0
+    }
     if std.f32.is_finite(height_pt) && height_pt > 0.0 {
         state.view_h_pt = height_pt
     } else {
@@ -499,6 +688,7 @@ pub fn PaneState.set_metrics(mut state: PaneState, metrics: CellMetrics, font_si
     if std.f32.is_finite(font_size_pt) && font_size_pt > 0.0 {
         state.font_size_pt = font_size_pt
     }
+    state.view_w_pt = se_default_view_w(metrics, state.term.cols())
     state.view_h_pt = se_default_view_h(metrics, state.term.rows())
     let next_px: Option<vt.PixelSize> = se_pixel_size(metrics, state.term.size())
     if next_px is .Some(_) {
@@ -562,6 +752,10 @@ pub fn PaneState.clear_scrollback(mut state: PaneState) {
         state.compress_pending = true
     }
     state.hover = .None
+    se_hide_scrollbar(mut state)
+    if state.drag is DragState.ScrollbarDrag {
+        state.drag = DragState.None
+    }
     if state.sync_hold_since_ns is .None {
         state.selection = state.term.selection()
         se_sync_sel_line_range(mut state, false)
@@ -2183,6 +2377,12 @@ priv fn se_reconcile_drag(mut state: PaneState) {
     match state.drag {
         .None => {}
         .ForwardedMouse { .. } => {}
+        .ScrollbarDrag => {
+            if !se_scrollbar_has_overflow(state) {
+                state.drag = DragState.None
+                se_hide_scrollbar(mut state)
+            }
+        }
         .LocalSelecting { anchor, anchor_row_id, screen, kind, moved, drag_moved_ptr } => {
             if state.term.modes().screen != screen {
                 state.drag = DragState.None
@@ -2581,6 +2781,9 @@ priv fn se_apply_focus_local(mut state: PaneState, focused: bool, now_ns: u64) {
             state.last_edge_scroll_ns = .None
             state.last_mouse_cell = .None
             state.ime = ImeState.Inactive
+            if state.scrollbar_active {
+                se_set_scrollbar_active(mut state, false, now_ns)
+            }
         } else {
             se_note_activity(mut state, now_ns)
         }
@@ -2589,6 +2792,11 @@ priv fn se_apply_focus_local(mut state: PaneState, focused: bool, now_ns: u64) {
 }
 
 priv fn se_handle_resize(mut state: PaneState, width_pt: f32, height_pt: f32, now_ns: u64) {
+    if std.f32.is_finite(width_pt) && width_pt > 0.0 {
+        state.view_w_pt = width_pt
+    } else {
+        state.view_w_pt = 0.0
+    }
     if std.f32.is_finite(height_pt) && height_pt > 0.0 {
         state.view_h_pt = height_pt
     } else {
@@ -2624,7 +2832,10 @@ priv fn se_open_safepaste(
         state.ime = ImeState.Inactive
     }
     state.hover = .None
-    if state.drag is DragState.LocalSelecting { .. } {
+    if state.scrollbar_active {
+        state.scrollbar_active = false
+    }
+    if state.drag is DragState.LocalSelecting { .. } || (state.drag is DragState.ScrollbarDrag) {
         state.drag = DragState.None
         state.last_edge_scroll_ns = .None
         state.last_mouse_cell = .None
@@ -2776,6 +2987,13 @@ priv fn se_handle_safepaste_input(
                         se_record_safepaste_mouse_release(mut state, button, mods, raw_col, row, x_pt, y_pt)
                     }
                 }
+                .ScrollbarDrag => {
+                    if button is vt.MouseButton.Left {
+                        state.drag = DragState.None
+                        state.scrollbar_active = false
+                        state.dirty = true
+                    }
+                }
                 .None => {
                     if state.safepaste_held_mouse is .Some(held) && button == held {
                         se_record_safepaste_mouse_release(mut state, button, mods, raw_col, row, x_pt, y_pt)
@@ -2835,6 +3053,7 @@ pub fn PaneState.handle_input(
             if !(ev.action is vt.KeyAction.Release) && state.term.viewport_offset() > 0u64 {
                 state.term.scroll(vt.ScrollTarget.Bottom)
                 state.compress_pending = true
+                se_mark_scrollbar_activity(mut state, now_ns)
                 se_request_snapshot(mut state)
             }
             se_encode_and_send_key(state, ev, kitty, mut actions)
@@ -2855,6 +3074,7 @@ pub fn PaneState.handle_input(
                 if state.term.viewport_offset() > 0u64 {
                     state.term.scroll(vt.ScrollTarget.Bottom)
                     state.compress_pending = true
+                    se_mark_scrollbar_activity(mut state, now_ns)
                     se_request_snapshot(mut state)
                 }
                 if !composed {
@@ -2936,6 +3156,21 @@ pub fn PaneState.handle_input(
                 return
             }
             if button is vt.MouseButton.Left {
+                if se_point_in_scrollbar(state, x_pt, y_pt) {
+                    if se_live_scrollbar_geom(state) is .Some(g) {
+                        let grab_off: f32 = if y_pt >= g.thumb_top && y_pt < g.thumb_top + g.thumb_h {
+                            y_pt - g.thumb_top
+                        } else {
+                            g.thumb_h * 0.5
+                        }
+                        state.drag = DragState.ScrollbarDrag
+                        state.scrollbar_grab_offset_pt = grab_off
+                        state.scrollbar_active = true
+                        se_scroll_scrollbar_to_pointer(mut state, y_pt, grab_off, now_ns)
+                        state.dirty = true
+                        return
+                    }
+                }
                 let held: bool = state.sync_hold_since_ns is .Some(_)
                 let (abs_row, anchor_row_id, screen) = if held {
                     let rows: u64 = state.snap.rows.len()
@@ -3112,9 +3347,16 @@ pub fn PaneState.handle_input(
                     }
                     return
                 }
+                .ScrollbarDrag => {
+                    se_scroll_scrollbar_to_pointer(mut state, y_pt, state.scrollbar_grab_offset_pt, now_ns)
+                    return
+                }
                 .None => {}
             }
             if se_mouse_forwarded(modes, mods) {
+                if state.scrollbar_active {
+                    se_set_scrollbar_active(mut state, false, now_ns)
+                }
                 let is_pixel: bool = modes.mouse_encoding is vt.MouseEncoding.SgrPixel
                 if is_pixel || state.last_mouse_cell != .Some((col, row)) {
                     state.last_mouse_cell = .Some((col, row))
@@ -3124,6 +3366,9 @@ pub fn PaneState.handle_input(
                         actions.push(PaneAction.SendBytes(move out))
                     }
                 }
+            } else {
+                let over_sb: bool = se_point_in_scrollbar(state, x_pt, y_pt)
+                se_set_scrollbar_active(mut state, over_sb, now_ns)
             }
             let next_hover: Option<HoverLink> = se_detect_link_at_cell(state, row, col)
             if state.hover != next_hover {
@@ -3163,6 +3408,16 @@ pub fn PaneState.handle_input(
                         if out.len() > 0u64 {
                             actions.push(PaneAction.SendBytes(move out))
                         }
+                    }
+                    return
+                }
+                .ScrollbarDrag => {
+                    if button is vt.MouseButton.Left {
+                        state.drag = DragState.None
+                        let over_sb: bool = se_point_in_scrollbar(state, x_pt, y_pt)
+                        state.scrollbar_active = over_sb
+                        se_mark_scrollbar_activity(mut state, now_ns)
+                        state.dirty = true
                     }
                     return
                 }
@@ -3231,6 +3486,7 @@ pub fn PaneState.handle_input(
             if state.term.viewport_offset() != before {
                 state.hover = .None
                 state.compress_pending = true
+                se_mark_scrollbar_activity(mut state, now_ns)
                 se_request_snapshot(mut state)
             }
         }
@@ -3344,7 +3600,11 @@ pub fn PaneState.handle_input(
                 state.term.next_prompt_row(cur_top)
             }
             if target is .Some(abs_r) {
+                let before_jp: u64 = state.term.viewport_offset()
                 se_scroll_to_top_abs_row(mut state, abs_r)
+                if state.term.viewport_offset() != before_jp {
+                    se_mark_scrollbar_activity(mut state, now_ns)
+                }
                 state.compress_pending = true
                 se_request_snapshot(mut state)
             }
@@ -3644,6 +3904,7 @@ priv fn se_step_edge_scroll(mut state: PaneState, now_ns: u64) {
     se_sync_published_selection_text(mut state)
     state.last_edge_scroll_ns = .Some(now_ns)
     state.compress_pending = true
+    se_mark_scrollbar_activity(mut state, now_ns)
     if !refreshed || state.media.glyph_entries.len() > 0u64 {
         se_request_snapshot(mut state)
     }
@@ -3735,6 +3996,24 @@ pub fn PaneState.tick(mut state: PaneState, now_ns: u64, mut actions: Vec<PaneAc
 
     // 5. Edge auto-scroll during local drag selection.
     se_step_edge_scroll(mut state, now_ns)
+
+    // 5b. Auto-hide scrollbar timer (1 s after last scroll/hover activity, matching pi).
+    if !se_scrollbar_has_overflow(state) {
+        if state.drag is DragState.ScrollbarDrag {
+            state.drag = DragState.None
+        }
+        if state.scrollbar_visible || state.scrollbar_active || (state.scrollbar_hide_at_ns is .Some(_)) {
+            se_hide_scrollbar(mut state)
+        }
+    } else if state.scrollbar_visible && !state.scrollbar_active && !(state.drag is DragState.ScrollbarDrag) {
+        if state.scrollbar_hide_at_ns is .Some(hide_at) {
+            if now_ns >= hide_at {
+                state.scrollbar_visible = false
+                state.scrollbar_hide_at_ns = .None
+                state.dirty = true
+            }
+        }
+    }
 
     // 6. Incremental idle scrollback compression (2 pages per 20 ms after 3 s idle).
     if state.compress_pending && now_ns >= state.last_activity_ns && (now_ns - state.last_activity_ns) >= IDLE_COMPRESS_NS {
@@ -3876,6 +4155,17 @@ pub fn PaneState.next_tick_deadline_ns(state: PaneState, now_ns: u64) -> Option<
                     }
                 }
             }
+        }
+    }
+
+    // 5b. Auto-hide scrollbar timer.
+    if !se_scrollbar_has_overflow(state) {
+        if state.scrollbar_visible || state.scrollbar_active || (state.scrollbar_hide_at_ns is .Some(_)) {
+            best = se_min_opt_u64(best, now_ns)
+        }
+    } else if state.scrollbar_visible && !state.scrollbar_active && !(state.drag is DragState.ScrollbarDrag) {
+        if state.scrollbar_hide_at_ns is .Some(hide_at) {
+            best = se_min_opt_u64(best, hide_at)
         }
     }
 
