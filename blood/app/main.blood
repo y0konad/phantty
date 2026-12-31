@@ -4,6 +4,8 @@ namespace phantty
 priv const EVENT_BUF_CAP: u64 = 32u64
 priv const RX_CAP: u64 = 65_536u64
 priv const IDLE_WAIT_MS: u64 = 500u64
+/// Foreground identity probe cadence (Rust FFI component); idle never schedules a probe.
+priv const IDENT_PROBE_NS: u64 = 200_000_000u64
 priv const PRESENT_GATE_NS: u64 = 0u64
 priv const DRAIN_ROUNDS: u64 = 8u64
 /// Posted by the host when the PTY master becomes readable (`Window.watch_fd`).
@@ -35,9 +37,17 @@ priv struct Slot {
     fd: i32,
 }
 
+/// Rust component linked into the binary (staticlib `phantty_rs`): foreground agent/folder
+/// identity for tab labels, read from `/proc` behind the PTY master descriptor.
+priv shareable extern service RustProbeSys {
+    @target(os = "linux")
+    priv fn tab_label(fd: i32, child_pid: i32, mut out: [u8]) -> i32 = "phantty_rs_tab_label"
+}
+
 /// Drawable state. Only the panes and window metrics live here.
 priv struct App {
     panes: Vec<ui.terminal.PaneState>,
+    tab_labels: Vec<str>,
     active: u64,
     win_w: f32,
     win_h: f32,
@@ -63,7 +73,10 @@ priv fn last_path_component(p: str) -> str {
     p.clone()
 }
 
-priv fn tab_short_title(cwd: str, title: str) -> str {
+priv fn tab_short_title(cwd: str, title: str, label: str) -> str {
+    if label.len() > 0u64 {
+        return label.clone()
+    }
     if cwd.len() > 0u64 {
         let c: str = last_path_component(cwd)
         if c.len() > 0u64 {
@@ -133,7 +146,7 @@ priv fn draw(app: App, mut v: ui.View<u8>) {
     let full_sum: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        let short: str = tab_short_title(app.panes[i].published_cwd(), app.panes[i].published_title())
+        let short: str = tab_short_title(app.panes[i].published_cwd(), app.panes[i].published_title(), if i < app.tab_labels.len() { app.tab_labels[i].clone() } else { "".clone() })
         let num_len: u64 = "${i + 1u64}".len()
         full_sum += 3u64 + num_len + short.len()
         i += 1u64
@@ -148,7 +161,7 @@ priv fn draw(app: App, mut v: ui.View<u8>) {
         }) { mut v =>
             v.row("tabbar", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: ch }, gap: 0.0, align: ui.Align.Center, style: none }) { mut v =>
                 for ti in 0..n {
-                    let short: str = tab_short_title(app.panes[ti].published_cwd(), app.panes[ti].published_title())
+                    let short: str = tab_short_title(app.panes[ti].published_cwd(), app.panes[ti].published_title(), if ti < app.tab_labels.len() { app.tab_labels[ti].clone() } else { "".clone() })
                     let num_len: u64 = "${ti + 1u64}".len()
                     let active: bool = ti == app.active
                     let expanded: bool = fits || active
@@ -213,7 +226,7 @@ priv fn on(mut _app: App, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> 
 }
 
 priv fn help_text() -> str {
-    "phantty 1.0.1\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
+    "phantty 1.1.0\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
 }
 
 priv fn themes_text() -> str {
@@ -363,6 +376,33 @@ priv fn idle_wait_ms(pane: ui.terminal.PaneState, toast_until_ns: u64, now_ns: u
     ms
 }
 
+/// Refreshes every tab label through the Rust component (`/proc` foreground agent or folder).
+priv fn refresh_tab_labels(mut app: App, slots: Vec<Slot>) needs { RustProbeSys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(256u64)
+    let pl: u64 = 0u64
+    while pl < app.panes.len() && pl < slots.len() {
+        let pid: i32 = ui.terminal.LocalSession.child_pid(slots[pl].sess)
+        let dst: [u8] = raw.slice_mut(0u64, 256u64)
+        let n: i32 = RustProbeSys.tab_label(slots[pl].fd, pid, mut dst)
+        if n > 0i32 {
+            let nn: u64 = n.to_u64()
+            let piece: [u8] = dst[0u64..nn]
+            let label_opt: Option<str> = try {
+                .Some(std.bytes.to_str(piece)?)
+            } catch {
+                _ => .None,
+            }
+            if label_opt is .Some(lbl) {
+                if pl < app.tab_labels.len() && app.tab_labels[pl] != lbl {
+                    app.tab_labels[pl] = lbl.clone()
+                    app.panes[app.active].dirty = true
+                }
+            }
+        }
+        pl += 1u64
+    }
+}
+
 priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slot: Slot, mut actions: Vec<ui.terminal.PaneAction>, now_ns: u64) -> bool
     needs { ui.WindowHost, pty.PtySys, std.os.Libc }
 {
@@ -505,7 +545,7 @@ priv fn spawn_session(program: str, command: Option<str>, size: vt.GridSize, pix
     }
     let extra_env: [(str, str)] = [
         ("TERM_PROGRAM", "phantty"),
-        ("TERM_PROGRAM_VERSION", "1.0.1"),
+        ("TERM_PROGRAM_VERSION", "1.1.0"),
     ]
     try {
         let sess: ui.terminal.LocalSession = ui.terminal.LocalSession.spawn_with_env(program, spawn_args.view_of(), home, size, extra_env, .None)?
@@ -653,6 +693,16 @@ priv fn close_tab(mut sh: ui.Window, mut app: App, mut slots: Vec<Slot>, idx: u6
         }
         let _ = ph.sess.kill_and_close()
     }
+    let old_labels: Vec<str> = std.mem.replace(mut app.tab_labels, Vec.new<str>())
+    let kept_labels: Vec<str> = Vec.new<str>()
+    let li: u64 = 0u64
+    for lb in move old_labels {
+        if li != idx {
+            kept_labels.push(move lb)
+        }
+        li += 1u64
+    }
+    app.tab_labels = move kept_labels
     app.panes = move kept_panes
     if idx < app.active {
         app.active -= 1u64
@@ -670,6 +720,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         ui.WindowHost,
         pty.PtySys,
         ui.terminal.KittyTransferSys,
+        RustProbeSys,
         std.os.Libc,
         std.sys.Clock,
         std.sys.Env,
@@ -792,8 +843,11 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let scene: ui.Scene<u8> = ui.Scene.open<u8>(512u64, win_w, win_h)
     scene.prefer(.Instant)
     let start_bg_alpha: f32 = if std.f32.is_finite(cfg.background_opacity) && cfg.background_opacity >= 0.0 && cfg.background_opacity <= 1.0 { cfg.background_opacity } else { 1.0 }
+    let init_labels: Vec<str> = Vec.new<str>()
+    init_labels.push("".clone())
     let app: App = App {
         panes: move panes,
+        tab_labels: move init_labels,
         active: 0u64,
         win_w,
         win_h,
@@ -813,6 +867,9 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let last_present_ns: u64 = 0u64
     let last_present_skipped: bool = false
     let rx_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
+    let ident_probed_ns: u64 = std.sys.Clock.now()
+    let ident_due_ns: u64 = 0u64
+    refresh_tab_labels(mut app, slots)
 
     while open {
         let now_ns: u64 = std.sys.Clock.now()
@@ -846,6 +903,13 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                 wait_ms = 1u64
             }
             pt_i += 1u64
+        }
+        // A throttled identity probe runs at its deadline, not on a periodic idle timer.
+        if ident_due_ns > now_ns {
+            let id_ms: u64 = (ident_due_ns - now_ns + 999_999u64) / 1_000_000u64
+            if id_ms < wait_ms {
+                wait_ms = id_ms
+            }
         }
         let trace_poll_start: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut(mut ev_buf, 0u64, EVENT_BUF_CAP)
@@ -921,6 +985,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                                 np.set_viewport_size(if tab_rw > 1.0 { tab_rw } else { 1.0 }, if tab_rh > 1.0 { tab_rh } else { 1.0 })
                                 apply_theme(mut np, cur_cfg, cur_theme)
                                 app.panes.push(move np)
+                                app.tab_labels.push("".clone())
                                 app.active = app.panes.len() - 1u64
                                 app.panes[app.active].dirty = true
                             }
@@ -1083,6 +1148,22 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             break
         }
 
+        // Foreground tab identity via the Rust component: at most every 200 ms and only after activity.
+        let ident_active: bool = had_ui_event || round_got || pump_copied
+        if ident_due_ns > 0u64 && now_ns >= ident_due_ns {
+            ident_due_ns = 0u64
+            ident_probed_ns = now_ns
+            refresh_tab_labels(mut app, slots)
+        } else if ident_active {
+            if now_ns >= ident_probed_ns + IDENT_PROBE_NS {
+                ident_probed_ns = now_ns
+                ident_due_ns = 0u64
+                refresh_tab_labels(mut app, slots)
+            } else {
+                ident_due_ns = ident_probed_ns + IDENT_PROBE_NS
+            }
+        }
+
         // Re-arm one-shot PTY watches strictly after draining to Pending.
         let r_i: u64 = 0u64
         while r_i < slots.len() {
@@ -1219,6 +1300,7 @@ pub fn main() -> u8 {
         std.os.Libc,
         pty.PtySys,
         ui.terminal.KittyTransferSys,
+        RustProbeSys,
         ui.WindowHost,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
@@ -1366,6 +1448,7 @@ test "pi-style scrollbar auto-hides when idle, paints thin track+thumb while act
     // Render idle: no scrollbar quads emitted.
     let app_idle: App = App {
         panes: Vec.new<ui.terminal.PaneState>(),
+        tab_labels: Vec.new<str>(),
         active: 0u64,
         win_w: 416.0,
         win_h: 230.0,
@@ -1378,6 +1461,7 @@ test "pi-style scrollbar auto-hides when idle, paints thin track+thumb while act
         toast_until_ns: 0u64,
     }
     app_idle.panes.push(move p)
+    app_idle.tab_labels.push("".clone())
     let sc1: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 416.0, 230.0)
     sc1.prefer(.Instant)
     let sh1: ui.Window = ui.Window.headless(.Dark)

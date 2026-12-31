@@ -1,7 +1,13 @@
 Package {
     name: "phantty"
     entry: "phantty.main"
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: ["phantty_rs_tab_label"]
+        linux: Link {
+            libs: ["phantty_rs", "dl", "pthread", "m", "rt"]
+            ld_flags: ["-L.rust"]
+        }
+    }
     deps: [
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "pty", allow_ffi: true }

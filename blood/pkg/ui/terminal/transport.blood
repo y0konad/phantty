@@ -801,6 +801,12 @@ pub fn LocalSession.is_eof(session: LocalSession) -> bool {
     session.eof || session.handle.is_eof()
 }
 
+/// Returns the OS process id of the direct PTY child (the shell), or 0 when unknown.
+pub fn LocalSession.child_pid(session: LocalSession) -> i32 {
+    let pid: u32 = pty.ProcessId.raw(pty.Pty.process_id(session.handle))
+    pid.to_i32()
+}
+
 /// Closes the PTY gracefully and returns the child's exit status.
 pub fn LocalSession.close(move session: LocalSession) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
     session.handle.close()
