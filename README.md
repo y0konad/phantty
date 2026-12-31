@@ -1,64 +1,64 @@
 # Phantty
 
-Emulador de terminal ultraligero en Rust para Linux (Wayland / X11), pensado para **0.0% de CPU en reposo**, **mínima RAM** y alta fluidez sin dependencias de GPU.
+Emulador de terminal ligero para Linux (Wayland) escrito en Blood (GPU via wgpu), sobre los paquetes oficiales de Blood. La version original en Rust (CPU, sin GPU) queda en el tag `v0.1.0-rust`.
 
-## Qué trae
+## Hecho en Blood (1.0.0)
 
-- **Pestañas inteligentes**: barra integrada en la primera fila; muestra automáticamente el agente en primer plano (`claude`, `pi`, `agy`) o la carpeta actual (`~` para home) con color por ventana.
-- **Imágenes inline**: protocolos **Kitty Graphics** (`a=T/t/p/d/q`, recortes y caché por ID) e **iTerm2** (`OSC 1337`) con renderizado parcial para no penalizar el teclado.
-- **Transparencia real en Wayland**: superficie nativa `wl_shm` ARGB8888 con fondo translúcido y texto/imágenes 100% opacos.
-- **Animaciones sin parpadeo**: soporte completo de **DEC Mode 2026** (salida sincronizada), coalescing de frames TUI, TrueColor 24-bit, `OSC 10/11`, `OSC 52` (portapapeles), `OSC 133` (tinte de comando por código de salida) y `CSI REP`.
-- **Reflow seguro**: preserva el historial y el prompt intacto al redimensionar la ventana.
-- **Copiado inmediato**: seleccionar con mouse copia automáticamente (con aviso `COPIED` arriba a la derecha).
+Todo el codigo propio del terminal vive en `blood/app/` (`main.blood` + `config.blood`) sobre los paquetes vendorizados de `blood/pkg/` (`ui`, `ui.terminal`, `vt`, `pty`):
 
-## Por qué consume tan poco
+- Ventana Wayland con renderizado GPU y transparencia de fondo (`background-opacity`).
+- Pestanas en la primera fila: nueva/cerrar, cambio con flechas o 1..9, titulo de la carpeta o del proceso.
+- Imagenes inline con Kitty Graphics (carga, reuso por ID, borrado con ED/clear), barra de scroll auto-ocultable.
+- Bucle dirigido por eventos: despierta por PTY (`watch_fd`) sin timers en reposo, salida sincronizada DEC 2026, pegado seguro (`confirm-paste`, apagado por defecto).
+- Copiado al seleccionar con aviso `COPIED`, portapapeles, barra de busqueda, recarga de config en vivo y cache del ultimo tamano de ventana.
 
-- **0% CPU en reposo**: `winit` duerme en el kernel (`ControlFlow::Wait`) y cada PTY usa un hilo bloqueado en `poll(-1)` sin timers activos; los frames sin cambios y las pestañas ocultas hacen `0` commits.
-- **Sin drivers GPU**: renderizado directo por CPU a `wl_shm` / `softbuffer`, evitando los ~60–150 MB extra de Mesa/OpenGL/Vulkan.
-- **Renderizado incremental + SWAR**: solo repinta las bandas modificadas (~50 µs por fila a 1080p), mezcla ARGB en paralelo sin divisiones y usa caché ASCII directa `O(1)` más fuentes mmap bajo demanda (`ab_glyph` + `memmap2`).
-- **Memoria compacta y acotada**: celdas empaquetadas en 12 bytes, scrollback recortado sin espacios vacíos al final, buffers SHM que devuelven RAM al reducir la ventana y limpieza inmediata de hilos/procesos al cerrar pestañas.
+## Hecho en Rust (legado, tag `v0.1.0-rust`)
 
-## Compilar e instalar
+La version 0.1.0 (`git checkout v0.1.0-rust`, `cargo build --release`) es el emulador CPU original con `wl_shm`/`softbuffer`, 0% CPU en reposo, render SWAR incremental, imagenes Kitty + iTerm2, OSC 52/133, zoom de fuente y scrollback con teclado. Se conserva como referencia y para comparar rendimiento.
+
+## Compilar y ejecutar (Blood)
+
+Requisitos: blood 0.0.22, clang 16+, `libwgpu_native.so` (vendorizada en `blood/pkg/ui/linux/third_party/libs` o instalada en `/usr/local/lib`).
 
 ```bash
-cargo build --release
-install -Dm755 target/release/phantty ~/.local/bin/phantty
+blood/scripts/build.sh /tmp/phantty-blood
+install -Dm755 /tmp/phantty-blood ~/.local/bin/phantty
 ```
 
-Comandos útiles: `phantty +list-themes` · `phantty +show-config` · `phantty --config <ruta>` · `phantty -e <cmd>`
+Si la libreria no esta en `/usr/local/lib`:
 
-## Configúralo a tu modo (`~/.config/phantty/config`)
+```bash
+LD_LIBRARY_PATH="$PWD/blood/pkg/ui/linux/third_party/libs" ~/.local/bin/phantty
+```
+
+CLI: `-e <cmd>`, `--config <ruta>`, `+show-config`, `+list-themes`, `-v`, `-h`.
+
+## Configuracion (`~/.config/phantty/config`)
 
 Archivo plano `clave = valor` (recarga en vivo con `Ctrl+Shift+R`):
 
 ```ini
-font-family = "JetBrainsMono Nerd Font Mono"
-font-size = 14
-line-trim = 0              # recorta 0..8 px del margen superior de la celda
-
-theme = phantty-default    # catppuccin-mocha, tokyo-night, gruvbox-dark, dracula, nord
+font-family = "OpenMono Nerd"
+font-size = 11.25
+theme = phantty-default    # phantty-default | phantty-light
 background = #000000
-background-opacity = 0.75  # 0.0..1.0 o porcentaje (ej. 85%)
 foreground = #ffffff
-cursor-color = #ffffff
-cursor-style = block       # block | bar | underline
-# palette = 0=#1d1f21      # personaliza colores 0..15
-
+background-opacity = 0.75
 window-width = 960
 window-height = 600
-window-padding-x = 8
-window-padding-y = 8
 scrollback-limit = 10000
-shell = /bin/bash
+confirm-paste = false
 ```
+
+Tambien acepta `cursor-color`, `selection-background`, `palette = N=#rrggbb`, `window-padding-x/y`, `shell` y `command`.
 
 ## Atajos
 
-| Atajo | Acción |
-|---|---|
-| `Ctrl+Shift+T` / `Q` | Nueva pestaña / cerrar pestaña |
-| `Ctrl+Shift+←` / `→` / `1..9` | Cambiar o saltar de pestaña |
-| `Ctrl+Shift+C` / `V` / `A` | Copiar selección / pegar / copiar todo |
-| `Ctrl+=` / `-` / `0` | Zoom de fuente (+ / - / restablecer) |
-| `Shift+RePág` / `AvPág` | Navegar el scrollback |
-| `Ctrl+Shift+R` | Recargar configuración en vivo |
+- `Ctrl+Shift+T` / `Q`: nueva pestana / cerrar pestana
+- `Ctrl+Shift+Izq` / `Der` / `1..9`: cambiar de pestana
+- `Ctrl+Shift+C` / `V` / `A` / `F`: copiar / pegar / copiar todo / buscar
+- `Ctrl+Shift+R`: recargar configuracion
+
+## Versiones
+
+SemVer desde `1.0.0`: `MAJOR` cambios incompatibles o de arquitectura, `MINOR` funciones nuevas compatibles y `PATCH` correcciones y rendimiento. Cada version lleva su tag `vX.Y.Z`.
