@@ -21,11 +21,10 @@ La version 0.1.0 (`git checkout v0.1.0-rust`, `cargo build --release`) es el emu
 Requisitos: blood 0.0.22, clang 16+, cabeceras de desarrollo de `wayland-client`, `xcb`, `xkbcommon`, `fontconfig`, `freetype` y `harfbuzz`, y `libwgpu_native.so` (vendorizada en `blood/pkg/ui/linux/third_party/libs` o instalada en `/usr/local/lib`).
 
 ```bash
-blood/scripts/build.sh /tmp/phantty-blood
-install -Dm755 /tmp/phantty-blood ~/.local/bin/phantty
+blood/scripts/build.sh
 ```
 
-Si la libreria no esta en `/usr/local/lib`:
+Compila e instala en `~/.local/bin/phantty` (podes pasar otra ruta como argumento). Si la libreria no esta en `/usr/local/lib`:
 
 ```bash
 LD_LIBRARY_PATH="$PWD/blood/pkg/ui/linux/third_party/libs" ~/.local/bin/phantty

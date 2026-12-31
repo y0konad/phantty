@@ -4,8 +4,8 @@
 # Usage:
 #   blood/scripts/bench.sh <label> <binary> [args...]
 # Example:
-#   blood/scripts/bench.sh blood /tmp/phantty-blood -e 'sleep 30'
-#   blood/scripts/bench.sh rust  ./target/release/phantty -e 'sleep 30'   # legacy Rust build
+#   blood/scripts/bench.sh blood ~/.local/bin/phantty -e "sleep 30"
+#   blood/scripts/bench.sh rust  /ruta/a/phantty-rust -e 'sleep 30'   # build del tag v0.1.0-rust
 #
 # Prints: label, alive, CPU jiffies over the sample window, RSS (kB).
 set -euo pipefail

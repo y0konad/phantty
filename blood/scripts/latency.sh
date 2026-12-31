@@ -8,7 +8,7 @@
 # Usage: blood/scripts/latency.sh [binary] [lines]
 set -euo pipefail
 
-BIN="${1:-/tmp/phantty-blood}"
+BIN="${1:-$HOME/.local/bin/phantty}"
 LINES="${2:-120}"
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
