@@ -531,17 +531,11 @@ static bool make_pipelines(UiGpu *g) {
     g->image_pl = wgpuDeviceCreatePipelineLayout(g->device, &pld);
     if (!g->frame_pl || !g->image_pl) return false;
 
-    WGPUBlendState vib_blend = {
-        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-    };
     g->quad_pso = make_pso(g, g->frame_pl, "quad_vs", "quad_fs");
-    g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", vib_blend);
     g->glyph_pso = make_pso(g, g->frame_pl, "glyph_vs", "glyph_fs");
-    g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
-    g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
-    g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
-    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
+    // vibrancy/tri/stroke/image pipelines are created on first use (see the lazy block in the
+    // frame render path): a plain terminal frame never needs them, saving ~40-50 ms of startup.
+    return g->quad_pso != NULL && g->glyph_pso != NULL;
 }
 
 static WGPUBindGroup make_frame_group(UiGpu *g) {
@@ -1041,7 +1035,7 @@ static void draw_quads(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint3
         bool is_vib = g->quads[i].kind == 1u;
         uint32_t j = i + 1;
         while (j < end && (g->quads[j].kind == 1u) == is_vib) j++;
-        wgpuRenderPassEncoderSetPipeline(rp, is_vib ? g->vibrancy_pso : g->quad_pso);
+        wgpuRenderPassEncoderSetPipeline(rp, (is_vib && g->vibrancy_pso) ? g->vibrancy_pso : g->quad_pso);
         wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
         i = j;
     }
@@ -1469,6 +1463,31 @@ uint64_t ui_gpu_render_scene(
         pop_scopes(g, &failed);
         release_unpresented_frame(g, view, frame_tex);
         return 0;
+    }
+
+    // Lazy optional pipelines: create only the ones this frame actually draws with.
+    bool need_vib = false;
+    for (uint32_t qi = 0; qi < qn; qi++) {
+        if (g->quads[qi].kind == 1u) { need_vib = true; break; }
+    }
+    if (need_vib && !g->vibrancy_pso) {
+        WGPUBlendState vib_blend = {
+            .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+            .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+        };
+        g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", vib_blend);
+    }
+    if ((base_t + ov_t) > 0u && !g->tri_pso) {
+        g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
+        if (!g->tri_pso) { base_t = ov_t = 0u; }
+    }
+    if ((base_s + ov_s) > 0u && !g->stroke_pso) {
+        g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
+        if (!g->stroke_pso) { base_s = ov_s = 0u; }
+    }
+    if ((base_i + ov_i) > 0u && !g->image_pso) {
+        g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
+        if (!g->image_pso) { base_i = ov_i = 0u; }
     }
 
     bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||

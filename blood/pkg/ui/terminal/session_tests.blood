@@ -204,7 +204,7 @@ test "PaneState prompt jump navigates OSC 133 marks" {
     assert top_next > top_mid
 }
 
-test "PaneState DEC 2026 holds snapshot and releases after 1 second safety timeout" {
+test "PaneState DEC 2026 holds snapshot and releases after 200 ms safety timeout" {
     let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
     let actions: Vec<PaneAction> = Vec.new<PaneAction>()
     set_feed_str(mut s, "before", 100u64, mut actions)
@@ -213,13 +213,13 @@ test "PaneState DEC 2026 holds snapshot and releases after 1 second safety timeo
 
     // Begin synchronized update and write new text.
     set_feed_str(mut s, "\x1b[?2026h\r\x1b[Kafter", 200u64, mut actions)
-    // Snapshot remains frozen at "before" while under 1 s.
+    // Snapshot remains frozen at "before" while under 200 ms.
     assert s.snap.rows[0u64].runs[0u64].text == "before"
-    s.tick(500_000_000u64, mut actions)
+    s.tick(150_000_000u64, mut actions)
     assert s.snap.rows[0u64].runs[0u64].text == "before"
 
-    // Past 1 s timeout, tick releases snapshot.
-    s.tick(1_500_000_200u64, mut actions)
+    // Past 200 ms timeout, tick releases snapshot.
+    s.tick(300_000_000u64, mut actions)
     assert s.snap.rows[0u64].runs[0u64].text == "after"
 }
 

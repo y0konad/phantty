@@ -12,7 +12,8 @@ BIN="${1:-/tmp/phantty-blood}"
 LINES="${2:-120}"
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-/home/y0konad/dev/phantty/blood/pkg/ui/linux/third_party/libs}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$ROOT/blood/pkg/ui/linux/third_party/libs"
 export PHANTTY_TRACE_LATENCY=1
 
 # Each line is written as its own PTY chunk with a short gap, mimicking a

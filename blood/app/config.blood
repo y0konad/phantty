@@ -1,7 +1,7 @@
 /// phantty configuration: flat `key = value` file, compatible with the phantty config.
 namespace phantty
 
-pub const VERSION: str = "phantty 0.2.0-blood"
+pub const VERSION: str = "phantty 1.0.0"
 
 priv fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
     match std.enc.hex_nibble(hi) {
@@ -260,8 +260,8 @@ pub fn parse_into(text: str, move base: Config) -> Config {
         } else if key == "confirm-paste" {
             cfg.confirm_paste = parse_bool_or(val, cfg.confirm_paste)
         }
-        // line-trim, cursor-style, background/foreground/cursor-color, palette,
-        // selection-* are accepted phantty keys and intentionally ignored for now.
+        // line-trim, cursor-style and selection-foreground are accepted phantty keys and
+        // ignored for now; background/foreground/cursor-color, palette and selection-background are applied.
     }
     cfg
 }

@@ -171,6 +171,7 @@ pub struct PaneState {
     priv last_edge_scroll_ns: Option<u64>,
     last_mouse_cell: Option<(u64, u64)>,
     hover: Option<HoverLink>,
+    priv hover_probe: Option<(u64, u64)> = .None,
     ime: ImeState,
     priv password_input: bool,
     last_activity_ns: u64,
@@ -557,6 +558,7 @@ priv fn se_scroll_scrollbar_to_pointer(mut state: PaneState, y_pt: f32, grab_off
         }
         if state.term.viewport_offset() != cur {
             state.hover = .None
+            state.hover_probe = .None
             state.compress_pending = true
             se_request_snapshot(mut state)
         }
@@ -752,6 +754,7 @@ pub fn PaneState.clear_scrollback(mut state: PaneState) {
         state.compress_pending = true
     }
     state.hover = .None
+    state.hover_probe = .None
     se_hide_scrollbar(mut state)
     if state.drag is DragState.ScrollbarDrag {
         state.drag = DragState.None
@@ -1289,6 +1292,7 @@ priv fn se_refresh_snapshot(mut state: PaneState) {
         state.media.needs_sync = true
     }
     state.hover = .None
+    state.hover_probe = .None
     state.snap_dirty = false
     state.dirty = true
 }
@@ -2466,6 +2470,7 @@ priv fn se_apply_resize(mut state: PaneState, next: vt.GridSize, mut actions: Ve
         state.drag = DragState.None
         state.last_mouse_cell = .None
         state.hover = .None
+        state.hover_probe = .None
         if state.sync_hold_since_ns is .None {
             state.selection = state.term.selection()
             se_sync_sel_line_range(mut state, false)
@@ -2702,7 +2707,7 @@ priv fn se_feed_local_impl(
 
 /// Feeds incoming PTY or WebSocket bytes into the emulator, drains emulator replies/notifications,
 /// and refreshes the snapshot when visible state changed unless DEC 2026 synchronized output is
-/// holding the frame (capped at 1 second). No-op queries such as DSR/DA1/OSC 11 keep `dirty` clear.
+/// holding the frame (capped at 200 ms). No-op queries such as DSR/DA1/OSC 11 keep `dirty` clear.
 /// Open find-bar matches are marked dirty and coalesced into `tick` / `find_next`.
 pub fn PaneState.feed(
     mut state: PaneState,
@@ -2832,6 +2837,7 @@ priv fn se_open_safepaste(
         state.ime = ImeState.Inactive
     }
     state.hover = .None
+    state.hover_probe = .None
     if state.scrollbar_active {
         state.scrollbar_active = false
     }
@@ -3145,6 +3151,23 @@ pub fn PaneState.handle_input(
                     return
                 }
             }
+            if button is vt.MouseButton.Left && se_point_in_scrollbar(state, x_pt, y_pt)
+                && (state.scrollbar_visible || !se_mouse_forwarded(modes, mods))
+            {
+                if se_live_scrollbar_geom(state) is .Some(g) {
+                    let grab_off: f32 = if y_pt >= g.thumb_top && y_pt < g.thumb_top + g.thumb_h {
+                        y_pt - g.thumb_top
+                    } else {
+                        g.thumb_h * 0.5
+                    }
+                    state.drag = DragState.ScrollbarDrag
+                    state.scrollbar_grab_offset_pt = grab_off
+                    state.scrollbar_active = true
+                    se_scroll_scrollbar_to_pointer(mut state, y_pt, grab_off, now_ns)
+                    state.dirty = true
+                    return
+                }
+            }
             if se_mouse_forwarded(modes, mods) {
                 state.drag = DragState.ForwardedMouse { button }
                 state.last_mouse_cell = .Some((col, row))
@@ -3156,21 +3179,6 @@ pub fn PaneState.handle_input(
                 return
             }
             if button is vt.MouseButton.Left {
-                if se_point_in_scrollbar(state, x_pt, y_pt) {
-                    if se_live_scrollbar_geom(state) is .Some(g) {
-                        let grab_off: f32 = if y_pt >= g.thumb_top && y_pt < g.thumb_top + g.thumb_h {
-                            y_pt - g.thumb_top
-                        } else {
-                            g.thumb_h * 0.5
-                        }
-                        state.drag = DragState.ScrollbarDrag
-                        state.scrollbar_grab_offset_pt = grab_off
-                        state.scrollbar_active = true
-                        se_scroll_scrollbar_to_pointer(mut state, y_pt, grab_off, now_ns)
-                        state.dirty = true
-                        return
-                    }
-                }
                 let held: bool = state.sync_hold_since_ns is .Some(_)
                 let (abs_row, anchor_row_id, screen) = if held {
                     let rows: u64 = state.snap.rows.len()
@@ -3353,7 +3361,9 @@ pub fn PaneState.handle_input(
                 }
                 .None => {}
             }
-            if se_mouse_forwarded(modes, mods) {
+            if se_mouse_forwarded(modes, mods)
+                && !(state.scrollbar_visible && se_point_in_scrollbar(state, x_pt, y_pt))
+            {
                 if state.scrollbar_active {
                     se_set_scrollbar_active(mut state, false, now_ns)
                 }
@@ -3370,10 +3380,13 @@ pub fn PaneState.handle_input(
                 let over_sb: bool = se_point_in_scrollbar(state, x_pt, y_pt)
                 se_set_scrollbar_active(mut state, over_sb, now_ns)
             }
-            let next_hover: Option<HoverLink> = se_detect_link_at_cell(state, row, col)
-            if state.hover != next_hover {
-                state.hover = move next_hover
-                state.dirty = true
+            if state.hover_probe != .Some((col, row)) {
+                state.hover_probe = .Some((col, row))
+                let next_hover: Option<HoverLink> = se_detect_link_at_cell(state, row, col)
+                if state.hover != next_hover {
+                    state.hover = move next_hover
+                    state.dirty = true
+                }
             }
         }
         .PointerUp { button, col: raw_col, row, x_pt, y_pt, mods } => {
@@ -3485,6 +3498,7 @@ pub fn PaneState.handle_input(
             state.term.scroll(vt.ScrollTarget.Delta(clamped))
             if state.term.viewport_offset() != before {
                 state.hover = .None
+                state.hover_probe = .None
                 state.compress_pending = true
                 se_mark_scrollbar_activity(mut state, now_ns)
                 se_request_snapshot(mut state)
@@ -3918,7 +3932,7 @@ priv fn se_blink_active(state: PaneState, now_ns: u64) -> bool {
     idle_elapsed < se_BLINK_IDLE_STOP_NS
 }
 
-/// Advances timers: 530 ms cursor blink (stopping solid after 60 s idle), 1 s DEC 2026
+/// Advances timers: 530 ms cursor blink (stopping solid after 60 s idle), 200 ms DEC 2026
 /// synchronized-output safety release, 50 ms coalesced find-bar refresh, debounced resize,
 /// drag-selection edge auto-scroll, and incremental idle scrollback compression.
 pub fn PaneState.tick(mut state: PaneState, now_ns: u64, mut actions: Vec<PaneAction>) {
@@ -3940,7 +3954,7 @@ pub fn PaneState.tick(mut state: PaneState, now_ns: u64, mut actions: Vec<PaneAc
         state.dirty = true
     }
 
-    // 2. DEC 2026 sync_output safety release after 1 s (or deferred dirty flush once released).
+    // 2. DEC 2026 sync_output safety release after 200 ms (or deferred dirty flush once released).
     if state.sync_hold_since_ns is .Some(since) {
         if now_ns >= since && (now_ns - since) >= SYNC_HOLD_MAX_NS {
             se_refresh_snapshot(mut state)
@@ -4038,7 +4052,7 @@ pub fn PaneState.tick(mut state: PaneState, now_ns: u64, mut actions: Vec<PaneAc
 }
 
 /// Allows GPU media sync when DEC 2026 is inactive, or while the live Kitty and glyph stores still
-/// match the published `MediaSnapshot` (e.g. after a DEC 2026 1 s safety-timeout publish even if
+/// match the published `MediaSnapshot` (e.g. after a DEC 2026 200 ms safety-timeout publish even if
 /// plain text later arrived and set `snap_dirty`), so syncing never tears against held media state.
 priv fn se_media_sync_allowed(state: PaneState) -> bool {
     if (state.sync_hold_since_ns is .None) && !state.snap_dirty {

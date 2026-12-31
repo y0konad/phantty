@@ -28,7 +28,7 @@ UI_LINUX_DEP_LIB("freetype");
 #define GLYPH_BITS   14u
 #define GLYPH_CAP    (1u << GLYPH_BITS)
 #define SHAPE_CAP    4096u
-#define SHAPE_CACHE_SETS       128u
+#define SHAPE_CACHE_SETS       512u
 #define SHAPE_CACHE_WAYS       4u
 #define SHAPE_CACHE_CAP        (SHAPE_CACHE_SETS * SHAPE_CACHE_WAYS)
 #define SHAPE_CACHE_MAX_BYTES  512u

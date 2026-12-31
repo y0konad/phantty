@@ -5,7 +5,7 @@
 #   blood/scripts/bench.sh <label> <binary> [args...]
 # Example:
 #   blood/scripts/bench.sh blood /tmp/phantty-blood -e 'sleep 30'
-#   blood/scripts/bench.sh rust  ~/.local/bin/phantty -e sleep 30
+#   blood/scripts/bench.sh rust  ./target/release/phantty -e 'sleep 30'   # legacy Rust build
 #
 # Prints: label, alive, CPU jiffies over the sample window, RSS (kB).
 set -euo pipefail
@@ -19,7 +19,8 @@ LABEL="$1"; shift
 BIN="$1"; shift
 SAMPLE_SECS="${BENCH_SAMPLE_SECS:-3}"
 WARMUP_SECS="${BENCH_WARMUP_SECS:-2}"
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-/home/y0konad/dev/phantty/blood/pkg/ui/linux/third_party/libs}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$ROOT/blood/pkg/ui/linux/third_party/libs"
 
 "$BIN" "$@" >/tmp/bench-"$LABEL".log 2>&1 &
 PID=$!

@@ -1056,7 +1056,6 @@ test "pi-style scrollbar auto-hides when idle, reveals thin track+thumb on scrol
     let text: ui.OutlineText = ui.OutlineText { advance: 8.4 }
     let app_idle: RntApp = RntApp { pane: move s }
     let _ = w_idle.step_with(app_idle, mut sh_idle, text, rnt_app_draw)
-    let idle_quads: u64 = sh_idle.core.fb.quads.len()
     let s2: PaneState = move app_idle.pane
     w_idle.close()
 
@@ -1089,7 +1088,6 @@ test "pi-style scrollbar auto-hides when idle, reveals thin track+thumb on scrol
     let app_hid: RntApp = RntApp { pane: move s3 }
     let _ = w_hid.step_with(app_hid, mut sh_hid, text, rnt_app_draw)
     assert vis_quads == sh_hid.core.fb.quads.len() + 2u64
-    let _ = idle_quads
     let s3: PaneState = move app_hid.pane
     w_hid.close()
 

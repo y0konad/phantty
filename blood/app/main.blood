@@ -213,11 +213,11 @@ priv fn on(mut _app: App, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> 
 }
 
 priv fn help_text() -> str {
-    "phantty 0.2.0-blood\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
+    "phantty 1.0.0\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
 }
 
 priv fn themes_text() -> str {
-    "phantty-default\ncatppuccin-mocha\ntokyo-night\ngruvbox-dark\ndracula\nnord\n"
+    "phantty-default\nphantty-light\n"
 }
 
 priv fn show_config_output(cfg: Config) -> str {
@@ -505,7 +505,7 @@ priv fn spawn_session(program: str, command: Option<str>, size: vt.GridSize, pix
     }
     let extra_env: [(str, str)] = [
         ("TERM_PROGRAM", "phantty"),
-        ("TERM_PROGRAM_VERSION", "0.2.0-blood"),
+        ("TERM_PROGRAM_VERSION", "1.0.0"),
     ]
     try {
         let sess: ui.terminal.LocalSession = ui.terminal.LocalSession.spawn_with_env(program, spawn_args.view_of(), home, size, extra_env, .None)?
@@ -611,6 +611,58 @@ priv fn write_last_size(w: f32, h: f32) needs { std.sys.Fs, std.sys.Env } {
         _ => false,
     }
     let _ = wrote
+}
+
+/// Closes one pane/slot pair: kills its PTY, closes its wake watch, releases its GPU media
+/// and shifts `active` to a valid remaining pane. Safe to call with the last remaining pane
+/// (leaves `app.panes` empty; the caller must then stop the event loop).
+priv fn close_tab(mut sh: ui.Window, mut app: App, mut slots: Vec<Slot>, idx: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc }
+{
+    let old_slots: Vec<Slot> = std.mem.replace(mut slots, Vec.new<Slot>())
+    let kept_slots: Vec<Slot> = Vec.new<Slot>()
+    let old_panes: Vec<ui.terminal.PaneState> = std.mem.replace(mut app.panes, Vec.new<ui.terminal.PaneState>())
+    let kept_panes: Vec<ui.terminal.PaneState> = Vec.new<ui.terminal.PaneState>()
+    let n: u64 = 0u64
+    for sl in move old_slots {
+        if n == idx {
+            match move sl.wake {
+                .Some(w) => w.close(),
+                .None => {}
+            }
+            let _ = sl.sess.kill_and_close()
+        } else {
+            kept_slots.push(move sl)
+        }
+        n += 1u64
+    }
+    let m: u64 = 0u64
+    for pn in move old_panes {
+        if m == idx {
+            pn.release_gpu_media(mut sh)
+        } else {
+            kept_panes.push(move pn)
+        }
+        m += 1u64
+    }
+    let slot_ph: Vec<Slot> = std.mem.replace(mut slots, move kept_slots)
+    for ph in move slot_ph {
+        match move ph.wake {
+            .Some(w) => w.close(),
+            .None => {}
+        }
+        let _ = ph.sess.kill_and_close()
+    }
+    app.panes = move kept_panes
+    if idx < app.active {
+        app.active -= 1u64
+    }
+    if app.panes.len() > 0u64 {
+        if app.active >= app.panes.len() {
+            app.active = app.panes.len() - 1u64
+        }
+        app.panes[app.active].dirty = true
+    }
 }
 
 priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
@@ -764,7 +816,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
 
     while open {
         let now_ns: u64 = std.sys.Clock.now()
-        let frame_work: bool = app.panes[app.active].dirty || first_frame || app.panes[app.active].has_pending_media_sync() || slots[app.active].sess.has_pending_tx()
+        let frame_work: bool = app.panes[app.active].dirty || first_frame || app.panes[app.active].has_pending_media_sync()
         let gate_rem_ns: u64 = if last_present_ns == 0u64 {
             0u64
         } else if now_ns >= last_present_ns && (now_ns - last_present_ns) >= PRESENT_GATE_NS {
@@ -774,7 +826,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         } else {
             0u64
         }
-        let wait_ms: u64 = if app.panes[app.active].has_pending_snapshot() || slots[app.active].sess.has_pending_tx() {
+        let wait_ms: u64 = if app.panes[app.active].has_pending_snapshot() {
             0u64
         } else if frame_work {
             if last_present_skipped {
@@ -786,6 +838,14 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             }
         } else {
             idle_wait_ms(app.panes[app.active], app.toast_until_ns, now_ns)
+        }
+        // Pending PTY writes need a prompt flush without busy-spinning when the child stops reading.
+        let pt_i: u64 = 0u64
+        while pt_i < slots.len() {
+            if slots[pt_i].sess.has_pending_tx() && wait_ms > 1u64 {
+                wait_ms = 1u64
+            }
+            pt_i += 1u64
         }
         let trace_poll_start: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut(mut ev_buf, 0u64, EVENT_BUF_CAP)
@@ -813,7 +873,6 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                 if nw > 0.0 && nh > 0.0 {
                     app.win_w = nw
                     app.win_h = nh
-                    write_last_size(nw, nh)
                     let rz_now: u64 = std.sys.Clock.now()
                     let rw: f32 = nw - app.pad_x * 2.0
                     let r_idx: u64 = 0u64
@@ -870,42 +929,8 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                         continue
                     }
                     if ev.a == 113i32 || ev.a == 81i32 {
-                        if app.panes.len() > 1u64 {
-                            let idx: u64 = app.active
-                            let old_slots: Vec<Slot> = std.mem.replace(mut slots, Vec.new<Slot>())
-                            let kept_slots: Vec<Slot> = Vec.new<Slot>()
-                            let old_panes: Vec<ui.terminal.PaneState> = std.mem.replace(mut app.panes, Vec.new<ui.terminal.PaneState>())
-                            let kept_panes: Vec<ui.terminal.PaneState> = Vec.new<ui.terminal.PaneState>()
-                            let n: u64 = 0u64
-                            for sl in move old_slots {
-                                if n == idx {
-                                    match move sl.wake {
-                                        .Some(w) => w.close(),
-                                        .None => {}
-                                    }
-                                    let _ = sl.sess.kill_and_close()
-                                } else {
-                                    kept_slots.push(move sl)
-                                }
-                                n += 1u64
-                            }
-                            let m: u64 = 0u64
-                            for pn in move old_panes {
-                                if m != idx {
-                                    kept_panes.push(move pn)
-                                }
-                                m += 1u64
-                            }
-                            let placeholder: Vec<Slot> = std.mem.replace(mut slots, move kept_slots)
-                            for ph in move placeholder {
-                                let _ = ph.sess.kill_and_close()
-                            }
-                            app.panes = move kept_panes
-                            if app.active >= app.panes.len() {
-                                app.active = app.panes.len() - 1u64
-                            }
-                            app.panes[app.active].dirty = true
-                        }
+                        let idx: u64 = app.active
+                        close_tab(mut sh, mut app, mut slots, idx)
                         continue
                     }
                     if ev.a == 97i32 || ev.a == 65i32 {
@@ -1000,6 +1025,9 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
                 }
             }
         }
+        if app.panes.len() == 0u64 {
+            break
+        }
 
         // Drain every tab in up to DRAIN_ROUNDS passes, then publish snapshots once.
         let pump_now: u64 = std.sys.Clock.now()
@@ -1038,6 +1066,18 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             show_toast(mut app, "COPIED", pump_now)
         }
         let trace_flush_ns: u64 = if trace_on { std.sys.Clock.now() - flush_start } else { 0u64 }
+
+        // A shell that reached EOF (exited) closes its tab; the last tab closes phantty.
+        let e_i: u64 = app.panes.len()
+        while e_i > 0u64 {
+            e_i -= 1u64
+            if slots[e_i].sess.is_eof() {
+                close_tab(mut sh, mut app, mut slots, e_i)
+            }
+        }
+        if app.panes.len() == 0u64 {
+            break
+        }
 
         // Re-arm one-shot PTY watches strictly after draining to Pending.
         let r_i: u64 = 0u64
@@ -1120,8 +1160,10 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         }
     }
 
-    if app.panes[app.active].has_pending_media_sync() {
-        app.panes[app.active].release_gpu_media(mut sh)
+    let rp: u64 = 0u64
+    while rp < app.panes.len() {
+        app.panes[rp].release_gpu_media(mut sh)
+        rp += 1u64
     }
     let all_slots: Vec<Slot> = move slots
     for sl in move all_slots {
@@ -1337,7 +1379,6 @@ test "pi-style scrollbar auto-hides when idle, paints thin track+thumb while act
     let sh1: ui.Window = ui.Window.headless(.Dark)
     let ot: ui.OutlineText = ui.OutlineText { advance: 8.4 }
     let _ = sc1.step_with(app_idle, mut sh1, ot, draw)
-    let idle_quads: u64 = sh1.core.fb.quads.len()
     sc1.close()
 
     // Scroll up -> scrollbar appears and paints 2 thin rects (1pt track + 2pt thumb).
@@ -1368,7 +1409,6 @@ test "pi-style scrollbar auto-hides when idle, paints thin track+thumb while act
     let sh3: ui.Window = ui.Window.headless(.Dark)
     let _ = sc3.step_with(app_idle, mut sh3, ot, draw)
     assert vis_quads == sh3.core.fb.quads.len() + 2u64
-    let _ = idle_quads
     sc3.close()
 
     // Hovering right edge reveals it and keeps it visible past 1s; drag scrolls without selecting.

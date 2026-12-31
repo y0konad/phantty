@@ -50,12 +50,12 @@ test "next_tick_deadline_ns covers sync hold, find debounce, resize, snap, and c
     s.compress_pending = false
     assert s.next_tick_deadline_ns(10_000_000_000u64) == .None
 
-    // DEC 2026 sync hold (1 s) ignores find_dirty while held.
+    // DEC 2026 sync hold (200 ms) ignores find_dirty while held.
     s.sync_hold_since_ns = .Some(10_000_000_000u64)
     s.find_dirty = true
     s.find_dirty_since_ns = 10_000_000_000u64
     s.overlay = Overlay.Find(FindBar { query: "hi", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: false })
-    assert s.next_tick_deadline_ns(10_000_000_000u64) == .Some(11_000_000_000u64)
+    assert s.next_tick_deadline_ns(10_000_000_000u64) == .Some(10_200_000_000u64)
 
     // Once hold clears, find debounce (50 ms) is active inside Overlay.Find.
     s.sync_hold_since_ns = .None
@@ -89,10 +89,10 @@ test "next_tick_deadline_ns covers sync hold, find debounce, resize, snap, and c
     s.last_compress_ns = .Some(10_000_000_000u64 + IDLE_COMPRESS_NS)
     assert s.next_tick_deadline_ns(10_000_000_000u64 + IDLE_COMPRESS_NS) == .Some(10_000_000_000u64 + IDLE_COMPRESS_NS + 20_000_000u64)
 
-    // Verify sync hold entered via DEC 2026 escape produces the expected 1 s deadline.
+    // Verify sync hold entered via DEC 2026 escape produces the expected 200 ms deadline.
     s.compress_pending = false
     ntt_feed(mut s, "\x1b[?2026hhello", 20_000_000_000u64)
-    assert s.next_tick_deadline_ns(20_000_000_000u64) == .Some(21_000_000_000u64)
+    assert s.next_tick_deadline_ns(20_000_000_000u64) == .Some(20_200_000_000u64)
 }
 test "next_tick_deadline_ns avoids u64 overflow, respects sync_output, and checks drag scroll headroom" {
     let s: PaneState = PaneState.new(4u64, 20u64, .Dark)
