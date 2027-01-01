@@ -1,7 +1,7 @@
 /// phantty configuration: flat `key = value` file, compatible with the phantty config.
 namespace phantty
 
-pub const VERSION: str = "phantty 1.1.1"
+pub const VERSION: str = "phantty 1.1.2"
 
 priv fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
     match std.enc.hex_nibble(hi) {
@@ -217,9 +217,15 @@ pub fn parse_into(text: str, move base: Config) -> Config {
         } else if key == "theme" {
             cfg.theme = strip_quotes(val)
         } else if key == "window-width" {
-            cfg.window_width = parse_u64_or(val, cfg.window_width.to_u64()).to_u32()
+            let w: u64 = parse_u64_or(val, cfg.window_width.to_u64())
+            if w >= 100u64 && w <= 16384u64 {
+                cfg.window_width = w.to_u32()
+            }
         } else if key == "window-height" {
-            cfg.window_height = parse_u64_or(val, cfg.window_height.to_u64()).to_u32()
+            let h: u64 = parse_u64_or(val, cfg.window_height.to_u64())
+            if h >= 100u64 && h <= 16384u64 {
+                cfg.window_height = h.to_u32()
+            }
         } else if key == "window-padding-x" {
             cfg.pad_x = parse_f32_or(val, cfg.pad_x)
         } else if key == "window-padding-y" {
@@ -263,17 +269,39 @@ pub fn parse_into(text: str, move base: Config) -> Config {
         // line-trim, cursor-style and selection-foreground are accepted phantty keys and
         // ignored for now; background/foreground/cursor-color, palette and selection-background are applied.
     }
+    if !(cfg.font_size >= 4.0 && cfg.font_size <= 200.0) {
+        cfg.font_size = 11.25
+    }
+    if !(cfg.pad_x >= 0.0 && cfg.pad_x <= 200.0) {
+        cfg.pad_x = 8.0
+    }
+    if !(cfg.pad_y >= 0.0 && cfg.pad_y <= 200.0) {
+        cfg.pad_y = 5.0
+    }
+    if !(cfg.background_opacity >= 0.0 && cfg.background_opacity <= 1.0) {
+        cfg.background_opacity = if cfg.background_opacity > 1.0 { 1.0 } else if cfg.background_opacity < 0.0 { 0.0 } else { 0.75 }
+    }
+    if cfg.window_width < 100u32 || cfg.window_width > 16384u32 {
+        cfg.window_width = 960u32
+    }
+    if cfg.window_height < 100u32 || cfg.window_height > 16384u32 {
+        cfg.window_height = 600u32
+    }
     cfg
+}
+
+priv fn home_config_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.len() > 0u64 { .Some(std.text.concat(h, "/.config/phantty/config")) } else { .None },
+        .None => .None,
+    }
 }
 
 pub fn default_config_path() -> Option<str> needs { std.sys.Env } {
     let xdg: Option<str> = std.sys.Env.var("XDG_CONFIG_HOME")
     match xdg {
-        .Some(d) => if d.len() > 0u64 { .Some(std.text.concat(d, "/phantty/config")) } else { .None },
-        .None => match std.sys.Env.var("HOME") {
-            .Some(h) => if h.len() > 0u64 { .Some(std.text.concat(h, "/.config/phantty/config")) } else { .None },
-            .None => .None,
-        },
+        .Some(d) => if d.len() > 0u64 { .Some(std.text.concat(d, "/phantty/config")) } else { home_config_path() },
+        .None => home_config_path(),
     }
 }
 

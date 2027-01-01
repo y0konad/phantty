@@ -18,6 +18,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${1:-$HOME/.local/bin/phantty}"
+mkdir -p "$(dirname "$OUT")"
 TMP="$(mktemp "$(dirname "$OUT")/.phantty-build.XXXXXX")"
 trap 'rm -f "$TMP"' EXIT
 
@@ -43,7 +44,6 @@ cp "$ROOT/blood/.blood/rust-target/release/libphantty_rs.a" "$ROOT/blood/app/.ru
 
 cd "$ROOT/blood/app"
 blood build --opt 3 --lto thin -o "$TMP"
-mkdir -p "$(dirname "$OUT")"
 chmod 755 "$TMP"
 mv -f "$TMP" "$OUT"
 echo "==> installed $OUT"

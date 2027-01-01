@@ -119,8 +119,7 @@ pub extern "C" fn phantty_rs_tab_label(
     n as c_int
 }
 
-/// Returns the Rust component version (also shown by the app). Kept as a symbol so the
-/// linked archive is always referenced even in builds that strip unused code.
+/// Returns the Rust component version (also shown by the app).
 #[no_mangle]
 pub extern "C" fn phantty_rs_version() -> c_int {
     1_001_000
@@ -159,24 +158,28 @@ mod tests {
     #[test]
     fn probe_rejects_invalid_descriptor_and_pid() {
         assert_eq!(probe(-1, 0), None);
-        assert_eq!(probe(0, -1), None);
+        // A non-tty descriptor fails tcgetpgrp, independent of the test runner's stdin.
+        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert_eq!(probe(std::os::fd::AsRawFd::as_raw_fd(&null), -1), None);
     }
 
     #[test]
     fn ffi_reports_current_folder_and_bounds_output() {
         let mut buf = [0u8; 64];
         let pid = std::process::id() as c_int;
-        // fd 0 is not a pty: tcgetpgrp fails, so the probe falls back to our own pid.
+        // /dev/null fails tcgetpgrp, so the probe falls back to our own pid regardless of runner stdin.
+        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let null_fd = std::os::fd::AsRawFd::as_raw_fd(&null);
         let n = phantty_rs_tab_label(-1, pid, buf.as_mut_ptr(), buf.len());
         assert_eq!(n, -1, "invalid master_fd must yield -1");
-        let n = phantty_rs_tab_label(0, pid, buf.as_mut_ptr(), buf.len());
+        let n = phantty_rs_tab_label(null_fd, pid, buf.as_mut_ptr(), buf.len());
         if n > 0 {
             assert!(n as usize <= buf.len());
             let label = String::from_utf8_lossy(&buf[..n as usize]);
             assert!(!label.is_empty());
         }
         let mut tiny = [0u8; 1];
-        let n = phantty_rs_tab_label(0, pid, tiny.as_mut_ptr(), 1);
+        let n = phantty_rs_tab_label(null_fd, pid, tiny.as_mut_ptr(), 1);
         assert!(n <= 1);
     }
 }

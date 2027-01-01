@@ -14,7 +14,7 @@ set -euo pipefail
 BIN="${1:-$HOME/.local/bin/phantty}"
 LINES="${2:-200}"
 GAP_MS="${3:-20}"
-GAP_S="$(printf '0.%03d' "$GAP_MS")"
+GAP_S="$(python3 -c 'import sys; print(int(sys.argv[1]) / 1000.0)' "$GAP_MS")"
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -25,8 +25,10 @@ export PHANTTY_TRACE_LATENCY=1
 LEAD="sleep 1.5"
 CMD="$LEAD; i=0; while [ \$i -lt $LINES ]; do printf 'prompt-line-%03d\\n' \$i; i=\$((i+1)); sleep $GAP_S; done; sleep 1"
 LIMIT=$((10 + (LINES * GAP_MS) / 1000 + 4))
-timeout "$LIMIT" "$BIN" -e "$CMD" 2>"$LOG" >/dev/null || true
+rc=0
+timeout "$LIMIT" "$BIN" -e "$CMD" 2>"$LOG" >/dev/null || rc=$?
 
+export LAT_EXIT="$rc"
 python3 - "$LOG" "$GAP_MS" <<'EOF'
 import sys
 vals = []
@@ -60,7 +62,10 @@ def pct(p):
 def avg(xs):
     return sum(xs) / len(xs) if xs else 0.0
 load = open("/proc/loadavg").read().split()[:3]
+exit_code = __import__("os").environ.get("LAT_EXIT", "0")
 print(f"samples={len(vals)}/{raw} gap_ms={sys.argv[2]} p50_ms={pct(50):.2f} p95_ms={pct(95):.2f} max_ms={vals[-1]:.2f} "
       f"avg_poll_ms={avg(stages['poll_ns']):.2f} avg_step_ms={avg(stages['step_ns']):.2f} "
-      f"avg_present_ms={avg(stages['present_ns']):.2f} load={'/'.join(load)}")
+      f"avg_present_ms={avg(stages['present_ns']):.2f} exit={exit_code} load={'/'.join(load)}")
+if exit_code not in ("0", "124"):
+    print(f"warning: terminal exited with status {exit_code}", file=sys.stderr)
 EOF

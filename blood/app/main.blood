@@ -8,8 +8,6 @@ priv const IDLE_WAIT_MS: u64 = 2000u64
 priv const IDENT_PROBE_NS: u64 = 200_000_000u64
 priv const PRESENT_GATE_NS: u64 = 0u64
 priv const DRAIN_ROUNDS: u64 = 8u64
-/// Posted by the host when the PTY master becomes readable (`Window.watch_fd`).
-priv const EV_PTY_WAKE: u32 = 0x4002u32
 priv const MAX_ACTIONS_PER_TURN: u64 = 16u64
 priv const MAX_READS_PER_FRAME: u64 = 16u64
 priv const MAX_BYTES_PER_FRAME: u64 = 1_048_576u64
@@ -226,7 +224,7 @@ priv fn on(mut _app: App, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> 
 }
 
 priv fn help_text() -> str {
-    "phantty 1.1.1\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
+    "phantty 1.1.2\nusage: phantty [options]\n\noptions:\n  -e, --cmd <command>   run a command in the terminal\n  -c, --config <path>   use an explicit config file\n  +show-config          print effective configuration and exit\n  +list-themes          print built-in theme names and exit\n  -v, --version         print version and exit\n  -h, --help            print this help and exit\n\nshortcuts:\n  Ctrl+Shift+T / Q      new / close tab\n  Ctrl+Shift+Left/Right switch tab\n  Ctrl+Shift+1..9       go to tab\n  Ctrl+Shift+R          reload configuration\n"
 }
 
 priv fn themes_text() -> str {
@@ -430,9 +428,7 @@ priv fn dispatch_actions(sh: ui.Window, mut pane: ui.terminal.PaneState, mut slo
                     }
                     let _ = done
                 }
-                .TitleChanged(title) => {
-                    let _ = sh.set_title(title)
-                }
+                .TitleChanged(_) => {}
                 .CopyText(text) => {
                     if text.len() > 0u64 && sh.clipboard_write(text) {
                         copied = true
@@ -545,7 +541,7 @@ priv fn spawn_session(program: str, command: Option<str>, size: vt.GridSize, pix
     }
     let extra_env: [(str, str)] = [
         ("TERM_PROGRAM", "phantty"),
-        ("TERM_PROGRAM_VERSION", "1.1.1"),
+        ("TERM_PROGRAM_VERSION", "1.1.2"),
     ]
     try {
         let sess: ui.terminal.LocalSession = ui.terminal.LocalSession.spawn_with_env(program, spawn_args.view_of(), home, size, extra_env, .None)?
@@ -869,6 +865,7 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
     let rx_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RX_CAP)
     let ident_probed_ns: u64 = std.sys.Clock.now()
     let ident_due_ns: u64 = 0u64
+    let shown_title: str = "phantty".clone()
     refresh_tab_labels(mut app, slots)
 
     while open {
@@ -905,8 +902,8 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             pt_i += 1u64
         }
         // A throttled identity probe runs at its deadline, not on a periodic idle timer.
-        if ident_due_ns > now_ns {
-            let id_ms: u64 = (ident_due_ns - now_ns + 999_999u64) / 1_000_000u64
+        if ident_due_ns > 0u64 {
+            let id_ms: u64 = if ident_due_ns > now_ns { (ident_due_ns - now_ns + 999_999u64) / 1_000_000u64 } else { 0u64 }
             if id_ms < wait_ms {
                 wait_ms = id_ms
             }
@@ -926,9 +923,6 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
             if ev.kind == ui.engine.EV_QUIT {
                 open = false
                 break
-            }
-            if ev.kind == EV_PTY_WAKE {
-                continue
             }
             had_ui_event = true
             if ev.kind == ui.engine.EV_RESIZE {
@@ -1167,6 +1161,13 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         let trace_media_ns: u64 = if trace_on { std.sys.Clock.now() - media_start } else { 0u64 }
 
         let now_step_ns: u64 = std.sys.Clock.now()
+        // Window title follows the active tab only (OSC 0/2 of the focused pane).
+        let cur_raw: str = app.panes[app.active].published_title()
+        let cur_title: str = if cur_raw.len() > 0u64 { cur_raw.clone() } else { "phantty".clone() }
+        if cur_title != shown_title {
+            let _ = sh.set_title(cur_title.clone())
+            shown_title = cur_title
+        }
         if app.toast_label.len() > 0u64 && now_step_ns >= app.toast_until_ns {
             app.toast_label = ""
             app.toast_until_ns = 0u64
@@ -1226,6 +1227,10 @@ priv fn run(cfg: Config, config_path: Option<str>, command: Option<str>) -> u8
         } else {
             let _ = trace_poll_ns
             let _ = now_step_ns
+            // Bytes read from a background tab must not inflate the next measured prompt frame.
+            if first_byte_ns > 0u64 && !need_draw && !app.panes[app.active].has_pending_snapshot() {
+                first_byte_ns = 0u64
+            }
         }
 
         // Foreground tab identity via the Rust component, after present and with a fresh clock:

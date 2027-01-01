@@ -661,12 +661,9 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     uint64_t ts = mono_ns();
     if (compose_key(s, sym, mods, is_repeat, ts)) return;
     int32_t named = named_key_code(sym);
-    // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
-    // and nowhere else.
-    bool primary = (mods & MOD_PRIMARY) != 0;
-    if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
-        push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
-    } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
+    // The chords the shell owns, as the Mac's menu bar owns Enter Full Screen, run here
+    // and nowhere else. Ctrl/Shift+Q belong to the app (close tab) and the PTY.
+    if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
         (void)toggle_fullscreen(s);
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
@@ -685,6 +682,17 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+    uint32_t mods = xkb_mods(s->xkb_st);
+    // Ctrl+Shift+digit arrives as the shifted symbol (!@#...); chords name the base digit key.
+    if ((mods & MOD_PRIMARY) && (mods & MOD_SHIFT) && (mods & (MOD_ALT | MOD_SUPER)) == 0 && s->xkb_map) {
+        const xkb_keysym_t *base = NULL;
+        xkb_layout_index_t layout = xkb_state_key_get_layout(s->xkb_st, key);
+        if (layout != XKB_LAYOUT_INVALID &&
+            xkb_keymap_key_get_syms_by_level(s->xkb_map, key, layout, 0, &base) == 1 &&
+            base[0] >= XKB_KEY_1 && base[0] <= XKB_KEY_9) {
+            sym = base[0];
+        }
+    }
     key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
